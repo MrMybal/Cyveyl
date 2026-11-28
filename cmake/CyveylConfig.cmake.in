@@ -1,0 +1,19 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Cyprisme CONFIG)
+include("${CMAKE_CURRENT_LIST_DIR}/CyveylTargets.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/SlangShaders.cmake")
+
+get_filename_component(_cyveyl_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+set(Cyveyl_SHADERS_DIR "${_cyveyl_prefix}/@CMAKE_INSTALL_DATADIR@/Cyveyl/shaders")
+
+foreach(component IN LISTS Cyveyl_FIND_COMPONENTS)
+    if(TARGET Cyveyl::${component})
+        set(Cyveyl_${component}_FOUND TRUE)
+    else()
+        set(Cyveyl_${component}_FOUND FALSE)
+    endif()
+endforeach()
+
+check_required_components(Cyveyl)

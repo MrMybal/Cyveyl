@@ -1,0 +1,242 @@
+{
+  "schemaVersion": 1,
+  "components": [
+    {
+      "name": "volk",
+      "version": "vulkan-sdk-1.4.350.0",
+      "license": "MIT",
+      "repository": "https://github.com/zeux/volk",
+      "revision": "3ca312a4f38baa63d8006b6905abbeeb89c8087d",
+      "noticePath": "third_party/licenses/volk.LICENSE.md",
+      "copyrights": [
+        "Copyright (c) 2018-2026 Arseny Kapoulkine"
+      ],
+      "scope": "Dynamic Vulkan meta-loader in Cyveyl::Rhi (avoids static linking against vulkan-1 loader).",
+      "files": [
+        {
+          "upstreamPath": "LICENSE.md",
+          "archivePath": "third_party/volk/LICENSE.md",
+          "sha256": "3d0735018f10ed974f23cccb329befea6445a3f675ee1abafa05338fd09424d2"
+        },
+        {
+          "upstreamPath": "volk.h",
+          "archivePath": "third_party/volk/volk.h",
+          "sha256": "a31873f8e4f698fdeacc440194e3836cc4dbe54d7173aeeaa82391004f2f9bb1"
+        },
+        {
+          "upstreamPath": "volk.c",
+          "archivePath": "third_party/volk/volk.c",
+          "sha256": "89e165a7e5c9de480881febe9a4d31ec153a917762fefeddef621465f45e95ac"
+        }
+      ]
+    },
+    {
+      "name": "VulkanMemoryAllocator",
+      "version": "3.3.0",
+      "license": "MIT",
+      "repository": "https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator",
+      "revision": "1d8f600fd424278486eade7ed3e877c99f0846b1",
+      "noticePath": "third_party/licenses/vma.LICENSE.txt",
+      "copyrights": [
+        "Copyright (c) 2017-2025 Advanced Micro Devices, Inc."
+      ],
+      "scope": "GPU memory allocation, staging management, and transient VRAM aliasing in Cyveyl::Rhi.",
+      "files": [
+        {
+          "upstreamPath": "LICENSE.txt",
+          "archivePath": "third_party/vma/LICENSE.txt",
+          "sha256": "e5fc8b0b0357a75d63649c8f2552576aaa6941c361a013710bb53afc64d3a8aa"
+        },
+        {
+          "upstreamPath": "include/vk_mem_alloc.h",
+          "archivePath": "third_party/vma/include/vk_mem_alloc.h",
+          "sha256": "19720eefa469c1fe4463cd798871bd39f7f13378da2e71a43ed8e71ac01ad6c6"
+        }
+      ]
+    },
+    {
+      "name": "Vulkan-Headers",
+      "version": "vulkan-sdk-1.4.350.0",
+      "license": "Apache-2.0 OR MIT",
+      "repository": "https://github.com/KhronosGroup/Vulkan-Headers",
+      "revision": "8864cdc896bbc2a9b6eb36b3218fc9ef57908d77",
+      "noticePath": "third_party/licenses/vulkan-headers.LICENSE.md",
+      "copyrights": [
+        "Copyright 2015-2026 The Khronos Group Inc."
+      ],
+      "scope": "Vulkan 1.3 / 1.4 C API headers for offline, zero-SDK builds of Cyveyl::Rhi.",
+      "files": [
+        {
+          "upstreamPath": "LICENSE.md",
+          "archivePath": "third_party/vulkan-headers/LICENSE.md",
+          "sha256": "f43ba543d73f08f7401d99b697b2b741704eb22b5447a5021fd92b279b297646"
+        },
+        {
+          "upstreamPath": "include/vulkan/vk_icd.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vk_icd.h",
+          "sha256": "e27c0758d430357ecbd4dcb9f8510ad07ec93495f07980e0b74669f229bf0f8d"
+        },
+        {
+          "upstreamPath": "include/vulkan/vk_layer.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vk_layer.h",
+          "sha256": "a726112d6501770911c36ce1a1cf5ff6df6b182765e8cf2775016ac704c3a7bc"
+        },
+        {
+          "upstreamPath": "include/vulkan/vk_platform.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vk_platform.h",
+          "sha256": "23417b1203d8e1d6900d576dc01099346d8523a179390f5209de08e6e439ebc5"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan.h",
+          "sha256": "dfb52fde20c963f4d74829a7a07aef1e822e6fa0df4ea45a26c7effb7c286802"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan_android.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan_android.h",
+          "sha256": "94ed6baec7c3053d71ec1f01d9661c041970551576d7594a08933d1c98fb02a6"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan_beta.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan_beta.h",
+          "sha256": "5bbb21a07683a66b768b41e56d05dc5b626c46d8e511ec7ba9d24aee1e1697f5"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan_core.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan_core.h",
+          "sha256": "2f7aa635db9a068294c70de0f90d74c869602c132c30f306cb73b973a3f9b502"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan_directfb.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan_directfb.h",
+          "sha256": "1f6d6dfeb4bf6bf050e6df045f630d3a7240d93a46948181dab8061db14f1185"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan_fuchsia.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan_fuchsia.h",
+          "sha256": "8338f0ed34280b5f5e7766c79bf8999876b961ab2f31f1f1122296d3830d68bb"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan_ggp.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan_ggp.h",
+          "sha256": "4c60230dbc2d1d2b01f4d6272b7b604f49a86bbfe80ec7de8e7fad17d3116bbc"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan_ios.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan_ios.h",
+          "sha256": "6ae5dab8df3ec8633fdf592db1fa7e03725bbc66ea672d5cfbef6dce689f3d71"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan_macos.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan_macos.h",
+          "sha256": "c2193e23a1135a398c766c948103dcca9a252605339dbf3b0e6f9ebbecbe7556"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan_metal.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan_metal.h",
+          "sha256": "6218b7fc232c114d62643979c9a7c164c79874d2581c7387a72f8561b90db46f"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan_ohos.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan_ohos.h",
+          "sha256": "d1c98a1f0b442b9fbe90497e7dfd070117cfe53313efafd1c88f98ff0828ab91"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan_screen.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan_screen.h",
+          "sha256": "dfa2c0f63ad400f47244d1ffc406665e1f1257d2bf5c492c479be60926b67ad6"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan_vi.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan_vi.h",
+          "sha256": "683e3e0111151a5e447ad3b69db34d2abee312a6ec24b2125323e3adcf5a67d9"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan_wayland.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan_wayland.h",
+          "sha256": "e7a5c86176e3553f62bead239bec5119e2aba5905a9df987a39e958c623e4c2f"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan_win32.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan_win32.h",
+          "sha256": "44b000b0ed817cd82b8242f317a7db7e841dcc352103cc86ef48a13af63fe070"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan_xcb.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan_xcb.h",
+          "sha256": "4adc043b601c2d4ab757d43874e55523f22f5cdf174c48a05ddf13a790e642ad"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan_xlib.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan_xlib.h",
+          "sha256": "25b689032e9594d6ede0483e009ca47eb918a7265b044a3dea1d807a7f1f9c56"
+        },
+        {
+          "upstreamPath": "include/vulkan/vulkan_xlib_xrandr.h",
+          "archivePath": "third_party/vulkan-headers/include/vulkan/vulkan_xlib_xrandr.h",
+          "sha256": "3a86336bcb878c759a2875294076158467d8d66c605eb2996312c916b78fb9a8"
+        },
+        {
+          "upstreamPath": "include/vk_video/vulkan_video_codec_av1std.h",
+          "archivePath": "third_party/vulkan-headers/include/vk_video/vulkan_video_codec_av1std.h",
+          "sha256": "4507d6630d60cd54bc27bd5fd25ef496589153b0e1cbe39d7b0fb787fb496116"
+        },
+        {
+          "upstreamPath": "include/vk_video/vulkan_video_codec_av1std_decode.h",
+          "archivePath": "third_party/vulkan-headers/include/vk_video/vulkan_video_codec_av1std_decode.h",
+          "sha256": "501c8e5a35877a25c0dd75a980f874bb8249daacad69b2ca298c3102cfbeb5f1"
+        },
+        {
+          "upstreamPath": "include/vk_video/vulkan_video_codec_av1std_encode.h",
+          "archivePath": "third_party/vulkan-headers/include/vk_video/vulkan_video_codec_av1std_encode.h",
+          "sha256": "0fe434b225676b7668287136d1da620182c04809756c1bf5f323ead00f869d4b"
+        },
+        {
+          "upstreamPath": "include/vk_video/vulkan_video_codec_h264std.h",
+          "archivePath": "third_party/vulkan-headers/include/vk_video/vulkan_video_codec_h264std.h",
+          "sha256": "b37b96706863769376f0279961344d5cb505f1481ace7342bea428df6bb45136"
+        },
+        {
+          "upstreamPath": "include/vk_video/vulkan_video_codec_h264std_decode.h",
+          "archivePath": "third_party/vulkan-headers/include/vk_video/vulkan_video_codec_h264std_decode.h",
+          "sha256": "f0a9beae6a4a4655556d566f7df1f65cd63d3882822114f8d489a0bfb03f7b5a"
+        },
+        {
+          "upstreamPath": "include/vk_video/vulkan_video_codec_h264std_encode.h",
+          "archivePath": "third_party/vulkan-headers/include/vk_video/vulkan_video_codec_h264std_encode.h",
+          "sha256": "be516b4b8b97dd57dd4628240a11daf5da6bdf248b48dd264a6e9aa152d77e10"
+        },
+        {
+          "upstreamPath": "include/vk_video/vulkan_video_codec_h265std.h",
+          "archivePath": "third_party/vulkan-headers/include/vk_video/vulkan_video_codec_h265std.h",
+          "sha256": "40618f6d7e27dfb4ce98537d585276a7308914a892a667f27e39bb5d36c7eb8d"
+        },
+        {
+          "upstreamPath": "include/vk_video/vulkan_video_codec_h265std_decode.h",
+          "archivePath": "third_party/vulkan-headers/include/vk_video/vulkan_video_codec_h265std_decode.h",
+          "sha256": "deb0dca982d61e445b261068ea4e26b8c8501f6bbe0a25a6b40a8c5bc020a83a"
+        },
+        {
+          "upstreamPath": "include/vk_video/vulkan_video_codec_h265std_encode.h",
+          "archivePath": "third_party/vulkan-headers/include/vk_video/vulkan_video_codec_h265std_encode.h",
+          "sha256": "de03085ce0d704b2dab0149b097fd504b5159ae147d8577012bf234a29433793"
+        },
+        {
+          "upstreamPath": "include/vk_video/vulkan_video_codec_vp9std.h",
+          "archivePath": "third_party/vulkan-headers/include/vk_video/vulkan_video_codec_vp9std.h",
+          "sha256": "3e233ddb1eee787ff663a29e7449a191f2cc7381cf078011ece6f69dfb70aec2"
+        },
+        {
+          "upstreamPath": "include/vk_video/vulkan_video_codec_vp9std_decode.h",
+          "archivePath": "third_party/vulkan-headers/include/vk_video/vulkan_video_codec_vp9std_decode.h",
+          "sha256": "f079ed20e8e88fadc89f82572deefbd30dad2ede7569c0ced95f8c1f18cb4d27"
+        },
+        {
+          "upstreamPath": "include/vk_video/vulkan_video_codecs_common.h",
+          "archivePath": "third_party/vulkan-headers/include/vk_video/vulkan_video_codecs_common.h",
+          "sha256": "8da2219805fb7f2f0a08a2bd6b9e881bc60eee1d1247f4d5a4cdf34fd27fd2ac"
+        }
+      ]
+    }
+  ]
+}

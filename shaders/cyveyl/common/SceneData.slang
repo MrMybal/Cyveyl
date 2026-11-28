@@ -1,0 +1,111 @@
+#ifndef CYVEYL_COMMON_SCENE_DATA_SLANG
+#define CYVEYL_COMMON_SCENE_DATA_SLANG
+
+#include "cyprisme/CyprismeShared.slang"
+
+import cyveyl.common.Camera;
+
+struct GpuMeshHeader {
+    cyprisme::gpu::GpuMeshlet* meshlets;
+    uint* meshletVertices;
+    uint* meshletTriangles;
+    uint64_t positionsAddr;
+    cyprisme::gpu::GpuVertexAttribQuantized* attributes;
+    cyprisme::gpu::GpuDagNode* dagNodes;
+    float4 quantOriginPad; // xyz = origin, w = positionMode (0=Float32, 1=Unorm16, 2=Unorm21)
+    float4 quantScalePad;  // xyz = scale, w = local bounding sphere radius
+    uint meshletCount;
+    uint vertexCount;
+    uint dagNodeCount;
+    uint maxLodLevel;
+};
+
+struct GpuInstanceData {
+    Mat4Col modelMatrix;
+    Mat4Col prevModelMatrix;
+    Mat4Col invModelMatrix;
+    float4 boundingSphere;
+    uint meshIndex;
+    uint materialIndex;
+    uint flags;
+    uint firstClusterTask;
+    uint clusterTaskCount;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+struct GpuClusterTask {
+    uint instanceIndex;
+    uint meshIndex;
+    uint meshletIndex;
+    uint lodLevel;
+};
+
+struct GpuVisibleCluster {
+    uint instanceIndex;
+    uint meshIndex;
+    uint meshletIndex;
+    uint lodLevel;
+};
+
+struct VkDrawIndirectCommandGpu {
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+};
+
+struct VkDrawMeshTasksIndirectCommandGpu {
+    uint groupCountX;
+    uint groupCountY;
+    uint groupCountZ;
+};
+
+uint readMeshletTriangleLocalVertex(uint* triBytes, uint byteIndex) {
+    return (triBytes[byteIndex >> 2u] >> ((byteIndex & 3u) * 8u)) & 0xFFu;
+}
+
+float3 decodeMeshVertexPosition(GpuMeshHeader mesh, uint vertexIndex) {
+    uint mode = uint(mesh.quantOriginPad.w + 0.5);
+    if (mode == 0u) {
+        cyprisme::gpu::GpuPositionFloat4* ptr =
+            reinterpret<cyprisme::gpu::GpuPositionFloat4*>(mesh.positionsAddr);
+        cyprisme::gpu::GpuPositionFloat4 p = ptr[vertexIndex];
+        return float3(p.x, p.y, p.z);
+    } else if (mode == 2u) {
+        cyprisme::gpu::GpuPositionQuantized21* ptr =
+            reinterpret<cyprisme::gpu::GpuPositionQuantized21*>(mesh.positionsAddr);
+        return cyprisme::gpu::decodePositionQuantized21(
+            ptr[vertexIndex], mesh.quantOriginPad.xyz, mesh.quantScalePad.xyz);
+    } else {
+        cyprisme::gpu::GpuPositionQuantized* ptr =
+            reinterpret<cyprisme::gpu::GpuPositionQuantized*>(mesh.positionsAddr);
+        return cyprisme::gpu::decodePositionQuantized16(
+            ptr[vertexIndex], mesh.quantOriginPad.xyz, mesh.quantScalePad.xyz);
+    }
+}
+
+float3 decodeMeshVertexNormal(GpuMeshHeader mesh, uint vertexIndex) {
+    cyprisme::gpu::GpuVertexAttribQuantized a = mesh.attributes[vertexIndex];
+    return cyprisme::gpu::decodeOctahedralSnorm16(a.normalOctPacked);
+}
+
+float2 decodeMeshVertexUv0(GpuMeshHeader mesh, uint vertexIndex) {
+    cyprisme::gpu::GpuVertexAttribQuantized a = mesh.attributes[vertexIndex];
+    float u = f16tof32(a.uv0Packed & 0xFFFFu);
+    float v = f16tof32((a.uv0Packed >> 16u) & 0xFFFFu);
+    return float2(u, v);
+}
+
+float3 hashColorFromId(uint id) {
+    uint h = id * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    float r = float((h >> 0u) & 0xFFu) / 255.0;
+    float g = float((h >> 8u) & 0xFFu) / 255.0;
+    float b = float((h >> 16u) & 0xFFu) / 255.0;
+    return 0.25 + 0.75 * float3(r, g, b);
+}
+
+#endif // CYVEYL_COMMON_SCENE_DATA_SLANG

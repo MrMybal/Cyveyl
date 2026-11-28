@@ -1,0 +1,180 @@
+#include "cyveyl/Cyveyl.h"
+
+#include <cyprisme/cook/Cooker.h>
+
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <vector>
+
+namespace {
+
+cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
+    cyprisme::RawMesh m;
+    const float kPi = 3.14159265358979323846f;
+    for (int i = 0; i <= stacks; ++i) {
+        const float v = static_cast<float>(i) / static_cast<float>(stacks);
+        const float phi = v * kPi;
+        for (int j = 0; j <= slices; ++j) {
+            const float u = static_cast<float>(j) / static_cast<float>(slices);
+            const float theta = u * 2.0f * kPi;
+            const float sx = std::sin(phi) * std::cos(theta);
+            const float sy = std::cos(phi);
+            const float sz = std::sin(phi) * std::sin(theta);
+            m.positions.push_back({sx * radius, sy * radius, sz * radius});
+            m.normals.push_back({sx, sy, sz});
+            m.uv0.push_back({u, v});
+        }
+    }
+    const int ring = slices + 1;
+    for (int i = 0; i < stacks; ++i) {
+        for (int j = 0; j < slices; ++j) {
+            const cyprisme::u32 a = static_cast<cyprisme::u32>(i * ring + j);
+            const cyprisme::u32 b = static_cast<cyprisme::u32>((i + 1) * ring + j);
+            const cyprisme::u32 c = static_cast<cyprisme::u32>((i + 1) * ring + j + 1);
+            const cyprisme::u32 d = static_cast<cyprisme::u32>(i * ring + j + 1);
+            m.indices.push_back(a);
+            m.indices.push_back(c);
+            m.indices.push_back(b);
+            m.indices.push_back(a);
+            m.indices.push_back(d);
+            m.indices.push_back(c);
+        }
+    }
+    m.materials.push_back({"Mat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
+    m.submeshes.push_back({0u, 0u, static_cast<cyprisme::u32>(m.indices.size())});
+    return m;
+}
+
+} // namespace
+
+int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    using namespace cyveyl;
+
+    rhi::DeviceDesc devDesc{};
+    devDesc.applicationName = "CyveylMeasurements";
+    devDesc.enableValidation = false; // clean benchmark timings without validation overhead
+    devDesc.headless = true;
+    auto devRes = rhi::createVulkanDevice(devDesc);
+    if (!devRes) {
+        std::fprintf(stderr, "Device creation failed: %s\n", devRes.status().message.c_str());
+        return 1;
+    }
+    auto device = devRes.takeValue();
+    const auto& caps = device->capabilities();
+    std::printf("Cyveyl GPU Measurements — %s (Vulkan %u.%u.%u)\n", caps.deviceName.c_str(),
+                caps.apiVersionMajor, caps.apiVersionMinor, caps.apiVersionPatch);
+
+    shader::ShaderSystem shaderSys(device.get());
+    const std::filesystem::path srcRoot(CYVEYL_SOURCE_DIR);
+    const std::filesystem::path spvRoot(CYVEYL_SHADER_BINARY_DIR);
+    shaderSys.addDefaultIncludeDir(srcRoot / "shaders");
+    shaderSys.addDefaultIncludeDir(std::filesystem::path(CYPRISME_SHADERS_DIR));
+    shaderSys.addDefaultIncludeDir(std::filesystem::path(CYPRISME_SHARED_HEADERS_DIR));
+
+    renderer::Renderer renderer;
+    if (!renderer.initialize(*device, shaderSys, {srcRoot / "shaders", spvRoot, 1024u}).isOk()) {
+        std::fprintf(stderr, "Renderer init failed\n");
+        return 1;
+    }
+
+    cyprisme::CookSettings cookCfg{};
+    cookCfg.buildClusterDag = true;
+    cookCfg.buildRtMetadata = true;
+    auto sphereAsset = cyprisme::cookMesh(makeSphere(0.75f, 32, 48), cookCfg).takeValue().asset;
+
+    scene::GpuScene gpuScene(*device);
+    auto mSphere = gpuScene.uploadAsset(sphereAsset, "BenchSphere").takeValue();
+    const u32 matGold = gpuScene.addMaterial(
+        scene::MaterialBuilder{}.baseColor(0.95f, 0.78f, 0.35f).metallic(1.0f).roughness(0.22f).build());
+    const u32 matCeramic = gpuScene.addMaterial(
+        scene::MaterialBuilder{}.baseColor(0.82f, 0.80f, 0.76f).roughness(0.35f).coat(0.8f, 0.1f).build());
+
+    // 4x4 grid of spheres (16 instances, ~50k tris, ~900 meshlets)
+    for (int z = -2; z < 2; ++z) {
+        for (int x = -2; x < 2; ++x) {
+            (void)gpuScene.addInstance(
+                {mSphere, {x * 2.1, 0.0, z * 2.1}, {}, {1, 1, 1}, ((x + z) & 1) ? matGold : matCeramic});
+        }
+    }
+
+    scene::LightDesc sun{};
+    sun.type = scene::LightType::Directional;
+    sun.direction = {0.45f, 0.82f, 0.35f};
+    sun.color = {1.0f, 0.96f, 0.90f};
+    sun.intensity = 3.2f;
+    gpuScene.addLight(sun);
+    for (int i = 0; i < 16; ++i) {
+        scene::LightDesc pt{};
+        pt.type = scene::LightType::Point;
+        const f32 ang = static_cast<f32>(i) * (6.2831853f / 16.0f);
+        pt.worldPos = {std::cos(ang) * 4.0, 2.2, std::sin(ang) * 4.0};
+        pt.color = {1.0f, 0.85f, 0.7f};
+        pt.intensity = 2.0f;
+        pt.range = 12.0f;
+        gpuScene.addLight(pt);
+    }
+
+    constexpr u32 kW = 1280u;
+    constexpr u32 kH = 720u;
+    scene::Camera cam;
+    cam.setPerspective(1.04719755f, kW, kH, 0.1f);
+    cam.lookAt({0.0, 4.5, 9.0}, {0.0, 0.0, 0.0});
+
+    rhi::TextureDesc outDesc{};
+    outDesc.extent = {kW, kH, 1u};
+    outDesc.format = rhi::Format::RGBA8_UNORM;
+    outDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::TransferSrc;
+    auto outTex = device->createTexture(outDesc).takeValue();
+
+    renderer::RenderTargetDesc rt{};
+    rt.colorTarget = outTex;
+    rt.extent = {kW, kH};
+    rt.format = rhi::Format::RGBA8_UNORM;
+    rt.finalLayout = rhi::TextureLayout::General;
+
+    graph::GpuProfiler profiler;
+    (void)profiler.initialize(*device, 128u);
+
+    auto benchMode = [&](const char* label, renderer::RenderMode mode) {
+        renderer.resetTemporalHistory();
+        renderer::RenderSettings s{};
+        s.mode = mode;
+        s.maxBounces = 3u;
+        // 3 warm-up frames
+        for (int i = 0; i < 3; ++i) {
+            (void)renderer.renderFrame(gpuScene, cam, rt, s);
+        }
+        // Measured frame
+        (void)renderer.renderFrame(gpuScene, cam, rt, s, &profiler);
+        auto res = profiler.resolve();
+        std::printf("\n=== %s (%ux%u) ===\n", label, kW, kH);
+        if (res) {
+            f64 totalMs = 0.0;
+            for (const auto& t : res.value()) {
+                std::printf("  %-36s : %7.4f ms\n", t.name.c_str(), t.durationMs);
+                totalMs += t.durationMs;
+            }
+            std::printf("  %-36s : %7.4f ms (%.1f FPS)\n", "TOTAL GPU FRAME", totalMs,
+                        totalMs > 1e-4 ? 1000.0 / totalMs : 0.0);
+        }
+    };
+
+    benchMode("Mode 1: Pure Raster (OpenPBR)", renderer::RenderMode::RasterPure);
+    if (caps.hasRayQuery) {
+        benchMode("Mode 2: Hybrid (VisBuf + RayQuery)", renderer::RenderMode::Hybrid);
+        benchMode("Mode 3: PathTraceRealtime (Wavefront+ReSTIR+SVGF)",
+                  renderer::RenderMode::PathTraceRealtime);
+        benchMode("Mode 4: PathTraceOffline (Ground Truth 1spp step)",
+                  renderer::RenderMode::PathTraceOffline);
+    }
+
+    profiler.shutdown();
+    device->destroyTexture(outTex);
+    renderer.shutdown();
+    gpuScene.clear();
+    shaderSys.clear();
+    (void)device->waitIdle();
+    return 0;
+}

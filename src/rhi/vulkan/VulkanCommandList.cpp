@@ -1,0 +1,410 @@
+#include "rhi/vulkan/VulkanCommandList.h"
+
+#include <algorithm>
+#include <cassert>
+
+namespace cyveyl::rhi::vk {
+
+VulkanCommandList::VulkanCommandList(VulkanDevice& device, CommandBatch batch)
+    : device_(device), batch_(batch) {}
+
+VulkanCommandList::~VulkanCommandList() {
+    if (batch_.pool != VK_NULL_HANDLE) {
+        if (!ended_) {
+            vkEndCommandBuffer(batch_.cmd);
+            ended_ = true;
+        }
+        device_.releaseCommandBatch(batch_);
+        batch_ = CommandBatch{};
+    }
+}
+
+Status VulkanCommandList::endRecording() {
+    if (ended_) {
+        return Status::ok();
+    }
+    const VkResult res = vkEndCommandBuffer(batch_.cmd);
+    ended_ = true;
+    if (res != VK_SUCCESS) {
+        return vkErrorStatus(StatusCode::InternalError, res, "vkEndCommandBuffer");
+    }
+    return Status::ok();
+}
+
+void VulkanCommandList::pipelineBarrier(const BarrierBatch& batch) {
+    if (batch.empty()) {
+        return;
+    }
+
+    std::vector<VkMemoryBarrier2> memBarriers;
+    memBarriers.reserve(batch.memoryBarriers.size());
+    for (const auto& mb : batch.memoryBarriers) {
+        VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        b.srcStageMask = toVkStage2(mb.srcStage);
+        b.srcAccessMask = toVkAccess2(mb.srcAccess);
+        b.dstStageMask = toVkStage2(mb.dstStage);
+        b.dstAccessMask = toVkAccess2(mb.dstAccess);
+        memBarriers.push_back(b);
+    }
+
+    std::vector<VkBufferMemoryBarrier2> bufBarriers;
+    bufBarriers.reserve(batch.bufferBarriers.size());
+    for (const auto& bb : batch.bufferBarriers) {
+        const VulkanBuffer* buf = device_.getBuffer(bb.buffer);
+        if (buf == nullptr) {
+            continue;
+        }
+        VkBufferMemoryBarrier2 b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+        b.srcStageMask = toVkStage2(bb.srcStage);
+        b.srcAccessMask = toVkAccess2(bb.srcAccess);
+        b.dstStageMask = toVkStage2(bb.dstStage);
+        b.dstAccessMask = toVkAccess2(bb.dstAccess);
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.buffer = buf->buffer;
+        b.offset = bb.offset;
+        b.size = (bb.size == ~0ull) ? VK_WHOLE_SIZE : bb.size;
+        bufBarriers.push_back(b);
+    }
+
+    std::vector<VkImageMemoryBarrier2> imgBarriers;
+    imgBarriers.reserve(batch.textureBarriers.size());
+    for (const auto& tb : batch.textureBarriers) {
+        const VulkanTexture* tex = device_.getTexture(tb.texture);
+        if (tex == nullptr) {
+            continue;
+        }
+        VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b.srcStageMask = toVkStage2(tb.srcStage);
+        b.srcAccessMask = toVkAccess2(tb.srcAccess);
+        b.dstStageMask = toVkStage2(tb.dstStage);
+        b.dstAccessMask = toVkAccess2(tb.dstAccess);
+        b.oldLayout = toVkImageLayout(tb.oldLayout);
+        b.newLayout = toVkImageLayout(tb.newLayout);
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = tex->image;
+        b.subresourceRange.aspectMask = toVkAspectMask(tex->info.format, true);
+        b.subresourceRange.baseMipLevel = tb.baseMipLevel;
+        b.subresourceRange.levelCount = tb.mipLevelCount;
+        b.subresourceRange.baseArrayLayer = tb.baseArrayLayer;
+        b.subresourceRange.layerCount = tb.arrayLayerCount;
+        imgBarriers.push_back(b);
+    }
+
+    VkDependencyInfo depInfo{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    depInfo.memoryBarrierCount = static_cast<u32>(memBarriers.size());
+    depInfo.pMemoryBarriers = memBarriers.empty() ? nullptr : memBarriers.data();
+    depInfo.bufferMemoryBarrierCount = static_cast<u32>(bufBarriers.size());
+    depInfo.pBufferMemoryBarriers = bufBarriers.empty() ? nullptr : bufBarriers.data();
+    depInfo.imageMemoryBarrierCount = static_cast<u32>(imgBarriers.size());
+    depInfo.pImageMemoryBarriers = imgBarriers.empty() ? nullptr : imgBarriers.data();
+
+    vkCmdPipelineBarrier2(batch_.cmd, &depInfo);
+}
+
+void VulkanCommandList::beginRendering(const RenderingInfo& info) {
+    std::vector<VkRenderingAttachmentInfo> colorAttachments;
+    colorAttachments.reserve(info.colorAttachments.size());
+    for (const auto& ca : info.colorAttachments) {
+        const VulkanTexture* tex = device_.getTexture(ca.texture);
+        assert(tex != nullptr);
+        VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        att.imageView = tex->view;
+        att.imageLayout = toVkImageLayout(ca.layout);
+        att.loadOp = toVkLoadOp(ca.loadOp);
+        att.storeOp = toVkStoreOp(ca.storeOp);
+        att.clearValue.color.float32[0] = ca.clearColor.rgba[0];
+        att.clearValue.color.float32[1] = ca.clearColor.rgba[1];
+        att.clearValue.color.float32[2] = ca.clearColor.rgba[2];
+        att.clearValue.color.float32[3] = ca.clearColor.rgba[3];
+        colorAttachments.push_back(att);
+    }
+
+    VkRenderingAttachmentInfo depthAttachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    const VkRenderingAttachmentInfo* pDepth = nullptr;
+    if (info.hasDepthAttachment) {
+        const VulkanTexture* tex = device_.getTexture(info.depthAttachment.texture);
+        assert(tex != nullptr);
+        depthAttachment.imageView = tex->view;
+        depthAttachment.imageLayout = toVkImageLayout(info.depthAttachment.layout);
+        depthAttachment.loadOp = toVkLoadOp(info.depthAttachment.loadOp);
+        depthAttachment.storeOp = toVkStoreOp(info.depthAttachment.storeOp);
+        depthAttachment.clearValue.depthStencil.depth =
+            info.depthAttachment.clearDepthStencil.depth;
+        depthAttachment.clearValue.depthStencil.stencil =
+            info.depthAttachment.clearDepthStencil.stencil;
+        pDepth = &depthAttachment;
+    }
+
+    VkRenderingInfo renderInfo{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    renderInfo.renderArea.offset.x = info.renderArea.offset.x;
+    renderInfo.renderArea.offset.y = info.renderArea.offset.y;
+    renderInfo.renderArea.extent.width = info.renderArea.extent.width;
+    renderInfo.renderArea.extent.height = info.renderArea.extent.height;
+    renderInfo.layerCount = 1u;
+    renderInfo.colorAttachmentCount = static_cast<u32>(colorAttachments.size());
+    renderInfo.pColorAttachments = colorAttachments.empty() ? nullptr : colorAttachments.data();
+    renderInfo.pDepthAttachment = pDepth;
+
+    vkCmdBeginRendering(batch_.cmd, &renderInfo);
+}
+
+void VulkanCommandList::endRendering() {
+    vkCmdEndRendering(batch_.cmd);
+}
+
+void VulkanCommandList::setViewport(const Viewport& viewport) {
+    VkViewport vp{};
+    vp.x = viewport.x;
+    vp.y = viewport.y;
+    vp.width = viewport.width;
+    vp.height = viewport.height;
+    vp.minDepth = viewport.minDepth;
+    vp.maxDepth = viewport.maxDepth;
+    vkCmdSetViewport(batch_.cmd, 0u, 1u, &vp);
+}
+
+void VulkanCommandList::setScissor(const Rect2D& scissor) {
+    VkRect2D rect{};
+    rect.offset.x = scissor.offset.x;
+    rect.offset.y = scissor.offset.y;
+    rect.extent.width = scissor.extent.width;
+    rect.extent.height = scissor.extent.height;
+    vkCmdSetScissor(batch_.cmd, 0u, 1u, &rect);
+}
+
+void VulkanCommandList::bindGraphicsPipeline(PipelineHandle pipeline) {
+    const VulkanPipeline* p = device_.getPipeline(pipeline);
+    assert(p != nullptr && p->bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS);
+    vkCmdBindPipeline(batch_.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeline);
+    if (!graphicsBindlessBound_) {
+        const VkDescriptorSet set = device_.globalDescriptorSet();
+        vkCmdBindDescriptorSets(batch_.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                device_.globalPipelineLayout(), kBindlessDescriptorSetIndex, 1u,
+                                &set, 0u, nullptr);
+        graphicsBindlessBound_ = true;
+    }
+}
+
+void VulkanCommandList::bindComputePipeline(PipelineHandle pipeline) {
+    const VulkanPipeline* p = device_.getPipeline(pipeline);
+    assert(p != nullptr && p->bindPoint == VK_PIPELINE_BIND_POINT_COMPUTE);
+    vkCmdBindPipeline(batch_.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipeline);
+    if (!computeBindlessBound_) {
+        const VkDescriptorSet set = device_.globalDescriptorSet();
+        vkCmdBindDescriptorSets(batch_.cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                device_.globalPipelineLayout(), kBindlessDescriptorSetIndex, 1u,
+                                &set, 0u, nullptr);
+        computeBindlessBound_ = true;
+    }
+}
+
+void VulkanCommandList::pushConstants(const void* data, u32 sizeBytes, u32 offsetBytes) {
+    assert(data != nullptr && offsetBytes + sizeBytes <= kMaxPushConstantBytes);
+    vkCmdPushConstants(batch_.cmd, device_.globalPipelineLayout(), VK_SHADER_STAGE_ALL, offsetBytes,
+                       sizeBytes, data);
+}
+
+void VulkanCommandList::draw(u32 vertexCount, u32 instanceCount, u32 firstVertex,
+                             u32 firstInstance) {
+    vkCmdDraw(batch_.cmd, vertexCount, instanceCount, firstVertex, firstInstance);
+}
+
+void VulkanCommandList::drawIndexed(u32 indexCount, u32 instanceCount, u32 firstIndex,
+                                    i32 vertexOffset, u32 firstInstance) {
+    vkCmdDrawIndexed(batch_.cmd, indexCount, instanceCount, firstIndex, vertexOffset,
+                     firstInstance);
+}
+
+void VulkanCommandList::drawIndirect(BufferHandle argsBuffer, u64 offset, u32 drawCount,
+                                     u32 stride) {
+    const VulkanBuffer* buf = device_.getBuffer(argsBuffer);
+    assert(buf != nullptr);
+    vkCmdDrawIndirect(batch_.cmd, buf->buffer, offset, drawCount, stride);
+}
+
+void VulkanCommandList::drawIndirectCount(BufferHandle argsBuffer, u64 argsOffset,
+                                          BufferHandle countBuffer, u64 countOffset,
+                                          u32 maxDrawCount, u32 stride) {
+    const VulkanBuffer* args = device_.getBuffer(argsBuffer);
+    const VulkanBuffer* cnt = device_.getBuffer(countBuffer);
+    assert(args != nullptr && cnt != nullptr);
+    vkCmdDrawIndirectCount(batch_.cmd, args->buffer, argsOffset, cnt->buffer, countOffset,
+                           maxDrawCount, stride);
+}
+
+void VulkanCommandList::drawMeshTasks(u32 groupCountX, u32 groupCountY, u32 groupCountZ) {
+    assert(vkCmdDrawMeshTasksEXT != nullptr);
+    vkCmdDrawMeshTasksEXT(batch_.cmd, groupCountX, groupCountY, groupCountZ);
+}
+
+void VulkanCommandList::drawMeshTasksIndirectCount(BufferHandle argsBuffer, u64 argsOffset,
+                                                   BufferHandle countBuffer, u64 countOffset,
+                                                   u32 maxDrawCount, u32 stride) {
+    assert(vkCmdDrawMeshTasksIndirectCountEXT != nullptr);
+    const VulkanBuffer* args = device_.getBuffer(argsBuffer);
+    const VulkanBuffer* cnt = device_.getBuffer(countBuffer);
+    assert(args != nullptr && cnt != nullptr);
+    vkCmdDrawMeshTasksIndirectCountEXT(batch_.cmd, args->buffer, argsOffset, cnt->buffer,
+                                       countOffset, maxDrawCount, stride);
+}
+
+void VulkanCommandList::bindIndexBuffer(BufferHandle buffer, u64 offset, bool indexType16) {
+    const VulkanBuffer* buf = device_.getBuffer(buffer);
+    assert(buf != nullptr);
+    vkCmdBindIndexBuffer(batch_.cmd, buf->buffer, offset,
+                         indexType16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+}
+
+void VulkanCommandList::dispatch(u32 groupCountX, u32 groupCountY, u32 groupCountZ) {
+    vkCmdDispatch(batch_.cmd, groupCountX, groupCountY, groupCountZ);
+}
+
+void VulkanCommandList::dispatchIndirect(BufferHandle buffer, u64 offset) {
+    const VulkanBuffer* buf = device_.getBuffer(buffer);
+    assert(buf != nullptr);
+    vkCmdDispatchIndirect(batch_.cmd, buf->buffer, offset);
+}
+
+void VulkanCommandList::fillBuffer(BufferHandle dst, u64 offset, u64 sizeBytes, u32 value) {
+    const VulkanBuffer* d = device_.getBuffer(dst);
+    assert(d != nullptr);
+    vkCmdFillBuffer(batch_.cmd, d->buffer, offset, (sizeBytes == ~0ull) ? VK_WHOLE_SIZE : sizeBytes,
+                    value);
+}
+
+void VulkanCommandList::copyBuffer(BufferHandle src, BufferHandle dst, u64 sizeBytes,
+                                   u64 srcOffset, u64 dstOffset) {
+    const VulkanBuffer* s = device_.getBuffer(src);
+    const VulkanBuffer* d = device_.getBuffer(dst);
+    assert(s != nullptr && d != nullptr);
+    VkBufferCopy2 region{VK_STRUCTURE_TYPE_BUFFER_COPY_2};
+    region.srcOffset = srcOffset;
+    region.dstOffset = dstOffset;
+    region.size = sizeBytes;
+
+    VkCopyBufferInfo2 info{VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2};
+    info.srcBuffer = s->buffer;
+    info.dstBuffer = d->buffer;
+    info.regionCount = 1u;
+    info.pRegions = &region;
+    vkCmdCopyBuffer2(batch_.cmd, &info);
+}
+
+void VulkanCommandList::copyBufferToTexture(BufferHandle src, TextureHandle dst,
+                                            TextureLayout dstLayout,
+                                            const BufferTextureCopyRegion& region) {
+    const VulkanBuffer* s = device_.getBuffer(src);
+    const VulkanTexture* d = device_.getTexture(dst);
+    assert(s != nullptr && d != nullptr);
+
+    VkBufferImageCopy2 copy{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
+    copy.bufferOffset = region.bufferOffset;
+    copy.bufferRowLength = region.bufferRowLength;
+    copy.bufferImageHeight = region.bufferImageHeight;
+    copy.imageSubresource.aspectMask = toVkAspectMask(d->info.format, false);
+    copy.imageSubresource.mipLevel = region.mipLevel;
+    copy.imageSubresource.baseArrayLayer = region.baseArrayLayer;
+    copy.imageSubresource.layerCount = region.layerCount;
+    copy.imageOffset = {region.textureOffset.x, region.textureOffset.y, region.textureOffset.z};
+    copy.imageExtent = {
+        region.textureExtent.width > 0u ? region.textureExtent.width : d->info.extent.width,
+        region.textureExtent.height > 0u ? region.textureExtent.height : d->info.extent.height,
+        region.textureExtent.depth > 0u ? region.textureExtent.depth : d->info.extent.depth,
+    };
+
+    VkCopyBufferToImageInfo2 info{VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2};
+    info.srcBuffer = s->buffer;
+    info.dstImage = d->image;
+    info.dstImageLayout = toVkImageLayout(dstLayout);
+    info.regionCount = 1u;
+    info.pRegions = &copy;
+    vkCmdCopyBufferToImage2(batch_.cmd, &info);
+}
+
+void VulkanCommandList::copyTextureToBuffer(TextureHandle src, TextureLayout srcLayout,
+                                            BufferHandle dst,
+                                            const BufferTextureCopyRegion& region) {
+    const VulkanTexture* s = device_.getTexture(src);
+    const VulkanBuffer* d = device_.getBuffer(dst);
+    assert(s != nullptr && d != nullptr);
+
+    VkBufferImageCopy2 copy{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
+    copy.bufferOffset = region.bufferOffset;
+    copy.bufferRowLength = region.bufferRowLength;
+    copy.bufferImageHeight = region.bufferImageHeight;
+    copy.imageSubresource.aspectMask = toVkAspectMask(s->info.format, false);
+    copy.imageSubresource.mipLevel = region.mipLevel;
+    copy.imageSubresource.baseArrayLayer = region.baseArrayLayer;
+    copy.imageSubresource.layerCount = region.layerCount;
+    copy.imageOffset = {region.textureOffset.x, region.textureOffset.y, region.textureOffset.z};
+    copy.imageExtent = {
+        region.textureExtent.width > 0u ? region.textureExtent.width : s->info.extent.width,
+        region.textureExtent.height > 0u ? region.textureExtent.height : s->info.extent.height,
+        region.textureExtent.depth > 0u ? region.textureExtent.depth : s->info.extent.depth,
+    };
+
+    VkCopyImageToBufferInfo2 info{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
+    info.srcImage = s->image;
+    info.srcImageLayout = toVkImageLayout(srcLayout);
+    info.dstBuffer = d->buffer;
+    info.regionCount = 1u;
+    info.pRegions = &copy;
+    vkCmdCopyImageToBuffer2(batch_.cmd, &info);
+}
+
+void VulkanCommandList::clearColorTexture(TextureHandle texture, TextureLayout layout,
+                                          const ClearColorValue& color) {
+    const VulkanTexture* tex = device_.getTexture(texture);
+    assert(tex != nullptr);
+    VkClearColorValue cv{};
+    cv.float32[0] = color.rgba[0];
+    cv.float32[1] = color.rgba[1];
+    cv.float32[2] = color.rgba[2];
+    cv.float32[3] = color.rgba[3];
+
+    VkImageSubresourceRange range{};
+    range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    range.baseMipLevel = 0u;
+    range.levelCount = tex->info.mipLevels;
+    range.baseArrayLayer = 0u;
+    range.layerCount = tex->info.arrayLayers;
+
+    vkCmdClearColorImage(batch_.cmd, tex->image, toVkImageLayout(layout), &cv, 1u, &range);
+}
+
+void VulkanCommandList::resetQueryPool(QueryPoolHandle pool, u32 firstQuery, u32 queryCount) {
+    const VulkanQueryPool* qp = device_.getQueryPool(pool);
+    assert(qp != nullptr);
+    vkCmdResetQueryPool(batch_.cmd, qp->pool, firstQuery, queryCount);
+}
+
+void VulkanCommandList::writeTimestamp(QueryPoolHandle pool, PipelineStage stage, u32 queryIndex) {
+    const VulkanQueryPool* qp = device_.getQueryPool(pool);
+    assert(qp != nullptr);
+    vkCmdWriteTimestamp2(batch_.cmd, toVkStage2(stage), qp->pool, queryIndex);
+}
+
+void VulkanCommandList::beginDebugLabel(std::string_view label, const std::array<f32, 4>& color) {
+    if (vkCmdBeginDebugUtilsLabelEXT == nullptr || label.empty()) {
+        return;
+    }
+    std::string terminated(label);
+    VkDebugUtilsLabelEXT info{VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT};
+    info.pLabelName = terminated.c_str();
+    info.color[0] = color[0];
+    info.color[1] = color[1];
+    info.color[2] = color[2];
+    info.color[3] = color[3];
+    vkCmdBeginDebugUtilsLabelEXT(batch_.cmd, &info);
+}
+
+void VulkanCommandList::endDebugLabel() {
+    if (vkCmdEndDebugUtilsLabelEXT == nullptr) {
+        return;
+    }
+    vkCmdEndDebugUtilsLabelEXT(batch_.cmd);
+}
+
+} // namespace cyveyl::rhi::vk

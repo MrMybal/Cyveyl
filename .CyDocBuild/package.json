@@ -1,0 +1,11 @@
+{
+  "name": "cyveyl-documentation",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "node build.mjs build",
+    "check": "node build.mjs check"
+  },
+  "config": { "cydocVersion": "0.2.0" }
+}

@@ -1,0 +1,77 @@
+{
+  "version": 5,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "windows-x64",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/windows-x64",
+      "cacheVariables": {
+        "CMAKE_PREFIX_PATH": "$env{CYPRISME_PREFIX}",
+        "CYVEYL_BUILD_TESTS": "OFF",
+        "CYVEYL_BUILD_MEASUREMENTS": "OFF",
+        "CYVEYL_ENABLE_VALIDATION": "ON"
+      }
+    },
+    {
+      "name": "windows-x64-tests",
+      "inherits": "windows-x64",
+      "binaryDir": "${sourceDir}/build/windows-x64-tests",
+      "cacheVariables": {
+        "CYVEYL_BUILD_TESTS": "ON",
+        "CYVEYL_BUILD_MEASUREMENTS": "OFF",
+        "CYVEYL_ENABLE_VALIDATION": "ON"
+      }
+    },
+    {
+      "name": "portable",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/portable",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CYVEYL_BUILD_TESTS": "OFF",
+        "CYVEYL_BUILD_MEASUREMENTS": "OFF",
+        "CYVEYL_ENABLE_VALIDATION": "ON"
+      }
+    },
+    {
+      "name": "portable-tests",
+      "inherits": "portable",
+      "binaryDir": "${sourceDir}/build/portable-tests",
+      "cacheVariables": {
+        "CYVEYL_BUILD_TESTS": "ON",
+        "CYVEYL_ENABLE_VALIDATION": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-x64",
+      "configurePreset": "windows-x64",
+      "configuration": "Release"
+    },
+    {
+      "name": "windows-x64-tests",
+      "configurePreset": "windows-x64-tests",
+      "configuration": "Release"
+    },
+    {
+      "name": "windows-x64-tests-debug",
+      "configurePreset": "windows-x64-tests",
+      "configuration": "Debug"
+    },
+    {
+      "name": "portable",
+      "configurePreset": "portable"
+    },
+    {
+      "name": "portable-tests",
+      "configurePreset": "portable-tests"
+    }
+  ]
+}
