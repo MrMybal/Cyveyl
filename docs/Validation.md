@@ -1,21 +1,39 @@
 # Cyveyl Validation
 
-All GPU tests run headless with **Vulkan Validation Layers (`VK_LAYER_KHRONOS_validation`) enabled** and assert **0 errors and 0 warnings**.
+All GPU tests run headless with **Vulkan Validation Layers (`VK_LAYER_KHRONOS_validation`) enabled** and assert **0 errors and 0 warnings** across both **Release** and **Debug** builds.
 
-## Automated Test Suite (8 CTest Targets)
+## Automated Test Suite (16 CTest Targets)
 
 | Target | Source | What It Validates |
 | :--- | :--- | :--- |
-| `cyveyl_contracts` | `tests/Contracts.cpp` | Pure CPU contracts: types, SPIR-V reflection, RenderGraph cycle detection, dead-pass culling, Sync2 barriers, VRAM aliasing. |
+| `cyveyl_contracts` | `tests/Contracts.cpp` | Pure CPU contracts: version `1.0.0`, types, SPIR-V reflection, RenderGraph cycle detection, dead-pass culling, Sync2 barriers, VRAM aliasing. |
 | `cyveyl_rhi_headless_regression` | `tests/RhiHeadlessRegression.cpp` | Live Vulkan 1.3/1.4 headless execution: BDA compute, BindlessHeap, Dynamic Rendering, VRAM aliasing savings, GpuProfiler timestamps, Slang hot-reload. |
 | `cyveyl_visibility_buffer_regression` | `tests/VisibilityBufferRegression.cpp` | `Cyprisme::Runtime` asset rendering, LWC 10M-meter offset, Frustum + Normal Cone + Hi-Z occlusion culling, Mesh Shader vs Compute/Indirect pixel parity. |
-| `cyveyl_material_bsdf_regression` | `tests/MaterialBsdfRegression.cpp` | **White Furnace Test** (`< 1%` energy conservation error across OpenPBR dielectrics, EON diffuse, F82 conductors, coated slabs) + 13-pass Pure Raster PBR render. |
+| `cyveyl_material_bsdf_regression` | `tests/MaterialBsdfRegression.cpp` | **White Furnace Test** (`< 1%` energy conservation error across OpenPBR dielectrics, EON diffuse, F82 conductors, coated slabs) + Pure Raster PBR render. |
 | `cyveyl_raster_vs_pathtrace_regression` | `tests/RasterVsPathTraceRegression.cpp` | Cornell Box PBR comparison across Pure Raster, Hybrid (`VK_KHR_ray_query`), and 32 spp Offline Ground-Truth PT + BLAS/TLAS/CLAS verification. |
 | `cyveyl_realtime_pathtrace_regression` | `tests/RealtimePathTraceRegression.cpp` | 32-light Real-Time 1 spp Wavefront PT + ReSTIR DI/GI + SVGF noise reduction (`>20×` cleaner), temporal stability (`>55 dB`), Ground-Truth convergence, Variance debug view, custom `DenoiserHook`/`UpscalerHook`. |
 | `cyveyl_streaming_lwc_regression` | `tests/StreamingAndLwcRegression.cpp` | Strict-budget `Cyprisme` DAG streaming (Root Page 0 pinned + GPU `DagCutGpu.slang`), GPU compute skinning (`0.000000` error vs CPU) + meshlet bounds + dynamic BLAS refit, `10^8 km` (`1e11 m`) LWC zero-jitter parity (`72.79 dB`) & orbital multi-scale atmosphere. |
 | `cyveyl_textured_pbr_picking_regression` | `tests/TexturedPbrAndPickingRegression.cpp` | KTX2 and compressed texture uploads, budgeted mip streaming, textured OpenPBR, GPU picking and optional glTF loading. |
+| `cyveyl_advanced_v03_regression` | `tests/AdvancedMaterialsVolumetricsRtRegression.cpp` | Hardware CLAS (`VK_NV_cluster_acceleration_structure`), Hardware OMM (`VK_EXT_opacity_micromap`), SER probing, Beer-Lambert refractive glass + SSS + Raster Screen-Space Refraction, 4-Cascade CSM shadow atlas, Froxel Volumetric Fog (Raster CSM + Hybrid RT), and Volumetric Clouds. |
+| `cyveyl_runtime_async_v04_regression` | `tests/RuntimePerformanceAndAsyncRegression.cpp` | 100% async streaming (`cyprisme::AsyncPageLoader` memory & mapped-file backends + dedicated `Transfer` queue staging ring-buffer, zero `waitIdle()`), `RenderGraph` multi-queue `AsyncCompute` overlap via Timeline Semaphores + bit-exact parity + multi-track Chrome Trace, disk `VkPipelineCache` cold-vs-warm reload, and `VK_ERROR_DEVICE_LOST` recovery. |
+| `cyveyl_pipelining_cinematic_v05_regression` | `tests/PipeliningAndCinematicEffectsRegression.cpp` | 3-slot CPU/GPU Frames-in-Flight pipelining, Radiance `.hdr` HDRI + GPU IBL prefiltering (irradiance + 5-mip GGX specular), 3D Clustered Light Culling (128 local lights) + 2×2 Local Spot Shadow Atlas, Projected OBB Decals, physical Depth of Field, Velocity Motion Blur, and 3D Color Grading LUT (`.cube` + presets). |
+| `cyveyl_nextgen_v06_regression` | `tests/MassiveInstancingAndNextGenRtRegression.cpp` | 100k+ Massive GPU Indirect Instancing, Paged Virtual Shadow Maps (VSM), Analytical Heitz LTC `AreaRect` Lights, DDGI ray-traced probes, Hardware `VK_KHR_ray_tracing_pipeline` + Hardware SER, and concrete `SpatialTemporalUpscalerHook` & `JointBilateralDenoiserHook`. |
+| `cyveyl_wboit_regression` | `tests/WboitRegression.cpp` | McGuire & Bavoil (2013) Order-Independent Transparency (WBOIT) with per-attachment `independentBlend`: bit-exact order-independence across `(R,G,B)`, `(B,G,R)`, `(G,B,R)` (`99.00 dB`), multi-layer depth weighting, Reversed-Z opaque occlusion (`99.00 dB`), and Mode 2 Hybrid glass WBOIT. |
+| `cyveyl_extension_hook_regression` | `tests/ExtensionHookRegression.cpp` | External `IRenderExtension` & `FrameBlackboard` contract: per-stage priority ordering, `onRegister`/`onUnregister` lifecycle, automatic Sync2 barriers across `PreCullCompute` + `TransparentAndVolumetric` (`depthBuffer` + `hdrColorTarget`), and Hybrid TLAS exposure. |
+| `cyveyl_aaa_features_v07_regression` | `tests/AaaFeaturesV07Regression.cpp` | Single-pass Stereo VR (`VK_KHR_multiview` + `VK_KHR_fragment_shading_rate` VRS), Hi-Z Screen-Space Reflections (SSR), GPU Texture Mip-Feedback Streaming, 256-bin Histogram Auto-Exposure, Volumetric Light Shafts, FXAA 3.11 + Lens FX, exact intra-frame Two-Pass Hi-Z occlusion rescue (`99.00 dB`), Multi-Threaded CommandList Recording (`99.00 dB`), and GPU Crash Breadcrumbs/Checkpoints. |
+| `cyveyl_upload_formats_regression` | `tests/UploadAndFormatsRegression.cpp` | Staged buffer/texture uploads and supported texture formats. |
 
-## Measurements & One-Command Validation
+## External Consumer Package Test (`examples/ExternalExtensionPlugin`)
+
+Compiles and runs a standalone downstream CMake project against the installed `build/install` SDK using `find_package(Cyveyl CONFIG REQUIRED)`, `Cyveyl::Cyveyl`, `Cyveyl_SLANG_INCLUDE_DIRS`, an external `IRenderExtension` importing `Bindless` & `Camera`, and `.bmp` / `.ppm` / `.hdr` frame capture:
+
+```powershell
+cmake -S examples/ExternalExtensionPlugin -B build/external-consumer-test -DCMAKE_PREFIX_PATH="$env:CYPRISME_PREFIX;$((Resolve-Path build/install).Path)"
+cmake --build build/external-consumer-test --config Release
+./build/external-consumer-test/Release/cyveyl_external_extension_demo.exe
+```
+
+## One-Command Validation
 
 ```bash
 python scripts/build.py --preset windows-x64-tests --examples --sandbox --measurements
@@ -23,3 +41,5 @@ python scripts/validate.py --run-examples --run-sandbox-headless
 ```
 
 Set `VK_LAYER_PATH` to the directory containing `VkLayer_khronos_validation.json` and `VkLayer_khronos_validation.dll` if not globally installed.
+
+When `CYVEYL_ENABLE_VALIDATION=ON`, GPU tests require the Khronos validation layer and assert `validationErrorCount() == 0`; if the layer (or a capability a test needs, e.g. ray queries) is missing they exit with code `77` and CTest reports them as *Skipped* (`SKIP_RETURN_CODE 77`, label `gpu`). `scripts/validate.py` fails on skipped tests unless `--allow-skips` is passed. Shader compilation at runtime looks for slangc via `CYVEYL_SLANGC`, then `CYVEYL_SLANG_DIR`, then `PATH` (the build-machine path is only embedded with `-DCYVEYL_EMBED_SLANGC_PATH=ON`).

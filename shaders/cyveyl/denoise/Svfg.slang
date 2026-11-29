@@ -127,13 +127,18 @@ struct SvgfAtrousPush {
 [[vk::push_constant]]
 ConstantBuffer<SvgfAtrousPush> apc;
 
+// Groupshared tile for the 5x5 a-trous taps (radius 2*step) + 3x3 variance prefilter.
+// Steps 1, 2, 4 (the SVGF schedule) are tiled; larger steps fall back to direct loads.
+static const int kSvgfGroup = 8;
+static const int kSvgfMaxTiledStep = 4;
+static const int kSvgfTileMax = 24; // kSvgfGroup + 4 * kSvgfMaxTiledStep
+groupshared float4 gsSvgfColVar[kSvgfTileMax * kSvgfTileMax];   // rgb = color, a = variance
+groupshared float4 gsSvgfNrmDepth[kSvgfTileMax * kSvgfTileMax]; // xyz = normal, w = depth (<0 = outside)
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void csSvgfAtrous(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= apc.width || tid.y >= apc.height) {
-        return;
-    }
-
+void csSvgfAtrous(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID,
+                  uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
     int3 p3 = int3(int(tid.x), int(tid.y), 0);
     Texture2D<float4> srcTex = gSampledTextures[NonUniformResourceIndex(apc.srcColorVarSampledIndex)];
     Texture2D<float4> nrTex = gSampledTextures[NonUniformResourceIndex(apc.normalRoughSampledIndex)];
@@ -141,14 +146,48 @@ void csSvgfAtrous(uint3 tid : SV_DispatchThreadID) {
     RWTexture2D<float4> dstTex =
         gStorageTextures[NonUniformResourceIndex(apc.outColorVarStorageIndex)];
 
-    float4 center = srcTex.Load(p3);
-    float centerDepth = depthTex.Load(p3).x;
+    int2 maxC = int2(int(apc.width) - 1, int(apc.height) - 1);
+    int step = int(max(apc.stepSize, 1u));
+    bool tiled = (step <= kSvgfMaxTiledStep); // uniform (push constant)
+    int tileDim = kSvgfGroup + 4 * step;
+    int2 tileOrigin = int2(gid.xy) * kSvgfGroup - int2(2 * step, 2 * step);
+    if (tiled) {
+        for (int i = int(gi); i < tileDim * tileDim; i += kSvgfGroup * kSvgfGroup) {
+            int2 q = tileOrigin + int2(i % tileDim, i / tileDim);
+            bool inside = all(q >= int2(0)) && all(q <= maxC);
+            int2 qc = clamp(q, int2(0), maxC);
+            // Colour/variance are stored clamped (the variance prefilter clamps to the border),
+            // depth is flagged negative outside the image so the a-trous taps skip it.
+            gsSvgfColVar[i] = srcTex.Load(int3(qc, 0));
+            gsSvgfNrmDepth[i] = float4(nrTex.Load(int3(qc, 0)).xyz,
+                                       inside ? depthTex.Load(int3(qc, 0)).x : -1.0);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (tid.x >= apc.width || tid.y >= apc.height) {
+        return;
+    }
+
+    int2 cLocal = int2(gtid.xy) + int2(2 * step, 2 * step);
+    float4 center;
+    float centerDepth;
+    float3 centerN;
+    if (tiled) {
+        int ci = cLocal.y * tileDim + cLocal.x;
+        center = gsSvgfColVar[ci];
+        centerDepth = gsSvgfNrmDepth[ci].w;
+        centerN = gsSvgfNrmDepth[ci].xyz;
+    } else {
+        center = srcTex.Load(p3);
+        centerDepth = depthTex.Load(p3).x;
+        centerN = nrTex.Load(p3).xyz;
+    }
     if (centerDepth <= 0.0) {
         dstTex[tid.xy] = float4(center.rgb, 0.0);
         return;
     }
 
-    float3 centerN = nrTex.Load(p3).xyz;
     float centerLum = luma709(center.rgb);
     float centerVar = max(center.a, 1e-4);
 
@@ -160,17 +199,23 @@ void csSvgfAtrous(uint3 tid : SV_DispatchThreadID) {
         [unroll]
         for (int dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0) continue;
-            int2 q = clamp(int2(tid.xy) + int2(dx, dy), int2(0, 0),
-                           int2(int(apc.width) - 1, int(apc.height) - 1));
             float k = (dx == 0 || dy == 0) ? 2.0 : 1.0;
-            varSum += max(srcTex.Load(int3(q, 0)).a, 0.0) * k;
+            float v;
+            if (tiled) {
+                // radius 1 <= 2*step: always inside the tile; border texels were stored clamped
+                int2 l = cLocal + int2(dx, dy);
+                v = gsSvgfColVar[l.y * tileDim + l.x].a;
+            } else {
+                int2 q = clamp(int2(tid.xy) + int2(dx, dy), int2(0, 0), maxC);
+                v = srcTex.Load(int3(q, 0)).a;
+            }
+            varSum += max(v, 0.0) * k;
             varW += k;
         }
     }
     float sigmaL = 4.0 * sqrt(max(varSum / varW, 1e-4)) + 1e-3;
 
     static const float kKernel[3] = {1.0, 2.0 / 3.0, 1.0 / 6.0};
-    int step = int(max(apc.stepSize, 1u));
 
     float3 colorAccum = center.rgb;
     float varAccum = centerVar;
@@ -181,16 +226,27 @@ void csSvgfAtrous(uint3 tid : SV_DispatchThreadID) {
         [unroll]
         for (int dx = -2; dx <= 2; ++dx) {
             if (dx == 0 && dy == 0) continue;
-            int2 q = int2(tid.xy) + int2(dx, dy) * step;
-            if (q.x < 0 || q.x >= int(apc.width) || q.y < 0 || q.y >= int(apc.height)) {
-                continue;
+            float qDepth;
+            float3 qN;
+            float4 qColVar;
+            if (tiled) {
+                int2 l = cLocal + int2(dx, dy) * step;
+                int li = l.y * tileDim + l.x;
+                qDepth = gsSvgfNrmDepth[li].w;
+                qN = gsSvgfNrmDepth[li].xyz;
+                qColVar = gsSvgfColVar[li];
+            } else {
+                int2 q = int2(tid.xy) + int2(dx, dy) * step;
+                if (q.x < 0 || q.x >= int(apc.width) || q.y < 0 || q.y >= int(apc.height)) {
+                    continue;
+                }
+                qDepth = depthTex.Load(int3(q, 0)).x;
+                qN = nrTex.Load(int3(q, 0)).xyz;
+                qColVar = srcTex.Load(int3(q, 0));
             }
-            float qDepth = depthTex.Load(int3(q, 0)).x;
             if (qDepth <= 0.0) {
-                continue;
+                continue; // sky or outside the image
             }
-            float3 qN = nrTex.Load(int3(q, 0)).xyz;
-            float4 qColVar = srcTex.Load(int3(q, 0));
 
             float wZ = exp(-abs(centerDepth - qDepth) / max(centerDepth * 0.08 * float(step), 0.02));
             float wN = pow(max(0.0, dot(centerN, qN)), 32.0);

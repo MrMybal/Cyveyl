@@ -68,6 +68,11 @@ def main() -> int:
     parser.add_argument("--vk-layer-path", default=os.environ.get("VK_LAYER_PATH", ""))
     parser.add_argument("--run-examples", action="store_true")
     parser.add_argument("--run-sandbox-headless", action="store_true")
+    parser.add_argument(
+        "--allow-skips",
+        action="store_true",
+        help="Do not fail when GPU tests are skipped (exit 77: missing validation layers or ray query)",
+    )
     args = parser.parse_args()
 
     verify_third_party_manifest()
@@ -79,12 +84,25 @@ def main() -> int:
 
     ctest = find_tool("ctest")
     build_dir = Path(args.build_dir)
-    subprocess.run(
+    result = subprocess.run(
         [ctest, "--test-dir", str(build_dir), "-C", args.config, "--output-on-failure"],
         cwd=ROOT,
         env=env,
-        check=True,
+        check=False,
+        capture_output=True,
+        text=True,
     )
+    print(result.stdout, end="")
+    print(result.stderr, end="")
+    if result.returncode != 0:
+        raise RuntimeError(f"CTest failed (exit {result.returncode})")
+    skipped = [line.strip() for line in result.stdout.splitlines() if "***Skipped" in line]
+    if skipped and not args.allow_skips:
+        raise RuntimeError(
+            f"{len(skipped)} GPU test(s) skipped (missing Vulkan validation layers or ray query): "
+            "the '0 validation errors' criterion is not established. Install the Vulkan SDK / set "
+            "--vk-layer-path, or pass --allow-skips explicitly."
+        )
 
     bin_dir = build_dir / args.config
     ext = ".exe" if os.name == "nt" else ""

@@ -1,0 +1,569 @@
+#include "cyveyl/Cyveyl.h"
+#include "TestSupport.h"
+
+#include <cyprisme/cook/Cooker.h>
+#include <cyprisme/runtime/Asset.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <vector>
+
+namespace {
+
+int gFailures = 0;
+
+#define CYVEYL_CHECK(expr)                                                                         \
+    do {                                                                                           \
+        if (!(expr)) {                                                                             \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #expr);                 \
+            ++gFailures;                                                                           \
+        }                                                                                          \
+    } while (0)
+
+cyprisme::RawMesh makeBox(float hx, float hy, float hz) {
+    cyprisme::RawMesh m;
+    struct Face {
+        cyprisme::Vec3 n;
+        cyprisme::Vec3 p[4];
+    };
+    const Face faces[6] = {
+        {{0, 0, 1}, {{-hx, -hy, hz}, {hx, -hy, hz}, {hx, hy, hz}, {-hx, hy, hz}}},
+        {{0, 0, -1}, {{hx, -hy, -hz}, {-hx, -hy, -hz}, {-hx, hy, -hz}, {hx, hy, -hz}}},
+        {{1, 0, 0}, {{hx, -hy, hz}, {hx, -hy, -hz}, {hx, hy, -hz}, {hx, hy, hz}}},
+        {{-1, 0, 0}, {{-hx, -hy, -hz}, {-hx, -hy, hz}, {-hx, hy, hz}, {-hx, hy, -hz}}},
+        {{0, 1, 0}, {{-hx, hy, hz}, {hx, hy, hz}, {hx, hy, -hz}, {-hx, hy, -hz}}},
+        {{0, -1, 0}, {{-hx, -hy, -hz}, {hx, -hy, -hz}, {hx, -hy, hz}, {-hx, -hy, hz}}},
+    };
+    for (const auto& f : faces) {
+        const cyveyl::u32 base = static_cast<cyveyl::u32>(m.positions.size());
+        const cyprisme::Vec2 uvs[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        for (int i = 0; i < 4; ++i) {
+            m.positions.push_back(f.p[i]);
+            m.normals.push_back(f.n);
+            m.uv0.push_back(uvs[i]);
+        }
+        m.indices.push_back(base + 0);
+        m.indices.push_back(base + 1);
+        m.indices.push_back(base + 2);
+        m.indices.push_back(base + 0);
+        m.indices.push_back(base + 2);
+        m.indices.push_back(base + 3);
+    }
+    m.materials.push_back({"BoxMat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
+    m.submeshes.push_back({0u, 0u, static_cast<cyprisme::u32>(m.indices.size())});
+    return m;
+}
+
+cyprisme::RawMesh makeSphere(float r, cyveyl::u32 stacks, cyveyl::u32 slices) {
+    cyprisme::RawMesh m;
+    constexpr float kPi = 3.14159265358979323846f;
+    for (cyveyl::u32 y = 0; y <= stacks; ++y) {
+        const float v = static_cast<float>(y) / static_cast<float>(stacks);
+        const float phi = v * kPi;
+        for (cyveyl::u32 x = 0; x <= slices; ++x) {
+            const float u = static_cast<float>(x) / static_cast<float>(slices);
+            const float theta = u * 2.0f * kPi;
+            const cyprisme::Vec3 n{std::sin(phi) * std::cos(theta), std::cos(phi),
+                                   std::sin(phi) * std::sin(theta)};
+            m.positions.push_back(n * r);
+            m.normals.push_back(n);
+            m.uv0.push_back({u, v});
+        }
+    }
+    const cyveyl::u32 stride = slices + 1u;
+    for (cyveyl::u32 y = 0; y < stacks; ++y) {
+        for (cyveyl::u32 x = 0; x < slices; ++x) {
+            const cyveyl::u32 i0 = y * stride + x;
+            const cyveyl::u32 i1 = i0 + 1u;
+            const cyveyl::u32 i2 = i0 + stride;
+            const cyveyl::u32 i3 = i2 + 1u;
+            m.indices.push_back(i0);
+            m.indices.push_back(i2);
+            m.indices.push_back(i1);
+            m.indices.push_back(i1);
+            m.indices.push_back(i2);
+            m.indices.push_back(i3);
+        }
+    }
+    m.materials.push_back({"SphereMat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
+    m.submeshes.push_back({0u, 0u, static_cast<cyprisme::u32>(m.indices.size())});
+    return m;
+}
+
+std::vector<cyveyl::u8> readbackRgba8(cyveyl::rhi::Device& device, cyveyl::rhi::TextureHandle tex,
+                                      cyveyl::Extent2D ext) {
+    const cyveyl::u64 bytes = static_cast<cyveyl::u64>(ext.width) * ext.height * 4ull;
+    cyveyl::rhi::BufferDesc bd{};
+    bd.size = bytes;
+    bd.usage = cyveyl::rhi::BufferUsage::TransferDst;
+    bd.memory = cyveyl::rhi::MemoryUsage::GpuToCpu;
+    bd.registerBindless = false;
+    bd.debugName = "V06Test.Readback";
+    auto buf = device.createBuffer(bd).takeValue();
+
+    auto cmd = device.beginCommandList().takeValue();
+    cyveyl::rhi::BufferTextureCopyRegion reg{};
+    reg.textureExtent = {ext.width, ext.height, 1u};
+    cmd->copyTextureToBuffer(tex, cyveyl::rhi::TextureLayout::TransferSrc, buf, reg);
+    (void)device.submitAndWait(std::move(cmd));
+
+    std::vector<cyveyl::u8> out(static_cast<cyveyl::usize>(bytes));
+    (void)device.readBuffer(buf, out.data(), bytes);
+    device.destroyBuffer(buf);
+    return out;
+}
+
+double computePsnr(const std::vector<cyveyl::u8>& a, const std::vector<cyveyl::u8>& b) {
+    if (a.size() != b.size() || a.empty()) return 0.0;
+    double mse = 0.0;
+    for (cyveyl::usize i = 0; i < a.size(); i += 4) {
+        for (int c = 0; c < 3; ++c) {
+            const double d = static_cast<double>(a[i + c]) - static_cast<double>(b[i + c]);
+            mse += d * d;
+        }
+    }
+    mse /= static_cast<double>((a.size() / 4) * 3);
+    if (mse <= 1e-9) return 99.0;
+    return 10.0 * std::log10((255.0 * 255.0) / mse);
+}
+
+double computeStdDev(const std::vector<cyveyl::u8>& img) {
+    if (img.empty()) return 0.0;
+    const double n = static_cast<double>(img.size() / 4);
+    double sum = 0.0;
+    double sumSq = 0.0;
+    for (cyveyl::usize i = 0; i < img.size(); i += 4) {
+        const double lum = 0.2126 * img[i] + 0.7152 * img[i + 1] + 0.0722 * img[i + 2];
+        sum += lum;
+        sumSq += lum * lum;
+    }
+    const double mean = sum / n;
+    return std::sqrt(std::max(0.0, sumSq / n - mean * mean));
+}
+
+} // namespace
+
+int main() {
+    using namespace cyveyl;
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+
+    rhi::DeviceDesc devDesc{};
+    devDesc.applicationName = "CyveylNextGenV06Regression";
+    devDesc.enableValidation = true;
+    devDesc.headless = true;
+
+    cyveyl::test::applyValidationPolicy(devDesc);
+
+    auto devRes = rhi::createVulkanDevice(devDesc);
+
+    if (cyveyl::test::isMissingMandatoryValidation(devRes)) {
+
+        return cyveyl::test::kSkipExitCode;
+
+    }
+    CYVEYL_CHECK(devRes.isOk());
+    if (!devRes) return 1;
+    auto device = devRes.takeValue();
+    const auto& caps = device->capabilities();
+
+    const std::filesystem::path srcShaders = std::filesystem::path(CYVEYL_SOURCE_DIR) / "shaders";
+    const std::filesystem::path spvDir = std::filesystem::path(CYVEYL_SHADER_BINARY_DIR);
+
+    shader::ShaderSystem shaderSys(device.get());
+    shaderSys.addDefaultIncludeDir(srcShaders);
+    shaderSys.addDefaultIncludeDir(std::filesystem::path(CYPRISME_SHADERS_DIR));
+    shaderSys.addDefaultIncludeDir(std::filesystem::path(CYPRISME_SHARED_HEADERS_DIR));
+
+    renderer::Renderer renderer;
+    renderer::RendererDesc rDesc{};
+    rDesc.shaderSourceRoot = srcShaders;
+    rDesc.precompiledSpvDir = spvDir;
+    rDesc.shadowMapResolution = 512u;
+    CYVEYL_CHECK(renderer.initialize(*device, shaderSys, rDesc).isOk());
+
+    constexpr u32 kW = 320u;
+    constexpr u32 kH = 180u;
+    rhi::TextureDesc outDesc{};
+    outDesc.extent = {kW, kH, 1u};
+    outDesc.format = rhi::Format::RGBA8_UNORM;
+    outDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::TransferSrc;
+    outDesc.debugName = "V06Test.OutLdr";
+    auto outTex = device->createTexture(outDesc).takeValue();
+
+    renderer::RenderTargetDesc rt{};
+    rt.colorTarget = outTex;
+    rt.extent = {kW, kH};
+    rt.format = rhi::Format::RGBA8_UNORM;
+    rt.initialLayout = rhi::TextureLayout::Undefined;
+    rt.finalLayout = rhi::TextureLayout::TransferSrc;
+
+    cyprisme::CookSettings cookCfg{};
+    cookCfg.buildClusterDag = true;
+    cookCfg.buildRtMetadata = true;
+    auto floorAsset = cyprisme::cookMesh(makeBox(40.0f, 0.25f, 40.0f), cookCfg).takeValue().asset;
+    auto sphereAsset = cyprisme::cookMesh(makeSphere(0.75f, 12, 18), cookCfg).takeValue().asset;
+    auto grassBladeAsset = cyprisme::cookMesh(makeBox(0.14f, 0.7f, 0.14f), cookCfg).takeValue().asset;
+    auto pillarAsset = cyprisme::cookMesh(makeBox(0.8f, 3.0f, 1.2f), cookCfg).takeValue().asset;
+
+    // =========================================================================
+    // PART A: Massive GPU Indirect Instancing (100,000 instances, 100% GPU-culled + Wind)
+    // =========================================================================
+    {
+        scene::GpuScene scene(*device);
+        auto mFloor = scene.uploadAsset(floorAsset, "TerrainFloor").takeValue();
+        auto mGrass = scene.uploadAsset(grassBladeAsset, "GrassCluster").takeValue();
+
+        const u32 matSoil = scene.addMaterial(
+            scene::MaterialBuilder{}.baseColor(0.28f, 0.24f, 0.18f).roughness(0.9f).build());
+        const u32 matGrass = scene.addMaterial(
+            scene::MaterialBuilder{}.baseColor(0.22f, 0.62f, 0.18f).roughness(0.65f).build());
+        const u32 matGrassWarm = scene.addMaterial(
+            scene::MaterialBuilder{}.baseColor(0.45f, 0.58f, 0.16f).roughness(0.70f).build());
+
+        (void)scene.addInstance({mFloor, {0.0, -0.25, 0.0}, {}, {1, 1, 1}, matSoil});
+
+        // Build 100,000 compact instances spread over a 200m x 200m field (most outside frustum/dist!)
+        constexpr u32 kGridSide = 317u; // 317 * 317 = 100,489 instances -> slice to 100,000
+        constexpr u32 kTotalInst = 100000u;
+        std::vector<scene::CompactInstanceData> compact(kTotalInst);
+        for (u32 i = 0u; i < kTotalInst; ++i) {
+            const u32 gx = i % kGridSide;
+            const u32 gz = i / kGridSide;
+            const f32 fx = (static_cast<f32>(gx) - 158.0f) * 0.65f;
+            const f32 fz = (static_cast<f32>(gz) - 158.0f) * 0.65f;
+            scene::CompactInstanceData ci{};
+            ci.posOffset = {fx, 0.55f, fz};
+            ci.scale = 0.75f + 0.45f * static_cast<f32>((i * 2654435761u) & 255u) / 255.0f;
+            ci.yawRad = static_cast<f32>(i & 63u) * 0.1f;
+            ci.pitchRad = 0.0f;
+            ci.materialOverride = ((i % 3u) == 0u) ? matGrassWarm : matGrass;
+            ci.seed = i * 747796405u + 1u;
+            compact[i] = ci;
+        }
+
+        scene::MassiveInstanceBatchDesc batchDesc{};
+        batchDesc.mesh = mGrass;
+        batchDesc.batchOrigin = {0.0, 0.0, 0.0};
+        batchDesc.materialIndex = matGrass;
+        batchDesc.maxDrawDistance = 28.0f;
+        batchDesc.lod1Distance = 14.0f;
+        batchDesc.windStrength = 0.35f;
+        batchDesc.windFrequency = 3.0f;
+        batchDesc.debugName = "MassiveGrassField_100k";
+        CYVEYL_CHECK(scene.addMassiveInstanceBatch(batchDesc, compact).isOk());
+
+        scene::LightDesc sun{};
+        sun.type = scene::LightType::Directional;
+        sun.direction = {0.5f, 0.85f, 0.3f};
+        sun.color = {1.0f, 0.96f, 0.88f};
+        sun.intensity = 4.0f;
+        scene.addLight(sun);
+
+        scene::Camera cam;
+        cam.setPerspective(1.04719755f, kW, kH, 0.1f);
+        cam.lookAt({0.0, 3.2, 6.0}, {0.0, 0.8, -8.0});
+
+        renderer::RenderSettings rs{};
+        rs.mode = renderer::RenderMode::RasterPure;
+        rs.enableTaa = false;
+        rs.enableAutoExposure = false;
+        rs.enableBloom = false;
+        rs.enableGtao = false;
+        rs.enableShadows = false;
+
+        renderer.resetTemporalHistory();
+        scene.setAnimationTime(0.0f);
+        CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
+        CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk()); // 2nd frame exercises Hi-Z!
+        const auto mStats = renderer.readMassiveInstancingStats();
+        const auto imgWind0 = readbackRgba8(*device, outTex, {kW, kH});
+
+        scene.setAnimationTime(1.1f);
+        CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
+        const auto imgWind1 = readbackRgba8(*device, outTex, {kW, kH});
+        const double windPsnr = computePsnr(imgWind0, imgWind1);
+
+        std::printf("[V06] MassiveInstancing: processed=%u | visible=%u | frustDistCulled=%u | "
+                    "hizCulled=%u | windAnim_diff=%.2f dB\n",
+                    mStats.processedInstances, mStats.visibleInstances,
+                    mStats.frustumOrDistanceCulled, mStats.hizCulled, windPsnr);
+
+        CYVEYL_CHECK(mStats.processedInstances == kTotalInst);
+        CYVEYL_CHECK(mStats.visibleInstances > 50u && mStats.visibleInstances < 10000u);
+        CYVEYL_CHECK(mStats.frustumOrDistanceCulled > 80000u);
+        CYVEYL_CHECK(computeStdDev(imgWind0) > 8.0);
+        CYVEYL_CHECK(windPsnr < 38.0);
+        scene.clear();
+    }
+
+    // =========================================================================
+    // PART B: Paged Virtual Shadow Maps (VSM) & Analytical LTC Rectangular Area Lights
+    // =========================================================================
+    {
+        scene::GpuScene scene(*device);
+        auto mFloor = scene.uploadAsset(floorAsset, "VsmFloor").takeValue();
+        auto mPillar = scene.uploadAsset(pillarAsset, "VsmPillar").takeValue();
+        auto mSphere = scene.uploadAsset(sphereAsset, "LtcSphere").takeValue();
+
+        const u32 matFloor = scene.addMaterial(
+            scene::MaterialBuilder{}.baseColor(0.62f, 0.62f, 0.60f).roughness(0.32f).build());
+        const u32 matPillar = scene.addMaterial(
+            scene::MaterialBuilder{}.baseColor(0.35f, 0.38f, 0.42f).roughness(0.6f).build());
+        const u32 matGloss = scene.addMaterial(
+            scene::MaterialBuilder{}.baseColor(0.75f, 0.72f, 0.68f).roughness(0.18f).metallic(0.25f).build());
+
+        (void)scene.addInstance({mFloor, {0.0, -0.25, 0.0}, {}, {1, 1, 1}, matFloor});
+        (void)scene.addInstance({mPillar, {2.5, 2.5, -5.0}, {}, {1.2f, 1.2f, 2.2f}, matPillar});
+        (void)scene.addInstance({mPillar, {5.5, 3.0, -12.0}, {}, {1.5f, 1.5f, 2.8f}, matPillar});
+        (void)scene.addInstance({mSphere, {-1.5, 0.75, -4.5}, {}, {1, 1, 1}, matGloss});
+
+        scene::LightDesc sun{};
+        sun.type = scene::LightType::Directional;
+        sun.direction = {0.85f, 0.45f, 0.15f};
+        sun.color = {1.0f, 0.96f, 0.88f};
+        sun.intensity = 4.5f;
+        scene.addLight(sun);
+
+        scene::Camera cam;
+        cam.setPerspective(1.04719755f, kW, kH, 0.1f);
+        cam.lookAt({-2.0, 4.5, 4.0}, {0.0, 0.5, -5.0});
+
+        renderer::RenderSettings rs{};
+        rs.mode = renderer::RenderMode::RasterPure;
+        rs.enableTaa = false;
+        rs.enableAutoExposure = false;
+        rs.enableBloom = false;
+        rs.enableGtao = false;
+        rs.enableShadows = true;
+        rs.enableVirtualShadowMaps = true;
+
+        renderer.resetTemporalHistory();
+        CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
+        const auto vsmStats = renderer.readVsmStats();
+        const auto imgVsmOn = readbackRgba8(*device, outTex, {kW, kH});
+        CYVEYL_CHECK(renderer.lastFrameGraphStats().usedVirtualShadowMaps);
+
+        rs.enableShadows = true;
+        rs.enableVirtualShadowMaps = false;
+        CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
+        const auto imgCsmOn = readbackRgba8(*device, outTex, {kW, kH});
+
+        rs.enableShadows = false;
+        rs.enableVirtualShadowMaps = false;
+        CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
+        const auto imgNoShadow = readbackRgba8(*device, outTex, {kW, kH});
+        const double vsmDiffPsnr = computePsnr(imgVsmOn, imgNoShadow);
+        const double csmDiffPsnr = computePsnr(imgCsmOn, imgNoShadow);
+        const double vsmVsCsmPsnr = computePsnr(imgVsmOn, imgCsmOn);
+
+        // Analytical LTC AreaRect Light test (no sun, pure rectangular panel)
+        scene.clearLights();
+        rs.enableShadows = false;
+        CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
+        const auto imgNoLtc = readbackRgba8(*device, outTex, {kW, kH});
+
+        scene::LightDesc areaPanel{};
+        areaPanel.type = scene::LightType::AreaRect;
+        areaPanel.worldPos = {-0.8, 2.8, -3.5};
+        areaPanel.direction = {0.0f, -1.0f, 0.15f};
+        areaPanel.color = {1.0f, 0.80f, 0.48f};
+        areaPanel.intensity = 22.0f;
+        areaPanel.range = 30.0f;
+        areaPanel.rectHalfWidth = 2.6f;
+        areaPanel.rectHalfHeight = 1.4f;
+        areaPanel.rectRollRad = 0.2f;
+        scene.addLight(areaPanel);
+
+        CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
+        const auto imgWithLtc = readbackRgba8(*device, outTex, {kW, kH});
+        const double ltcDiffPsnr = computePsnr(imgNoLtc, imgWithLtc);
+
+        std::printf("[V06] VSM & LTC: reqPages=%u allocPhys=%u/64 draws=%u | VSM_diff=%.2f dB "
+                    "(CSM=%.2f dB, VSMvsCSM=%.2f dB) | LTC_AreaRect_diff=%.2f dB\n",
+                    vsmStats.requestedPages, vsmStats.allocatedPhysicalPages, vsmStats.emittedDraws,
+                    vsmDiffPsnr, csmDiffPsnr, vsmVsCsmPsnr, ltcDiffPsnr);
+
+        CYVEYL_CHECK(vsmStats.requestedPages > 0u);
+        CYVEYL_CHECK(vsmStats.allocatedPhysicalPages > 0u && vsmStats.allocatedPhysicalPages <= 64u);
+        CYVEYL_CHECK(vsmStats.emittedDraws > 0u);
+        CYVEYL_CHECK(vsmDiffPsnr < 34.0);
+        CYVEYL_CHECK(vsmVsCsmPsnr > 40.0);
+        CYVEYL_CHECK(ltcDiffPsnr < 24.0);
+        scene.clear();
+    }
+
+    // =========================================================================
+    // PART C: DDGI (Dynamic Diffuse GI) + Hardware RT Pipeline & SER + Built-In Hooks
+    // =========================================================================
+    if (caps.hasRayQuery) {
+        scene::GpuScene scene(*device);
+        auto wallAsset = cyprisme::cookMesh(makeBox(0.25f, 4.0f, 6.0f), cookCfg).takeValue().asset;
+        auto mFloor = scene.uploadAsset(floorAsset, "CornellFloor").takeValue();
+        auto mWall = scene.uploadAsset(wallAsset, "RedWall").takeValue();
+        auto mSphere = scene.uploadAsset(sphereAsset, "WhiteSphere").takeValue();
+
+        const u32 matWhite = scene.addMaterial(
+            scene::MaterialBuilder{}.baseColor(0.82f, 0.82f, 0.82f).roughness(0.75f).build());
+        const u32 matRedWall = scene.addMaterial(
+            scene::MaterialBuilder{}.baseColor(0.95f, 0.08f, 0.05f).roughness(0.85f).build());
+        const u32 matGold = scene.addMaterial(
+            scene::MaterialBuilder{}.baseColor(0.95f, 0.72f, 0.28f).roughness(0.22f).metallic(0.9f).build());
+
+        (void)scene.addInstance({mFloor, {0.0, -0.25, 0.0}, {}, {1, 1, 1}, matWhite});
+        (void)scene.addInstance({mWall, {-3.0, 2.0, -4.0}, {}, {1, 1, 1}, matRedWall});
+        (void)scene.addInstance({mSphere, {-0.5, 0.85, -4.0}, {}, {1, 1, 1}, matWhite});
+        (void)scene.addInstance({mSphere, {1.4, 0.85, -4.5}, {}, {1, 1, 1}, matGold});
+
+        scene::LightDesc pt{};
+        pt.type = scene::LightType::Point;
+        pt.worldPos = {-1.2, 2.8, -3.5};
+        pt.color = {1.0f, 0.96f, 0.90f};
+        pt.intensity = 18.0f;
+        pt.range = 20.0f;
+        scene.addLight(pt);
+
+        scene::Camera cam;
+        cam.setPerspective(1.04719755f, kW, kH, 0.1f);
+        cam.lookAt({0.5, 2.0, 1.5}, {-0.4, 0.9, -4.0});
+
+        // 1. DDGI Probe GI in Mode 1 Pure Raster (6 convergence frames) vs DDGI Off
+        renderer::RenderSettings rs{};
+        rs.mode = renderer::RenderMode::RasterPure;
+        rs.enableTaa = false;
+        rs.enableAutoExposure = false;
+        rs.enableBloom = false;
+        rs.enableGtao = false;
+        rs.enableShadows = false;
+        rs.enableDdgi = false;
+
+        renderer.resetTemporalHistory();
+        CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
+        const auto imgDdgiOff = readbackRgba8(*device, outTex, {kW, kH});
+
+        rs.enableDdgi = true;
+        rs.ddgiOriginX = -5.0f;
+        rs.ddgiOriginY = 0.25f;
+        rs.ddgiOriginZ = -9.0f;
+        rs.ddgiProbeSpacing = 1.5f;
+        rs.ddgiIntensity = 1.25f;
+        rs.ddgiHysteresis = 0.75f;
+        for (int f = 0; f < 6; ++f) {
+            CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
+        }
+        const auto imgDdgiOn = readbackRgba8(*device, outTex, {kW, kH});
+        const double ddgiDiffPsnr = computePsnr(imgDdgiOff, imgDdgiOn);
+        CYVEYL_CHECK(renderer.lastFrameGraphStats().usedDdgi);
+        CYVEYL_CHECK(ddgiDiffPsnr < 30.0);
+
+        // Also test DDGI active in Mode 2 Hybrid
+        rs.mode = renderer::RenderMode::Hybrid;
+        CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
+        CYVEYL_CHECK(renderer.lastFrameGraphStats().usedDdgi);
+
+        // 2. Hardware RT Pipeline (VK_KHR_ray_tracing_pipeline) + Hardware SER vs RayQuery Compute
+        double hwRtParityPsnr = 0.0;
+        bool hwRtActive = false;
+        bool hwSerActive = false;
+        if (caps.hasRayTracingPipeline) {
+            renderer::RenderSettings ptRs{};
+            ptRs.mode = renderer::RenderMode::PathTraceOffline;
+            ptRs.maxBounces = 4u;
+            ptRs.preferHardwareRtPipeline = true;
+            ptRs.enableHardwareSer = true;
+            renderer.resetTemporalHistory();
+            for (u32 s = 0u; s < 24u; ++s) {
+                ptRs.resetAccumulation = (s == 0u);
+                CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, ptRs).isOk());
+            }
+            hwRtActive = renderer.lastFrameGraphStats().usedHardwareRtPipeline;
+            hwSerActive = renderer.lastFrameGraphStats().usedHardwareSer;
+            const auto imgHwRt = readbackRgba8(*device, outTex, {kW, kH});
+
+            ptRs.preferHardwareRtPipeline = false;
+            renderer.resetTemporalHistory();
+            for (u32 s = 0u; s < 24u; ++s) {
+                ptRs.resetAccumulation = (s == 0u);
+                CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, ptRs).isOk());
+            }
+            const auto imgRayQuery = readbackRgba8(*device, outTex, {kW, kH});
+            hwRtParityPsnr = computePsnr(imgHwRt, imgRayQuery);
+            CYVEYL_CHECK(hwRtActive);
+            if (caps.hasShaderExecutionReordering) {
+                CYVEYL_CHECK(hwSerActive);
+            }
+            // HW RT and RayQuery PT now share the light model / BSDF / alpha test: measured 30.9 dB
+            CYVEYL_CHECK(hwRtParityPsnr > 27.0);
+        }
+
+        // 3. Concrete SpatialTemporalUpscalerHook (0.5x renderScale -> native 1.0x)
+        renderer::SpatialTemporalUpscalerHook upscaler;
+        CYVEYL_CHECK(upscaler.initialize(*device, shaderSys, srcShaders, spvDir).isOk());
+        renderer.setUpscalerHook(&upscaler);
+        renderer::RenderSettings upRs{};
+        upRs.mode = renderer::RenderMode::RasterPure;
+        upRs.enableShadows = false;
+        upRs.enableAutoExposure = false;
+        upRs.enableBloom = false;
+        upRs.enableGtao = false;
+        upRs.renderScale = 0.5f; // Render at 160x90 -> upscale to 320x180!
+        renderer.resetTemporalHistory();
+        for (int f = 0; f < 6; ++f) {
+            CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, upRs).isOk());
+        }
+        const auto imgUpscaled = readbackRgba8(*device, outTex, {kW, kH});
+        const double upscaleParity = computePsnr(imgDdgiOff, imgUpscaled);
+        CYVEYL_CHECK(upscaler.upscaledFrameCount() == 6ull);
+        CYVEYL_CHECK(computeStdDev(imgUpscaled) > 10.0);
+        CYVEYL_CHECK(upscaleParity > 18.0);
+        renderer.setUpscalerHook(nullptr);
+        upscaler.shutdown();
+
+        // 4. Concrete JointBilateralDenoiserHook (Albedo-Demodulated Temporal + Spatial)
+        renderer::JointBilateralDenoiserHook jbDenoiser;
+        CYVEYL_CHECK(jbDenoiser.initialize(*device, shaderSys, srcShaders, spvDir).isOk());
+        renderer.setDenoiserHook(&jbDenoiser);
+        renderer::RenderSettings dnRs{};
+        dnRs.mode = renderer::RenderMode::PathTraceRealtime;
+        dnRs.enableSvgf = true;
+        dnRs.enableTaa = false;
+        dnRs.enableAutoExposure = false;
+        dnRs.enableBloom = false;
+        renderer.resetTemporalHistory();
+        for (int f = 0; f < 6; ++f) {
+            CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, dnRs).isOk());
+        }
+        const auto imgDenoised = readbackRgba8(*device, outTex, {kW, kH});
+        CYVEYL_CHECK(jbDenoiser.denoisedFrameCount() == 6ull);
+        CYVEYL_CHECK(computeStdDev(imgDenoised) > 8.0);
+        renderer.setDenoiserHook(nullptr);
+        jbDenoiser.shutdown();
+
+        std::printf("[V06] DDGI & HwRT+SER & Hooks: DDGI_diff=%.2f dB | HwRT=%d SER=%d "
+                    "parity=%.2f dB | Upscale0.5x=%.2f dB | JbDenoiser_frames=%llu\n",
+                    ddgiDiffPsnr, hwRtActive ? 1 : 0, hwSerActive ? 1 : 0, hwRtParityPsnr,
+                    upscaleParity, static_cast<unsigned long long>(6ull));
+        scene.clear();
+    }
+
+    device->destroyTexture(outTex);
+    renderer.shutdown();
+    shaderSys.clear();
+    (void)device->waitIdle();
+
+    CYVEYL_CHECK(device->validationErrorCount() == 0ull);
+    CYVEYL_CHECK(device->validationWarningCount() == 0ull);
+
+    if (gFailures != 0) {
+        std::fprintf(stderr,
+                     "Cyveyl NextGen v0.6 Regression FAILED (%d failures, valErrors=%llu, "
+                     "valWarnings=%llu)\n",
+                     gFailures, static_cast<unsigned long long>(device->validationErrorCount()),
+                     static_cast<unsigned long long>(device->validationWarningCount()));
+        return 1;
+    }
+    std::printf(
+        "Cyveyl NextGen v0.6 Regression PASSED (0 validation errors, 0 warnings)\n");
+    return 0;
+}

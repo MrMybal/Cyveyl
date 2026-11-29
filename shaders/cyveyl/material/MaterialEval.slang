@@ -3,15 +3,18 @@
 
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.SurfaceFrame;
 import cyveyl.material.OpenPbrBsdf;
 #include "cyveyl/common/SceneData.slang"
 
 struct SurfaceHit {
     float3 posCamRel;
     float3 prevPosCamRel;
-    float3 normal;
-    float3 tangent;
-    float3 bitangent;
+    float3 normal;     // interpolated shading normal (inverse-transpose), NOT flipped
+    float3 tangent;    // UV-aligned tangent (vertex tangent or dP/du), Gram-Schmidt vs normal
+    float3 bitangent;  // cross(normal, tangent) * handedness
+    float3 geomNormal; // world geometric (winding) normal, NOT flipped
+    bool frontFace;    // camera sees the triangle's front (winding) side
     float2 uv;
     uint materialIndex;
     uint instanceIndex;
@@ -91,17 +94,37 @@ SurfaceHit decodeVisibilitySurface(uint rawVis, float2 pixelUv, GpuCameraData ca
     float3 n0 = decodeMeshVertexNormal(mesh, v0);
     float3 n1 = decodeMeshVertexNormal(mesh, v1);
     float3 n2 = decodeMeshVertexNormal(mesh, v2);
-    float3 localNormal = normalize(n0 * bary.x + n1 * bary.y + n2 * bary.z);
+    float3 localNormal = n0 * bary.x + n1 * bary.y + n2 * bary.z;
 
     float2 uv0 = decodeMeshVertexUv0(mesh, v0);
     float2 uv1 = decodeMeshVertexUv0(mesh, v1);
     float2 uv2 = decodeMeshVertexUv0(mesh, v2);
 
+    // Vertex tangents (Cyprisme writes the octahedral (1,0,0) constant when the source had none)
+    uint tp0 = decodeMeshVertexTangentPacked(mesh, v0);
+    uint tp1 = decodeMeshVertexTangentPacked(mesh, v1);
+    uint tp2 = decodeMeshVertexTangentPacked(mesh, v2);
+    bool hasVertexTangent = !(tp0 == kCyprismeNoTangentPacked && tp1 == kCyprismeNoTangentPacked &&
+                              tp2 == kCyprismeNoTangentPacked);
+    float3 localTangent = decodeOctahedralSnorm16Packed(tp0) * bary.x +
+                          decodeOctahedralSnorm16Packed(tp1) * bary.y +
+                          decodeOctahedralSnorm16Packed(tp2) * bary.z;
+    float3 dpdu;
+    float3 dpdv;
+    bool uvValid = computeTriangleUvDerivatives(lp0, lp1, lp2, uv0, uv1, uv2, dpdu, dpdv);
+    float3 geomLocal = cross(lp1 - lp0, lp2 - lp0);
+    if (dot(localNormal, localNormal) < 1e-12) {
+        localNormal = geomLocal;
+    }
+
     SurfaceHit hit;
     hit.posCamRel = mulMat4Point(inst.modelMatrix, localPos);
     hit.prevPosCamRel = mulMat4Point(inst.prevModelMatrix, localPos);
-    hit.normal = normalize(mulMat4Dir(inst.modelMatrix, localNormal));
-    buildOrthonormalBasis(hit.normal, hit.tangent, hit.bitangent);
+    buildWorldShadingFrame(inst.modelMatrix, inst.invModelMatrix, localNormal, localTangent,
+                           hasVertexTangent, dpdu, dpdv, uvValid, hit.normal, hit.tangent,
+                           hit.bitangent);
+    hit.geomNormal = transformNormalInvTranspose(inst.invModelMatrix, geomLocal);
+    hit.frontFace = (dot(hit.geomNormal, -hit.posCamRel) >= 0.0);
     hit.uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
     hit.materialIndex = inst.materialIndex;
     hit.instanceIndex = vc.instanceIndex;

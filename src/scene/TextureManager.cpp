@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <sstream>
 
 namespace cyveyl::scene {
 
@@ -85,6 +87,13 @@ void writeU64Le(u8* p, u64 v) noexcept {
     writeU32Le(p + 4, static_cast<u32>((v >> 32ull) & 0xFFFFFFFFull));
 }
 
+// Largest accepted .cube LUT size: the LUT is stored as an (N*N) x N strip, so N*N must stay well
+// inside the max 2D texture dimension.
+constexpr u32 kMaxCubeLutSize = 64u;
+
+// Largest accepted KTX2 dimension (matches the minimum maxImageDimension2D of desktop GPUs).
+constexpr u32 kMaxKtx2Dimension = 16384u;
+
 u32 calcFullMipCount(u32 w, u32 h) noexcept {
     u32 m = std::max(1u, std::max(w, h));
     u32 levels = 1u;
@@ -150,17 +159,17 @@ Status TextureManager::initialize(const MipStreamingConfig& config) {
 }
 
 void TextureManager::shutdown() {
+    // GPU-safe: frames still in flight may sample these textures / the default sampler.
     for (auto& t : textures_) {
-        device_.destroyTexture(t.gpuTexture);
-        t.gpuTexture = {};
-        t.bindlessSampledIndex = kInvalidBindlessIndex;
+        releaseManagedTexture(t);
     }
     textures_.clear();
     if (defaultSampler_.valid()) {
-        device_.destroySampler(defaultSampler_);
+        device_.retireSampler(defaultSampler_);
         defaultSampler_ = {};
     }
     defaultSamplerIndex_ = kInvalidBindlessIndex;
+    stableSlotsUnsupported_ = false;
     totalPromotions_ = 0u;
     totalEvictions_ = 0u;
 }
@@ -177,8 +186,11 @@ Result<Ktx2ImageData> TextureManager::parseKtx2(std::span<const u8> bytes) {
 
     const u32 vkFormat = readU32Le(bytes.data() + 12u);
     const u32 pixelWidth = readU32Le(bytes.data() + 20u);
-    const u32 pixelHeight = std::max(1u, readU32Le(bytes.data() + 24u));
-    const u32 levelCount = std::max(1u, readU32Le(bytes.data() + 40u));
+    const u32 rawPixelHeight = readU32Le(bytes.data() + 24u);
+    const u32 pixelDepth = readU32Le(bytes.data() + 28u);
+    const u32 layerCount = readU32Le(bytes.data() + 32u);
+    const u32 faceCount = readU32Le(bytes.data() + 36u);
+    const u32 rawLevelCount = readU32Le(bytes.data() + 40u);
     const u32 supercompressionScheme = readU32Le(bytes.data() + 44u);
 
     if (supercompressionScheme != 0u) {
@@ -197,6 +209,44 @@ Result<Ktx2ImageData> TextureManager::parseKtx2(std::span<const u8> bytes) {
         return Result<Ktx2ImageData>::error(StatusCode::InvalidArgument,
                                             "KTX2 pixelWidth must be > 0");
     }
+    // Only plain 2D textures are supported: reject 3D volumes, texture arrays and cube maps.
+    if (pixelDepth > 1u) {
+        return Result<Ktx2ImageData>::error(
+            StatusCode::UnsupportedFeature,
+            "KTX2 3D textures (pixelDepth = " + std::to_string(pixelDepth) +
+                ") are not supported; only 2D textures can be loaded");
+    }
+    if (layerCount > 1u) {
+        return Result<Ktx2ImageData>::error(
+            StatusCode::UnsupportedFeature,
+            "KTX2 texture arrays (layerCount = " + std::to_string(layerCount) +
+                ") are not supported; only 2D textures can be loaded");
+    }
+    if (faceCount != 1u) {
+        return Result<Ktx2ImageData>::error(
+            StatusCode::UnsupportedFeature,
+            "KTX2 cube maps / faceCount = " + std::to_string(faceCount) +
+                " are not supported; only 2D textures (faceCount = 1) can be loaded");
+    }
+
+    const u32 pixelHeight = std::max(1u, rawPixelHeight);
+    if (pixelWidth > kMaxKtx2Dimension || pixelHeight > kMaxKtx2Dimension) {
+        return Result<Ktx2ImageData>::error(
+            StatusCode::InvalidArgument,
+            "KTX2 dimensions " + std::to_string(pixelWidth) + "x" + std::to_string(pixelHeight) +
+                " exceed the supported maximum of " + std::to_string(kMaxKtx2Dimension));
+    }
+
+    // levelCount == 0 means "generate mips at load time" in KTX2; we load the single base level.
+    const u32 levelCount = std::max(1u, rawLevelCount);
+    const u32 maxLevels = calcFullMipCount(pixelWidth, pixelHeight);
+    if (levelCount > maxLevels) {
+        return Result<Ktx2ImageData>::error(
+            StatusCode::InvalidArgument,
+            "KTX2 levelCount " + std::to_string(levelCount) + " exceeds the full mip chain (" +
+                std::to_string(maxLevels) + ") for " + std::to_string(pixelWidth) + "x" +
+                std::to_string(pixelHeight));
+    }
 
     const usize levelIndexEnd = 80u + static_cast<usize>(levelCount) * 24u;
     if (bytes.size() < levelIndexEnd) {
@@ -211,15 +261,29 @@ Result<Ktx2ImageData> TextureManager::parseKtx2(std::span<const u8> bytes) {
     out.mipLevels = levelCount;
     out.mips.resize(levelCount);
 
+    const u64 totalSize = static_cast<u64>(bytes.size());
     for (u32 mip = 0u; mip < levelCount; ++mip) {
         const u8* entry = bytes.data() + 80u + static_cast<usize>(mip) * 24u;
         const u64 byteOffset = readU64Le(entry + 0u);
         const u64 byteLength = readU64Le(entry + 8u);
-        if (byteOffset + byteLength > bytes.size()) {
+        // Overflow-safe bounds check (byteOffset + byteLength may wrap around in u64).
+        if (byteOffset > totalSize || byteLength > totalSize - byteOffset) {
             return Result<Ktx2ImageData>::error(StatusCode::OutOfBounds,
                                                 "KTX2 mip level data exceeds buffer size");
         }
-        out.mips[mip].assign(bytes.data() + byteOffset, bytes.data() + byteOffset + byteLength);
+        const u32 mw = std::max(1u, pixelWidth >> mip);
+        const u32 mh = std::max(1u, pixelHeight >> mip);
+        const u64 expectedBytes = rhi::computeTextureMipBytes(fmt, mw, mh);
+        if (byteLength != expectedBytes) {
+            return Result<Ktx2ImageData>::error(
+                StatusCode::InvalidArgument,
+                "KTX2 mip " + std::to_string(mip) + " byteLength " + std::to_string(byteLength) +
+                    " does not match the expected " + std::to_string(expectedBytes) +
+                    " bytes for " + std::to_string(mw) + "x" + std::to_string(mh));
+        }
+        const usize off = static_cast<usize>(byteOffset);
+        const usize len = static_cast<usize>(byteLength);
+        out.mips[mip].assign(bytes.data() + off, bytes.data() + off + len);
     }
 
     return out;
@@ -233,6 +297,23 @@ Result<std::vector<u8>> TextureManager::writeKtx2ToMemory(const Ktx2ImageData& i
     }
 
     const u32 levelCount = static_cast<u32>(img.mips.size());
+    if (img.width > kMaxKtx2Dimension || img.height > kMaxKtx2Dimension ||
+        levelCount > calcFullMipCount(img.width, img.height)) {
+        return Result<std::vector<u8>>::error(StatusCode::InvalidArgument,
+                                              "Ktx2ImageData dimensions / mip count out of range");
+    }
+    // Never produce a container that parseKtx2() (or any KTX2 reader) would reject.
+    for (u32 mip = 0u; mip < levelCount; ++mip) {
+        const u64 expected = rhi::computeTextureMipBytes(img.format, std::max(1u, img.width >> mip),
+                                                         std::max(1u, img.height >> mip));
+        if (img.mips[mip].size() != expected) {
+            return Result<std::vector<u8>>::error(
+                StatusCode::InvalidArgument,
+                "Ktx2ImageData mip " + std::to_string(mip) + " holds " +
+                    std::to_string(img.mips[mip].size()) + " bytes, expected " +
+                    std::to_string(expected));
+        }
+    }
     const u64 headerAndIndexBytes = 80ull + static_cast<u64>(levelCount) * 24ull;
     u64 cursor = alignUp(headerAndIndexBytes, 16ull);
 
@@ -300,13 +381,27 @@ Status TextureManager::rebuildTextureAtTopMip(ManagedTexture& tex, u32 newTopMip
     const u32 topW = std::max(1u, tex.source.width >> clampedTop);
     const u32 topH = std::max(1u, tex.source.height >> clampedTop);
 
+    // Reserve a STABLE bindless sampled slot once per texture asset. Every promotion/eviction
+    // rewrites the same slot, so material indices and GPU mip feedback stay valid (C9).
+    if (tex.bindlessSampledIndex == kInvalidBindlessIndex && !tex.ownsReservedSlot &&
+        !stableSlotsUnsupported_) {
+        auto slotRes = device_.reserveSampledTextureSlot();
+        if (slotRes) {
+            tex.bindlessSampledIndex = slotRes.value();
+            tex.ownsReservedSlot = true;
+        } else {
+            stableSlotsUnsupported_ = true;
+        }
+    }
+
     rhi::TextureDesc td{};
     td.extent = {topW, topH, 1u};
     td.mipLevels = resMips;
     td.arrayLayers = 1u;
     td.format = tex.source.format;
     td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst;
-    td.registerBindless = true;
+    // With a reserved stable slot the texture does not need its own (transient) bindless slot.
+    td.registerBindless = !tex.ownsReservedSlot;
     td.debugName = tex.debugName + ".Mip" + std::to_string(clampedTop);
 
     auto newTexRes = device_.createTexture(td);
@@ -328,16 +423,49 @@ Status TextureManager::rebuildTextureAtTopMip(ManagedTexture& tex, u32 newTopMip
         return upSt;
     }
 
+    if (tex.ownsReservedSlot) {
+        Status wrSt = device_.writeSampledTextureSlot(tex.bindlessSampledIndex, newTex);
+        if (!wrSt.isOk()) {
+            device_.destroyTexture(newTex);
+            if (tex.gpuTexture.valid()) {
+                return wrSt; // keep the current (valid) texture bound behind the stable slot
+            }
+            // First build and the device cannot write reserved slots: fall back to per-texture
+            // bindless registration (index then follows each rebuild, as before).
+            device_.releaseSampledTextureSlot(tex.bindlessSampledIndex);
+            tex.bindlessSampledIndex = kInvalidBindlessIndex;
+            tex.ownsReservedSlot = false;
+            stableSlotsUnsupported_ = true;
+            return rebuildTextureAtTopMip(tex, newTopMip);
+        }
+    }
+
+    // Frames in flight may still sample the previous texture through the stable slot (or its own
+    // slot in the fallback path): retire it GPU-safely instead of waitIdle() + destroy.
     if (tex.gpuTexture.valid()) {
-        (void)device_.waitIdle();
-        device_.destroyTexture(tex.gpuTexture);
+        device_.retireTexture(tex.gpuTexture);
     }
 
     tex.gpuTexture = newTex;
-    tex.bindlessSampledIndex = device_.textureInfo(newTex).value().bindlessSampledIndex;
+    if (!tex.ownsReservedSlot) {
+        // Fallback when the device cannot reserve stable slots: index follows the new texture.
+        tex.bindlessSampledIndex = device_.textureInfo(newTex).value().bindlessSampledIndex;
+    }
     tex.currentTopMip = clampedTop;
     tex.residentBytes = computeBytesFromTopMip(tex.source, clampedTop);
     return Status::ok();
+}
+
+void TextureManager::releaseManagedTexture(ManagedTexture& tex) {
+    if (tex.gpuTexture.valid()) {
+        device_.retireTexture(tex.gpuTexture);
+        tex.gpuTexture = {};
+    }
+    if (tex.ownsReservedSlot && tex.bindlessSampledIndex != kInvalidBindlessIndex) {
+        device_.releaseSampledTextureSlot(tex.bindlessSampledIndex);
+    }
+    tex.ownsReservedSlot = false;
+    tex.bindlessSampledIndex = kInvalidBindlessIndex;
 }
 
 Result<TextureAssetHandle> TextureManager::createTextureRgba8(u32 width, u32 height,
@@ -381,6 +509,7 @@ Result<TextureAssetHandle> TextureManager::createTextureRgba8(u32 width, u32 hei
 
     Status st = rebuildTextureAtTopMip(entry, initialTopMip);
     if (!st.isOk()) {
+        releaseManagedTexture(entry);
         return st;
     }
 
@@ -423,6 +552,7 @@ Result<TextureAssetHandle> TextureManager::loadKtx2FromMemory(std::span<const u8
 
     Status st = rebuildTextureAtTopMip(entry, initialTopMip);
     if (!st.isOk()) {
+        releaseManagedTexture(entry);
         return st;
     }
 
@@ -460,6 +590,36 @@ void TextureManager::requestTargetTopMip(TextureAssetHandle handle, u32 targetTo
     }
     t.requestedTopMip = std::min(targetTopMip, t.pinnedTailTopMip);
     t.lastUsedFrame = frameIndex;
+}
+
+u32 TextureManager::applyGpuMipFeedback(std::span<const u32> minMipPerBindlessSlot,
+                                        u64 frameIndex) {
+    // Keyed by the STABLE bindless slot of each texture asset, so feedback recorded by any of the
+    // frames in flight maps to the right asset even after streaming swapped its GPU texture.
+    u32 touched = 0u;
+    for (u32 i = 0u; i < static_cast<u32>(textures_.size()); ++i) {
+        auto& t = textures_[i];
+        if (!t.streamable || t.bindlessSampledIndex == kInvalidBindlessIndex) {
+            continue;
+        }
+        if (t.bindlessSampledIndex < minMipPerBindlessSlot.size()) {
+            const u32 reqMip = minMipPerBindlessSlot[t.bindlessSampledIndex];
+            if (reqMip != 0xFFFFFFFFu) {
+                t.requestedTopMip = std::min(reqMip, t.pinnedTailTopMip);
+                t.lastUsedFrame = frameIndex;
+                ++touched;
+            }
+        }
+    }
+    return touched;
+}
+
+Result<u32> TextureManager::processMipFeedbackFrame(std::span<const u32> minMipPerBindlessSlot,
+                                                    u64 frameIndex) {
+    if (!minMipPerBindlessSlot.empty()) {
+        (void)applyGpuMipFeedback(minMipPerBindlessSlot, frameIndex);
+    }
+    return updateMipStreaming(frameIndex);
 }
 
 Result<u32> TextureManager::updateMipStreaming(u64 frameIndex) {
@@ -681,6 +841,423 @@ Result<TextureAssetHandle> TextureManager::createAlphaCutoutMask(u32 size,
         }
     }
     return createTextureRgba8(size, size, px, true, true, streamable, "AlphaCutoutMask");
+}
+
+namespace {
+
+u16 f32ToF16(f32 val) noexcept {
+    u32 bits = 0u;
+    std::memcpy(&bits, &val, sizeof(bits));
+    const u32 sign = (bits >> 16u) & 0x8000u;
+    const i32 exp = static_cast<i32>((bits >> 23u) & 0xFFu) - 127 + 15;
+    const u32 mant = bits & 0x7FFFFFu;
+    if (exp <= 0) {
+        return static_cast<u16>(sign);
+    }
+    if (exp >= 31) {
+        return static_cast<u16>(sign | 0x7BFFu); // clamp to max finite half
+    }
+    return static_cast<u16>(sign | (static_cast<u32>(exp) << 10u) | (mant >> 13u));
+}
+
+void rgbeToRgb(u8 r, u8 g, u8 b, u8 e, f32& outR, f32& outG, f32& outB) noexcept {
+    if (e == 0u) {
+        outR = outG = outB = 0.0f;
+        return;
+    }
+    const f32 f = std::ldexp(1.0f, static_cast<int>(e) - (128 + 8));
+    outR = (static_cast<f32>(r) + 0.5f) * f;
+    outG = (static_cast<f32>(g) + 0.5f) * f;
+    outB = (static_cast<f32>(b) + 0.5f) * f;
+}
+
+void rgbToRgbe(f32 r, f32 g, f32 b, u8 out[4]) noexcept {
+    const f32 v = std::max({r, g, b, 0.0f});
+    if (v < 1e-32f) {
+        out[0] = out[1] = out[2] = out[3] = 0u;
+        return;
+    }
+    int e = 0;
+    const f32 scale = std::frexp(v, &e) * 256.0f / v;
+    out[0] = static_cast<u8>(std::clamp(r * scale, 0.0f, 255.0f));
+    out[1] = static_cast<u8>(std::clamp(g * scale, 0.0f, 255.0f));
+    out[2] = static_cast<u8>(std::clamp(b * scale, 0.0f, 255.0f));
+    out[3] = static_cast<u8>(std::clamp(e + 128, 0, 255));
+}
+
+} // namespace
+
+Result<HdrImageData> TextureManager::parseRadianceHdr(std::span<const u8> bytes) {
+    if (bytes.size() < 16u) {
+        return Result<HdrImageData>::error(StatusCode::InvalidArgument,
+                                           "Radiance HDR buffer too small");
+    }
+    usize pos = 0u;
+    auto readLine = [&](std::string& line) -> bool {
+        line.clear();
+        if (pos >= bytes.size()) return false;
+        while (pos < bytes.size()) {
+            const char c = static_cast<char>(bytes[pos++]);
+            if (c == '\n') break;
+            if (c != '\r') line.push_back(c);
+        }
+        return true;
+    };
+
+    std::string line;
+    if (!readLine(line) || (line.rfind("#?RADIANCE", 0) != 0 && line.rfind("#?RGBE", 0) != 0)) {
+        return Result<HdrImageData>::error(StatusCode::InvalidArgument,
+                                           "Invalid Radiance HDR magic header");
+    }
+    // Skip header lines until empty line
+    while (readLine(line)) {
+        if (line.empty()) break;
+    }
+    // Read resolution line: "-Y <height> +X <width>"
+    if (!readLine(line)) {
+        return Result<HdrImageData>::error(StatusCode::InvalidArgument,
+                                           "Missing Radiance HDR resolution line");
+    }
+    u32 w = 0u;
+    u32 h = 0u;
+    {
+        std::istringstream ls(line);
+        std::string tokY, tokX;
+        if (!(ls >> tokY >> h >> tokX >> w) || (tokY != "-Y" && tokY != "+Y") || tokX != "+X") {
+            return Result<HdrImageData>::error(
+                StatusCode::InvalidArgument,
+                "Unsupported Radiance HDR resolution string: " + line);
+        }
+    }
+    if (w == 0u || h == 0u || w > 16384u || h > 8192u) {
+        return Result<HdrImageData>::error(StatusCode::InvalidArgument,
+                                           "Invalid Radiance HDR dimensions");
+    }
+
+    HdrImageData out{};
+    out.width = w;
+    out.height = h;
+    out.rgba32f.resize(static_cast<usize>(w) * h * 4u, 1.0f);
+    std::vector<u8> scanline(static_cast<usize>(w) * 4u);
+
+    for (u32 y = 0u; y < h; ++y) {
+        if (pos + 4u > bytes.size()) {
+            return Result<HdrImageData>::error(StatusCode::InvalidArgument,
+                                               "Truncated Radiance HDR scanline");
+        }
+        const u8 b0 = bytes[pos];
+        const u8 b1 = bytes[pos + 1u];
+        const u8 b2 = bytes[pos + 2u];
+        const u8 b3 = bytes[pos + 3u];
+        const bool isNewRle = (b0 == 2u && b1 == 2u && ((b2 & 0x80u) == 0u) &&
+                               (static_cast<u32>(b2) << 8u | b3) == w);
+        if (isNewRle) {
+            pos += 4u;
+            for (u32 c = 0u; c < 4u; ++c) {
+                u32 x = 0u;
+                while (x < w) {
+                    if (pos >= bytes.size()) {
+                        return Result<HdrImageData>::error(StatusCode::InvalidArgument,
+                                                           "Truncated HDR RLE channel");
+                    }
+                    const u8 code = bytes[pos++];
+                    if (code > 128u) {
+                        const u32 count = code - 128u;
+                        if (pos >= bytes.size() || x + count > w) {
+                            return Result<HdrImageData>::error(StatusCode::InvalidArgument,
+                                                               "Corrupt HDR RLE run");
+                        }
+                        const u8 val = bytes[pos++];
+                        for (u32 k = 0u; k < count; ++k) {
+                            scanline[(x++) * 4u + c] = val;
+                        }
+                    } else {
+                        const u32 count = code;
+                        if (pos + count > bytes.size() || x + count > w) {
+                            return Result<HdrImageData>::error(StatusCode::InvalidArgument,
+                                                               "Corrupt HDR RLE literal");
+                        }
+                        for (u32 k = 0u; k < count; ++k) {
+                            scanline[(x++) * 4u + c] = bytes[pos++];
+                        }
+                    }
+                }
+            }
+        } else {
+            // Flat uncompressed RGBE scanline
+            const usize rawBytes = static_cast<usize>(w) * 4u;
+            if (pos + rawBytes > bytes.size()) {
+                return Result<HdrImageData>::error(StatusCode::InvalidArgument,
+                                                   "Truncated flat Radiance HDR scanline");
+            }
+            std::memcpy(scanline.data(), bytes.data() + pos, rawBytes);
+            pos += rawBytes;
+        }
+
+        for (u32 x = 0u; x < w; ++x) {
+            const usize o = (static_cast<usize>(y) * w + x) * 4u;
+            rgbeToRgb(scanline[x * 4u + 0u], scanline[x * 4u + 1u], scanline[x * 4u + 2u],
+                      scanline[x * 4u + 3u], out.rgba32f[o + 0u], out.rgba32f[o + 1u],
+                      out.rgba32f[o + 2u]);
+            out.rgba32f[o + 3u] = 1.0f;
+        }
+    }
+    return out;
+}
+
+Result<std::vector<u8>> TextureManager::writeRadianceHdrToMemory(const HdrImageData& img) {
+    if (img.width == 0u || img.height == 0u ||
+        img.rgba32f.size() < static_cast<usize>(img.width) * img.height * 4u) {
+        return Result<std::vector<u8>>::error(StatusCode::InvalidArgument,
+                                              "Invalid HdrImageData for writing");
+    }
+    std::ostringstream hdr;
+    hdr << "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y " << img.height << " +X " << img.width
+        << "\n";
+    const std::string headerStr = hdr.str();
+    const usize pixelBytes = static_cast<usize>(img.width) * img.height * 4u;
+    std::vector<u8> out(headerStr.size() + pixelBytes);
+    std::memcpy(out.data(), headerStr.data(), headerStr.size());
+    u8* dst = out.data() + headerStr.size();
+    for (u32 i = 0u; i < img.width * img.height; ++i) {
+        rgbToRgbe(img.rgba32f[i * 4u + 0u], img.rgba32f[i * 4u + 1u], img.rgba32f[i * 4u + 2u],
+                  dst + static_cast<usize>(i) * 4u);
+    }
+    return out;
+}
+
+Result<TextureAssetHandle> TextureManager::loadHdrEnvironmentFromMemory(
+    std::span<const u8> hdrBytes, std::string_view debugName) {
+    auto parsed = parseRadianceHdr(hdrBytes);
+    if (!parsed) {
+        return parsed.status();
+    }
+    const auto& img = parsed.value();
+    const usize pxCount = static_cast<usize>(img.width) * img.height;
+    std::vector<u8> rgba16f(pxCount * 8u);
+    for (usize i = 0u; i < pxCount; ++i) {
+        const u16 hR = f32ToF16(img.rgba32f[i * 4u + 0u]);
+        const u16 hG = f32ToF16(img.rgba32f[i * 4u + 1u]);
+        const u16 hB = f32ToF16(img.rgba32f[i * 4u + 2u]);
+        const u16 hA = f32ToF16(1.0f);
+        std::memcpy(rgba16f.data() + i * 8u + 0u, &hR, 2u);
+        std::memcpy(rgba16f.data() + i * 8u + 2u, &hG, 2u);
+        std::memcpy(rgba16f.data() + i * 8u + 4u, &hB, 2u);
+        std::memcpy(rgba16f.data() + i * 8u + 6u, &hA, 2u);
+    }
+
+    rhi::TextureDesc td{};
+    td.extent = {img.width, img.height, 1u};
+    td.mipLevels = 1u;
+    td.format = rhi::Format::RGBA16_FLOAT;
+    td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst;
+    td.debugName = std::string(debugName);
+    auto texRes = device_.createTexture(td);
+    if (!texRes) {
+        return texRes.status();
+    }
+    rhi::TextureMipUpload up{};
+    up.mipLevel = 0u;
+    up.arrayLayer = 0u;
+    up.data = rgba16f;
+    Status upSt = device_.uploadTextureMips(texRes.value(), {&up, 1u});
+    if (!upSt.isOk()) {
+        device_.destroyTexture(texRes.value());
+        return upSt;
+    }
+
+    ManagedTexture mt{};
+    mt.source.format = rhi::Format::RGBA16_FLOAT;
+    mt.source.width = img.width;
+    mt.source.height = img.height;
+    mt.source.mipLevels = 1u;
+    mt.gpuTexture = texRes.value();
+    mt.bindlessSampledIndex = device_.textureInfo(texRes.value()).value().bindlessSampledIndex;
+    mt.residentBytes = rgba16f.size();
+    mt.streamable = false;
+    mt.debugName = std::string(debugName);
+
+    const u32 idx = static_cast<u32>(textures_.size());
+    textures_.push_back(std::move(mt));
+    return TextureAssetHandle{idx, 1u};
+}
+
+Result<TextureAssetHandle> TextureManager::loadHdrEnvironmentFromFile(
+    const std::filesystem::path& path) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) {
+        return Result<TextureAssetHandle>::error(StatusCode::IoError,
+                                                 "Failed to open HDR file: " + path.string());
+    }
+    const auto sz = static_cast<usize>(ifs.tellg());
+    ifs.seekg(0, std::ios::beg);
+    std::vector<u8> bytes(sz);
+    if (sz > 0u && !ifs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(sz))) {
+        return Result<TextureAssetHandle>::error(StatusCode::IoError,
+                                                 "Failed to read HDR file: " + path.string());
+    }
+    return loadHdrEnvironmentFromMemory(bytes, path.filename().string());
+}
+
+Result<TextureAssetHandle> TextureManager::createProceduralHdrEnvironment(
+    u32 width, u32 height, std::array<f32, 3> sunDirIn, std::array<f32, 3> sunColor,
+    std::array<f32, 3> skyColor, std::array<f32, 3> groundColor) {
+    const f32 kPi = 3.14159265358979323846f;
+    const f32 sunLen = std::max(
+        1e-5f, std::sqrt(sunDirIn[0] * sunDirIn[0] + sunDirIn[1] * sunDirIn[1] +
+                         sunDirIn[2] * sunDirIn[2]));
+    const f32 sx = sunDirIn[0] / sunLen;
+    const f32 sy = sunDirIn[1] / sunLen;
+    const f32 sz = sunDirIn[2] / sunLen;
+
+    HdrImageData hdr{};
+    hdr.width = std::max(16u, width);
+    hdr.height = std::max(8u, height);
+    hdr.rgba32f.resize(static_cast<usize>(hdr.width) * hdr.height * 4u, 1.0f);
+
+    for (u32 y = 0u; y < hdr.height; ++y) {
+        const f32 v = (static_cast<f32>(y) + 0.5f) / static_cast<f32>(hdr.height);
+        const f32 theta = v * kPi;
+        const f32 sinT = std::sin(theta);
+        const f32 cosT = std::cos(theta);
+        for (u32 x = 0u; x < hdr.width; ++x) {
+            const f32 u = (static_cast<f32>(x) + 0.5f) / static_cast<f32>(hdr.width);
+            const f32 phi = (u - 0.5f) * 2.0f * kPi;
+            const f32 dx = sinT * std::cos(phi);
+            const f32 dy = cosT;
+            const f32 dz = sinT * std::sin(phi);
+
+            const f32 sunDot = std::max(0.0f, dx * sx + dy * sy + dz * sz);
+            const f32 sunLobe = std::pow(sunDot, 48.0f) + 0.25f * std::pow(sunDot, 6.0f);
+            const f32 upT = std::clamp(dy, 0.0f, 1.0f);
+            const f32 horiz = std::pow(1.0f - upT, 2.5f);
+
+            f32 r = 0.0f;
+            f32 g = 0.0f;
+            f32 b = 0.0f;
+            if (dy >= 0.0f) {
+                r = skyColor[0] * (1.0f - 0.35f * horiz) + sunColor[0] * sunLobe;
+                g = skyColor[1] * (1.0f - 0.25f * horiz) + sunColor[1] * sunLobe;
+                b = skyColor[2] * (1.0f - 0.15f * horiz) + sunColor[2] * sunLobe;
+            } else {
+                const f32 gt = std::clamp(-dy * 3.0f, 0.0f, 1.0f);
+                r = groundColor[0] * (0.6f + 0.4f * (1.0f - gt));
+                g = groundColor[1] * (0.6f + 0.4f * (1.0f - gt));
+                b = groundColor[2] * (0.6f + 0.4f * (1.0f - gt));
+            }
+            const usize o = (static_cast<usize>(y) * hdr.width + x) * 4u;
+            hdr.rgba32f[o + 0u] = std::max(0.0f, r);
+            hdr.rgba32f[o + 1u] = std::max(0.0f, g);
+            hdr.rgba32f[o + 2u] = std::max(0.0f, b);
+            hdr.rgba32f[o + 3u] = 1.0f;
+        }
+    }
+    auto bytesRes = writeRadianceHdrToMemory(hdr);
+    if (!bytesRes) {
+        return bytesRes.status();
+    }
+    return loadHdrEnvironmentFromMemory(bytesRes.value(), "ProceduralHdrEnvironment");
+}
+
+Result<TextureAssetHandle> TextureManager::createColorGradingLut(u32 lutSize,
+                                                                 ColorGradingPreset preset) {
+    const u32 N = std::clamp(lutSize, 4u, 32u);
+    const u32 stripW = N * N;
+    const u32 stripH = N;
+    std::vector<u8> px(static_cast<usize>(stripW) * stripH * 4u, 255u);
+
+    for (u32 b = 0u; b < N; ++b) {
+        const f32 bf = static_cast<f32>(b) / static_cast<f32>(N - 1u);
+        for (u32 g = 0u; g < N; ++g) {
+            const f32 gf = static_cast<f32>(g) / static_cast<f32>(N - 1u);
+            for (u32 r = 0u; r < N; ++r) {
+                const f32 rf = static_cast<f32>(r) / static_cast<f32>(N - 1u);
+                f32 or_ = rf;
+                f32 og = gf;
+                f32 ob = bf;
+                if (preset == ColorGradingPreset::WarmFilmic) {
+                    or_ = std::clamp(std::pow(rf, 0.90f) * 1.12f, 0.0f, 1.0f);
+                    og = std::clamp(std::pow(gf, 0.98f) * 1.02f, 0.0f, 1.0f);
+                    ob = std::clamp(std::pow(bf, 1.18f) * 0.82f, 0.0f, 1.0f);
+                } else if (preset == ColorGradingPreset::CoolTealOrange) {
+                    const f32 lum = 0.2126f * rf + 0.7152f * gf + 0.0722f * bf;
+                    or_ = std::clamp(rf * (0.85f + 0.35f * lum), 0.0f, 1.0f);
+                    og = std::clamp(gf * 1.02f, 0.0f, 1.0f);
+                    ob = std::clamp(bf * (1.20f - 0.35f * lum), 0.0f, 1.0f);
+                } else if (preset == ColorGradingPreset::HighContrast) {
+                    auto sCurve = [](f32 x) { return x * x * (3.0f - 2.0f * x); };
+                    or_ = sCurve(rf);
+                    og = sCurve(gf);
+                    ob = sCurve(bf);
+                }
+                const u32 x = b * N + r;
+                const usize o = (static_cast<usize>(g) * stripW + x) * 4u;
+                px[o + 0u] = static_cast<u8>(std::clamp(or_, 0.0f, 1.0f) * 255.0f + 0.5f);
+                px[o + 1u] = static_cast<u8>(std::clamp(og, 0.0f, 1.0f) * 255.0f + 0.5f);
+                px[o + 2u] = static_cast<u8>(std::clamp(ob, 0.0f, 1.0f) * 255.0f + 0.5f);
+                px[o + 3u] = 255u;
+            }
+        }
+    }
+    return createTextureRgba8(stripW, stripH, px, false, false, false, "ColorGradingLut3D");
+}
+
+Result<TextureAssetHandle> TextureManager::loadCubeLutFromMemory(std::span<const u8> cubeTextBytes,
+                                                                 u32& outLutSize,
+                                                                 std::string_view debugName) {
+    std::string text(reinterpret_cast<const char*>(cubeTextBytes.data()), cubeTextBytes.size());
+    std::istringstream iss(text);
+    std::string line;
+    u32 N = 0u;
+    std::vector<std::array<f32, 3>> entries;
+    while (std::getline(iss, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream ls(line);
+        if (line.rfind("LUT_3D_SIZE", 0) == 0) {
+            std::string kw;
+            u32 parsedN = 0u;
+            if (!(ls >> kw >> parsedN) || parsedN < 2u || parsedN > kMaxCubeLutSize) {
+                return Result<TextureAssetHandle>::error(
+                    StatusCode::InvalidArgument,
+                    "Invalid .cube LUT_3D_SIZE (expected 2.." + std::to_string(kMaxCubeLutSize) +
+                        ")");
+            }
+            N = parsedN;
+            entries.reserve(static_cast<usize>(N) * N * N);
+            continue;
+        }
+        f32 r = 0.0f, g = 0.0f, b = 0.0f;
+        if (ls >> r >> g >> b) {
+            if (N != 0u && entries.size() >= static_cast<usize>(N) * N * N) {
+                continue; // ignore trailing data beyond N^3 entries
+            }
+            entries.push_back({r, g, b});
+        }
+    }
+    if (N < 2u || N > kMaxCubeLutSize || entries.size() < static_cast<usize>(N) * N * N) {
+        return Result<TextureAssetHandle>::error(StatusCode::InvalidArgument,
+                                                 "Invalid .cube 3D LUT file");
+    }
+    outLutSize = N;
+    const u32 stripW = N * N;
+    const u32 stripH = N;
+    std::vector<u8> px(static_cast<usize>(stripW) * stripH * 4u, 255u);
+    usize idx = 0u;
+    // Standard Adobe .cube ordering: R fastest, then G, then B
+    for (u32 b = 0u; b < N; ++b) {
+        for (u32 g = 0u; g < N; ++g) {
+            for (u32 r = 0u; r < N; ++r) {
+                const auto& c = entries[idx++];
+                const u32 x = b * N + r;
+                const usize o = (static_cast<usize>(g) * stripW + x) * 4u;
+                px[o + 0u] = static_cast<u8>(std::clamp(c[0], 0.0f, 1.0f) * 255.0f + 0.5f);
+                px[o + 1u] = static_cast<u8>(std::clamp(c[1], 0.0f, 1.0f) * 255.0f + 0.5f);
+                px[o + 2u] = static_cast<u8>(std::clamp(c[2], 0.0f, 1.0f) * 255.0f + 0.5f);
+                px[o + 3u] = 255u;
+            }
+        }
+    }
+    return createTextureRgba8(stripW, stripH, px, false, false, false, debugName);
 }
 
 } // namespace cyveyl::scene

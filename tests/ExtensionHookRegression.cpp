@@ -1,0 +1,541 @@
+#include "cyveyl/Cyveyl.h"
+#include "TestSupport.h"
+
+#include <cyprisme/cook/Cooker.h>
+
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+using namespace cyveyl;
+
+namespace {
+
+cyprisme::RawMesh makeWallQuad(float halfW, float halfH) {
+    cyprisme::RawMesh m;
+    m.positions = {
+        {-halfW, -halfH, 0.0f},
+        {halfW, -halfH, 0.0f},
+        {halfW, halfH, 0.0f},
+        {-halfW, halfH, 0.0f},
+    };
+    m.normals = {
+        {0.0f, 0.0f, 1.0f},
+        {0.0f, 0.0f, 1.0f},
+        {0.0f, 0.0f, 1.0f},
+        {0.0f, 0.0f, 1.0f},
+    };
+    m.uv0 = {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
+    m.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+    m.materials.push_back({"WallMat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
+    m.submeshes.push_back({0u, 0u, 6u});
+    return m;
+}
+
+double computePsnr(const std::vector<u8>& a, const std::vector<u8>& b) {
+    if (a.size() != b.size() || a.empty()) {
+        return 0.0;
+    }
+    double mse = 0.0;
+    const usize pixelCount = a.size() / 4u;
+    for (usize i = 0u; i < pixelCount; ++i) {
+        for (usize c = 0u; c < 3u; ++c) {
+            const double d =
+                static_cast<double>(a[i * 4u + c]) - static_cast<double>(b[i * 4u + c]);
+            mse += d * d;
+        }
+    }
+    mse /= static_cast<double>(pixelCount * 3u);
+    if (mse < 1e-9) {
+        return 99.0;
+    }
+    return 10.0 * std::log10((255.0 * 255.0) / mse);
+}
+
+std::vector<u8> readbackTarget(rhi::Device& device, rhi::TextureHandle tex, u32 w, u32 h) {
+    const u64 bytes = static_cast<u64>(w) * h * 4ull;
+    rhi::BufferDesc rbDesc{};
+    rbDesc.size = bytes;
+    rbDesc.usage = rhi::BufferUsage::TransferDst;
+    rbDesc.memory = rhi::MemoryUsage::GpuToCpu;
+    rbDesc.registerBindless = false;
+    rbDesc.debugName = "ExtHookTest.Readback";
+    auto rb = device.createBuffer(rbDesc).takeValue();
+
+    auto cmd = device.beginCommandList().takeValue();
+    rhi::BufferTextureCopyRegion reg{};
+    reg.textureExtent = {w, h, 1u};
+    cmd->copyTextureToBuffer(tex, rhi::TextureLayout::TransferSrc, rb, reg);
+    (void)device.submitAndWait(std::move(cmd));
+
+    std::vector<u8> out(static_cast<usize>(bytes));
+    (void)device.readBuffer(rb, out.data(), bytes);
+    device.destroyBuffer(rb);
+    return out;
+}
+
+struct ExtSimPushGpu {
+    u64 cameraAddr = 0ull;
+    u64 outParticleAddr = 0ull;
+    f32 targetPosAndSize[4]{0.0f, 0.0f, -2.0f, 0.8f};
+    f32 colorAndAlpha[4]{0.15f, 4.5f, 0.35f, 0.85f};
+    f32 deltaTime = 1.0f / 60.0f;
+    u32 frameIndex = 0u;
+    u32 pad0 = 0u;
+    u32 pad1 = 0u;
+};
+
+struct ExtQuadPushGpu {
+    u64 cameraAddr = 0ull;
+    u64 particleAddr = 0ull;
+};
+
+// Minimal probe extension used to validate deterministic per-stage priority ordering & lifecycle
+class OrderProbeExtension final : public renderer::IRenderExtension {
+public:
+    OrderProbeExtension(std::string name, std::vector<std::string>& log)
+        : name_(std::move(name)), log_(log) {}
+
+    [[nodiscard]] std::string_view getName() const noexcept override {
+        return name_;
+    }
+    [[nodiscard]] renderer::RenderStageMask getSupportedStages() const noexcept override {
+        return renderer::RenderStageMask::FrameUpload | renderer::RenderStageMask::UiOverlay;
+    }
+    [[nodiscard]] Status onRegister(renderer::ExtensionContext&) override {
+        registered_ = true;
+        return Status::ok();
+    }
+    void onUnregister() override {
+        unregistered_ = true;
+    }
+    [[nodiscard]] Status recordPasses(renderer::RenderStage stage, graph::RenderGraph&,
+                                      const renderer::FrameBlackboard&) override {
+        log_.push_back(name_ + ":" + std::to_string(static_cast<u32>(stage)));
+        return Status::ok();
+    }
+
+    bool registered_ = false;
+    bool unregistered_ = false;
+
+private:
+    std::string name_;
+    std::vector<std::string>& log_;
+};
+
+// Minimal external VFX-style extension injecting:
+//  - PreCullCompute (Compute): updates GPU particle state reading GpuCameraData via BDA
+//  - TransparentAndVolumetric (Graphics): renders depth-tested alpha-blended quad into hdrColorTarget
+class TestVfxExtension final : public renderer::IRenderExtension {
+public:
+    cyprisme::Vec3 particleCamRelPos{0.0f, 0.0f, -2.2f};
+    f32 particleHalfSize = 1.25f;
+    bool sawValidPreCullBlackboard = false;
+    bool sawValidTransparentBlackboard = false;
+    bool sawValidHybridTlas = false;
+
+    [[nodiscard]] std::string_view getName() const noexcept override {
+        return "TestVfxExtension";
+    }
+    [[nodiscard]] renderer::RenderStageMask getSupportedStages() const noexcept override {
+        return renderer::RenderStageMask::PreCullCompute |
+               renderer::RenderStageMask::TransparentAndVolumetric;
+    }
+
+    [[nodiscard]] Status onRegister(renderer::ExtensionContext& ctx) override {
+        device_ = &ctx.device;
+
+        auto loadStage = [&](std::string key, std::string entry, rhi::ShaderStage stage,
+                             std::string spv) -> Result<rhi::ShaderHandle> {
+            shader::ShaderCompileRequest req{};
+            req.sourcePath = ctx.shaderSourceRoot / "cyveyl/tests/ExtensionHookTest.slang";
+            req.entryPoint = std::move(entry);
+            req.stage = stage;
+            req.precompiledSpirvPath = ctx.precompiledSpvDir / spv;
+            return ctx.shaderSystem.registerShader(std::move(key), req);
+        };
+
+        auto cs = loadStage("ExtTest.SimCS", "csExtParticleSim", rhi::ShaderStage::Compute,
+                            "ExtHookSim.cs.spv");
+        auto vs = loadStage("ExtTest.QuadVS", "vsExtParticleQuad", rhi::ShaderStage::Vertex,
+                            "ExtHookQuad.vs.spv");
+        auto fs = loadStage("ExtTest.QuadFS", "fsExtParticleQuad", rhi::ShaderStage::Fragment,
+                            "ExtHookQuad.fs.spv");
+        if (!cs) return cs.status();
+        if (!vs) return vs.status();
+        if (!fs) return fs.status();
+
+        auto simPipe = device_->createComputePipeline({cs.value(), "ExtTest.Pipeline.Sim"});
+        if (!simPipe) {
+            return simPipe.status();
+        }
+        simPipeline_ = simPipe.value();
+
+        rhi::GraphicsPipelineDesc gfx{};
+        gfx.vertexShader = vs.value();
+        gfx.fragmentShader = fs.value();
+        gfx.colorFormats = {rhi::Format::RGBA16_FLOAT};
+        gfx.depthFormat = rhi::Format::D32_FLOAT;
+        gfx.cullMode = rhi::CullMode::None;
+        gfx.depthTestEnable = true;
+        gfx.depthWriteEnable = false;
+        gfx.depthCompareOp = rhi::CompareOp::GreaterOrEqual; // Reversed-Z
+        gfx.blendMode = rhi::BlendMode::AlphaBlend;
+        gfx.debugName = "ExtTest.Pipeline.Quad";
+        auto quadPipe = device_->createGraphicsPipeline(gfx);
+        if (!quadPipe) {
+            return quadPipe.status();
+        }
+        quadPipeline_ = quadPipe.value();
+
+        rhi::BufferDesc bd{};
+        bd.size = 64ull;
+        bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress;
+        bd.memory = rhi::MemoryUsage::GpuOnly;
+        bd.debugName = "ExtTest.ParticleState";
+        auto bufRes = device_->createBuffer(bd);
+        if (!bufRes) {
+            return bufRes.status();
+        }
+        particleBuf_ = bufRes.value();
+        return Status::ok();
+    }
+
+    void onUnregister() override {
+        if (device_ != nullptr) {
+            device_->destroyPipeline(simPipeline_);
+            device_->destroyPipeline(quadPipeline_);
+            device_->destroyBuffer(particleBuf_);
+            simPipeline_ = {};
+            quadPipeline_ = {};
+            particleBuf_ = {};
+            device_ = nullptr;
+        }
+    }
+
+    [[nodiscard]] Status recordPasses(renderer::RenderStage stage, graph::RenderGraph& rg,
+                                      const renderer::FrameBlackboard& bb) override {
+        if (stage == renderer::RenderStage::PreCullCompute) {
+            sawValidPreCullBlackboard =
+                (bb.device != nullptr) && (bb.bindlessHeap != nullptr) &&
+                (bb.shaderSystem != nullptr) && (bb.cameraUniforms.gpuCameraBufferAddr != 0ull) &&
+                bb.hiZPyramid.valid() && (bb.cameraUniforms.deltaTime > 0.0f);
+
+            rhi::BufferDesc dummy{};
+            rgParticleBuf_ = rg.importBuffer("ExtTest_ParticleBuf", particleBuf_, dummy);
+
+            const u64 camAddr = bb.cameraUniforms.gpuCameraBufferAddr;
+            const f32 dt = bb.cameraUniforms.deltaTime;
+            const u32 frameIdx = bb.cameraUniforms.frameIndex;
+            const cyprisme::Vec3 pos = particleCamRelPos;
+            const f32 halfSz = particleHalfSize;
+
+            rg.addPass(
+                "ExtTest_PreCullParticleSim", rhi::QueueType::Graphics,
+                [&](graph::PassBuilder& b) {
+                    b.writeBuffer(rgParticleBuf_, rhi::PipelineStage::ComputeShader,
+                                  rhi::AccessFlags::ShaderWrite);
+                },
+                [this, camAddr, dt, frameIdx, pos, halfSz](const graph::RenderGraphContext&,
+                                                           rhi::CommandList& cmd) {
+                    ExtSimPushGpu pc{};
+                    pc.cameraAddr = camAddr;
+                    pc.outParticleAddr = device_->getBufferDeviceAddress(particleBuf_);
+                    pc.targetPosAndSize[0] = pos.x;
+                    pc.targetPosAndSize[1] = pos.y;
+                    pc.targetPosAndSize[2] = pos.z;
+                    pc.targetPosAndSize[3] = halfSz;
+                    pc.colorAndAlpha[0] = 0.10f;
+                    pc.colorAndAlpha[1] = 4.20f;
+                    pc.colorAndAlpha[2] = 0.25f;
+                    pc.colorAndAlpha[3] = 0.85f;
+                    pc.deltaTime = dt;
+                    pc.frameIndex = frameIdx;
+                    cmd.bindComputePipeline(simPipeline_);
+                    cmd.pushConstants(pc);
+                    cmd.dispatch(1u, 1u, 1u);
+                });
+            return Status::ok();
+        }
+
+        if (stage == renderer::RenderStage::TransparentAndVolumetric) {
+            sawValidTransparentBlackboard = bb.depthBuffer.valid() && bb.hdrColorTarget.valid() &&
+                                            bb.motionVectors.valid() && rgParticleBuf_.valid();
+            if (bb.activeMode == renderer::RenderMode::Hybrid && bb.tlasHandle.valid() &&
+                bb.tlasBindlessIndex != kInvalidBindlessIndex) {
+                sawValidHybridTlas = true;
+            }
+            if (!bb.depthBuffer.valid() || !bb.hdrColorTarget.valid()) {
+                return Status::ok();
+            }
+
+            const u64 camAddr = bb.cameraUniforms.gpuCameraBufferAddr;
+            const Extent2D vp = bb.renderExtent;
+            const auto depthH = bb.depthBuffer;
+            const auto hdrH = bb.hdrColorTarget;
+
+            rg.addPass(
+                "ExtTest_TransparentParticleQuad", rhi::QueueType::Graphics,
+                [&](graph::PassBuilder& b) {
+                    b.readBuffer(rgParticleBuf_, rhi::PipelineStage::VertexShader,
+                                 rhi::AccessFlags::ShaderRead);
+                    b.readTexture(depthH,
+                                  rhi::PipelineStage::EarlyFragmentTests |
+                                      rhi::PipelineStage::LateFragmentTests,
+                                  rhi::AccessFlags::DepthStencilRead,
+                                  rhi::TextureLayout::DepthStencilReadOnly);
+                    b.readWriteColorAttachment(hdrH);
+                },
+                [this, camAddr, vp, depthH, hdrH](const graph::RenderGraphContext& ctx,
+                                                  rhi::CommandList& cmd) {
+                    rhi::RenderingAttachment colAtt{};
+                    colAtt.texture = ctx.texture(hdrH);
+                    colAtt.layout = rhi::TextureLayout::ColorAttachment;
+                    colAtt.loadOp = rhi::LoadOp::Load;
+                    colAtt.storeOp = rhi::StoreOp::Store;
+
+                    rhi::RenderingAttachment depAtt{};
+                    depAtt.texture = ctx.texture(depthH);
+                    depAtt.layout = rhi::TextureLayout::DepthStencilReadOnly;
+                    depAtt.loadOp = rhi::LoadOp::Load;
+                    depAtt.storeOp = rhi::StoreOp::Store;
+
+                    rhi::RenderingInfo ri{};
+                    ri.renderArea = {{0, 0}, vp};
+                    ri.colorAttachments = {colAtt};
+                    ri.hasDepthAttachment = true;
+                    ri.depthAttachment = depAtt;
+
+                    cmd.beginRendering(ri);
+                    cmd.setViewport(Viewport{0.0f, 0.0f, static_cast<f32>(vp.width),
+                                             static_cast<f32>(vp.height), 0.0f, 1.0f});
+                    cmd.setScissor(Rect2D{{0, 0}, vp});
+                    cmd.bindGraphicsPipeline(quadPipeline_);
+                    ExtQuadPushGpu pc{};
+                    pc.cameraAddr = camAddr;
+                    pc.particleAddr = device_->getBufferDeviceAddress(particleBuf_);
+                    cmd.pushConstants(pc);
+                    cmd.draw(6u, 1u, 0u, 0u);
+                    cmd.endRendering();
+                });
+        }
+        return Status::ok();
+    }
+
+private:
+    rhi::Device* device_ = nullptr;
+    rhi::PipelineHandle simPipeline_{};
+    rhi::PipelineHandle quadPipeline_{};
+    rhi::BufferHandle particleBuf_{};
+    graph::RgBufferHandle rgParticleBuf_{};
+};
+
+} // namespace
+
+int main() {
+    rhi::DeviceDesc devDesc{};
+    devDesc.applicationName = "CyveylExtensionHookRegression";
+    devDesc.enableValidation = true;
+    devDesc.headless = true;
+    cyveyl::test::applyValidationPolicy(devDesc);
+    auto devRes = rhi::createVulkanDevice(devDesc);
+    if (cyveyl::test::isMissingMandatoryValidation(devRes)) {
+        return cyveyl::test::kSkipExitCode;
+    }
+    if (!devRes) {
+        std::fprintf(stderr, "[ExtHook] createVulkanDevice failed: %s\n",
+                     devRes.status().message.c_str());
+        return 1;
+    }
+    auto device = devRes.takeValue();
+
+    const std::filesystem::path srcShaders = std::filesystem::path(CYVEYL_SOURCE_DIR) / "shaders";
+    const std::filesystem::path spvDir = std::filesystem::path(CYVEYL_SHADER_BINARY_DIR);
+
+    shader::ShaderSystem shaderSys(device.get());
+    shaderSys.addDefaultIncludeDir(srcShaders);
+    shaderSys.addDefaultIncludeDir(std::filesystem::path(CYPRISME_SHADERS_DIR));
+    shaderSys.addDefaultIncludeDir(std::filesystem::path(CYPRISME_SHARED_HEADERS_DIR));
+
+    renderer::Renderer renderer;
+    renderer::RendererDesc rDesc{};
+    rDesc.shaderSourceRoot = srcShaders;
+    rDesc.precompiledSpvDir = spvDir;
+    rDesc.shadowMapResolution = 512u;
+    if (!renderer.initialize(*device, shaderSys, rDesc).isOk()) {
+        std::fprintf(stderr, "[ExtHook] Renderer::initialize failed\n");
+        return 1;
+    }
+
+    constexpr u32 kW = 320u;
+    constexpr u32 kH = 240u;
+
+    rhi::TextureDesc td{};
+    td.extent = {kW, kH, 1u};
+    td.format = rhi::Format::RGBA8_UNORM;
+    td.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::TransferSrc |
+               rhi::TextureUsage::ColorAttachment;
+    td.debugName = "ExtHookTest.Target";
+    auto targetTex = device->createTexture(td).takeValue();
+
+    renderer::RenderTargetDesc rt{};
+    rt.colorTarget = targetTex;
+    rt.extent = {kW, kH};
+    rt.format = rhi::Format::RGBA8_UNORM;
+    rt.finalLayout = rhi::TextureLayout::TransferSrc;
+
+    cyprisme::CookSettings cookCfg{};
+    cookCfg.buildClusterDag = false;
+    cookCfg.buildRtMetadata = true;
+    auto wallAsset = cyprisme::cookMesh(makeWallQuad(3.0f, 3.0f), cookCfg).takeValue().asset;
+
+    scene::GpuScene scene(*device);
+    const auto wallMesh = scene.uploadAsset(wallAsset, "OpaqueWall").takeValue();
+    const u32 matWall = scene.addMaterial(
+        scene::MaterialBuilder{}.baseColor(0.20f, 0.22f, 0.26f).roughness(0.8f).build());
+    (void)scene.addInstance({wallMesh, {0.0, 0.0, -4.0}, {}, {1.0f, 1.0f, 1.0f}, matWall});
+
+    scene::LightDesc sun{};
+    sun.type = scene::LightType::Directional;
+    sun.direction = {0.4f, 0.7f, 0.6f};
+    sun.color = {1.0f, 1.0f, 1.0f};
+    sun.intensity = 2.5f;
+    scene.addLight(sun);
+
+    scene::Camera cam;
+    cam.setPerspective(1.04719755f, kW, kH, 0.1f);
+    cam.lookAt({0.0, 0.0, 1.0}, {0.0, 0.0, -4.0});
+
+    renderer::RenderSettings settings{};
+    settings.mode = renderer::RenderMode::RasterPure;
+    settings.enableTaa = false;
+    settings.enableBloom = false;
+    settings.enableAutoExposure = false;
+    settings.enableGtao = false;
+    settings.enableShadows = false;
+    settings.enableHizOcclusionCull = false;
+    settings.deltaTime = 1.0f / 60.0f;
+
+    bool ok = true;
+
+    // 1. Baseline frame with NO extension registered
+    if (!renderer.renderFrame(scene, cam, rt, settings).isOk()) {
+        std::fprintf(stderr, "[ExtHook] Baseline renderFrame failed\n");
+        return 1;
+    }
+    const auto baselineImg = readbackTarget(*device, targetTex, kW, kH);
+
+    // 2. Register priority-ordered probe extensions + TestVfxExtension
+    std::vector<std::string> orderLog;
+    OrderProbeExtension probeLate("LateExt", orderLog);
+    OrderProbeExtension probeEarly("EarlyExt", orderLog);
+    TestVfxExtension vfxExt;
+
+    if (!renderer.registerExtension(&probeLate, 20).isOk() ||
+        !renderer.registerExtension(&probeEarly, -10).isOk() ||
+        !renderer.registerExtension(&vfxExt, 0).isOk()) {
+        std::fprintf(stderr, "[ExtHook] registerExtension failed\n");
+        return 1;
+    }
+    if (renderer.extensionCount() != 3u || !probeEarly.registered_ || !probeLate.registered_) {
+        std::fprintf(stderr, "[ExtHook] Extension lifecycle / count mismatch\n");
+        ok = false;
+    }
+
+    // 3. Render with particle quad IN FRONT of opaque wall (cam at z=+1 -> z_camRel=-3.0 is world z=-2.0)
+    vfxExt.particleCamRelPos = {0.0f, 0.0f, -3.0f};
+    if (!renderer.renderFrame(scene, cam, rt, settings).isOk()) {
+        std::fprintf(stderr, "[ExtHook] Extension front renderFrame failed\n");
+        return 1;
+    }
+    const auto frontImg = readbackTarget(*device, targetTex, kW, kH);
+    const u32 extInvocations = renderer.lastFrameGraphStats().extensionStageInvocations;
+
+    // Check deterministic per-stage priority ordering: EarlyExt (-10) before LateExt (+20)
+    const bool orderCorrect =
+        (orderLog.size() == 4u) && (orderLog[0] == "EarlyExt:0") && (orderLog[1] == "LateExt:0") &&
+        (orderLog[2] == "EarlyExt:6") && (orderLog[3] == "LateExt:6");
+
+    // 4. Render with particle quad BEHIND opaque wall (wall at camRel z=-5.0, quad at camRel z=-6.5)
+    vfxExt.particleCamRelPos = {0.0f, 0.0f, -6.5f};
+    if (!renderer.renderFrame(scene, cam, rt, settings).isOk()) {
+        std::fprintf(stderr, "[ExtHook] Extension occluded renderFrame failed\n");
+        return 1;
+    }
+    const auto occludedImg = readbackTarget(*device, targetTex, kW, kH);
+
+    // 5. Verify Hybrid mode exposes valid TLAS handle & bindless index to external extensions
+    if (device->capabilities().hasRayQuery) {
+        renderer::RenderSettings hybSettings = settings;
+        hybSettings.mode = renderer::RenderMode::Hybrid;
+        vfxExt.particleCamRelPos = {0.0f, 0.0f, -3.0f};
+        if (!renderer.renderFrame(scene, cam, rt, hybSettings).isOk()) {
+            std::fprintf(stderr, "[ExtHook] Hybrid extension renderFrame failed\n");
+            ok = false;
+        }
+        if (!vfxExt.sawValidHybridTlas) {
+            std::fprintf(stderr, "[ExtHook] FAIL: Hybrid FrameBlackboard missing valid TLAS\n");
+            ok = false;
+        }
+    }
+
+    const double psnrFrontVsBase = computePsnr(baselineImg, frontImg);
+    const double psnrOccludedVsBase = computePsnr(baselineImg, occludedImg);
+    const usize centerIdx = (static_cast<usize>(kH / 2u) * kW + (kW / 2u)) * 4u;
+    const int baseCenterG = static_cast<int>(baselineImg[centerIdx + 1u]);
+    const int frontCenterG = static_cast<int>(frontImg[centerIdx + 1u]);
+
+    std::printf("[ExtHook] Stage invocations = %u | PriorityOrder=%s\n", extInvocations,
+                orderCorrect ? "OK" : "FAIL");
+    std::printf("[ExtHook] Blackboard checks: PreCull=%d Transparent=%d HybridTLAS=%d\n",
+                static_cast<int>(vfxExt.sawValidPreCullBlackboard),
+                static_cast<int>(vfxExt.sawValidTransparentBlackboard),
+                static_cast<int>(vfxExt.sawValidHybridTlas));
+    std::printf("[ExtHook] Front Quad vs Baseline PSNR    = %.2f dB (center G: %d -> %d)\n",
+                psnrFrontVsBase, baseCenterG, frontCenterG);
+    std::printf("[ExtHook] Occluded Quad vs Baseline PSNR = %.2f dB\n", psnrOccludedVsBase);
+
+    if (!orderCorrect || extInvocations < 6u) {
+        std::fprintf(stderr, "[ExtHook] FAIL: Extension stage priority/dispatch check failed\n");
+        ok = false;
+    }
+    if (!vfxExt.sawValidPreCullBlackboard || !vfxExt.sawValidTransparentBlackboard) {
+        std::fprintf(stderr, "[ExtHook] FAIL: FrameBlackboard handles missing\n");
+        ok = false;
+    }
+    if (psnrFrontVsBase > 24.0 || frontCenterG < baseCenterG + 40) {
+        std::fprintf(stderr, "[ExtHook] FAIL: TransparentAndVolumetric quad did not render into HDR\n");
+        ok = false;
+    }
+    if (psnrOccludedVsBase < 60.0) {
+        std::fprintf(stderr, "[ExtHook] FAIL: Depth test against FrameBlackboard::depthBuffer leaked\n");
+        ok = false;
+    }
+
+    // 6. Verify clean unregister lifecycle
+    const bool unregOk = renderer.unregisterExtension(&probeEarly) &&
+                         renderer.unregisterExtension(&probeLate) &&
+                         renderer.unregisterExtension(&vfxExt);
+    if (!unregOk || !probeEarly.unregistered_ || !probeLate.unregistered_ ||
+        renderer.extensionCount() != 0u) {
+        std::fprintf(stderr, "[ExtHook] FAIL: unregisterExtension lifecycle mismatch\n");
+        ok = false;
+    }
+
+    device->destroyTexture(targetTex);
+    renderer.shutdown();
+    scene.clear();
+    shaderSys.clear();
+    (void)device->waitIdle();
+
+    const u64 valErrors = device->validationErrorCount();
+    const u64 valWarns = device->validationWarningCount();
+    std::printf("[ExtHook] Validation errors=%llu warnings=%llu -> %s\n",
+                static_cast<unsigned long long>(valErrors),
+                static_cast<unsigned long long>(valWarns),
+                (ok && valErrors == 0ull && valWarns == 0ull) ? "PASSED" : "FAILED");
+
+    return (ok && valErrors == 0ull && valWarns == 0ull) ? 0 : 1;
+}

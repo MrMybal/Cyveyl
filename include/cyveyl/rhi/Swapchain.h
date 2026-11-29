@@ -32,6 +32,7 @@ struct SwapchainDesc {
 struct AcquiredImage {
     u32 imageIndex = 0u;
     TextureHandle texture{};
+    bool suboptimal = false;
 };
 
 class Swapchain {
@@ -42,6 +43,8 @@ public:
     [[nodiscard]] virtual Format format() const noexcept = 0;
     [[nodiscard]] virtual u32 imageCount() const noexcept = 0;
     [[nodiscard]] virtual TextureHandle imageTexture(u32 index) const noexcept = 0;
+    [[nodiscard]] virtual bool needsResize() const noexcept = 0;
+    [[nodiscard]] virtual u32 recreationCount() const noexcept = 0;
 
     [[nodiscard]] virtual Result<AcquiredImage> acquireNextImage(u64 timeoutNs = ~0ull) = 0;
     [[nodiscard]] virtual Status present(u32 imageIndex) = 0;

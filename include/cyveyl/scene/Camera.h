@@ -7,6 +7,7 @@
 #include <cyprisme/math/Vectors.h>
 
 #include <array>
+#include <cstddef>
 
 namespace cyveyl::scene {
 
@@ -26,9 +27,20 @@ struct alignas(16) GpuCameraData {
     u32 hizMipCount = 1u;
     u32 flags = 0u;
     u32 pad0 = 0u;
+    // Appended (keeps every previous offset): current view-projection WITHOUT TAA sub-pixel jitter.
+    // prevViewProj is also unjittered, so motion vectors (prev - cur) are computed from two
+    // unjittered projections and never contain the jitter delta.
+    cyprisme::Mat4 viewProjNoJitter{};
 };
 
-static_assert(sizeof(GpuCameraData) % 16 == 0, "GpuCameraData must be 16-byte aligned");
+static_assert(sizeof(cyprisme::Mat4) == 64, "cyprisme::Mat4 must be 64 bytes (column-major float4x4)");
+static_assert(offsetof(GpuCameraData, viewProj) == 128, "GpuCameraData::viewProj offset (Camera.slang)");
+static_assert(offsetof(GpuCameraData, prevViewProj) == 256, "GpuCameraData::prevViewProj offset (Camera.slang)");
+static_assert(offsetof(GpuCameraData, frustumPlanes) == 320, "GpuCameraData::frustumPlanes offset (Camera.slang)");
+static_assert(offsetof(GpuCameraData, cameraDeltaAndNear) == 416, "GpuCameraData::cameraDeltaAndNear offset (Camera.slang)");
+static_assert(offsetof(GpuCameraData, frameIndex) == 464, "GpuCameraData::frameIndex offset (Camera.slang)");
+static_assert(offsetof(GpuCameraData, viewProjNoJitter) == 480, "GpuCameraData::viewProjNoJitter offset (Camera.slang)");
+static_assert(sizeof(GpuCameraData) == 544, "GpuCameraData must be 544 bytes (matches Camera.slang)");
 
 class Camera {
 public:
@@ -101,6 +113,7 @@ public:
 private:
     cyprisme::WorldPos worldPos_{0.0, 0.0, 0.0};
     cyprisme::WorldPos prevWorldPos_{0.0, 0.0, 0.0};
+    cyprisme::WorldPos lastFrameWorldPos_{0.0, 0.0, 0.0};
     cyprisme::Vec3 right_{1.0f, 0.0f, 0.0f};
     cyprisme::Vec3 up_{0.0f, 1.0f, 0.0f};
     cyprisme::Vec3 forward_{0.0f, 0.0f, -1.0f};
@@ -114,6 +127,7 @@ private:
     bool hasPrevFrame_ = false;
 
     cyprisme::Mat4 prevViewProj_{};
+    cyprisme::Mat4 lastFrameViewProj_{};
     cyprisme::Vec2 curJitter_{0.0f, 0.0f};
     cyprisme::Vec2 prevJitter_{0.0f, 0.0f};
 };

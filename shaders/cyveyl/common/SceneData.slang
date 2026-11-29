@@ -91,6 +91,13 @@ float3 decodeMeshVertexNormal(GpuMeshHeader mesh, uint vertexIndex) {
     return cyprisme::gpu::decodeOctahedralSnorm16(a.normalOctPacked);
 }
 
+// Raw packed octahedral tangent (Cyprisme GpuVertexAttribQuantized::tangentOctPacked).
+// The bitangent sign lives in the optional GpuVertexAttribExtra stream which is not exposed in
+// GpuMeshHeader: handedness is reconstructed per triangle from the UV orientation instead.
+uint decodeMeshVertexTangentPacked(GpuMeshHeader mesh, uint vertexIndex) {
+    return mesh.attributes[vertexIndex].tangentOctPacked;
+}
+
 float2 decodeMeshVertexUv0(GpuMeshHeader mesh, uint vertexIndex) {
     cyprisme::gpu::GpuVertexAttribQuantized a = mesh.attributes[vertexIndex];
     float u = f16tof32(a.uv0Packed & 0xFFFFu);

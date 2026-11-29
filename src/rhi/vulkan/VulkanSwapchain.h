@@ -30,6 +30,12 @@ public:
         }
         return imageTextures_[index];
     }
+    [[nodiscard]] bool needsResize() const noexcept override {
+        return needsResize_;
+    }
+    [[nodiscard]] u32 recreationCount() const noexcept override {
+        return recreationCount_;
+    }
 
     [[nodiscard]] Result<AcquiredImage> acquireNextImage(u64 timeoutNs = ~0ull) override;
     [[nodiscard]] Status present(u32 imageIndex) override;
@@ -39,6 +45,8 @@ private:
     [[nodiscard]] Status createSurface(const NativeWindowHandle& window);
     [[nodiscard]] Status createSwapchainResources(Extent2D targetExtent);
     void destroySwapchainResources();
+    [[nodiscard]] Status createSyncObjects(u32 imageCount);
+    void destroySyncObjects();
 
     VulkanDevice& device_;
     SwapchainDesc desc_{};
@@ -48,7 +56,18 @@ private:
     Format format_ = Format::BGRA8_SRGB;
     Extent2D extent_{};
     std::vector<TextureHandle> imageTextures_;
-    VkFence acquireFence_ = VK_NULL_HANDLE;
+    // GPU-side frame pacing (no CPU wait in acquire/present):
+    //  - acquireSemaphores_: ring of imageCount + 1 binary semaphores signaled by
+    //    vkAcquireNextImageKHR and waited (ALL_COMMANDS) by a command-buffer-less Graphics submit,
+    //    which orders every later Graphics submission after the image is available.
+    //  - renderFinishedSemaphores_: one per image, signaled by a Graphics submit issued in present()
+    //    (after all prior Graphics work) and waited by vkQueuePresentKHR.
+    std::vector<VkSemaphore> acquireSemaphores_;
+    std::vector<u64> acquireSemaphoreWaitValues_; // Graphics timeline value of the consuming submit
+    u32 nextAcquireSemaphore_ = 0u;
+    std::vector<VkSemaphore> renderFinishedSemaphores_;
+    bool needsResize_ = false;
+    u32 recreationCount_ = 0u;
 };
 
 } // namespace cyveyl::rhi::vk

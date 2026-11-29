@@ -1,4 +1,5 @@
 import cyveyl.common.Bindless;
+import cyveyl.common.ToneMapping;
 
 struct ToneMapPushConstants {
     float* exposureBuffer;
@@ -9,57 +10,38 @@ struct ToneMapPushConstants {
     uint toneMapOp; // 0 = AgX, 1 = ACES, 2 = None (linear clamp)
     float manualExposure;
     uint useAutoExposure;
+    uint lutSampledIndex; // 0xFFFFFFFF = disabled; 2D strip (N*N x N) representing N^3 3D LUT
+    uint lutSamplerIndex;
+    uint lutSize;
+    float lutStrength;
 };
 
 [[vk::push_constant]]
 ConstantBuffer<ToneMapPushConstants> pc;
 
-// Troy Sobotka AgX default contrast approximation (exact inset -> log2 -> 6th-order polynomial -> outset)
-float3 agxDefaultContrastApprox(float3 x) {
-    float3 x2 = x * x;
-    float3 x4 = x2 * x2;
-    return +15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 +
-           0.1191 * x - 0.00232;
-}
+float3 apply3dColorGradingLut(float3 srgb, uint lutIdx, uint sampIdx, uint lutSize,
+                              float strength) {
+    if (lutIdx == 0xFFFFFFFFu || sampIdx == 0xFFFFFFFFu || lutSize < 2u || strength <= 1e-4) {
+        return srgb;
+    }
+    Texture2D<float4> lutTex = gSampledTextures[NonUniformResourceIndex(lutIdx)];
+    SamplerState samp = gSamplers[NonUniformResourceIndex(sampIdx)];
+    float N = float(lutSize);
+    float3 c = clamp(srgb, float3(0.0), float3(1.0)) * (N - 1.0);
+    float b0 = floor(c.b);
+    float b1 = min(b0 + 1.0, N - 1.0);
+    float bf = c.b - b0;
 
-float3 toneMapAgX(float3 val) {
-    // AgX inset matrix (column-major dot products)
-    float3 inset = float3(
-        dot(val, float3(0.842479062253094, 0.0784335999999992, 0.0792237451477643)),
-        dot(val, float3(0.0423282422610123, 0.878468636469772, 0.0791661274605434)),
-        dot(val, float3(0.0423756549057051, 0.0784336, 0.879142973793104)));
+    float invW = 1.0 / (N * N);
+    float invH = 1.0 / N;
+    float u0 = (b0 * N + c.r + 0.5) * invW;
+    float u1 = (b1 * N + c.r + 0.5) * invW;
+    float v = (c.g + 0.5) * invH;
 
-    const float minEv = -12.47393;
-    const float maxEv = 4.026069;
-    float3 logVal = clamp(log2(max(inset, float3(1e-10))), minEv, maxEv);
-    logVal = (logVal - minEv) / (maxEv - minEv);
-
-    float3 curved = agxDefaultContrastApprox(logVal);
-
-    // AgX outset matrix
-    float3 outset = float3(
-        dot(curved, float3(1.19687900512017, -0.0980208811401368, -0.0990297440797205)),
-        dot(curved, float3(-0.0528968517574562, 1.15190312990417, -0.0989611768448433)),
-        dot(curved, float3(-0.0529716355144438, -0.0980434501171241, 1.15107367264116)));
-
-    return clamp(outset, float3(0.0), float3(1.0));
-}
-
-// Narkowicz ACES Filmic approximation
-float3 toneMapAces(float3 x) {
-    const float a = 2.51;
-    const float b = 0.03;
-    const float c = 2.43;
-    const float d = 0.59;
-    const float e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), float3(0.0), float3(1.0));
-}
-
-float3 linearToSrgb(float3 lin) {
-    float3 lo = lin * 12.92;
-    float3 hi = 1.055 * pow(max(lin, float3(0.0)), float3(1.0 / 2.4)) - 0.055;
-    return float3(lin.r <= 0.0031308 ? lo.r : hi.r, lin.g <= 0.0031308 ? lo.g : hi.g,
-                  lin.b <= 0.0031308 ? lo.b : hi.b);
+    float3 col0 = lutTex.SampleLevel(samp, float2(u0, v), 0.0).rgb;
+    float3 col1 = lutTex.SampleLevel(samp, float2(u1, v), 0.0).rgb;
+    float3 graded = lerp(col0, col1, bf);
+    return lerp(srgb, graded, clamp(strength, 0.0, 1.0));
 }
 
 [shader("compute")]
@@ -77,15 +59,10 @@ void csToneMapAgX(uint3 tid : SV_DispatchThreadID) {
                          : pc.manualExposure;
     float3 exposed = max(float3(0.0), hdr * max(exposure, 1e-4));
 
-    float3 mapped;
-    if (pc.toneMapOp == 0u) {
-        mapped = toneMapAgX(exposed);
-    } else if (pc.toneMapOp == 1u) {
-        mapped = toneMapAces(exposed);
-    } else {
-        mapped = clamp(exposed, float3(0.0), float3(1.0));
-    }
+    float3 mapped = applyToneMapOperator(exposed, pc.toneMapOp);
 
     float3 srgb = linearToSrgb(mapped);
+    srgb = apply3dColorGradingLut(srgb, pc.lutSampledIndex, pc.lutSamplerIndex, pc.lutSize,
+                                  pc.lutStrength);
     gStorageTextures[NonUniformResourceIndex(pc.outLdrStorageIndex)][tid.xy] = float4(srgb, 1.0);
 }

@@ -38,105 +38,159 @@ struct WavefrontPrimaryPush {
 [[vk::push_constant]]
 ConstantBuffer<WavefrontPrimaryPush> pc;
 
-// Stage 1: Visibility Buffer -> G-Buffer guides + compacted Wavefront primary bounce ray queue
+// Wave-aggregated queue append: one global atomic per wave for the queue counter and one per
+// distinct bucket present in the wave (instead of two atomics per thread).
+uint appendRayWaveAggregated(uint* queueCounter, uint* bucketCounts, bool emit, uint bucket) {
+    uint emitCount = WaveActiveCountBits(emit);
+    uint laneOffset = WavePrefixCountBits(emit);
+    uint base = 0u;
+    if (emitCount > 0u && WaveIsFirstLane()) {
+        InterlockedAdd(queueCounter[0], emitCount, base);
+    }
+    base = WaveReadLaneFirst(base);
+
+    bool pending = emit;
+    while (WaveActiveAnyTrue(pending)) {
+        uint b = WaveActiveMin(pending ? bucket : 0xFFFFFFFFu);
+        bool mine = pending && (bucket == b);
+        uint cnt = WaveActiveCountBits(mine);
+        if (WaveIsFirstLane()) {
+            uint dummy = 0u;
+            InterlockedAdd(bucketCounts[b], cnt, dummy);
+        }
+        pending = pending && !mine;
+    }
+    return base + laneOffset;
+}
+
+// Stage 1: Visibility Buffer -> G-Buffer guides + compacted Wavefront primary bounce ray queue.
+// EVERY non-sky pixel appends exactly one queue item: a real BSDF ray, or a "null" item
+// (kRayFlagNull) when sampling failed, so WavefrontTrace writes the pixel's CURRENT GI reservoir
+// every frame (empty for null items) and no stale reservoir from a previous frame survives.
+// Sky pixels are never read from the current reservoir buffer (RestirGi early-outs on sky).
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csWavefrontPrimary(uint3 tid : SV_DispatchThreadID) {
     WavefrontPrimaryParams p = pc.params[0];
-    if (tid.x >= p.width || tid.y >= p.height) {
-        return;
+    bool inside = (tid.x < p.width && tid.y < p.height);
+
+    bool emit = false;
+    uint bucket = 0u;
+    GpuRayQueueItem item;
+    item.originAndTMin = float4(0.0);
+    item.dirAndPixel = float4(0.0);
+    item.throughputAndKey = float4(0.0);
+    item.metaAndRng = float4(0.0);
+
+    if (inside) {
+        uint pixelIdx = tid.y * p.width + tid.x;
+        GpuCameraData cam = p.camera[0];
+        GpuSkyParams sky = p.sky[0];
+        float2 uv = (float2(tid.xy) + 0.5) * cam.viewportAndInv.zw;
+
+        Texture2D<uint> visTex = gSampledTexturesUint[NonUniformResourceIndex(p.visBufferSampledIndex)];
+        RWTexture2D<float4> outAlbedo = gStorageTextures[NonUniformResourceIndex(p.outAlbedoStorageIndex)];
+        RWTexture2D<float4> outNormRough =
+            gStorageTextures[NonUniformResourceIndex(p.outNormalRoughStorageIndex)];
+        RWTexture2D<float4> outDepth = gStorageTextures[NonUniformResourceIndex(p.outDepthStorageIndex)];
+        RWTexture2D<float4> outMotion = gStorageTextures[NonUniformResourceIndex(p.outMotionStorageIndex)];
+        RWTexture2D<float4> outEmission =
+            gStorageTextures[NonUniformResourceIndex(p.outEmissionStorageIndex)];
+
+        uint rawVis = visTex.Load(int3(int(tid.x), int(tid.y), 0));
+        if (rawVis == 0u) {
+            float3 farPt = reconstructCameraRelativePos(uv, 0.0001, cam);
+            float3 skyRad = evaluatePhysicalSky(normalize(farPt), sky, (p.flags & 1u) != 0u);
+
+            GpuPrimarySurface surf;
+            surf.posAndDepth = float4(0.0, 0.0, 0.0, 0.0);
+            surf.normalAndMatId = float4(0.0, 1.0, 0.0, asfloat(0xFFFFFFFFu));
+            surf.albedoAndRough = float4(1.0, 1.0, 1.0, 1.0);
+            surf.emissionAndMeta = float4(skyRad, 0.0);
+            p.outSurfaces[pixelIdx] = surf;
+
+            outAlbedo[tid.xy] = float4(1.0, 1.0, 1.0, 1.0);
+            outNormRough[tid.xy] = float4(0.0, 1.0, 0.0, 1.0);
+            outDepth[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+            outMotion[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+            outEmission[tid.xy] = float4(skyRad, 1.0);
+        } else {
+            SurfaceHit hit =
+                decodeVisibilitySurface(rawVis, uv, cam, p.meshes, p.instances, p.visibleClusters);
+            GpuMaterial rawMat = p.materials[hit.materialIndex];
+
+            float3 V = normalize(-hit.posCamRel);
+            float3 N = hit.normal;
+            if (dot(N, V) < 0.0) {
+                flipShadingFrame(N, hit.tangent, hit.bitangent);
+            }
+            // Geometric normal facing the camera: robust ray-origin offset
+            float3 Ng = hit.frontFace ? hit.geomNormal : -hit.geomNormal;
+
+            ResolvedSurfaceMaterial rm =
+                resolveMaterialTextures(rawMat, hit.uv, N, hit.tangent, hit.bitangent, 0.0);
+            GpuMaterial mat = rm.mat;
+            N = rm.normal;
+            hit.tangent = rm.tangent;
+            hit.bitangent = rm.bitangent;
+            OpenPbrSlab bsdf;
+            bsdf.mat = mat;
+
+            float linearDepth = length(hit.posCamRel);
+            float3 albedo = clamp(mat.baseColorWeight.rgb * mat.baseColorWeight.w, float3(0.0), float3(1.0));
+            float metallic = clamp(mat.baseParams.x, 0.0, 1.0);
+            float roughness = clamp(mat.baseParams.y, 0.04, 1.0);
+            float3 emissive = bsdf.emission();
+            float2 mv = computeMotionVector(hit.posCamRel, hit.prevPosCamRel, cam);
+
+            GpuPrimarySurface surf;
+            surf.posAndDepth = float4(hit.posCamRel, linearDepth);
+            surf.normalAndMatId = float4(N, asfloat(hit.materialIndex));
+            surf.albedoAndRough = float4(albedo, hit.frontFace ? roughness : -roughness);
+            surf.emissionAndMeta = float4(emissive, metallic);
+            p.outSurfaces[pixelIdx] = surf;
+
+            // Guide buffers for SVGF denoiser (albedo demodulation + edge-stopping normals/depth)
+            outAlbedo[tid.xy] = float4(max(albedo, float3(0.04)), 1.0);
+            outNormRough[tid.xy] = float4(N, roughness);
+            outDepth[tid.xy] = float4(linearDepth, 0.0, 0.0, 0.0);
+            outMotion[tid.xy] = float4(mv, 0.0, 0.0);
+            outEmission[tid.xy] = float4(emissive, 1.0);
+
+            // Importance-sample the primary bounce via the unified OpenPBR BSDF (real frontFace:
+            // the IOR side matters for refraction) and emit it into the Wavefront queue.
+            RngState rng = RngState(tid.xy, cam.frameIndex, 4242u);
+            BsdfSample smp = bsdf.sampleWithSide(V, N, hit.tangent, hit.bitangent, rng.nextFloat2(),
+                                                 rng.nextFloat(), hit.frontFace);
+            emit = true;
+            uint flags = 0u;
+            if (smp.pdf > 0.0 && any(smp.weight > float3(0.0))) {
+                bucket = computeMaterialSortBucket(hit.materialIndex, roughness, metallic,
+                                                   smp.isTransmission);
+                // Offset along the camera-facing geometric normal, on the side of the new ray
+                float side = (dot(smp.wi, Ng) >= 0.0) ? 1.0 : -1.0;
+                float3 qOrigin = hit.posCamRel + Ng * (side * (1e-3 + 1e-5 * linearDepth));
+                bool entersMedium = smp.isTransmission && hit.frontFace;
+                flags |= smp.isDelta ? kRayFlagDelta : 0u;
+                flags |= entersMedium ? kRayFlagInMedium : 0u;
+                item.originAndTMin = float4(qOrigin, entersMedium ? -1.0e-4 : 1.0e-4);
+                item.dirAndPixel = float4(smp.wi, asfloat(pixelIdx));
+                item.throughputAndKey = float4(smp.weight, asfloat(bucket));
+                item.metaAndRng = float4(smp.pdf, asfloat(flags), asfloat(hit.materialIndex),
+                                         asfloat(rng.nextUint()));
+            } else {
+                bucket = 31u;
+                item.originAndTMin = float4(hit.posCamRel, 1.0e-4);
+                item.dirAndPixel = float4(0.0, 0.0, 0.0, asfloat(pixelIdx));
+                item.throughputAndKey = float4(0.0, 0.0, 0.0, asfloat(bucket));
+                item.metaAndRng = float4(0.0, asfloat(kRayFlagNull), asfloat(hit.materialIndex), 0.0);
+            }
+        }
     }
 
-    uint pixelIdx = tid.y * p.width + tid.x;
-    GpuCameraData cam = p.camera[0];
-    GpuSkyParams sky = p.sky[0];
-    float2 uv = (float2(tid.xy) + 0.5) * cam.viewportAndInv.zw;
-
-    Texture2D<uint> visTex = gSampledTexturesUint[NonUniformResourceIndex(p.visBufferSampledIndex)];
-    RWTexture2D<float4> outAlbedo = gStorageTextures[NonUniformResourceIndex(p.outAlbedoStorageIndex)];
-    RWTexture2D<float4> outNormRough =
-        gStorageTextures[NonUniformResourceIndex(p.outNormalRoughStorageIndex)];
-    RWTexture2D<float4> outDepth = gStorageTextures[NonUniformResourceIndex(p.outDepthStorageIndex)];
-    RWTexture2D<float4> outMotion = gStorageTextures[NonUniformResourceIndex(p.outMotionStorageIndex)];
-    RWTexture2D<float4> outEmission =
-        gStorageTextures[NonUniformResourceIndex(p.outEmissionStorageIndex)];
-
-    uint rawVis = visTex.Load(int3(int(tid.x), int(tid.y), 0));
-    if (rawVis == 0u) {
-        float3 farPt = reconstructCameraRelativePos(uv, 0.0001, cam);
-        float3 skyRad = evaluatePhysicalSky(normalize(farPt), sky, (p.flags & 1u) != 0u);
-
-        GpuPrimarySurface surf;
-        surf.posAndDepth = float4(0.0, 0.0, 0.0, 0.0);
-        surf.normalAndMatId = float4(0.0, 1.0, 0.0, asfloat(0xFFFFFFFFu));
-        surf.albedoAndRough = float4(1.0, 1.0, 1.0, 1.0);
-        surf.emissionAndMeta = float4(skyRad, 0.0);
-        p.outSurfaces[pixelIdx] = surf;
-
-        outAlbedo[tid.xy] = float4(1.0, 1.0, 1.0, 1.0);
-        outNormRough[tid.xy] = float4(0.0, 1.0, 0.0, 1.0);
-        outDepth[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
-        outMotion[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
-        outEmission[tid.xy] = float4(skyRad, 1.0);
-        return;
-    }
-
-    SurfaceHit hit =
-        decodeVisibilitySurface(rawVis, uv, cam, p.meshes, p.instances, p.visibleClusters);
-    GpuMaterial rawMat = p.materials[hit.materialIndex];
-
-    float3 V = normalize(-hit.posCamRel);
-    float3 N = hit.normal;
-    if (dot(N, V) < 0.0) {
-        N = -N;
-        buildOrthonormalBasis(N, hit.tangent, hit.bitangent);
-    }
-
-    ResolvedSurfaceMaterial rm =
-        resolveMaterialTextures(rawMat, hit.uv, N, hit.tangent, hit.bitangent, 0.0);
-    GpuMaterial mat = rm.mat;
-    N = rm.normal;
-    hit.tangent = rm.tangent;
-    hit.bitangent = rm.bitangent;
-    OpenPbrSlab bsdf;
-    bsdf.mat = mat;
-
-    float linearDepth = length(hit.posCamRel);
-    float3 albedo = clamp(mat.baseColorWeight.rgb * mat.baseColorWeight.w, float3(0.0), float3(1.0));
-    float metallic = clamp(mat.baseParams.x, 0.0, 1.0);
-    float roughness = clamp(mat.baseParams.y, 0.04, 1.0);
-    float3 emissive = bsdf.emission();
-    float2 mv = computeMotionVector(hit.posCamRel, hit.prevPosCamRel, cam);
-
-    GpuPrimarySurface surf;
-    surf.posAndDepth = float4(hit.posCamRel, linearDepth);
-    surf.normalAndMatId = float4(N, asfloat(hit.materialIndex));
-    surf.albedoAndRough = float4(albedo, roughness);
-    surf.emissionAndMeta = float4(emissive, metallic);
-    p.outSurfaces[pixelIdx] = surf;
-
-    // Guide buffers for SVGF denoiser (albedo demodulation + edge-stopping normals/depth)
-    outAlbedo[tid.xy] = float4(max(albedo, float3(0.04)), 1.0);
-    outNormRough[tid.xy] = float4(N, roughness);
-    outDepth[tid.xy] = float4(linearDepth, 0.0, 0.0, 0.0);
-    outMotion[tid.xy] = float4(mv, 0.0, 0.0);
-    outEmission[tid.xy] = float4(emissive, 1.0);
-
-    // Importance-sample primary bounce direction via unified OpenPBR BSDF & emit into Wavefront queue
-    RngState rng = RngState(tid.xy, cam.frameIndex, 4242u);
-    BsdfSample smp = bsdf.sample(V, N, hit.tangent, hit.bitangent, rng.nextFloat2(), rng.nextFloat());
-    if (smp.pdf > 1e-6 && any(smp.weight > float3(1e-5))) {
-        uint bucket = computeMaterialSortBucket(hit.materialIndex, roughness, metallic);
-        uint qIdx = 0u;
-        InterlockedAdd(p.outQueueCounter[0], 1u, qIdx);
-        uint dummyBucketCount = 0u;
-        InterlockedAdd(p.outBucketCounts[bucket], 1u, dummyBucketCount);
-
-        GpuRayQueueItem item;
-        item.originAndTMin = float4(hit.posCamRel + N * 3e-3, 1e-3);
-        item.dirAndPixel = float4(smp.wi, asfloat(pixelIdx));
-        item.throughputAndKey = float4(clamp(smp.weight, float3(0.0), float3(8.0)), asfloat(bucket));
-        item.metaAndRng = float4(smp.pdf, roughness, metallic, asfloat(rng.nextUint()));
+    // Wave-uniform control flow from here (all lanes, including out-of-range ones, participate)
+    uint qIdx = appendRayWaveAggregated(p.outQueueCounter, p.outBucketCounts, emit, bucket);
+    if (emit) {
         p.outRayQueue[qIdx] = item;
     }
 }

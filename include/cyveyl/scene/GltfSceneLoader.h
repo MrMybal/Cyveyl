@@ -21,9 +21,13 @@ struct GltfLoadOptions {
     bool buildRtMetadata = true;
     cyprisme::WorldPos worldOrigin{0.0, 0.0, 0.0};
     // If set to a valid material index (< scene.materials().size()), all loaded instances use it;
-    // otherwise default OpenPBR materials are created matching each submesh's SurfaceFlags.
+    // otherwise one OpenPBR material is created per glTF material (shared by every instance using
+    // it) from its metallic-roughness factors (baseColorFactor, metallicFactor, roughnessFactor,
+    // emissiveFactor + KHR_materials_emissive_strength / ior / transmission / clearcoat / sheen),
+    // alpha mode / cutoff and double-sidedness. Each instance uses the material of its dominant
+    // primitive. glTF textures are not loaded (PNG/JPEG decoding is not available in Cyveyl).
     u32 overrideMaterialIndex = kInvalidBindlessIndex;
-    // Optional TextureManager used to supply default sampler / fallback textures if desired.
+    // Reserved (textures are not decoded yet, see above).
     TextureManager* textureManager = nullptr;
 };
 
@@ -41,6 +45,8 @@ struct LoadedGltfScene {
 
 // Optional glTF 2.0 (.gltf / .glb) scene loader built strictly on top of Cyprisme::Gltf + Cyprisme::Cook
 // (exported in target Cyveyl::Gltf so Cyveyl::Core remains linked strictly to Cyprisme::Runtime).
+// A failed load leaves `scene` unchanged: meshes, instances and materials created by the load are
+// rolled back (GpuScene::checkpoint() / rollbackTo()).
 class GltfSceneLoader {
 public:
     [[nodiscard]] static Result<LoadedGltfScene> loadFromFile(const std::filesystem::path& path,

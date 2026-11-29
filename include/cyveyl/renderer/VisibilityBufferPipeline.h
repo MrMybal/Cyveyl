@@ -8,7 +8,9 @@
 #include "cyveyl/scene/GpuScene.h"
 #include "cyveyl/shader/ShaderSystem.h"
 
+#include <array>
 #include <filesystem>
+#include <vector>
 
 namespace cyveyl::renderer {
 
@@ -18,6 +20,17 @@ struct VisibilityBufferSettings {
     bool enableHizOcclusionCull = true;
     bool preferMeshShaders = true; // Automatically falls back to Compute/Indirect if unsupported
     u32 maxClusters = 262144u;
+    u32 passMode = 0u; // 0 = all geometry, 1 = opaque only, 2 = translucent/transmissive only
+    bool enableAsyncComputeHiz = false; // Set true when executing via RenderGraph::executeMultiQueue
+    bool enableTwoPassHizCulling = false; // Exact intra-frame 2-pass Hi-Z re-test of occluded clusters
+    graph::RgTextureHandle preImportedHiz{}; // Optional pre-imported Hi-Z handle (shared with PreCullCompute extensions)
+    // Frame-in-flight slot (0..kMaxFrameSlots-1) selecting the CPU-written per-slot parameter
+    // buffers (two-pass culling params) so recording frame N+1 never overwrites frame N's data.
+    u32 frameSlot = 0u;
+    // When true, the Hi-Z history only becomes valid after commitFrame() is called (the Renderer
+    // calls it once the frame graph executed successfully). When false (standalone use), the
+    // history is considered valid as soon as the passes are added (legacy behaviour).
+    bool deferHistoryCommit = false;
 };
 
 struct VisibilityPassOutputs {
@@ -26,7 +39,19 @@ struct VisibilityPassOutputs {
     graph::RgTextureHandle hizPyramid{};
     graph::RgBufferHandle visibleClusters{};
     graph::RgBufferHandle visibleCount{};
+    graph::RgBufferHandle indirectDrawArgs{};
     bool usedMeshShaders = false;
+
+    // Internal handles shared between addCullAndRasterPasses() and addHizBuildPasses()
+    graph::RgBufferHandle meshArgs{};
+    graph::RgBufferHandle massiveStats{};
+    graph::RgBufferHandle occludedTasks{};
+    graph::RgBufferHandle occludedCount{};
+    graph::RgBufferHandle pass2DrawArgs{};
+    graph::RgBufferHandle pass2Stats{};
+    bool usedTwoPass = false;
+    bool usedHizThisFrame = false;
+    bool rasterRecorded = false;
 };
 
 struct PickResult {
@@ -39,6 +64,20 @@ struct PickResult {
     cyprisme::Vec3 posCamRel{0.0f, 0.0f, 0.0f};
     cyprisme::WorldPos worldPos{0.0, 0.0, 0.0};
     f32 linearDepth = 0.0f;
+};
+
+struct MassiveInstancingStats {
+    u32 processedInstances = 0u;
+    u32 visibleInstances = 0u;
+    u32 frustumOrDistanceCulled = 0u;
+    u32 hizCulled = 0u;
+};
+
+struct TwoPassCullStats {
+    u32 pass1Visible = 0u;
+    u32 pass1OccludedCandidates = 0u;
+    u32 pass2Rescued = 0u;
+    u32 pass2TrueOccluded = 0u;
 };
 
 class VisibilityBufferPipeline {
@@ -62,11 +101,52 @@ public:
         return hizMipCount_;
     }
 
+    // Ensures the persistent Hi-Z pyramid exists for `viewport` and imports it into `rg` once so
+    // PreCullCompute extensions and VisibilityBuffer share the exact same RenderGraph handle.
+    [[nodiscard]] Result<graph::RgTextureHandle> prepareHizForGraph(graph::RenderGraph& rg,
+                                                                    Extent2D viewport);
+
+    static constexpr u32 kMaxFrameSlots = 3u;
+
     // Adds ClusterCull + VisibilityBuffer (Mesh Shader or Indirect fallback) + Hi-Z Build passes
-    // into the provided RenderGraph.
+    // into the provided RenderGraph. Equivalent to addCullAndRasterPasses() followed by
+    // addHizBuildPasses().
     [[nodiscard]] Status addPasses(graph::RenderGraph& rg, const scene::GpuScene& scene,
                                    Extent2D viewport, const VisibilityBufferSettings& settings,
                                    VisibilityPassOutputs& out);
+
+    // Phase 1: counter clear, cluster culling (+ massive instancing) and the main VisibilityBuffer
+    // rasterization. After this call `out.visBuffer` / `out.depthBuffer` hold the opaque scene and
+    // additional opaque geometry may be rasterized into them (LoadOp::Load) before phase 2 so it
+    // participates in the Hi-Z pyramid (next-frame occlusion + two-pass re-test).
+    [[nodiscard]] Status addCullAndRasterPasses(graph::RenderGraph& rg,
+                                                const scene::GpuScene& scene, Extent2D viewport,
+                                                const VisibilityBufferSettings& settings,
+                                                VisibilityPassOutputs& out);
+
+    // Phase 2: Hi-Z pyramid build from the final opaque depth + optional two-pass re-test/raster.
+    [[nodiscard]] Status addHizBuildPasses(graph::RenderGraph& rg, const scene::GpuScene& scene,
+                                           Extent2D viewport,
+                                           const VisibilityBufferSettings& settings,
+                                           VisibilityPassOutputs& out);
+
+    // Copies the GPU-side telemetry counters (massive instancing + two-pass stats) of this frame
+    // into the host-visible readback buffer of `frameSlot` (must be added after addPasses()).
+    void addTelemetryReadbackPass(graph::RenderGraph& rg, const VisibilityPassOutputs& out,
+                                  u32 frameSlot);
+
+    // Marks the Hi-Z pyramid written by the last addPasses() as valid history (deferred mode).
+    void commitFrame() noexcept {
+        hizHistoryValid_ = hizHistoryValid_ || hizPendingValid_;
+        hizPendingValid_ = false;
+    }
+    // Drops the pending (uncommitted) Hi-Z history of a frame that failed to execute.
+    void discardFrame() noexcept {
+        if (hizPendingValid_) {
+            hizHistoryValid_ = false;
+        }
+        hizPendingValid_ = false;
+    }
 
     // Adds a Debug View compute pass visualizing MeshletId / DagLodLevel / NormalCone / WorldNormal / Depth.
     void addDebugViewPass(graph::RenderGraph& rg, const scene::GpuScene& scene,
@@ -78,8 +158,28 @@ public:
                      const VisibilityPassOutputs& visOut, Extent2D viewport, u32 pixelX,
                      u32 pixelY);
 
+    // Adds an ordered translucent/transmissive VisibilityBuffer pass (depth-tested against opaque
+    // depth without depth writes) for Screen-Space Refraction in Pure Raster mode.
+    void addTranslucentPass(graph::RenderGraph& rg, const scene::GpuScene& scene,
+                            const VisibilityPassOutputs& opaqueVisOut, Extent2D viewport,
+                            graph::RgTextureHandle& outTranslucentVisBuffer);
+
     // Reads back the last GPU pick result after frame submission completes.
     [[nodiscard]] PickResult readPickResult(const cyprisme::WorldPos& cameraWorldPos) const;
+
+    // Reads back GPU Massive Indirect Instancing culling telemetry from the readback slot written
+    // by addTelemetryReadbackPass(). The caller must ensure that frame's GPU work has completed
+    // (Renderer::readMassiveInstancingStats() picks the latest completed slot automatically).
+    [[nodiscard]] MassiveInstancingStats readMassiveInstancingStats(u32 frameSlot) const;
+    [[nodiscard]] MassiveInstancingStats readMassiveInstancingStats() const {
+        return readMassiveInstancingStats(lastReadbackSlot_);
+    }
+
+    // Reads back Two-Pass intra-frame Hi-Z occlusion culling telemetry (same contract as above).
+    [[nodiscard]] TwoPassCullStats readTwoPassCullStats(u32 frameSlot) const;
+    [[nodiscard]] TwoPassCullStats readTwoPassCullStats() const {
+        return readTwoPassCullStats(lastReadbackSlot_);
+    }
 
     // Exposes persistent buffers for tests/readback (visibleClusterCount, visibleClusters, Hi-Z)
     [[nodiscard]] rhi::BufferHandle visibleCountBuffer() const noexcept {
@@ -88,6 +188,12 @@ public:
     [[nodiscard]] rhi::BufferHandle visibleClustersBuffer() const noexcept {
         return visibleClustersBuf_;
     }
+    [[nodiscard]] rhi::BufferHandle indirectDrawArgsBuffer() const noexcept {
+        return indirectDrawArgsBuf_;
+    }
+    [[nodiscard]] u32 maxClusters() const noexcept {
+        return maxClusters_;
+    }
     [[nodiscard]] rhi::TextureHandle hizTexture() const noexcept {
         return hizTex_;
     }
@@ -95,6 +201,7 @@ public:
     // Resets persistent Hi-Z pyramid (e.g. on camera cut or test restart)
     void invalidateHizHistory() noexcept {
         hizHistoryValid_ = false;
+        hizPendingValid_ = false;
     }
 
 private:
@@ -102,9 +209,14 @@ private:
 
     rhi::Device* device_ = nullptr;
     rhi::PipelineHandle cullPipeline_{};
+    rhi::PipelineHandle cullPass1Pipeline_{};
+    rhi::PipelineHandle cullPass2Pipeline_{};
+    rhi::PipelineHandle massiveCullPipeline_{};
     rhi::PipelineHandle hizPipeline_{};
     rhi::PipelineHandle indirectVisPipeline_{};
     rhi::PipelineHandle meshVisPipeline_{};
+    rhi::PipelineHandle translucentIndirectVisPipeline_{};
+    rhi::PipelineHandle translucentMeshVisPipeline_{};
     rhi::PipelineHandle debugVisPipeline_{};
     rhi::PipelineHandle pickPipeline_{};
     rhi::PipelineHandle meshPipeline_{}; // alias for meshVisPipeline_
@@ -116,11 +228,23 @@ private:
     rhi::BufferHandle visibleCountBuf_{};
     rhi::BufferHandle meshCountOneBuf_{};
     rhi::BufferHandle pickResultBuf_{};
+    rhi::BufferHandle massiveStatsBuf_{};
+    rhi::BufferHandle occludedTasksBuf_{};
+    rhi::BufferHandle occludedCountBuf_{};
+    rhi::BufferHandle pass2DrawArgsBuf_{};
+    rhi::BufferHandle pass2StatsBuf_{};
+    std::array<rhi::BufferHandle, kMaxFrameSlots> twoPassParamsPass1Buf_{};
+    std::array<rhi::BufferHandle, kMaxFrameSlots> twoPassParamsPass2Buf_{};
+    // Host-visible per-slot telemetry readback: [0..3] massive instancing, [4..7] two-pass stats
+    std::array<rhi::BufferHandle, kMaxFrameSlots> telemetryReadbackBuf_{};
+    u32 lastReadbackSlot_ = 0u;
+    std::vector<u32> massiveBatchCounts_;
 
     rhi::TextureHandle hizTex_{};
     Extent2D hizExtent_{0u, 0u};
     u32 hizMipCount_ = 1u;
     bool hizHistoryValid_ = false;
+    bool hizPendingValid_ = false;
     u32 maxClusters_ = 262144u;
 };
 

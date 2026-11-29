@@ -23,6 +23,7 @@ Status VulkanCommandList::endRecording() {
     if (ended_) {
         return Status::ok();
     }
+    finalizeBreadcrumbs();
     const VkResult res = vkEndCommandBuffer(batch_.cmd);
     ended_ = true;
     if (res != VK_SUCCESS) {
@@ -36,8 +37,12 @@ void VulkanCommandList::pipelineBarrier(const BarrierBatch& batch) {
         return;
     }
 
-    std::vector<VkMemoryBarrier2> memBarriers;
-    memBarriers.reserve(batch.memoryBarriers.size());
+    auto& memBarriers = scratchMemoryBarriers_;
+    auto& bufBarriers = scratchBufferBarriers_;
+    auto& imgBarriers = scratchImageBarriers_;
+    memBarriers.clear();
+    bufBarriers.clear();
+    imgBarriers.clear();
     for (const auto& mb : batch.memoryBarriers) {
         VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
         b.srcStageMask = toVkStage2(mb.srcStage);
@@ -47,8 +52,6 @@ void VulkanCommandList::pipelineBarrier(const BarrierBatch& batch) {
         memBarriers.push_back(b);
     }
 
-    std::vector<VkBufferMemoryBarrier2> bufBarriers;
-    bufBarriers.reserve(batch.bufferBarriers.size());
     for (const auto& bb : batch.bufferBarriers) {
         const VulkanBuffer* buf = device_.getBuffer(bb.buffer);
         if (buf == nullptr) {
@@ -67,8 +70,6 @@ void VulkanCommandList::pipelineBarrier(const BarrierBatch& batch) {
         bufBarriers.push_back(b);
     }
 
-    std::vector<VkImageMemoryBarrier2> imgBarriers;
-    imgBarriers.reserve(batch.textureBarriers.size());
     for (const auto& tb : batch.textureBarriers) {
         const VulkanTexture* tex = device_.getTexture(tb.texture);
         if (tex == nullptr) {
@@ -104,8 +105,8 @@ void VulkanCommandList::pipelineBarrier(const BarrierBatch& batch) {
 }
 
 void VulkanCommandList::beginRendering(const RenderingInfo& info) {
-    std::vector<VkRenderingAttachmentInfo> colorAttachments;
-    colorAttachments.reserve(info.colorAttachments.size());
+    auto& colorAttachments = scratchColorAttachments_;
+    colorAttachments.clear();
     for (const auto& ca : info.colorAttachments) {
         const VulkanTexture* tex = device_.getTexture(ca.texture);
         assert(tex != nullptr);
@@ -123,6 +124,7 @@ void VulkanCommandList::beginRendering(const RenderingInfo& info) {
 
     VkRenderingAttachmentInfo depthAttachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     const VkRenderingAttachmentInfo* pDepth = nullptr;
+    const VkRenderingAttachmentInfo* pStencil = nullptr;
     if (info.hasDepthAttachment) {
         const VulkanTexture* tex = device_.getTexture(info.depthAttachment.texture);
         assert(tex != nullptr);
@@ -135,6 +137,11 @@ void VulkanCommandList::beginRendering(const RenderingInfo& info) {
         depthAttachment.clearValue.depthStencil.stencil =
             info.depthAttachment.clearDepthStencil.stencil;
         pDepth = &depthAttachment;
+        // Combined depth/stencil formats (D32S8): graphics pipelines declare
+        // stencilAttachmentFormat, so the stencil aspect must be bound too (same view & ops).
+        if (hasStencilFormat(tex->info.format)) {
+            pStencil = &depthAttachment;
+        }
     }
 
     VkRenderingInfo renderInfo{VK_STRUCTURE_TYPE_RENDERING_INFO};
@@ -143,9 +150,11 @@ void VulkanCommandList::beginRendering(const RenderingInfo& info) {
     renderInfo.renderArea.extent.width = info.renderArea.extent.width;
     renderInfo.renderArea.extent.height = info.renderArea.extent.height;
     renderInfo.layerCount = 1u;
+    renderInfo.viewMask = info.viewMask;
     renderInfo.colorAttachmentCount = static_cast<u32>(colorAttachments.size());
     renderInfo.pColorAttachments = colorAttachments.empty() ? nullptr : colorAttachments.data();
     renderInfo.pDepthAttachment = pDepth;
+    renderInfo.pStencilAttachment = pStencil;
 
     vkCmdBeginRendering(batch_.cmd, &renderInfo);
 }
@@ -174,6 +183,22 @@ void VulkanCommandList::setScissor(const Rect2D& scissor) {
     vkCmdSetScissor(batch_.cmd, 0u, 1u, &rect);
 }
 
+void VulkanCommandList::setFragmentShadingRate(u32 fragmentWidth, u32 fragmentHeight) {
+    if (!device_.capabilities().hasFragmentShadingRate || vkCmdSetFragmentShadingRateKHR == nullptr) {
+        return;
+    }
+    VkExtent2D fragSize{};
+    fragSize.width = (fragmentWidth >= 4u) ? 4u : ((fragmentWidth >= 2u) ? 2u : 1u);
+    fragSize.height = (fragmentHeight >= 4u) ? 4u : ((fragmentHeight >= 2u) ? 2u : 1u);
+    if (fragSize.width == 4u && fragSize.height == 1u) fragSize.width = 2u;
+    if (fragSize.height == 4u && fragSize.width == 1u) fragSize.height = 2u;
+    const VkFragmentShadingRateCombinerOpKHR ops[2] = {
+        VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+        VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+    };
+    vkCmdSetFragmentShadingRateKHR(batch_.cmd, &fragSize, ops);
+}
+
 void VulkanCommandList::bindGraphicsPipeline(PipelineHandle pipeline) {
     const VulkanPipeline* p = device_.getPipeline(pipeline);
     assert(p != nullptr && p->bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS);
@@ -197,6 +222,19 @@ void VulkanCommandList::bindComputePipeline(PipelineHandle pipeline) {
                                 device_.globalPipelineLayout(), kBindlessDescriptorSetIndex, 1u,
                                 &set, 0u, nullptr);
         computeBindlessBound_ = true;
+    }
+}
+
+void VulkanCommandList::bindRayTracingPipeline(PipelineHandle pipeline) {
+    const VulkanPipeline* p = device_.getPipeline(pipeline);
+    assert(p != nullptr && p->bindPoint == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
+    vkCmdBindPipeline(batch_.cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, p->pipeline);
+    if (!rtBindlessBound_) {
+        const VkDescriptorSet set = device_.globalDescriptorSet();
+        vkCmdBindDescriptorSets(batch_.cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+                                device_.globalPipelineLayout(), kBindlessDescriptorSetIndex, 1u,
+                                &set, 0u, nullptr);
+        rtBindlessBound_ = true;
     }
 }
 
@@ -265,6 +303,14 @@ void VulkanCommandList::dispatchIndirect(BufferHandle buffer, u64 offset) {
     const VulkanBuffer* buf = device_.getBuffer(buffer);
     assert(buf != nullptr);
     vkCmdDispatchIndirect(batch_.cmd, buf->buffer, offset);
+}
+
+void VulkanCommandList::traceRays(PipelineHandle pipeline, u32 width, u32 height, u32 depth) {
+    assert(vkCmdTraceRaysKHR != nullptr);
+    const VulkanPipeline* p = device_.getPipeline(pipeline);
+    assert(p != nullptr && p->bindPoint == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
+    vkCmdTraceRaysKHR(batch_.cmd, &p->sbtRayGen, &p->sbtMiss, &p->sbtHit, &p->sbtCallable, width,
+                      height, depth);
 }
 
 void VulkanCommandList::fillBuffer(BufferHandle dst, u64 offset, u64 sizeBytes, u32 value) {
@@ -405,6 +451,75 @@ void VulkanCommandList::endDebugLabel() {
         return;
     }
     vkCmdEndDebugUtilsLabelEXT(batch_.cmd);
+}
+
+void VulkanCommandList::writeBreadcrumb(u32 markerId) {
+    if (device_.capabilities().hasDiagnosticCheckpoints && vkCmdSetCheckpointNV != nullptr) {
+        vkCmdSetCheckpointNV(batch_.cmd,
+                             reinterpret_cast<const void*>(static_cast<uintptr_t>(markerId)));
+    }
+    if (device_.breadcrumbVkBuffer() == VK_NULL_HANDLE) {
+        return;
+    }
+    if (device_.hasBufferMarker() && vkCmdWriteBufferMarkerAMD != nullptr) {
+        // Completion semantics: the previous pass's marker is written once all prior commands
+        // reached BOTTOM_OF_PIPE (no pipeline stall).
+        if (lastBreadcrumb_ != 0u) {
+            writeBreadcrumbValue(lastBreadcrumb_, true);
+        }
+    } else {
+        // Portable path: "pass reached" marker. A TRANSFER->TRANSFER barrier orders consecutive
+        // fills of the same slot (WAW) without serializing the passes themselves.
+        writeBreadcrumbValue(markerId, false);
+    }
+    lastBreadcrumb_ = markerId;
+}
+
+void VulkanCommandList::writeBreadcrumbValue(u32 markerId, bool afterAllPriorWork) {
+    const VkBuffer buf = device_.breadcrumbVkBuffer();
+    const u64 slotOffset = static_cast<u64>(batch_.queueType) * 16ull;
+    if (device_.hasBufferMarker() && vkCmdWriteBufferMarkerAMD != nullptr) {
+        vkCmdWriteBufferMarkerAMD(batch_.cmd,
+                                  afterAllPriorWork ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+                                                    : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                  buf, slotOffset, markerId);
+        return;
+    }
+    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    if (afterAllPriorWork) {
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    } else {
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    }
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.memoryBarrierCount = 1u;
+    dep.pMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(batch_.cmd, &dep);
+    vkCmdFillBuffer(batch_.cmd, buf, slotOffset, 4ull, markerId);
+}
+
+void VulkanCommandList::finalizeBreadcrumbs() {
+    if (lastBreadcrumb_ == 0u || device_.breadcrumbVkBuffer() == VK_NULL_HANDLE ||
+        batch_.cmd == VK_NULL_HANDLE) {
+        return;
+    }
+    // Once every command of the list completed, the slot holds the last pass of the list; then
+    // make the write available to the host (readLastGpuBreadcrumb also invalidates the mapping).
+    writeBreadcrumbValue(lastBreadcrumb_, true);
+    VkMemoryBarrier2 toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    toHost.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    toHost.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    toHost.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    toHost.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.memoryBarrierCount = 1u;
+    dep.pMemoryBarriers = &toHost;
+    vkCmdPipelineBarrier2(batch_.cmd, &dep);
+    lastBreadcrumb_ = 0u;
 }
 
 } // namespace cyveyl::rhi::vk

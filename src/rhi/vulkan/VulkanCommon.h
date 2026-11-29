@@ -28,6 +28,7 @@
 #include "cyveyl/core/Types.h"
 #include "cyveyl/rhi/Resources.h"
 
+#include <deque>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -35,6 +36,9 @@
 
 namespace cyveyl::rhi::vk {
 
+// Handle -> value pool. Storage is a std::deque so that element addresses stay stable when new
+// slots are appended: a pointer returned by get() stays valid until that handle is removed, even if
+// other threads insert concurrently (callers must still serialize insert/remove/get with a lock).
 template <typename Tag, typename Value>
 class SlotPool {
 public:
@@ -116,7 +120,7 @@ private:
         bool alive = false;
     };
 
-    std::vector<Slot> slots_;
+    std::deque<Slot> slots_;
     std::vector<u32> freeList_;
 };
 
@@ -468,6 +472,15 @@ private:
     }
     if (hasAnyFlag(usage, BufferUsage::AccelerationStructureStorage)) {
         flags |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR;
+    }
+    if (hasAnyFlag(usage, BufferUsage::MicromapBuildInput)) {
+        flags |= VK_BUFFER_USAGE_MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT;
+    }
+    if (hasAnyFlag(usage, BufferUsage::MicromapStorage)) {
+        flags |= VK_BUFFER_USAGE_MICROMAP_STORAGE_BIT_EXT;
+    }
+    if (hasAnyFlag(usage, BufferUsage::ShaderBindingTable)) {
+        flags |= VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR;
     }
     return flags;
 }

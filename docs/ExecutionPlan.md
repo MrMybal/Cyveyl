@@ -235,6 +235,21 @@ Cyveyl/
   1. **Couche Spatiale / Planétaire** *(50 km → millions de km)* : rendu des planètes, anneaux, étoiles et atmosphères volumétriques physiques (Hillaire sky-atmosphere) à échelle réduite (ex. `1:10 000`) ou analytique.
   2. **Couche Locale** *(0 m → ~50 km)* : rendu 1:1 complet (Raster / Hybride / Path Tracing) composé par-dessus avec transition sans couture de l'éclairage solaire/atmosphérique.
 
+### 5.6 Points d'Extension Externes (`IRenderExtension` & `FrameBlackboard`)
+Afin de conserver le cœur de **Cyveyl** strictement agnostique (aucun code VFX, Terrain, HUD, Debug Draw ou décompression spécifique dans `Cyveyl::Core`), Cyveyl expose un contrat d'extension RenderGraph dédié dans `include/cyveyl/renderer/RenderExtension.h` et `include/cyveyl/renderer/FrameBlackboard.h` :
+* **Un seul `Device` Vulkan partagé** : les modules externes (`VFX / Particules / Fluides`, `Terrain procédural`, `HUD In-Game`, `Debug Draw Cyphys / CyPhonyr`, `décompression GPU CyFold`, `CyUI / ImGui`) s'enregistrent via `Renderer::registerExtension(...)` / `unregisterExtension(...)` avec priorité d'exécution par étape (`ExtensionStagePriorities`).
+* **7 `RenderStage` ordonnés dans le RenderGraph** :
+  1. `FrameUpload` : décompression GPU Compute (ex. `CyFold` → VRAM) et uploads asynchrones avant rendu.
+  2. `PreCullCompute` : simulation particules/fluides GPU, génération Compute de meshlets terrain (avec accès au `hiZPyramid` N-1).
+  3. `GeometryOpaque` : injection d'instances/meshlets opaques dans le Visibility Buffer et le depth buffer Reversed-Z.
+  4. `PreRayTrace` : enregistrement/refit optionnel de géométries ou volumes dynamiques dans le TLAS avant les passes RT (pour que le Path Tracing éclaire et reflète les VFX).
+  5. `TransparentAndVolumetric` : sprites, ribbons, fumée/feu volumétrique rendus sur `hdrColorTarget` (avec `depthBuffer` Reversed-Z, `hiZPyramid`, `motionVectors`, `tlasHandle`) avant le post-processing.
+  6. `DebugOverlay` : lignes et primitives debug (`Cyphys` / `CyPhonyr`, avec ou sans depth test) rendues avant le Tone Mapping AgX.
+  7. `UiOverlay` : HUD In-Game et viewport `CyUI`/ImGui rendus après le Tone Mapping AgX sur `ldrOutputTarget`.
+* **`FrameBlackboard` & Barrières Sync2 automatiques** : expose les handles `RenderGraph` (`depthBuffer`, `hiZPyramid`, `visibilityBuffer`, `motionVectors`, `gbufferNormals`, `hdrColorTarget`, `ldrOutputTarget`), `tlasHandle` + `tlasBindlessIndex` (`VK_KHR_ray_query`), `cameraUniforms` (LWC `double`, matrices camera-relative, frustum, jitter, `deltaTime`, `frameIndex`, BDA `GpuCameraData*`), ainsi que l'accès contrôlé au `Device`, `BindlessHeap` et `ShaderSystem` partagés.
+* **Shaders Slang réutilisables sans duplication** : `CyveylConfig.cmake` exporte `Cyveyl::Rhi`, `Cyveyl::RenderGraph`, `Cyveyl::Core`, `Cyveyl::Cyveyl`, `Cyveyl_SHADERS_DIR` et `Cyveyl_SLANG_INCLUDE_DIRS` afin que les modules externes puissent importer directement `Bindless`, `Camera` et `OpenPbrBsdf`.
+* **Validation** : `tests/ExtensionHookRegression.cpp` (`cyveyl_extension_hook_regression`) vérifie le cycle de vie, les priorités par stage, la compilation automatique des barrières Sync2 entre `PreCullCompute` et `TransparentAndVolumetric` (`depthBuffer` + `hdrColorTarget`), l'exposition du TLAS en mode Hybride, avec **0 erreur Vulkan Validation Layers**.
+
 ---
 
 ## 6. Feuille de Route par Jalons (Exécution Séquentielle)

@@ -1,12 +1,34 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
-find_dependency(Cyprisme CONFIG)
+# Cyveyl::Core links Cyprisme::Runtime; Cyveyl::Gltf (when built) links Cyprisme::Gltf, which a
+# static CyveylGltf still needs at the consumer's link step -> request exactly what was built.
+find_dependency(Cyprisme CONFIG COMPONENTS @CYVEYL_CONFIG_CYPRISME_COMPONENTS@)
 include("${CMAKE_CURRENT_LIST_DIR}/CyveylTargets.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/SlangShaders.cmake")
 
-get_filename_component(_cyveyl_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
-set(Cyveyl_SHADERS_DIR "${_cyveyl_prefix}/@CMAKE_INSTALL_DATADIR@/Cyveyl/shaders")
+# Relocatable paths, resolved from PACKAGE_PREFIX_DIR (set by @PACKAGE_INIT@)
+set(Cyveyl_SHADERS_DIR "@PACKAGE_CYVEYL_INSTALL_SHADERS_DIR@")
+# Precompiled SPIR-V modules (same names as the build tree's shaders/ directory, e.g.
+# HardwareRtPathTrace.rgen.spv / HardwareRtPathTraceSer.rgen.spv). Only present when the
+# package was built with slangc available (Cyveyl_HAS_SPIRV).
+set(Cyveyl_SPIRV_DIR "@PACKAGE_CYVEYL_INSTALL_SPIRV_DIR@")
+set(Cyveyl_HAS_SPIRV @CYVEYL_CONFIG_HAS_SPIRV@)
+if(Cyveyl_HAS_SPIRV AND NOT EXISTS "${Cyveyl_SPIRV_DIR}")
+    set(Cyveyl_HAS_SPIRV FALSE)
+endif()
+
+set(Cyveyl_SLANG_INCLUDE_DIRS
+    "${Cyveyl_SHADERS_DIR}"
+    "${Cyveyl_SHADERS_DIR}/cyveyl/common"
+    "${Cyveyl_SHADERS_DIR}/cyveyl/material"
+)
+if(DEFINED Cyprisme_SHADERS_DIR)
+    list(APPEND Cyveyl_SLANG_INCLUDE_DIRS "${Cyprisme_SHADERS_DIR}")
+endif()
+if(DEFINED Cyprisme_SHARED_HEADERS_DIR)
+    list(APPEND Cyveyl_SLANG_INCLUDE_DIRS "${Cyprisme_SHARED_HEADERS_DIR}")
+endif()
 
 foreach(component IN LISTS Cyveyl_FIND_COMPONENTS)
     if(TARGET Cyveyl::${component})

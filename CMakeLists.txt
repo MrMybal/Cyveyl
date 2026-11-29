@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Cyveyl VERSION 0.1.0 LANGUAGES C CXX)
+project(Cyveyl VERSION 1.0.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -33,6 +33,20 @@ function(cyveyl_apply_strict_warnings target_name)
         target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 endfunction()
+
+# MSVC: AddressSanitizer is incompatible with the run-time checks (/RTC1, /RTCs, /RTCu) that CMake
+# adds to the Debug configuration by default -> strip them globally when ASan is requested.
+if(CYVEYL_SANITIZE_ADDRESS AND MSVC)
+    foreach(_cyveyl_flag_var
+            CMAKE_C_FLAGS CMAKE_C_FLAGS_DEBUG CMAKE_C_FLAGS_RELWITHDEBINFO
+            CMAKE_CXX_FLAGS CMAKE_CXX_FLAGS_DEBUG CMAKE_CXX_FLAGS_RELWITHDEBINFO)
+        if(DEFINED ${_cyveyl_flag_var})
+            string(REGEX REPLACE "/RTC[1csu]+" "" ${_cyveyl_flag_var} "${${_cyveyl_flag_var}}")
+        endif()
+    endforeach()
+    # CMake >= 3.31 (CMP0184) expresses the runtime checks through this abstraction instead.
+    set(CMAKE_MSVC_RUNTIME_CHECKS "")
+endif()
 
 function(cyveyl_apply_sanitizer target_name)
     if(CYVEYL_SANITIZE_ADDRESS AND TARGET ${target_name})
@@ -93,10 +107,19 @@ target_compile_definitions(CyveylRhi
         $<$<PLATFORM_ID:Windows>:VK_USE_PLATFORM_WIN32_KHR>
         $<$<PLATFORM_ID:Android>:VK_USE_PLATFORM_ANDROID_KHR>
 )
-if(CYVEYL_HAS_SLANGC)
+# Baking the build machine's absolute slangc path into the (installed, redistributable) static
+# library is opt-in only. By default ShaderSystem resolves slangc at run time from the environment
+# (CYVEYL_SLANG_DIR / SLANG_DIR / VULKAN_SDK); CTest exports CYVEYL_SLANG_DIR for the tests.
+option(CYVEYL_EMBED_SLANGC_PATH
+    "Bake the absolute build-machine slangc path into CyveylRhi (developer convenience, not for packages)" OFF)
+if(CYVEYL_HAS_SLANGC AND CYVEYL_EMBED_SLANGC_PATH)
     target_compile_definitions(CyveylRhi
         PRIVATE CYVEYL_DEFAULT_SLANGC_PATH="${CYVEYL_SLANGC_EXECUTABLE}"
     )
+    install(CODE "message(WARNING \"Cyveyl: CYVEYL_EMBED_SLANGC_PATH=ON -> the installed CyveylRhi library contains the build-machine path ${CYVEYL_SLANGC_EXECUTABLE}\")")
+endif()
+if(CYVEYL_HAS_SLANGC)
+    get_filename_component(CYVEYL_SLANGC_BIN_DIR "${CYVEYL_SLANGC_EXECUTABLE}" DIRECTORY)
 endif()
 if(CYVEYL_HAS_SLANG_RUNTIME)
     target_compile_definitions(CyveylRhi PRIVATE CYVEYL_HAS_SLANG_RUNTIME=1)
@@ -144,6 +167,7 @@ add_library(CyveylCore STATIC
     src/scene/StreamingManager.cpp
     src/scene/SkeletalRefitPipeline.cpp
     src/scene/TextureManager.cpp
+    src/renderer/BuiltInHooks.cpp
     src/renderer/VisibilityBufferPipeline.cpp
     src/renderer/Renderer.cpp
 )
@@ -214,10 +238,20 @@ install(EXPORT CyveylTargets
     NAMESPACE Cyveyl::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Cyveyl
 )
+# Relocatable package paths (expanded relative to PACKAGE_PREFIX_DIR by @PACKAGE_INIT@)
+set(CYVEYL_INSTALL_SHADERS_DIR "${CMAKE_INSTALL_DATADIR}/Cyveyl/shaders")
+set(CYVEYL_INSTALL_SPIRV_DIR "${CMAKE_INSTALL_DATADIR}/Cyveyl/spv")
+if(TARGET CyveylGltf)
+    set(CYVEYL_CONFIG_CYPRISME_COMPONENTS "Runtime Gltf")
+else()
+    set(CYVEYL_CONFIG_CYPRISME_COMPONENTS "Runtime")
+endif()
+set(CYVEYL_CONFIG_HAS_SPIRV ${CYVEYL_HAS_SLANGC})
 configure_package_config_file(
     cmake/CyveylConfig.cmake.in
     ${CMAKE_CURRENT_BINARY_DIR}/CyveylConfig.cmake
     INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Cyveyl
+    PATH_VARS CYVEYL_INSTALL_SHADERS_DIR CYVEYL_INSTALL_SPIRV_DIR
 )
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/CyveylConfigVersion.cmake
@@ -239,7 +273,8 @@ install(DIRECTORY Documentation/
 )
 
 # ---------------------------------------------------------------------------
-# Shader Compilation Target (shared by Tests, Measurements, Examples, Sandbox)
+# Shader Compilation Target (built whenever slangc is available; installed to share/Cyveyl/spv
+# so consumers get the exact precompiled SPIR-V; also used by Tests, Measurements, Examples, Sandbox)
 # ---------------------------------------------------------------------------
 set(_cyveyl_shader_out_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(_cyveyl_shader_includes
@@ -248,7 +283,8 @@ set(_cyveyl_shader_includes
     "${Cyprisme_SHARED_HEADERS_DIR}"
 )
 set(_cyveyl_spv_outputs)
-if(CYVEYL_HAS_SLANGC AND (CYVEYL_BUILD_TESTS OR CYVEYL_BUILD_EXAMPLES OR CYVEYL_BUILD_SANDBOX OR CYVEYL_BUILD_MEASUREMENTS))
+set(_cyveyl_spv_test_outputs)
+if(CYVEYL_HAS_SLANGC)
     set(_spv_compute "${_cyveyl_shader_out_dir}/ComputeFill.cs.spv")
     set(_spv_vs "${_cyveyl_shader_out_dir}/FullscreenTriangle.vs.spv")
     set(_spv_fs "${_cyveyl_shader_out_dir}/FullscreenTriangle.fs.spv")
@@ -265,6 +301,10 @@ if(CYVEYL_HAS_SLANGC AND (CYVEYL_BUILD_TESTS OR CYVEYL_BUILD_EXAMPLES OR CYVEYL_
     set(_spv_shadow_fs "${_cyveyl_shader_out_dir}/Shadows.fs.spv")
     set(_spv_gtao_cs "${_cyveyl_shader_out_dir}/Gtao.cs.spv")
     set(_spv_resolve_cs "${_cyveyl_shader_out_dir}/VisibilityResolve.cs.spv")
+    set(_spv_ss_refract_cs "${_cyveyl_shader_out_dir}/ScreenSpaceRefraction.cs.spv")
+    set(_spv_vol_inject_cs "${_cyveyl_shader_out_dir}/VolumetricInject.cs.spv")
+    set(_spv_vol_accum_cs "${_cyveyl_shader_out_dir}/VolumetricAccumulate.cs.spv")
+    set(_spv_vol_comp_cs "${_cyveyl_shader_out_dir}/VolumetricComposite.cs.spv")
     set(_spv_taa_cs "${_cyveyl_shader_out_dir}/Taa.cs.spv")
     set(_spv_autoexp_cs "${_cyveyl_shader_out_dir}/AutoExposure.cs.spv")
     set(_spv_bloom_cs "${_cyveyl_shader_out_dir}/Bloom.cs.spv")
@@ -283,17 +323,65 @@ if(CYVEYL_HAS_SLANGC AND (CYVEYL_BUILD_TESTS OR CYVEYL_BUILD_EXAMPLES OR CYVEYL_
     set(_spv_dag_cut_cs "${_cyveyl_shader_out_dir}/DagCutGpu.cs.spv")
     set(_spv_skin_verts_cs "${_cyveyl_shader_out_dir}/SkinVertices.cs.spv")
     set(_spv_refit_bounds_cs "${_cyveyl_shader_out_dir}/RefitMeshletBounds.cs.spv")
+    set(_spv_ibl_irr_cs "${_cyveyl_shader_out_dir}/IblPrefilterIrradiance.cs.spv")
+    set(_spv_ibl_spec_cs "${_cyveyl_shader_out_dir}/IblPrefilterSpecular.cs.spv")
+    set(_spv_cluster_lights_cs "${_cyveyl_shader_out_dir}/ClusteredLights.cs.spv")
+    set(_spv_motion_blur_cs "${_cyveyl_shader_out_dir}/MotionBlur.cs.spv")
+    set(_spv_dof_cs "${_cyveyl_shader_out_dir}/DepthOfField.cs.spv")
+    set(_spv_massive_cull_cs "${_cyveyl_shader_out_dir}/MassiveInstanceCull.cs.spv")
+    set(_spv_vsm_mark_cs "${_cyveyl_shader_out_dir}/VsmMarkPages.cs.spv")
+    set(_spv_vsm_alloc_cs "${_cyveyl_shader_out_dir}/VsmAllocatePages.cs.spv")
+    set(_spv_vsm_draws_cs "${_cyveyl_shader_out_dir}/VsmBuildDraws.cs.spv")
+    set(_spv_vsm_vs "${_cyveyl_shader_out_dir}/VsmShadowDepth.vs.spv")
+    set(_spv_vsm_fs "${_cyveyl_shader_out_dir}/VsmShadowDepth.fs.spv")
+    set(_spv_ddgi_trace_cs "${_cyveyl_shader_out_dir}/DdgiTraceProbes.cs.spv")
+    set(_spv_ddgi_irr_cs "${_cyveyl_shader_out_dir}/DdgiUpdateIrradiance.cs.spv")
+    set(_spv_ddgi_vis_cs "${_cyveyl_shader_out_dir}/DdgiUpdateVisibility.cs.spv")
+    set(_spv_hwrt_rgen "${_cyveyl_shader_out_dir}/HardwareRtPathTrace.rgen.spv")
+    set(_spv_hwrt_rgen_ser "${_cyveyl_shader_out_dir}/HardwareRtPathTraceSer.rgen.spv")
+    set(_spv_hwrt_rahit "${_cyveyl_shader_out_dir}/HardwareRtAlphaTest.rahit.spv")
+    set(_spv_hwrt_sh_rahit "${_cyveyl_shader_out_dir}/HardwareRtShadowAlphaTest.rahit.spv")
+    set(_spv_hwrt_rchit "${_cyveyl_shader_out_dir}/HardwareRtHit.rchit.spv")
+    set(_spv_hwrt_rmiss "${_cyveyl_shader_out_dir}/HardwareRtMiss.rmiss.spv")
+    set(_spv_hwrt_sh_rchit "${_cyveyl_shader_out_dir}/HardwareRtShadow.rchit.spv")
+    set(_spv_hwrt_sh_rmiss "${_cyveyl_shader_out_dir}/HardwareRtShadowMiss.rmiss.spv")
+    set(_spv_fsr_up_cs "${_cyveyl_shader_out_dir}/FsrTemporalUpscale.cs.spv")
+    set(_spv_fsr_rcas_cs "${_cyveyl_shader_out_dir}/FsrRcasSharpen.cs.spv")
+    set(_spv_jb_temp_cs "${_cyveyl_shader_out_dir}/JointBilateralTemporal.cs.spv")
+    set(_spv_jb_spat_cs "${_cyveyl_shader_out_dir}/JointBilateralSpatial.cs.spv")
+    set(_spv_wboit_vs "${_cyveyl_shader_out_dir}/WboitAccum.vs.spv")
+    set(_spv_wboit_fs "${_cyveyl_shader_out_dir}/WboitAccum.fs.spv")
+    set(_spv_wboit_comp_cs "${_cyveyl_shader_out_dir}/WboitComposite.cs.spv")
+    set(_spv_ext_sim_cs "${_cyveyl_shader_out_dir}/ExtHookSim.cs.spv")
+    set(_spv_ext_quad_vs "${_cyveyl_shader_out_dir}/ExtHookQuad.vs.spv")
+    set(_spv_ext_quad_fs "${_cyveyl_shader_out_dir}/ExtHookQuad.fs.spv")
+    set(_spv_stereo_vs "${_cyveyl_shader_out_dir}/StereoMultiview.vs.spv")
+    set(_spv_stereo_fs "${_cyveyl_shader_out_dir}/StereoMultiview.fs.spv")
+    set(_spv_stereo_tm_cs "${_cyveyl_shader_out_dir}/StereoToneMap.cs.spv")
+    set(_spv_cull_p1_cs "${_cyveyl_shader_out_dir}/ClusterCullPass1.cs.spv")
+    set(_spv_cull_p2_cs "${_cyveyl_shader_out_dir}/ClusterCullPass2.cs.spv")
+    set(_spv_ssr_cs "${_cyveyl_shader_out_dir}/HizSsr.cs.spv")
+    set(_spv_mipfb_cs "${_cyveyl_shader_out_dir}/MipFeedback.cs.spv")
+    set(_spv_ae_hist_cs "${_cyveyl_shader_out_dir}/AutoExposureHistogram.cs.spv")
+    set(_spv_ae_red_cs "${_cyveyl_shader_out_dir}/AutoExposureReduce.cs.spv")
+    set(_spv_lightshafts_cs "${_cyveyl_shader_out_dir}/LightShafts.cs.spv")
+    set(_spv_fxaa_lens_cs "${_cyveyl_shader_out_dir}/FxaaLensFx.cs.spv")
 
     set(_common_shader_deps
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/Bindless.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/Camera.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/Sampling.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/SceneData.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/Lights.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/SurfaceFrame.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/ToneMapping.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/material/SlabInterface.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/material/OpenPbrBsdf.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/material/MaterialSampling.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/material/MaterialEval.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/atmosphere/SkyAndMultiScale.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/lighting/LtcAreaLight.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/lighting/DdgiCommon.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RayQueryCommon.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/WavefrontCommon.slang"
     )
@@ -314,6 +402,10 @@ if(CYVEYL_HAS_SLANGC AND (CYVEYL_BUILD_TESTS OR CYVEYL_BUILD_EXAMPLES OR CYVEYL_
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/Shadows.slang" ENTRY fsShadowDepth STAGE fragment OUTPUT "${_spv_shadow_fs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/Gtao.slang" ENTRY csGtao STAGE compute OUTPUT "${_spv_gtao_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VisibilityResolve.slang" ENTRY csVisibilityResolve STAGE compute OUTPUT "${_spv_resolve_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/ScreenSpaceRefraction.slang" ENTRY csScreenSpaceRefraction STAGE compute OUTPUT "${_spv_ss_refract_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/atmosphere/VolumetricFog.slang" ENTRY csVolumetricInject STAGE compute OUTPUT "${_spv_vol_inject_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/atmosphere/VolumetricFog.slang" ENTRY csVolumetricAccumulate STAGE compute OUTPUT "${_spv_vol_accum_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/atmosphere/VolumetricFog.slang" ENTRY csVolumetricComposite STAGE compute OUTPUT "${_spv_vol_comp_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/Taa.slang" ENTRY csTaa STAGE compute OUTPUT "${_spv_taa_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/AutoExposure.slang" ENTRY csAutoExposure STAGE compute OUTPUT "${_spv_autoexp_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/Bloom.slang" ENTRY csBloom STAGE compute OUTPUT "${_spv_bloom_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
@@ -332,9 +424,58 @@ if(CYVEYL_HAS_SLANGC AND (CYVEYL_BUILD_TESTS OR CYVEYL_BUILD_EXAMPLES OR CYVEYL_
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/DagCutGpu.slang" ENTRY csDagCutSelect STAGE compute OUTPUT "${_spv_dag_cut_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/SkinningAndRefit.slang" ENTRY csSkinVertices STAGE compute OUTPUT "${_spv_skin_verts_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/SkinningAndRefit.slang" ENTRY csRefitMeshletBounds STAGE compute OUTPUT "${_spv_refit_bounds_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/atmosphere/IblPrefilter.slang" ENTRY csPrefilterIrradiance STAGE compute OUTPUT "${_spv_ibl_irr_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/atmosphere/IblPrefilter.slang" ENTRY csPrefilterSpecular STAGE compute OUTPUT "${_spv_ibl_spec_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/ClusteredLights.slang" ENTRY csClusterLightCull STAGE compute OUTPUT "${_spv_cluster_lights_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/MotionBlur.slang" ENTRY csMotionBlur STAGE compute OUTPUT "${_spv_motion_blur_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/DepthOfField.slang" ENTRY csDepthOfField STAGE compute OUTPUT "${_spv_dof_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/MassiveInstancing.slang" ENTRY csMassiveInstanceCull STAGE compute OUTPUT "${_spv_massive_cull_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VirtualShadowMap.slang" ENTRY csVsmMarkPages STAGE compute OUTPUT "${_spv_vsm_mark_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VirtualShadowMap.slang" ENTRY csVsmAllocatePages STAGE compute OUTPUT "${_spv_vsm_alloc_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VirtualShadowMap.slang" ENTRY csVsmBuildDraws STAGE compute OUTPUT "${_spv_vsm_draws_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VirtualShadowMap.slang" ENTRY vsVsmShadowDepth STAGE vertex OUTPUT "${_spv_vsm_vs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VirtualShadowMap.slang" ENTRY fsVsmShadowDepth STAGE fragment OUTPUT "${_spv_vsm_fs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/lighting/Ddgi.slang" ENTRY csDdgiTraceProbes STAGE compute OUTPUT "${_spv_ddgi_trace_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/lighting/Ddgi.slang" ENTRY csDdgiUpdateIrradiance STAGE compute OUTPUT "${_spv_ddgi_irr_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/lighting/Ddgi.slang" ENTRY csDdgiUpdateVisibility STAGE compute OUTPUT "${_spv_ddgi_vis_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    # Ray-gen compiled twice: portable variant (plain TraceRay, spvRayTracingKHR only -> valid on every
+    # VK_KHR_ray_tracing_pipeline device) and the SER variant (HitObject + ReorderThread, requires
+    # VK_NV_ray_tracing_invocation_reorder). Same entry point name in both modules.
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/HardwareRtPathTracer.slang" ENTRY rgHardwareRtPathTrace STAGE raygeneration OUTPUT "${_spv_hwrt_rgen}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps} CAPABILITIES spvRayTracingKHR)
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/HardwareRtPathTracer.slang" ENTRY rgHardwareRtPathTrace STAGE raygeneration OUTPUT "${_spv_hwrt_rgen_ser}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps} DEFINES CYVEYL_HW_SER=1 CAPABILITIES spvRayTracingKHR+spvShaderInvocationReorderNV)
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/HardwareRtPathTracer.slang" ENTRY ahHardwareRtAlphaTest STAGE anyhit OUTPUT "${_spv_hwrt_rahit}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps} CAPABILITIES spvRayTracingKHR)
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/HardwareRtPathTracer.slang" ENTRY ahHardwareRtShadowAlphaTest STAGE anyhit OUTPUT "${_spv_hwrt_sh_rahit}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps} CAPABILITIES spvRayTracingKHR)
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/HardwareRtPathTracer.slang" ENTRY chHardwareRtHit STAGE closesthit OUTPUT "${_spv_hwrt_rchit}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps} CAPABILITIES spvRayTracingKHR)
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/HardwareRtPathTracer.slang" ENTRY msHardwareRtMiss STAGE miss OUTPUT "${_spv_hwrt_rmiss}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps} CAPABILITIES spvRayTracingKHR)
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/HardwareRtPathTracer.slang" ENTRY chHardwareRtShadow STAGE closesthit OUTPUT "${_spv_hwrt_sh_rchit}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps} CAPABILITIES spvRayTracingKHR)
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/HardwareRtPathTracer.slang" ENTRY msHardwareRtShadowMiss STAGE miss OUTPUT "${_spv_hwrt_sh_rmiss}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps} CAPABILITIES spvRayTracingKHR)
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/FsrStyleUpscaler.slang" ENTRY csTemporalSuperRes STAGE compute OUTPUT "${_spv_fsr_up_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/FsrStyleUpscaler.slang" ENTRY csRcasSharpen STAGE compute OUTPUT "${_spv_fsr_rcas_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/denoise/JointBilateralDenoiser.slang" ENTRY csJointBilateralTemporal STAGE compute OUTPUT "${_spv_jb_temp_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/denoise/JointBilateralDenoiser.slang" ENTRY csJointBilateralSpatial STAGE compute OUTPUT "${_spv_jb_spat_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/Wboit.slang" ENTRY vsWboitAccum STAGE vertex OUTPUT "${_spv_wboit_vs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/Wboit.slang" ENTRY fsWboitAccum STAGE fragment OUTPUT "${_spv_wboit_fs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/Wboit.slang" ENTRY csWboitComposite STAGE compute OUTPUT "${_spv_wboit_comp_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/tests/ExtensionHookTest.slang" ENTRY csExtParticleSim STAGE compute OUTPUT "${_spv_ext_sim_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/tests/ExtensionHookTest.slang" ENTRY vsExtParticleQuad STAGE vertex OUTPUT "${_spv_ext_quad_vs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/tests/ExtensionHookTest.slang" ENTRY fsExtParticleQuad STAGE fragment OUTPUT "${_spv_ext_quad_fs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/StereoMultiview.slang" ENTRY vsStereoMultiview STAGE vertex OUTPUT "${_spv_stereo_vs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/StereoMultiview.slang" ENTRY fsStereoMultiview STAGE fragment OUTPUT "${_spv_stereo_fs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/StereoMultiview.slang" ENTRY csStereoToneMap STAGE compute OUTPUT "${_spv_stereo_tm_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/ClusterCull.slang" ENTRY csClusterCullPass1 STAGE compute OUTPUT "${_spv_cull_p1_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/ClusterCull.slang" ENTRY csClusterCullPass2Retest STAGE compute OUTPUT "${_spv_cull_p2_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/HizSsr.slang" ENTRY csHizSsr STAGE compute OUTPUT "${_spv_ssr_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/scene/MipFeedback.slang" ENTRY csTextureMipFeedback STAGE compute OUTPUT "${_spv_mipfb_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/AutoExposure.slang" ENTRY csAutoExposureHistogram STAGE compute OUTPUT "${_spv_ae_hist_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/AutoExposure.slang" ENTRY csAutoExposureReduce STAGE compute OUTPUT "${_spv_ae_red_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/CinematicPostFx.slang" ENTRY csLightShafts STAGE compute OUTPUT "${_spv_lightshafts_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/CinematicPostFx.slang" ENTRY csFxaaAndLensFx STAGE compute OUTPUT "${_spv_fxaa_lens_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
 
-    list(APPEND _cyveyl_spv_outputs
+    list(APPEND _cyveyl_spv_test_outputs
         "${_spv_compute}" "${_spv_vs}" "${_spv_fs}"
+        "${_spv_ext_sim_cs}" "${_spv_ext_quad_vs}" "${_spv_ext_quad_fs}"
+    )
+    list(APPEND _cyveyl_spv_outputs
         "${_spv_cull}" "${_spv_hiz}"
         "${_spv_vis_vs}" "${_spv_vis_fs}"
         "${_spv_vis_ms}" "${_spv_vis_mfs}"
@@ -342,6 +483,8 @@ if(CYVEYL_HAS_SLANGC AND (CYVEYL_BUILD_TESTS OR CYVEYL_BUILD_EXAMPLES OR CYVEYL_
         "${_spv_furnace_cs}"
         "${_spv_shadow_vs}" "${_spv_shadow_fs}"
         "${_spv_gtao_cs}" "${_spv_resolve_cs}"
+        "${_spv_ss_refract_cs}"
+        "${_spv_vol_inject_cs}" "${_spv_vol_accum_cs}" "${_spv_vol_comp_cs}"
         "${_spv_taa_cs}" "${_spv_autoexp_cs}"
         "${_spv_bloom_cs}" "${_spv_tonemap_cs}"
         "${_spv_hybrid_cs}" "${_spv_offline_pt_cs}"
@@ -350,8 +493,25 @@ if(CYVEYL_HAS_SLANGC AND (CYVEYL_BUILD_TESTS OR CYVEYL_BUILD_EXAMPLES OR CYVEYL_
         "${_spv_wf_trace_cs}" "${_spv_restir_gi_reuse_cs}"
         "${_spv_svgf_temporal_cs}" "${_spv_svgf_atrous_cs}"
         "${_spv_dag_cut_cs}" "${_spv_skin_verts_cs}" "${_spv_refit_bounds_cs}"
+        "${_spv_ibl_irr_cs}" "${_spv_ibl_spec_cs}"
+        "${_spv_cluster_lights_cs}" "${_spv_motion_blur_cs}" "${_spv_dof_cs}"
+        "${_spv_massive_cull_cs}"
+        "${_spv_vsm_mark_cs}" "${_spv_vsm_alloc_cs}" "${_spv_vsm_draws_cs}" "${_spv_vsm_vs}" "${_spv_vsm_fs}"
+        "${_spv_ddgi_trace_cs}" "${_spv_ddgi_irr_cs}" "${_spv_ddgi_vis_cs}"
+        "${_spv_hwrt_rgen}" "${_spv_hwrt_rgen_ser}" "${_spv_hwrt_rchit}" "${_spv_hwrt_rmiss}" "${_spv_hwrt_sh_rchit}" "${_spv_hwrt_sh_rmiss}"
+        "${_spv_hwrt_rahit}" "${_spv_hwrt_sh_rahit}"
+        "${_spv_fsr_up_cs}" "${_spv_fsr_rcas_cs}"
+        "${_spv_jb_temp_cs}" "${_spv_jb_spat_cs}"
+        "${_spv_wboit_vs}" "${_spv_wboit_fs}" "${_spv_wboit_comp_cs}"
+        "${_spv_stereo_vs}" "${_spv_stereo_fs}" "${_spv_stereo_tm_cs}"
+        "${_spv_cull_p1_cs}" "${_spv_cull_p2_cs}"
+        "${_spv_ssr_cs}" "${_spv_mipfb_cs}"
+        "${_spv_ae_hist_cs}" "${_spv_ae_red_cs}"
+        "${_spv_lightshafts_cs}" "${_spv_fxaa_lens_cs}"
     )
-    add_custom_target(cyveyl_shaders ALL DEPENDS ${_cyveyl_spv_outputs})
+    add_custom_target(cyveyl_shaders ALL DEPENDS ${_cyveyl_spv_outputs} ${_cyveyl_spv_test_outputs})
+    # Runtime SPIR-V for consumers (test-only modules are not installed)
+    install(FILES ${_cyveyl_spv_outputs} DESTINATION ${CYVEYL_INSTALL_SPIRV_DIR})
 endif()
 
 function(cyveyl_configure_app_target target_name)
@@ -376,13 +536,33 @@ endfunction()
 if(CYVEYL_BUILD_TESTS)
     enable_testing()
 
+    set(CYVEYL_TEST_TIMEOUT 600 CACHE STRING "Per-test CTest timeout in seconds")
+
+    # GPU tests exit with 77 (SKIP_RETURN_CODE) when a mandatory capability is missing
+    # (validation layers with CYVEYL_ENABLE_VALIDATION, ray query for path-tracing comparisons...)
+    # instead of silently passing on a fallback path.
     function(cyveyl_add_test test_name test_source)
         add_executable(${test_name} ${test_source})
         cyveyl_configure_app_target(${test_name} ${ARGN})
+        target_include_directories(${test_name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+        target_compile_definitions(${test_name} PRIVATE
+            CYVEYL_TESTS_REQUIRE_VALIDATION=$<BOOL:${CYVEYL_ENABLE_VALIDATION}>)
         add_test(NAME ${test_name} COMMAND ${test_name})
+        set(_cyveyl_test_env)
+        if(CYVEYL_SLANGC_BIN_DIR)
+            list(APPEND _cyveyl_test_env "CYVEYL_SLANG_DIR=${CYVEYL_SLANGC_BIN_DIR}")
+        endif()
+        set_tests_properties(${test_name} PROPERTIES
+            SKIP_RETURN_CODE 77
+            LABELS gpu
+            TIMEOUT ${CYVEYL_TEST_TIMEOUT}
+            ENVIRONMENT "${_cyveyl_test_env}"
+        )
     endfunction()
 
     cyveyl_add_test(cyveyl_contracts tests/Contracts.cpp)
+    set_tests_properties(cyveyl_contracts PROPERTIES LABELS cpu)
+    target_compile_definitions(cyveyl_contracts PRIVATE CYVEYL_PROJECT_VERSION_STRING="${PROJECT_VERSION}")
     cyveyl_add_test(cyveyl_rhi_headless_regression tests/RhiHeadlessRegression.cpp)
     cyveyl_add_test(cyveyl_visibility_buffer_regression tests/VisibilityBufferRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_material_bsdf_regression tests/MaterialBsdfRegression.cpp Cyprisme::Cook)
@@ -396,6 +576,14 @@ if(CYVEYL_BUILD_TESTS)
         cyveyl_add_test(cyveyl_textured_pbr_picking_regression tests/TexturedPbrAndPickingRegression.cpp Cyprisme::Cook)
         target_compile_definitions(cyveyl_textured_pbr_picking_regression PRIVATE CYVEYL_HAS_GLTF=0)
     endif()
+    cyveyl_add_test(cyveyl_advanced_v03_regression tests/AdvancedMaterialsVolumetricsRtRegression.cpp Cyprisme::Cook)
+    cyveyl_add_test(cyveyl_runtime_async_v04_regression tests/RuntimePerformanceAndAsyncRegression.cpp Cyprisme::Cook)
+    cyveyl_add_test(cyveyl_pipelining_cinematic_v05_regression tests/PipeliningAndCinematicEffectsRegression.cpp Cyprisme::Cook)
+    cyveyl_add_test(cyveyl_nextgen_v06_regression tests/MassiveInstancingAndNextGenRtRegression.cpp Cyprisme::Cook)
+    cyveyl_add_test(cyveyl_wboit_regression tests/WboitRegression.cpp Cyprisme::Cook)
+    cyveyl_add_test(cyveyl_extension_hook_regression tests/ExtensionHookRegression.cpp Cyprisme::Cook)
+    cyveyl_add_test(cyveyl_aaa_features_v07_regression tests/AaaFeaturesV07Regression.cpp Cyprisme::Cook)
+    cyveyl_add_test(cyveyl_upload_formats_regression tests/UploadAndFormatsRegression.cpp)
 endif()
 
 # ---------------------------------------------------------------------------

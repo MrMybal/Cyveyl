@@ -23,14 +23,6 @@ Status VulkanSwapchain::initialize(const SwapchainDesc& desc) {
         return st;
     }
 
-    VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    const VkResult fenceRes = vkCreateFence(device_.vkDevice(), &fenceInfo, nullptr, &acquireFence_);
-    if (fenceRes != VK_SUCCESS) {
-        shutdown();
-        return vkErrorStatus(StatusCode::DeviceCreationFailed, fenceRes,
-                             "vkCreateFence(Swapchain)");
-    }
-
     st = createSwapchainResources(desc.extent);
     if (!st.isOk()) {
         shutdown();
@@ -44,10 +36,7 @@ void VulkanSwapchain::shutdown() {
         (void)device_.waitIdle();
     }
     destroySwapchainResources();
-    if (acquireFence_ != VK_NULL_HANDLE) {
-        vkDestroyFence(device_.vkDevice(), acquireFence_, nullptr);
-        acquireFence_ = VK_NULL_HANDLE;
-    }
+    destroySyncObjects();
     if (surface_ != VK_NULL_HANDLE) {
         vkDestroySurfaceKHR(device_.vkInstance(), surface_, nullptr);
         surface_ = VK_NULL_HANDLE;
@@ -103,6 +92,54 @@ Status VulkanSwapchain::createSurface(const NativeWindowHandle& window) {
                          "Native window platform is not supported on this build target");
 }
 
+void VulkanSwapchain::destroySyncObjects() {
+    const VkDevice dev = device_.vkDevice();
+    for (VkSemaphore sem : acquireSemaphores_) {
+        if (sem != VK_NULL_HANDLE && dev != VK_NULL_HANDLE) {
+            vkDestroySemaphore(dev, sem, nullptr);
+        }
+    }
+    for (VkSemaphore sem : renderFinishedSemaphores_) {
+        if (sem != VK_NULL_HANDLE && dev != VK_NULL_HANDLE) {
+            vkDestroySemaphore(dev, sem, nullptr);
+        }
+    }
+    acquireSemaphores_.clear();
+    acquireSemaphoreWaitValues_.clear();
+    renderFinishedSemaphores_.clear();
+    nextAcquireSemaphore_ = 0u;
+}
+
+Status VulkanSwapchain::createSyncObjects(u32 imageCount) {
+    // Called only while the device is idle (initialize / resize after waitIdle).
+    destroySyncObjects();
+    VkSemaphoreCreateInfo semInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    const u32 acquireCount = imageCount + 1u;
+    acquireSemaphores_.assign(acquireCount, VK_NULL_HANDLE);
+    acquireSemaphoreWaitValues_.assign(acquireCount, 0ull);
+    renderFinishedSemaphores_.assign(imageCount, VK_NULL_HANDLE);
+    for (auto& sem : acquireSemaphores_) {
+        const VkResult res = vkCreateSemaphore(device_.vkDevice(), &semInfo, nullptr, &sem);
+        if (res != VK_SUCCESS) {
+            sem = VK_NULL_HANDLE;
+            destroySyncObjects();
+            return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
+                                 "vkCreateSemaphore(SwapchainAcquire)");
+        }
+    }
+    for (auto& sem : renderFinishedSemaphores_) {
+        const VkResult res = vkCreateSemaphore(device_.vkDevice(), &semInfo, nullptr, &sem);
+        if (res != VK_SUCCESS) {
+            sem = VK_NULL_HANDLE;
+            destroySyncObjects();
+            return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
+                                 "vkCreateSemaphore(SwapchainRenderFinished)");
+        }
+    }
+    nextAcquireSemaphore_ = 0u;
+    return Status::ok();
+}
+
 void VulkanSwapchain::destroySwapchainResources() {
     for (const TextureHandle h : imageTextures_) {
         device_.destroyTexture(h);
@@ -115,48 +152,104 @@ void VulkanSwapchain::destroySwapchainResources() {
 }
 
 Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
+    const VkPhysicalDevice pd = device_.vkPhysicalDevice();
     VkBool32 supported = VK_FALSE;
-    vkGetPhysicalDeviceSurfaceSupportKHR(device_.vkPhysicalDevice(),
-                                         device_.queueFamilyIndex(QueueType::Graphics), surface_,
-                                         &supported);
+    VkResult res = vkGetPhysicalDeviceSurfaceSupportKHR(
+        pd, device_.queueFamilyIndex(QueueType::Graphics), surface_, &supported);
+    if (res != VK_SUCCESS) {
+        return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
+                             "vkGetPhysicalDeviceSurfaceSupportKHR");
+    }
     if (supported != VK_TRUE) {
         return Status::error(StatusCode::UnsupportedFeature,
                              "Graphics queue family does not support presentation to this surface");
     }
 
     VkSurfaceCapabilitiesKHR caps{};
-    VkResult res =
-        vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device_.vkPhysicalDevice(), surface_, &caps);
+    res = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surface_, &caps);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
                              "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
     }
 
     u32 formatCount = 0u;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(device_.vkPhysicalDevice(), surface_, &formatCount,
-                                         nullptr);
+    res = vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surface_, &formatCount, nullptr);
+    if (res != VK_SUCCESS) {
+        return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
+                             "vkGetPhysicalDeviceSurfaceFormatsKHR(count)");
+    }
     std::vector<VkSurfaceFormatKHR> formats(formatCount);
-    vkGetPhysicalDeviceSurfaceFormatsKHR(device_.vkPhysicalDevice(), surface_, &formatCount,
-                                         formats.data());
+    if (formatCount > 0u) {
+        res = vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surface_, &formatCount, formats.data());
+        if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
+            return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
+                                 "vkGetPhysicalDeviceSurfaceFormatsKHR");
+        }
+        formats.resize(formatCount);
+    }
     if (formats.empty()) {
         return Status::error(StatusCode::UnsupportedFeature, "Surface reports no formats");
     }
 
-    VkSurfaceFormatKHR chosenFormat = formats[0];
+    // Pick a format the RHI can represent (fromVkFormat != Undefined): the preferred one in sRGB
+    // non-linear colour space first, then any mapped sRGB non-linear format, then any mapped one.
     const VkFormat wanted = toVkFormat(desc_.preferredFormat);
+    bool haveFormat = false;
+    VkSurfaceFormatKHR chosenFormat{};
+    if (formats.size() == 1u && formats[0].format == VK_FORMAT_UNDEFINED &&
+        wanted != VK_FORMAT_UNDEFINED) {
+        chosenFormat = {wanted, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+        haveFormat = true;
+    }
     for (const auto& f : formats) {
-        if (f.format == wanted && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-            chosenFormat = f;
+        if (haveFormat) {
             break;
         }
+        if (f.format == wanted && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+            chosenFormat = f;
+            haveFormat = true;
+        }
+    }
+    for (const auto& f : formats) {
+        if (haveFormat) {
+            break;
+        }
+        if (f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
+            fromVkFormat(f.format) != Format::Undefined) {
+            chosenFormat = f;
+            haveFormat = true;
+        }
+    }
+    for (const auto& f : formats) {
+        if (haveFormat) {
+            break;
+        }
+        if (fromVkFormat(f.format) != Format::Undefined) {
+            chosenFormat = f;
+            haveFormat = true;
+        }
+    }
+    if (!haveFormat) {
+        return Status::error(StatusCode::UnsupportedFeature,
+                             "Surface exposes no format supported by the Cyveyl RHI");
     }
 
     u32 presentModeCount = 0u;
-    vkGetPhysicalDeviceSurfacePresentModesKHR(device_.vkPhysicalDevice(), surface_,
-                                              &presentModeCount, nullptr);
+    res = vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surface_, &presentModeCount, nullptr);
+    if (res != VK_SUCCESS) {
+        return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
+                             "vkGetPhysicalDeviceSurfacePresentModesKHR(count)");
+    }
     std::vector<VkPresentModeKHR> presentModes(presentModeCount);
-    vkGetPhysicalDeviceSurfacePresentModesKHR(device_.vkPhysicalDevice(), surface_,
-                                              &presentModeCount, presentModes.data());
+    if (presentModeCount > 0u) {
+        res = vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surface_, &presentModeCount,
+                                                        presentModes.data());
+        if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
+            return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
+                                 "vkGetPhysicalDeviceSurfacePresentModesKHR");
+        }
+        presentModes.resize(presentModeCount);
+    }
 
     VkPresentModeKHR chosenPresentMode = VK_PRESENT_MODE_FIFO_KHR;
     if (!desc_.vsync) {
@@ -180,6 +273,11 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
         chosenExtent.height =
             std::clamp(targetExtent.height, caps.minImageExtent.height, caps.maxImageExtent.height);
     }
+    if (chosenExtent.width == 0u || chosenExtent.height == 0u) {
+        needsResize_ = true;
+        return Status::error(StatusCode::SwapchainOutOfDate,
+                             "Surface extent is zero (window minimized)");
+    }
 
     u32 imageCount = std::max(desc_.preferredImageCount, caps.minImageCount);
     if (caps.maxImageCount > 0u) {
@@ -193,17 +291,51 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
     createInfo.imageColorSpace = chosenFormat.colorSpace;
     createInfo.imageExtent = chosenExtent;
     createInfo.imageArrayLayers = 1u;
-    createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if ((caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0u) {
+        return Status::error(StatusCode::UnsupportedFeature,
+                             "Surface images cannot be used as color attachments");
+    }
+    const bool transferDstSupported =
+        (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0u;
+
+    // Composite alpha: opaque when available, otherwise the first supported mode.
+    VkCompositeAlphaFlagBitsKHR compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    if ((caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) == 0u) {
+        constexpr VkCompositeAlphaFlagBitsKHR kCandidates[] = {
+            VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+            VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+            VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+        };
+        bool found = false;
+        for (const auto c : kCandidates) {
+            if ((caps.supportedCompositeAlpha & c) != 0u) {
+                compositeAlpha = c;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return Status::error(StatusCode::UnsupportedFeature,
+                                 "Surface reports no supported composite alpha mode");
+        }
+    }
+
+    createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            (transferDstSupported ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0u);
     createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     createInfo.preTransform = caps.currentTransform;
-    createInfo.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    createInfo.compositeAlpha = compositeAlpha;
     createInfo.presentMode = chosenPresentMode;
     createInfo.clipped = VK_TRUE;
     createInfo.oldSwapchain = swapchain_;
 
+    const bool wasRecreated = (swapchain_ != VK_NULL_HANDLE);
     VkSwapchainKHR newSwapchain = VK_NULL_HANDLE;
     res = vkCreateSwapchainKHR(device_.vkDevice(), &createInfo, nullptr, &newSwapchain);
     if (res != VK_SUCCESS) {
+        if (res == VK_ERROR_DEVICE_LOST) {
+            device_.notifyDeviceLost("vkCreateSwapchainKHR");
+        }
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res, "vkCreateSwapchainKHR");
     }
 
@@ -212,11 +344,32 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
     vkFormat_ = chosenFormat.format;
     format_ = fromVkFormat(vkFormat_);
     extent_ = Extent2D{chosenExtent.width, chosenExtent.height};
+    needsResize_ = false;
+    if (wasRecreated) {
+        ++recreationCount_;
+    }
 
     u32 actualImageCount = 0u;
-    vkGetSwapchainImagesKHR(device_.vkDevice(), swapchain_, &actualImageCount, nullptr);
+    res = vkGetSwapchainImagesKHR(device_.vkDevice(), swapchain_, &actualImageCount, nullptr);
+    if (res != VK_SUCCESS) {
+        destroySwapchainResources();
+        return vkErrorStatus(StatusCode::DeviceCreationFailed, res, "vkGetSwapchainImagesKHR");
+    }
     std::vector<VkImage> images(actualImageCount);
-    vkGetSwapchainImagesKHR(device_.vkDevice(), swapchain_, &actualImageCount, images.data());
+    res = vkGetSwapchainImagesKHR(device_.vkDevice(), swapchain_, &actualImageCount, images.data());
+    if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
+        destroySwapchainResources();
+        return vkErrorStatus(StatusCode::DeviceCreationFailed, res, "vkGetSwapchainImagesKHR");
+    }
+    images.resize(actualImageCount);
+
+    // The device is idle here (initialize, or resize() after waitIdle): binary semaphores can be
+    // recreated safely, which also discards any state left by an out-of-date present.
+    Status syncSt = createSyncObjects(actualImageCount);
+    if (!syncSt.isOk()) {
+        destroySwapchainResources();
+        return syncSt;
+    }
 
     imageTextures_.reserve(actualImageCount);
     for (u32 i = 0u; i < actualImageCount; ++i) {
@@ -239,57 +392,127 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
         }
         imageTextures_.push_back(device_.registerExternalTexture(
             images[i], view, format_, extent_,
-            TextureUsage::ColorAttachment | TextureUsage::TransferDst));
+            transferDstSupported ? (TextureUsage::ColorAttachment | TextureUsage::TransferDst)
+                                 : TextureUsage::ColorAttachment));
     }
 
     return Status::ok();
 }
 
 Result<AcquiredImage> VulkanSwapchain::acquireNextImage(u64 timeoutNs) {
-    vkResetFences(device_.vkDevice(), 1u, &acquireFence_);
+    if (device_.isDeviceLost()) {
+        return Result<AcquiredImage>::error(StatusCode::DeviceLost,
+                                            "Cannot acquire swapchain image: device lost");
+    }
+    if (swapchain_ == VK_NULL_HANDLE || acquireSemaphores_.empty()) {
+        needsResize_ = true;
+        return Result<AcquiredImage>::error(StatusCode::SwapchainOutOfDate,
+                                            "Swapchain is not initialized");
+    }
+
+    // The ring holds imageCount + 1 semaphores, so the submit that consumed this one is normally
+    // long complete; this only blocks when the CPU runs more than a full swapchain ahead.
+    const u32 slot = nextAcquireSemaphore_;
+    if (acquireSemaphoreWaitValues_[slot] != 0ull) {
+        Status waitSt =
+            device_.waitTimeline(QueueType::Graphics, acquireSemaphoreWaitValues_[slot]);
+        if (!waitSt.isOk()) {
+            return waitSt;
+        }
+        acquireSemaphoreWaitValues_[slot] = 0ull;
+    }
+    const VkSemaphore acquireSem = acquireSemaphores_[slot];
+
     u32 imageIndex = 0u;
     const VkResult res = vkAcquireNextImageKHR(device_.vkDevice(), swapchain_, timeoutNs,
-                                               VK_NULL_HANDLE, acquireFence_, &imageIndex);
+                                               acquireSem, VK_NULL_HANDLE, &imageIndex);
     if (res == VK_ERROR_OUT_OF_DATE_KHR) {
+        needsResize_ = true;
         return Result<AcquiredImage>::error(StatusCode::SwapchainOutOfDate,
                                             "Swapchain is out of date");
     }
+    if (res == VK_ERROR_DEVICE_LOST) {
+        device_.notifyDeviceLost("vkAcquireNextImageKHR");
+        return vkErrorStatus(StatusCode::DeviceLost, res, "vkAcquireNextImageKHR");
+    }
     if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR) {
+        // VK_TIMEOUT / VK_NOT_READY: no semaphore signal operation was queued.
         return vkErrorStatus(StatusCode::InternalError, res, "vkAcquireNextImageKHR");
     }
-    const VkResult waitRes = vkWaitForFences(device_.vkDevice(), 1u, &acquireFence_, VK_TRUE, timeoutNs);
-    if (waitRes != VK_SUCCESS) {
-        return vkErrorStatus(StatusCode::InternalError, waitRes, "vkWaitForFences(Acquire)");
+    const bool suboptimal = (res == VK_SUBOPTIMAL_KHR);
+    if (suboptimal) {
+        needsResize_ = true;
     }
-    return AcquiredImage{imageIndex, imageTextures_[imageIndex]};
+
+    // GPU-side wait (no CPU stall): a command-buffer-less Graphics submit waits the acquire
+    // semaphore at ALL_COMMANDS; with vkQueueSubmit2 that wait also orders every Graphics
+    // submission issued afterwards (the frame's rendering and its layout transitions).
+    auto waitRes = device_.submitSemaphoreOperations(
+        QueueType::Graphics, acquireSem, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_NULL_HANDLE);
+    if (!waitRes) {
+        return waitRes.status();
+    }
+    acquireSemaphoreWaitValues_[slot] = waitRes.value();
+    nextAcquireSemaphore_ = (slot + 1u) % static_cast<u32>(acquireSemaphores_.size());
+    if (imageIndex >= imageTextures_.size()) {
+        return Result<AcquiredImage>::error(StatusCode::InternalError,
+                                            "vkAcquireNextImageKHR returned an invalid index");
+    }
+    return AcquiredImage{imageIndex, imageTextures_[imageIndex], suboptimal};
 }
 
 Status VulkanSwapchain::present(u32 imageIndex) {
-    // Ensure graphics queue finished rendering before presenting.
-    const u64 latest = device_.queueTimelineValue(QueueType::Graphics);
-    Status waitSt = device_.waitTimeline(QueueType::Graphics, latest);
-    if (!waitSt.isOk()) {
-        return waitSt;
+    if (device_.isDeviceLost()) {
+        return Status::error(StatusCode::DeviceLost, "Cannot present: device lost");
+    }
+    if (swapchain_ == VK_NULL_HANDLE || imageIndex >= renderFinishedSemaphores_.size()) {
+        return Status::error(StatusCode::InvalidArgument, "Invalid swapchain image index");
+    }
+    // Signal the image's render-finished semaphore after every Graphics submission issued so far
+    // (the signal's first synchronization scope covers all prior commands of the queue), then let
+    // the presentation engine wait on it. The CPU never waits for the GPU here.
+    const VkSemaphore renderFinished = renderFinishedSemaphores_[imageIndex];
+    auto sigRes = device_.submitSemaphoreOperations(QueueType::Graphics, VK_NULL_HANDLE,
+                                                    VK_PIPELINE_STAGE_2_NONE, renderFinished);
+    if (!sigRes) {
+        return sigRes.status();
     }
 
     VkPresentInfoKHR presentInfo{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    presentInfo.waitSemaphoreCount = 1u;
+    presentInfo.pWaitSemaphores = &renderFinished;
     presentInfo.swapchainCount = 1u;
     presentInfo.pSwapchains = &swapchain_;
     presentInfo.pImageIndices = &imageIndex;
 
-    const VkResult res = vkQueuePresentKHR(device_.vkQueue(QueueType::Graphics), &presentInfo);
+    const VkResult res = device_.queuePresent(QueueType::Graphics, presentInfo);
+    if (res == VK_SUBOPTIMAL_KHR) {
+        // The image was presented: success, but the swapchain should be recreated.
+        needsResize_ = true;
+        return Status::ok();
+    }
     if (res == VK_ERROR_OUT_OF_DATE_KHR) {
+        needsResize_ = true;
         return Status::error(StatusCode::SwapchainOutOfDate, "Swapchain out of date on present");
     }
-    if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR) {
+    if (res == VK_ERROR_DEVICE_LOST) {
+        device_.notifyDeviceLost("vkQueuePresentKHR");
+        return vkErrorStatus(StatusCode::DeviceLost, res, "vkQueuePresentKHR");
+    }
+    if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::InternalError, res, "vkQueuePresentKHR");
     }
     return Status::ok();
 }
 
 Status VulkanSwapchain::resize(Extent2D newExtent) {
+    if (device_.isDeviceLost()) {
+        return Status::error(StatusCode::DeviceLost, "Cannot resize swapchain: device lost");
+    }
     if (newExtent.width == 0u || newExtent.height == 0u) {
-        return Status::error(StatusCode::InvalidArgument, "Swapchain extent cannot be zero");
+        needsResize_ = true;
+        return Status::error(StatusCode::SwapchainOutOfDate,
+                             "Swapchain extent is zero (window minimized)");
     }
     Status st = device_.waitIdle();
     if (!st.isOk()) {

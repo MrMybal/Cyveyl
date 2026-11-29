@@ -1,7 +1,17 @@
 #include "cyveyl/renderer/Renderer.h"
+#include "cyveyl/scene/TextureManager.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <initializer_list>
+#include <mutex>
+#include <span>
+#include <vector>
 
 namespace cyveyl::renderer {
 
@@ -28,6 +38,20 @@ struct GtaoPushConstants {
     f32 bias = 0.08f;
 };
 
+struct GpuDdgiVolume {
+    cyprisme::Vec4 originCamRelAndSpacing{0.0f, 0.0f, 0.0f, 2.0f};
+    u32 gridDimX = 8u;
+    u32 gridDimY = 4u;
+    u32 gridDimZ = 8u;
+    u32 raysPerProbe = 64u;
+    cyprisme::Vec4 biasAndStrength{0.18f, 0.12f, 1.0f, 0.88f};
+    u32 irradianceSampledIndex = kInvalidBindlessIndex;
+    u32 visibilitySampledIndex = kInvalidBindlessIndex;
+    u32 samplerIndex = kInvalidBindlessIndex;
+    u32 flags = 0u; // bit0=enabled, bit1=historyValid
+};
+static_assert(sizeof(GpuDdgiVolume) == 64, "GpuDdgiVolume must be 64 bytes");
+
 struct ResolveScenePointers {
     u64 cameraAddr = 0ull;
     u64 meshesAddr = 0ull;
@@ -36,11 +60,25 @@ struct ResolveScenePointers {
     u64 materialsAddr = 0ull;
     u64 lightsAddr = 0ull;
     u64 skyAddr = 0ull;
-    cyprisme::Mat4 shadowViewProj{};
+    u64 decalsAddr = 0ull;
+    u64 clusterGridAddr = 0ull;
+    u64 clusterLightIndicesAddr = 0ull;
+    u64 vsmPageTableAddr = 0ull;
+    u64 padVsmPtr = 0ull;
+    cyprisme::Mat4 cascadeViewProj[4]{};
+    cyprisme::Mat4 localShadowViewProj[4]{};
+    cyprisme::Vec4 cascadeSplits{8.0f, 24.0f, 72.0f, 220.0f};
+    cyprisme::Vec4 clusterDepthParams{0.1f, 200.0f, 16.0f, 9.0f};
+    GpuDdgiVolume ddgiVolume{};
     u32 lightCount = 0u;
+    u32 decalCount = 0u;
+    u32 clusterGridZ = 24u;
+    u32 useClusteredLights = 0u;
     u32 visBufferSampledIndex = 0u;
     u32 depthSampledIndex = 0u;
     u32 shadowMapSampledIndex = kInvalidBindlessIndex;
+    u32 localShadowMapSampledIndex = kInvalidBindlessIndex;
+    u32 vsmPhysicalPoolSampledIndex = kInvalidBindlessIndex;
     u32 shadowSamplerIndex = kInvalidBindlessIndex;
     u32 gtaoSampledIndex = kInvalidBindlessIndex;
     u32 outHdrStorageIndex = 0u;
@@ -49,6 +87,297 @@ struct ResolveScenePointers {
     u32 height = 0u;
     u32 flags = 0u;
     u32 debugViewMode = 0u;
+    f32 cloudCoverage = 0.0f;
+    f32 shadowAtlasRes = 2048.0f;
+    f32 localShadowAtlasRes = 1024.0f;
+};
+
+struct VsmParamsGpu {
+    u64 cameraAddr = 0ull;
+    u64 meshesAddr = 0ull;
+    u64 instancesAddr = 0ull;
+    u64 tasksAddr = 0ull;
+    u64 pageRequestsAddr = 0ull;
+    u64 pageTableAddr = 0ull;
+    u64 activePagesAddr = 0ull;
+    u64 drawItemsAddr = 0ull;
+    u64 drawArgsAddr = 0ull;
+    u64 drawCountAddr = 0ull;
+    u64 vsmStatsAddr = 0ull;
+    u64 padPtr = 0ull;
+    cyprisme::Mat4 clipmapViewProj[4]{};
+    cyprisme::Vec4 clipmapSplits{10.0f, 28.0f, 75.0f, 220.0f};
+    u32 depthSampledIndex = 0u;
+    u32 width = 0u;
+    u32 height = 0u;
+    u32 taskCount = 0u;
+    u32 maxDraws = 0u;
+    u32 taskStride = 0u; // csVsmBuildDraws grid-stride (= dispatchX * 64)
+    u32 pad1 = 0u;
+    u32 pad2 = 0u;
+};
+
+struct DdgiUpdateParamsGpu {
+    GpuDdgiVolume volume{};
+    u64 rtMeshesAddr = 0ull;
+    u64 rtInstancesAddr = 0ull;
+    u64 materialsAddr = 0ull;
+    u64 lightsAddr = 0ull;
+    u64 skyAddr = 0ull;
+    u64 rayBufferAddr = 0ull;
+    u32 lightCount = 0u;
+    u32 tlasIndex = kInvalidBindlessIndex;
+    u32 irrStorageIndex = 0u;
+    u32 visStorageIndex = 0u;
+    u32 frameIndex = 0u;
+    u32 flags = 0u;
+    u32 pad0 = 0u;
+    u32 pad1 = 0u;
+};
+
+struct IblPrefilterPushGpu {
+    u32 srcEnvSampledIndex = 0u;
+    u32 samplerIndex = 0u;
+    u32 dstStorageIndex = 0u;
+    u32 dstWidth = 0u;
+    u32 dstHeight = 0u;
+    f32 roughness = 0.0f;
+    u32 sampleCount = 64u;
+    u32 pad0 = 0u;
+};
+
+struct ClusterLightCullParamsGpu {
+    u64 cameraAddr = 0ull;
+    u64 lightsAddr = 0ull;
+    u64 clusterGridAddr = 0ull;
+    u64 clusterLightIndicesAddr = 0ull;
+    u32 lightCount = 0u;
+    u32 gridX = 16u;
+    u32 gridY = 9u;
+    u32 gridZ = 24u;
+    u32 maxLightsPerCluster = 64u;
+    f32 nearZ = 0.1f;
+    f32 farZ = 200.0f;
+    u32 pad0 = 0u;
+};
+
+struct MotionBlurPushGpu {
+    u32 hdrInSampledIndex = 0u;
+    u32 motionSampledIndex = 0u;
+    u32 linearSamplerIndex = 0u;
+    u32 hdrOutStorageIndex = 0u;
+    u32 width = 0u;
+    u32 height = 0u;
+    f32 strength = 1.0f;
+    f32 maxVelocityPixels = 24.0f;
+};
+
+struct WboitAccumParamsGpu {
+    u64 cameraAddr = 0ull;
+    u64 meshesAddr = 0ull;
+    u64 instancesAddr = 0ull;
+    u64 visibleClustersAddr = 0ull;
+    u64 materialsAddr = 0ull;
+    u64 lightsAddr = 0ull;
+    u64 skyAddr = 0ull;
+    u32 lightCount = 0u;
+    u32 width = 0u;
+    u32 height = 0u;
+    u32 flags = 0u;
+    f32 depthWeightScale = 1.0f;
+    f32 cloudCoverage = 0.0f;
+    u32 pad0 = 0u;
+    u32 pad1 = 0u;
+};
+
+struct WboitCompositePushGpu {
+    u32 opaqueHdrSampledIndex = 0u;
+    u32 accumSampledIndex = 0u;
+    u32 revealageSampledIndex = 0u;
+    u32 outHdrStorageIndex = 0u;
+    u32 width = 0u;
+    u32 height = 0u;
+    u32 pad0 = 0u;
+    u32 pad1 = 0u;
+};
+
+struct HizSsrParamsGpu {
+    u64 cameraAddr = 0ull;
+    u64 meshesAddr = 0ull;
+    u64 instancesAddr = 0ull;
+    u64 visibleClustersAddr = 0ull;
+    u64 materialsAddr = 0ull;
+    u64 skyAddr = 0ull; // GpuSkyParams* (0 = legacy additive reflection without sky/IBL fallback)
+    u32 visBufferSampledIndex = 0u;
+    u32 depthSampledIndex = 0u;
+    u32 hizSampledIndex = 0u;
+    u32 hdrInSampledIndex = 0u;
+    u32 linearSamplerIndex = 0u;
+    u32 hdrOutStorageIndex = 0u;
+    u32 width = 0u;
+    u32 height = 0u;
+    f32 intensity = 0.85f;
+    f32 maxRoughness = 0.45f;
+    f32 maxDistance = 24.0f;
+    f32 thickness = 0.35f;
+};
+
+struct MipFeedbackParamsGpu {
+    u64 cameraAddr = 0ull;
+    u64 meshesAddr = 0ull;
+    u64 instancesAddr = 0ull;
+    u64 visibleClustersAddr = 0ull;
+    u64 materialsAddr = 0ull;
+    u64 outMinMipAddr = 0ull;
+    u32 visBufferSampledIndex = 0u;
+    u32 width = 0u;
+    u32 height = 0u;
+    u32 maxTrackedSlots = 2048u;
+    u32 stridePixels = 4u;
+    u32 pad0 = 0u;
+};
+
+struct StereoMultiviewParamsGpu {
+    u64 eyeCamerasAddr = 0ull;
+    u64 meshesAddr = 0ull;
+    u64 instancesAddr = 0ull;
+    u64 tasksAddr = 0ull;
+    u64 materialsAddr = 0ull;
+    u64 lightsAddr = 0ull;
+    u64 skyAddr = 0ull;
+    u64 padPtrAlign = 0ull;
+    cyprisme::Vec4 eyeOffsetFromRef[2]{};
+    u32 taskCount = 0u;
+    u32 lightCount = 0u;
+    u32 eyeWidth = 0u;
+    u32 eyeHeight = 0u;
+    u32 flags = 0u;
+    u32 pad0 = 0u;
+    u32 pad1 = 0u;
+    u32 pad2 = 0u;
+};
+
+struct StereoToneMapPushGpu {
+    u64 eyeCamerasAddr = 0ull;
+    u64 skyAddr = 0ull;
+    u32 hdrArraySampledIndex = 0u;
+    u32 depthArraySampledIndex = 0u;
+    u32 outLdrArrayStorageIndex = 0u;
+    u32 eyeWidth = 0u;
+    u32 eyeHeight = 0u;
+    f32 exposure = 1.0f;
+    u32 flags = 0u;
+    u32 pad0 = 0u;
+};
+
+struct HistogramExposurePushGpu {
+    u64 histogramBufferAddr = 0ull;
+    u64 exposureBufferAddr = 0ull;
+    u32 hdrSampledIndex = 0u;
+    u32 width = 0u;
+    u32 height = 0u;
+    f32 minLogLum = -8.0f;
+    f32 invLogLumRange = 1.0f / 14.0f;
+    f32 adaptSpeed = 0.25f;
+    f32 exposureBias = 0.0f;
+    u32 pad0 = 0u;
+};
+
+struct LightShaftsPushGpu {
+    u32 hdrInSampledIndex = 0u;
+    u32 depthSampledIndex = 0u;
+    u32 linearSamplerIndex = 0u;
+    u32 hdrOutStorageIndex = 0u;
+    u32 width = 0u;
+    u32 height = 0u;
+    f32 sunUvX = 0.5f;
+    f32 sunUvY = 0.2f;
+    f32 intensity = 0.45f;
+    f32 decay = 0.94f;
+    f32 density = 0.85f;
+    f32 sunVisibility = 1.0f;
+};
+
+struct FxaaLensPushGpu {
+    u32 ldrInSampledIndex = 0u;
+    u32 linearSamplerIndex = 0u;
+    u32 ldrOutStorageIndex = 0u;
+    u32 width = 0u;
+    u32 height = 0u;
+    u32 flags = 0u;
+    f32 chromaticAberration = 0.0f;
+    f32 vignetteIntensity = 0.0f;
+    f32 filmGrainIntensity = 0.0f;
+    u32 frameIndex = 0u;
+    u32 pad0 = 0u;
+    u32 pad1 = 0u;
+};
+
+constexpr u32 kMaxMipFeedbackSlots = 2048u;
+
+struct DepthOfFieldParamsGpu {
+    u64 cameraAddr = 0ull;
+    u32 hdrInSampledIndex = 0u;
+    u32 depthSampledIndex = 0u;
+    u32 linearSamplerIndex = 0u;
+    u32 hdrOutStorageIndex = 0u;
+    u32 width = 0u;
+    u32 height = 0u;
+    f32 focusDistance = 4.0f;
+    f32 apertureFStop = 2.8f;
+    f32 focalLengthMm = 50.0f;
+    f32 maxBlurPixels = 12.0f;
+    u32 pad0 = 0u;
+    u32 pad1 = 0u;
+};
+
+struct ScreenSpaceRefractionParamsGpu {
+    u64 cameraAddr = 0ull;
+    u64 meshesAddr = 0ull;
+    u64 instancesAddr = 0ull;
+    u64 visibleClustersAddr = 0ull;
+    u64 materialsAddr = 0ull;
+    u64 lightsAddr = 0ull;
+    u64 skyAddr = 0ull;
+    u32 lightCount = 0u;
+    u32 opaqueHdrSampledIndex = 0u;
+    u32 translucentVisSampledIndex = 0u;
+    u32 linearSamplerIndex = 0u;
+    u32 outHdrStorageIndex = 0u;
+    u32 width = 0u;
+    u32 height = 0u;
+    u32 flags = 0u;
+};
+
+struct VolumetricFogParamsGpu {
+    u64 cameraAddr = 0ull;
+    u64 skyAddr = 0ull;
+    u64 rtMeshesAddr = 0ull;
+    u64 rtInstancesAddr = 0ull;
+    u64 materialsAddr = 0ull;
+    cyprisme::Mat4 cascadeViewProj[4]{};
+    cyprisme::Vec4 cascadeSplits{8.0f, 24.0f, 72.0f, 220.0f};
+    cyprisme::Vec4 fogParams{0.025f, 0.15f, 0.65f, -1.0f};
+    cyprisme::Vec4 rangeParams{0.25f, 120.0f, 2048.0f, 0.0f};
+    u32 froxelW = 64u;
+    u32 froxelH = 36u;
+    u32 froxelSlices = 32u;
+    u32 tlasIndex = kInvalidBindlessIndex;
+    u32 shadowMapSampledIndex = kInvalidBindlessIndex;
+    u32 shadowSamplerIndex = kInvalidBindlessIndex;
+    u32 scatterStorageIndex = 0u;
+    u32 scatterSampledIndex = 0u;
+    u32 accumStorageIndex = 0u;
+    u32 accumSampledIndex = 0u;
+    u32 depthSampledIndex = 0u;
+    u32 hdrInSampledIndex = 0u;
+    u32 hdrOutStorageIndex = 0u;
+    u32 width = 0u;
+    u32 height = 0u;
+    u32 flags = 0u; // bit0 = shadows, bit1 = VSM (vsmPageTableAddr) instead of CSM
+    u64 vsmPageTableAddr = 0ull;
+    u32 vsmPhysicalPoolSampledIndex = kInvalidBindlessIndex;
+    u32 pad0 = 0u;
 };
 
 struct ResolvePushConstants {
@@ -65,6 +394,8 @@ struct HybridParamsGpu {
     u64 materialsAddr = 0ull;
     u64 lightsAddr = 0ull;
     u64 skyAddr = 0ull;
+    u64 padDdgiAlign = 0ull;
+    GpuDdgiVolume ddgiVolume{};
     u32 lightCount = 0u;
     u32 tlasIndex = kInvalidBindlessIndex;
     u32 visBufferSampledIndex = 0u;
@@ -73,7 +404,7 @@ struct HybridParamsGpu {
     u32 width = 0u;
     u32 height = 0u;
     u32 flags = 0u;
-    u32 pad0 = 0u;
+    f32 cloudCoverage = 0.0f;
 };
 
 struct PathTraceParamsGpu {
@@ -92,7 +423,7 @@ struct PathTraceParamsGpu {
     u32 maxBounces = 4u;
     u32 sampleIndex = 0u;
     u32 flags = 0u;
-    u32 pad0 = 0u;
+    f32 cloudCoverage = 0.0f;
 };
 
 struct WavefrontPrimaryParamsGpu {
@@ -269,7 +600,27 @@ struct ToneMapPushConstants {
     u32 toneMapOp = 0u;
     f32 manualExposure = 1.0f;
     u32 useAutoExposure = 1u;
+    u32 lutSampledIndex = kInvalidBindlessIndex;
+    u32 lutSamplerIndex = kInvalidBindlessIndex;
+    u32 lutSize = 16u;
+    f32 lutStrength = 1.0f;
 };
+
+cyprisme::Mat4 makePerspectiveReversedZ(f32 fovYRad, f32 zNear, f32 zFar) noexcept {
+    cyprisme::Mat4 p{};
+    for (int i = 0; i < 16; ++i) {
+        p.m[i] = 0.0f;
+    }
+    const f32 f = 1.0f / std::max(std::tan(fovYRad * 0.5f), 1e-4f);
+    const f32 invRange = 1.0f / std::max(zFar - zNear, 0.1f);
+    p.at(0, 0) = f;
+    p.at(1, 1) = -f; // Vulkan Y down
+    p.at(2, 2) = zNear * invRange;
+    p.at(2, 3) = -1.0f;
+    p.at(3, 2) = (zFar * zNear) * invRange;
+    p.at(3, 3) = 0.0f;
+    return p;
+}
 
 cyprisme::Mat4 makeOrthoReversedZ(f32 halfExtent, f32 zNear, f32 zFar) noexcept {
     cyprisme::Mat4 p{};
@@ -318,6 +669,57 @@ cyprisme::Mat4 makeLookAtView(const cyprisme::Vec3& eye, const cyprisme::Vec3& t
     return v;
 }
 
+
+// --- Host <-> Slang layout guards -----------------------------------------------------------
+// All parameter blocks below are read through buffer device addresses / push constants with
+// `-fvk-use-scalar-layout`: the Slang struct size is the end offset of the last member.
+#define CYVEYL_ASSERT_GPU_LAYOUT(T, lastMember, bytes)                                           \
+    static_assert(offsetof(T, lastMember) + sizeof(T::lastMember) == (bytes),                     \
+                  #T " must match its Slang declaration (scalar layout)")
+
+CYVEYL_ASSERT_GPU_LAYOUT(ShadowPushConstants, pad2, 104);
+CYVEYL_ASSERT_GPU_LAYOUT(GtaoPushConstants, bias, 32);
+CYVEYL_ASSERT_GPU_LAYOUT(GpuDdgiVolume, flags, 64);
+CYVEYL_ASSERT_GPU_LAYOUT(ResolveScenePointers, localShadowAtlasRes, 784);
+CYVEYL_ASSERT_GPU_LAYOUT(VsmParamsGpu, pad2, 400);
+CYVEYL_ASSERT_GPU_LAYOUT(DdgiUpdateParamsGpu, pad1, 144);
+CYVEYL_ASSERT_GPU_LAYOUT(IblPrefilterPushGpu, pad0, 32);
+CYVEYL_ASSERT_GPU_LAYOUT(ClusterLightCullParamsGpu, pad0, 64);
+CYVEYL_ASSERT_GPU_LAYOUT(MotionBlurPushGpu, maxVelocityPixels, 32);
+CYVEYL_ASSERT_GPU_LAYOUT(WboitAccumParamsGpu, pad1, 88);
+CYVEYL_ASSERT_GPU_LAYOUT(WboitCompositePushGpu, pad1, 32);
+CYVEYL_ASSERT_GPU_LAYOUT(HizSsrParamsGpu, thickness, 96);
+CYVEYL_ASSERT_GPU_LAYOUT(MipFeedbackParamsGpu, pad0, 72);
+CYVEYL_ASSERT_GPU_LAYOUT(StereoMultiviewParamsGpu, pad2, 128);
+CYVEYL_ASSERT_GPU_LAYOUT(StereoToneMapPushGpu, pad0, 48);
+CYVEYL_ASSERT_GPU_LAYOUT(HistogramExposurePushGpu, pad0, 48);
+CYVEYL_ASSERT_GPU_LAYOUT(LightShaftsPushGpu, sunVisibility, 48);
+CYVEYL_ASSERT_GPU_LAYOUT(FxaaLensPushGpu, pad1, 48);
+CYVEYL_ASSERT_GPU_LAYOUT(DepthOfFieldParamsGpu, pad1, 56);
+CYVEYL_ASSERT_GPU_LAYOUT(ScreenSpaceRefractionParamsGpu, flags, 88);
+CYVEYL_ASSERT_GPU_LAYOUT(VolumetricFogParamsGpu, pad0, 424);
+static_assert(offsetof(VolumetricFogParamsGpu, fogParams) == 312, "VolumetricFogParams::fogParams");
+static_assert(offsetof(VolumetricFogParamsGpu, vsmPageTableAddr) == 408,
+              "VolumetricFogParams::vsmPageTableAddr");
+static_assert(offsetof(VolumetricFogParamsGpu, vsmPhysicalPoolSampledIndex) == 416,
+              "VolumetricFogParams::vsmPhysicalPoolSampledIndex");
+CYVEYL_ASSERT_GPU_LAYOUT(ResolvePushConstants, paramsAddr, 8);
+CYVEYL_ASSERT_GPU_LAYOUT(HybridParamsGpu, cloudCoverage, 180);
+CYVEYL_ASSERT_GPU_LAYOUT(PathTraceParamsGpu, cloudCoverage, 88);
+CYVEYL_ASSERT_GPU_LAYOUT(WavefrontPrimaryParamsGpu, pad0, 120);
+CYVEYL_ASSERT_GPU_LAYOUT(WavefrontSortParamsGpu, pad1, 52);
+CYVEYL_ASSERT_GPU_LAYOUT(RestirDiParamsGpu, pad1, 116);
+CYVEYL_ASSERT_GPU_LAYOUT(WavefrontTraceParamsGpu, pad2, 104);
+CYVEYL_ASSERT_GPU_LAYOUT(RestirGiParamsGpu, pad2, 112);
+CYVEYL_ASSERT_GPU_LAYOUT(SvgfTemporalPushGpu, historyValid, 64);
+CYVEYL_ASSERT_GPU_LAYOUT(SvgfAtrousPushGpu, pad0, 48);
+CYVEYL_ASSERT_GPU_LAYOUT(TaaPushConstants, historyValid, 32);
+CYVEYL_ASSERT_GPU_LAYOUT(AutoExposurePushConstants, exposureBias, 28);
+CYVEYL_ASSERT_GPU_LAYOUT(BloomPushConstants, bloomSampledIndex, 32);
+CYVEYL_ASSERT_GPU_LAYOUT(ToneMapPushConstants, lutStrength, 52);
+#undef CYVEYL_ASSERT_GPU_LAYOUT
+
+
 } // namespace
 
 Renderer::~Renderer() {
@@ -326,22 +728,38 @@ Renderer::~Renderer() {
 
 Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys,
                             const RendererDesc& desc) {
+    // Releases the previous device's resources. Registered extensions receive onUnregister() but
+    // stay registered: they are re-registered against the new device at the end of initialize().
     shutdown();
     device_ = &device;
+    shaderSys_ = &shaderSys;
+    shaderSourceRoot_ = desc.shaderSourceRoot;
+    precompiledSpvDir_ = desc.precompiledSpvDir;
     shadowMapResolution_ = std::max(256u, desc.shadowMapResolution);
+    transientPool_ = std::make_unique<graph::TransientResourcePool>(device, 8u);
+
+    // Every error path releases everything created so far and leaves the Renderer uninitialized.
+    auto fail = [this](Status st) -> Status {
+        shutdown();
+        return st;
+    };
 
     Status st = visPipeline_.initialize(device, shaderSys, desc.shaderSourceRoot,
                                         desc.precompiledSpvDir);
     if (!st.isOk()) {
-        return st;
+        return fail(st);
     }
 
     auto loadStage = [&](std::string key, std::string rel, std::string entry,
-                         rhi::ShaderStage stage, std::string spv) -> Result<rhi::ShaderHandle> {
+                         rhi::ShaderStage stage, std::string spv,
+                         std::vector<std::string> capabilities = {},
+                         std::vector<std::string> defines = {}) -> Result<rhi::ShaderHandle> {
         shader::ShaderCompileRequest req{};
         req.sourcePath = desc.shaderSourceRoot / rel;
         req.entryPoint = std::move(entry);
         req.stage = stage;
+        req.defines = std::move(defines);
+        req.capabilities = std::move(capabilities);
         req.precompiledSpirvPath = desc.precompiledSpvDir / spv;
         return shaderSys.registerShader(std::move(key), req);
     };
@@ -355,6 +773,19 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
     auto csResolve =
         loadStage("Cyveyl.VisResolveCS", "cyveyl/raster/VisibilityResolve.slang",
                   "csVisibilityResolve", rhi::ShaderStage::Compute, "VisibilityResolve.cs.spv");
+    auto csSsRefract = loadStage("Cyveyl.ScreenSpaceRefractCS",
+                                 "cyveyl/raster/ScreenSpaceRefraction.slang",
+                                 "csScreenSpaceRefraction", rhi::ShaderStage::Compute,
+                                 "ScreenSpaceRefraction.cs.spv");
+    auto csVolInj = loadStage("Cyveyl.VolumetricInjectCS", "cyveyl/atmosphere/VolumetricFog.slang",
+                              "csVolumetricInject", rhi::ShaderStage::Compute,
+                              "VolumetricInject.cs.spv");
+    auto csVolAcc =
+        loadStage("Cyveyl.VolumetricAccumCS", "cyveyl/atmosphere/VolumetricFog.slang",
+                  "csVolumetricAccumulate", rhi::ShaderStage::Compute, "VolumetricAccumulate.cs.spv");
+    auto csVolComp =
+        loadStage("Cyveyl.VolumetricCompCS", "cyveyl/atmosphere/VolumetricFog.slang",
+                  "csVolumetricComposite", rhi::ShaderStage::Compute, "VolumetricComposite.cs.spv");
     auto csTaa = loadStage("Cyveyl.TaaCS", "cyveyl/postprocess/Taa.slang", "csTaa",
                            rhi::ShaderStage::Compute, "Taa.cs.spv");
     auto csExp = loadStage("Cyveyl.AutoExpCS", "cyveyl/postprocess/AutoExposure.slang",
@@ -363,12 +794,25 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
                              rhi::ShaderStage::Compute, "Bloom.cs.spv");
     auto csTone = loadStage("Cyveyl.ToneMapCS", "cyveyl/postprocess/ToneMapAgX.slang",
                             "csToneMapAgX", rhi::ShaderStage::Compute, "ToneMapAgX.cs.spv");
+    auto csIblIrr = loadStage("Cyveyl.IblIrrCS", "cyveyl/atmosphere/IblPrefilter.slang",
+                              "csPrefilterIrradiance", rhi::ShaderStage::Compute,
+                              "IblPrefilterIrradiance.cs.spv");
+    auto csIblSpec = loadStage("Cyveyl.IblSpecCS", "cyveyl/atmosphere/IblPrefilter.slang",
+                               "csPrefilterSpecular", rhi::ShaderStage::Compute,
+                               "IblPrefilterSpecular.cs.spv");
+    auto csClusterLights = loadStage("Cyveyl.ClusterLightsCS", "cyveyl/raster/ClusteredLights.slang",
+                                     "csClusterLightCull", rhi::ShaderStage::Compute,
+                                     "ClusteredLights.cs.spv");
+    auto csMotionBlur = loadStage("Cyveyl.MotionBlurCS", "cyveyl/postprocess/MotionBlur.slang",
+                                  "csMotionBlur", rhi::ShaderStage::Compute, "MotionBlur.cs.spv");
+    auto csDof = loadStage("Cyveyl.DepthOfFieldCS", "cyveyl/postprocess/DepthOfField.slang",
+                           "csDepthOfField", rhi::ShaderStage::Compute, "DepthOfField.cs.spv");
 
-    if (!vsShadow || !fsShadow || !csGtao || !csResolve || !csTaa || !csExp || !csBloom ||
-        !csTone) {
-        shutdown();
-        return Status::error(StatusCode::ShaderCompileFailed,
-                             "Failed to register one or more Pure Raster shaders");
+    if (!vsShadow || !fsShadow || !csGtao || !csResolve || !csSsRefract || !csVolInj ||
+        !csVolAcc || !csVolComp || !csTaa || !csExp || !csBloom || !csTone || !csIblIrr ||
+        !csIblSpec || !csClusterLights || !csMotionBlur || !csDof) {
+        return fail(Status::error(StatusCode::ShaderCompileFailed,
+                                  "Failed to register one or more Pure Raster / v0.5 shaders"));
     }
 
     rhi::GraphicsPipelineDesc shDesc{};
@@ -384,24 +828,51 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
     auto pGtao = device_->createComputePipeline({csGtao.value(), "Cyveyl.Pipeline.GTAO"});
     auto pResolve =
         device_->createComputePipeline({csResolve.value(), "Cyveyl.Pipeline.VisResolve"});
+    auto pSsRefract = device_->createComputePipeline(
+        {csSsRefract.value(), "Cyveyl.Pipeline.ScreenSpaceRefraction"});
+    auto pVolInj =
+        device_->createComputePipeline({csVolInj.value(), "Cyveyl.Pipeline.VolumetricInject"});
+    auto pVolAcc =
+        device_->createComputePipeline({csVolAcc.value(), "Cyveyl.Pipeline.VolumetricAccum"});
+    auto pVolComp =
+        device_->createComputePipeline({csVolComp.value(), "Cyveyl.Pipeline.VolumetricComposite"});
+    auto pIblIrr =
+        device_->createComputePipeline({csIblIrr.value(), "Cyveyl.Pipeline.IblIrradiance"});
+    auto pIblSpec =
+        device_->createComputePipeline({csIblSpec.value(), "Cyveyl.Pipeline.IblSpecular"});
+    auto pClusterLights =
+        device_->createComputePipeline({csClusterLights.value(), "Cyveyl.Pipeline.ClusterLights"});
+    auto pMotionBlur =
+        device_->createComputePipeline({csMotionBlur.value(), "Cyveyl.Pipeline.MotionBlur"});
+    auto pDof = device_->createComputePipeline({csDof.value(), "Cyveyl.Pipeline.DepthOfField"});
     auto pTaa = device_->createComputePipeline({csTaa.value(), "Cyveyl.Pipeline.TAA"});
     auto pExp = device_->createComputePipeline({csExp.value(), "Cyveyl.Pipeline.AutoExposure"});
     auto pBloom = device_->createComputePipeline({csBloom.value(), "Cyveyl.Pipeline.Bloom"});
     auto pTone = device_->createComputePipeline({csTone.value(), "Cyveyl.Pipeline.ToneMapAgX"});
 
-    if (!pShadow || !pGtao || !pResolve || !pTaa || !pExp || !pBloom || !pTone) {
-        shutdown();
-        return Status::error(StatusCode::PipelineCreationFailed,
-                             "Failed to create one or more Pure Raster pipelines");
+    // Adopt every created pipeline first so that fail() destroys them
+    if (pShadow) shadowPipeline_ = pShadow.value();
+    if (pGtao) gtaoPipeline_ = pGtao.value();
+    if (pResolve) resolvePipeline_ = pResolve.value();
+    if (pSsRefract) ssRefractionPipeline_ = pSsRefract.value();
+    if (pVolInj) volumetricInjectPipeline_ = pVolInj.value();
+    if (pVolAcc) volumetricAccumPipeline_ = pVolAcc.value();
+    if (pVolComp) volumetricCompositePipeline_ = pVolComp.value();
+    if (pIblIrr) iblIrradiancePipeline_ = pIblIrr.value();
+    if (pIblSpec) iblSpecularPipeline_ = pIblSpec.value();
+    if (pClusterLights) clusterLightCullPipeline_ = pClusterLights.value();
+    if (pMotionBlur) motionBlurPipeline_ = pMotionBlur.value();
+    if (pDof) dofPipeline_ = pDof.value();
+    if (pTaa) taaPipeline_ = pTaa.value();
+    if (pExp) autoExposurePipeline_ = pExp.value();
+    if (pBloom) bloomPipeline_ = pBloom.value();
+    if (pTone) toneMapPipeline_ = pTone.value();
+    if (!pShadow || !pGtao || !pResolve || !pSsRefract || !pVolInj || !pVolAcc || !pVolComp ||
+        !pIblIrr || !pIblSpec || !pClusterLights || !pMotionBlur || !pDof || !pTaa || !pExp ||
+        !pBloom || !pTone) {
+        return fail(Status::error(StatusCode::PipelineCreationFailed,
+                                  "Failed to create one or more Pure Raster / v0.5 pipelines"));
     }
-
-    shadowPipeline_ = pShadow.value();
-    gtaoPipeline_ = pGtao.value();
-    resolvePipeline_ = pResolve.value();
-    taaPipeline_ = pTaa.value();
-    autoExposurePipeline_ = pExp.value();
-    bloomPipeline_ = pBloom.value();
-    toneMapPipeline_ = pTone.value();
 
     rhi::SamplerDesc sampDesc{};
     sampDesc.minFilter = rhi::FilterMode::Linear;
@@ -410,23 +881,107 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
     sampDesc.debugName = "Cyveyl.LinearClampSampler";
     auto sampRes = device_->createSampler(sampDesc);
     if (!sampRes) {
-        shutdown();
-        return sampRes.status();
+        return fail(sampRes.status());
     }
     linearSampler_ = sampRes.value();
 
-    rhi::BufferDesc paramBufDesc{};
-    paramBufDesc.size = sizeof(ResolveScenePointers);
-    paramBufDesc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
-                         rhi::BufferUsage::TransferDst;
-    paramBufDesc.memory = rhi::MemoryUsage::CpuToGpu;
-    paramBufDesc.debugName = "Cyveyl.ResolveParams";
-    auto rpRes = device_->createBuffer(paramBufDesc);
-    if (!rpRes) {
-        shutdown();
-        return rpRes.status();
+    auto destroyRing = [this](SlotBuffers& ring) {
+        for (auto& b : ring) {
+            if (b.valid()) {
+                device_->destroyBuffer(b);
+            }
+            b = {};
+        }
+    };
+    // Creates one host-visible parameter buffer per frame slot; all-or-nothing.
+    auto createRingParamBuf = [&](u64 sz, const char* name, SlotBuffers& ring) -> Status {
+        rhi::BufferDesc bd{};
+        bd.size = alignUp(sz, 16ull);
+        bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
+                   rhi::BufferUsage::TransferDst;
+        bd.memory = rhi::MemoryUsage::CpuToGpu;
+        bd.debugName = name;
+        for (u32 i = 0u; i < kMaxFramesInFlight; ++i) {
+            auto r = device_->createBuffer(bd);
+            if (!r) {
+                destroyRing(ring);
+                return r.status();
+            }
+            ring[i] = r.value();
+        }
+        return Status::ok();
+    };
+    // Optional feature whose per-frame resources failed to allocate: disable it (pipelines
+    // destroyed, so every `pipeline.valid()` gate turns the feature off) with a logged warning.
+    auto disableFeature = [&](const char* feature, const Status& why,
+                              std::initializer_list<rhi::PipelineHandle*> pipelines,
+                              std::initializer_list<SlotBuffers*> rings) {
+        std::fprintf(stderr, "[Cyveyl] Warning: %s disabled (resource allocation failed: %s)\n",
+                     feature, why.message.c_str());
+        for (rhi::PipelineHandle* p : pipelines) {
+            if (p->valid()) {
+                device_->destroyPipeline(*p);
+            }
+            *p = {};
+        }
+        for (SlotBuffers* r : rings) {
+            destroyRing(*r);
+        }
+    };
+
+    {
+        Status ringSt = createRingParamBuf(sizeof(ResolveScenePointers), "Cyveyl.ResolveParams",
+                                           resolveParamsBuf_);
+        if (ringSt.isOk()) {
+            ringSt = createRingParamBuf(sizeof(ScreenSpaceRefractionParamsGpu),
+                                        "Cyveyl.ScreenSpaceRefractionParams",
+                                        ssRefractionParamsBuf_);
+        }
+        if (ringSt.isOk()) {
+            ringSt = createRingParamBuf(sizeof(VolumetricFogParamsGpu),
+                                        "Cyveyl.VolumetricFogParams", volumetricFogParamsBuf_);
+        }
+        if (ringSt.isOk()) {
+            ringSt = createRingParamBuf(sizeof(ClusterLightCullParamsGpu),
+                                        "Cyveyl.ClusterLightParams", clusterLightParamsBuf_);
+        }
+        if (ringSt.isOk()) {
+            ringSt = createRingParamBuf(sizeof(DepthOfFieldParamsGpu), "Cyveyl.DofParams",
+                                        dofParamsBuf_);
+        }
+        if (!ringSt.isOk()) {
+            return fail(Status::error(StatusCode::AllocationFailed,
+                                      "Failed to allocate per-frame parameter ring buffers"));
+        }
     }
-    resolveParamsBuf_ = rpRes.value();
+
+    // Clustered light grid buffers, one set per frame slot (written on AsyncCompute every frame)
+    // (16 x 9 x 24 = 3456 clusters, up to 128 lights/cluster)
+    {
+        constexpr u64 kClusterCount = 16ull * 9ull * 24ull;
+        constexpr u64 kMaxLightsPerCluster = 128ull;
+        rhi::BufferDesc gridDesc{};
+        gridDesc.size = kClusterCount * 8ull;
+        gridDesc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
+                         rhi::BufferUsage::TransferDst;
+        gridDesc.memory = rhi::MemoryUsage::GpuOnly;
+        gridDesc.debugName = "Cyveyl.ClusterLightGrid";
+        rhi::BufferDesc idxDesc = gridDesc;
+        idxDesc.size = kClusterCount * kMaxLightsPerCluster * sizeof(u32);
+        idxDesc.debugName = "Cyveyl.ClusterLightIndices";
+        for (u32 slot = 0u; slot < kMaxFramesInFlight; ++slot) {
+            auto gRes = device_->createBuffer(gridDesc);
+            if (!gRes) {
+                return fail(gRes.status());
+            }
+            clusterLightGridBuf_[slot] = gRes.value();
+            auto iRes = device_->createBuffer(idxDesc);
+            if (!iRes) {
+                return fail(iRes.status());
+            }
+            clusterLightIndicesBuf_[slot] = iRes.value();
+        }
+    }
 
     rhi::BufferDesc expBufDesc{};
     expBufDesc.size = 16ull;
@@ -436,8 +991,7 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
     expBufDesc.debugName = "Cyveyl.AutoExposureState";
     auto expRes = device_->createBuffer(expBufDesc);
     if (!expRes) {
-        shutdown();
-        return expRes.status();
+        return fail(expRes.status());
     }
     exposureBuf_ = expRes.value();
     const f32 initExp[4] = {1.0f, 0.18f, 0.0f, 0.0f};
@@ -469,24 +1023,12 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
             }
         }
 
-        rhi::BufferDesc hybDesc{};
-        hybDesc.size = sizeof(HybridParamsGpu);
-        hybDesc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
-                        rhi::BufferUsage::TransferDst;
-        hybDesc.memory = rhi::MemoryUsage::CpuToGpu;
-        hybDesc.debugName = "Cyveyl.HybridParams";
-        if (auto r = device_->createBuffer(hybDesc)) {
-            hybridParamsBuf_ = r.value();
-        }
-
-        rhi::BufferDesc ptDesc{};
-        ptDesc.size = sizeof(PathTraceParamsGpu);
-        ptDesc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
-                       rhi::BufferUsage::TransferDst;
-        ptDesc.memory = rhi::MemoryUsage::CpuToGpu;
-        ptDesc.debugName = "Cyveyl.PathTraceParams";
-        if (auto r = device_->createBuffer(ptDesc)) {
-            ptParamsBuf_ = r.value();
+        if (hybridPipeline_.valid()) {
+            Status s = createRingParamBuf(sizeof(HybridParamsGpu), "Cyveyl.HybridParams",
+                                          hybridParamsBuf_);
+            if (!s.isOk()) {
+                disableFeature("Hybrid lighting", s, {&hybridPipeline_}, {&hybridParamsBuf_});
+            }
         }
 
         // Jalon 4 — Real-Time Wavefront Path Tracing + ReSTIR DI/GI + SVGF Denoiser pipelines
@@ -530,191 +1072,1462 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
                               "SvgfAtrous.cs.spv", "Cyveyl.Pipeline.SvgfAtrous",
                               svgfAtrousPipeline_);
 
-        auto createParamBuf = [&](u64 sz, const char* name, rhi::BufferHandle& dst) {
-            rhi::BufferDesc bd{};
-            bd.size = alignUp(sz, 16ull);
-            bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
-                       rhi::BufferUsage::TransferDst;
-            bd.memory = rhi::MemoryUsage::CpuToGpu;
-            bd.debugName = name;
-            if (auto r = device_->createBuffer(bd)) {
-                dst = r.value();
+        {
+            Status s = createRingParamBuf(sizeof(WavefrontPrimaryParamsGpu),
+                                          "Cyveyl.WfPrimaryParams", wfPrimaryParamsBuf_);
+            if (s.isOk()) {
+                s = createRingParamBuf(sizeof(WavefrontSortParamsGpu), "Cyveyl.WfSortParams",
+                                       wfSortParamsBuf_);
             }
-        };
-        createParamBuf(sizeof(WavefrontPrimaryParamsGpu), "Cyveyl.WfPrimaryParams",
-                       wfPrimaryParamsBuf_);
-        createParamBuf(sizeof(WavefrontSortParamsGpu), "Cyveyl.WfSortParams", wfSortParamsBuf_);
-        createParamBuf(sizeof(RestirDiParamsGpu), "Cyveyl.RestirDiParams", restirDiParamsBuf_);
-        createParamBuf(sizeof(WavefrontTraceParamsGpu), "Cyveyl.WfTraceParams", wfTraceParamsBuf_);
-        createParamBuf(sizeof(RestirGiParamsGpu), "Cyveyl.RestirGiParams", restirGiParamsBuf_);
+            if (s.isOk()) {
+                s = createRingParamBuf(sizeof(RestirDiParamsGpu), "Cyveyl.RestirDiParams",
+                                       restirDiParamsBuf_);
+            }
+            if (s.isOk()) {
+                s = createRingParamBuf(sizeof(WavefrontTraceParamsGpu), "Cyveyl.WfTraceParams",
+                                       wfTraceParamsBuf_);
+            }
+            if (s.isOk()) {
+                s = createRingParamBuf(sizeof(RestirGiParamsGpu), "Cyveyl.RestirGiParams",
+                                       restirGiParamsBuf_);
+            }
+            if (!s.isOk()) {
+                disableFeature("Real-time wavefront path tracing", s,
+                               {&wfPrimaryPipeline_, &wfBucketPrefixPipeline_,
+                                &wfBucketScatterPipeline_, &restirDiInitialPipeline_,
+                                &restirDiReusePipeline_, &wfTracePipeline_,
+                                &restirGiReusePipeline_, &svgfTemporalPipeline_,
+                                &svgfAtrousPipeline_},
+                               {&wfPrimaryParamsBuf_, &wfSortParamsBuf_, &restirDiParamsBuf_,
+                                &wfTraceParamsBuf_, &restirGiParamsBuf_});
+            }
+        }
+
+        // v0.6 — DDGI Ray-Traced Irradiance & Chebyshev Visibility Probes (8x4x8 = 256 probes)
+        createOptionalCompute("Cyveyl.DdgiTraceCS", "cyveyl/lighting/Ddgi.slang",
+                              "csDdgiTraceProbes", "DdgiTraceProbes.cs.spv",
+                              "Cyveyl.Pipeline.DdgiTrace", ddgiTracePipeline_);
+        createOptionalCompute("Cyveyl.DdgiIrrCS", "cyveyl/lighting/Ddgi.slang",
+                              "csDdgiUpdateIrradiance", "DdgiUpdateIrradiance.cs.spv",
+                              "Cyveyl.Pipeline.DdgiIrradiance", ddgiIrrPipeline_);
+        createOptionalCompute("Cyveyl.DdgiVisCS", "cyveyl/lighting/Ddgi.slang",
+                              "csDdgiUpdateVisibility", "DdgiUpdateVisibility.cs.spv",
+                              "Cyveyl.Pipeline.DdgiVisibility", ddgiVisPipeline_);
+        if (ddgiTracePipeline_.valid() && ddgiIrrPipeline_.valid() && ddgiVisPipeline_.valid()) {
+            Status s = createRingParamBuf(sizeof(DdgiUpdateParamsGpu), "Cyveyl.DdgiParams",
+                                          ddgiParamsBuf_);
+            constexpr u32 kDdgiProbes = 8u * 4u * 8u;
+            constexpr u32 kDdgiRaysPerProbe = 64u;
+            if (s.isOk()) {
+                rhi::BufferDesc rayBd{};
+                rayBd.size = static_cast<u64>(kDdgiProbes) * kDdgiRaysPerProbe * 16ull;
+                rayBd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress;
+                rayBd.memory = rhi::MemoryUsage::GpuOnly;
+                rayBd.debugName = "Cyveyl.DdgiRayBuffer";
+                auto r = device_->createBuffer(rayBd);
+                if (r) {
+                    ddgiRayBuf_ = r.value();
+                } else {
+                    s = r.status();
+                }
+            }
+            if (s.isOk()) {
+                rhi::TextureDesc irrTd{};
+                irrTd.extent = {8u * 8u * 8u, 4u * 8u, 1u}; // 512 x 32 (8x8 octahedral tiles)
+                irrTd.format = rhi::Format::RGBA16_FLOAT;
+                irrTd.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
+                irrTd.debugName = "Cyveyl.DdgiIrradianceAtlas";
+                auto t = device_->createTexture(irrTd);
+                if (t) {
+                    ddgiIrradianceTex_ = t.value();
+                } else {
+                    s = t.status();
+                }
+            }
+            if (s.isOk()) {
+                rhi::TextureDesc visTd{};
+                visTd.extent = {8u * 8u * 16u, 4u * 16u, 1u}; // 1024 x 64 (16x16 octahedral tiles)
+                visTd.format = rhi::Format::RG16_FLOAT;
+                visTd.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
+                visTd.debugName = "Cyveyl.DdgiVisibilityAtlas";
+                auto t = device_->createTexture(visTd);
+                if (t) {
+                    ddgiVisibilityTex_ = t.value();
+                } else {
+                    s = t.status();
+                }
+            }
+            if (!s.isOk()) {
+                disableFeature("DDGI", s,
+                               {&ddgiTracePipeline_, &ddgiIrrPipeline_, &ddgiVisPipeline_},
+                               {&ddgiParamsBuf_});
+                device_->destroyBuffer(ddgiRayBuf_);
+                device_->destroyTexture(ddgiIrradianceTex_);
+                device_->destroyTexture(ddgiVisibilityTex_);
+                ddgiRayBuf_ = {};
+                ddgiIrradianceTex_ = {};
+                ddgiVisibilityTex_ = {};
+            }
+            ddgiHistoryValid_ = false;
+        }
+
+        // v0.6 — Hardware Ray Tracing Pipeline (VK_KHR_ray_tracing_pipeline) + optional SER.
+        // Two ray-gen binaries exist: plain TraceRay (portable) and SER (needs
+        // VK_NV_ray_tracing_invocation_reorder). The SER variant is only used when supported.
+        if (device_->capabilities().hasRayTracingPipeline) {
+            const bool ser = device_->capabilities().hasShaderExecutionReordering;
+            const std::vector<std::string> rtCaps = {"spvRayTracingKHR"};
+            auto rgSh =
+                ser ? loadStage("Cyveyl.HwRtRgenSer", "cyveyl/pathtracing/HardwareRtPathTracer.slang",
+                                "rgHardwareRtPathTrace", rhi::ShaderStage::RayGen,
+                                "HardwareRtPathTraceSer.rgen.spv",
+                                {"spvRayTracingKHR+spvShaderInvocationReorderNV"},
+                                {"CYVEYL_HW_SER=1"})
+                    : loadStage("Cyveyl.HwRtRgen", "cyveyl/pathtracing/HardwareRtPathTracer.slang",
+                                "rgHardwareRtPathTrace", rhi::ShaderStage::RayGen,
+                                "HardwareRtPathTrace.rgen.spv", rtCaps);
+            auto chSh = loadStage("Cyveyl.HwRtChit", "cyveyl/pathtracing/HardwareRtPathTracer.slang",
+                                  "chHardwareRtHit", rhi::ShaderStage::ClosestHit,
+                                  "HardwareRtHit.rchit.spv", rtCaps);
+            auto msSh = loadStage("Cyveyl.HwRtMiss", "cyveyl/pathtracing/HardwareRtPathTracer.slang",
+                                  "msHardwareRtMiss", rhi::ShaderStage::Miss,
+                                  "HardwareRtMiss.rmiss.spv", rtCaps);
+            auto shCh = loadStage("Cyveyl.HwRtShadowChit",
+                                  "cyveyl/pathtracing/HardwareRtPathTracer.slang",
+                                  "chHardwareRtShadow", rhi::ShaderStage::ClosestHit,
+                                  "HardwareRtShadow.rchit.spv", rtCaps);
+            auto shMs = loadStage("Cyveyl.HwRtShadowMiss",
+                                  "cyveyl/pathtracing/HardwareRtPathTracer.slang",
+                                  "msHardwareRtShadowMiss", rhi::ShaderStage::Miss,
+                                  "HardwareRtShadowMiss.rmiss.spv", rtCaps);
+            // Optional alpha-test any-hit shaders (missing binaries are non-fatal)
+            auto ahSh = loadStage("Cyveyl.HwRtAlphaTestAhit",
+                                  "cyveyl/pathtracing/HardwareRtPathTracer.slang",
+                                  "ahHardwareRtAlphaTest", rhi::ShaderStage::AnyHit,
+                                  "HardwareRtAlphaTest.rahit.spv", rtCaps);
+            auto ahShadowSh = loadStage("Cyveyl.HwRtShadowAlphaTestAhit",
+                                        "cyveyl/pathtracing/HardwareRtPathTracer.slang",
+                                        "ahHardwareRtShadowAlphaTest", rhi::ShaderStage::AnyHit,
+                                        "HardwareRtShadowAlphaTest.rahit.spv", rtCaps);
+            if (rgSh && chSh && msSh && shCh && shMs) {
+                rhi::RayTracingPipelineDesc rtDesc{};
+                rtDesc.rayGenShader = rgSh.value();
+                rtDesc.missShaders = {msSh.value(), shMs.value()};
+                rtDesc.hitGroups = {
+                    {chSh.value(), ahSh ? ahSh.value() : rhi::ShaderHandle{}},
+                    {shCh.value(), ahShadowSh ? ahShadowSh.value() : rhi::ShaderHandle{}}};
+                rtDesc.maxRecursionDepth = 2u;
+                rtDesc.debugName = ser ? "Cyveyl.Pipeline.HardwareRtSerPathTracer"
+                                       : "Cyveyl.Pipeline.HardwareRtPathTracer";
+                if (auto pRt = device_->createRayTracingPipeline(rtDesc)) {
+                    hwRtPathTracePipeline_ = pRt.value();
+                    hwRtPipelineUsesSer_ = ser;
+                }
+            }
+        }
+
+        if (offlinePtPipeline_.valid() || hwRtPathTracePipeline_.valid()) {
+            Status s = createRingParamBuf(
+                sizeof(PathTraceParamsGpu) * static_cast<u64>(kMaxPathTraceSamplesPerFrame),
+                "Cyveyl.PathTraceParams", ptParamsBuf_);
+            if (!s.isOk()) {
+                disableFeature("Offline path tracer", s,
+                               {&offlinePtPipeline_, &hwRtPathTracePipeline_}, {&ptParamsBuf_});
+                hwRtPipelineUsesSer_ = false;
+            }
+        }
+    }
+
+    // v0.6 — Paged Virtual Shadow Maps (VSM: 4 clipmaps x 8x8 virtual pages -> 2048x2048 physical pool)
+    {
+        auto csVsmMark = loadStage("Cyveyl.VsmMarkCS", "cyveyl/raster/VirtualShadowMap.slang",
+                                   "csVsmMarkPages", rhi::ShaderStage::Compute, "VsmMarkPages.cs.spv");
+        auto csVsmAlloc = loadStage("Cyveyl.VsmAllocCS", "cyveyl/raster/VirtualShadowMap.slang",
+                                    "csVsmAllocatePages", rhi::ShaderStage::Compute,
+                                    "VsmAllocatePages.cs.spv");
+        auto csVsmDraws = loadStage("Cyveyl.VsmDrawsCS", "cyveyl/raster/VirtualShadowMap.slang",
+                                    "csVsmBuildDraws", rhi::ShaderStage::Compute,
+                                    "VsmBuildDraws.cs.spv");
+        auto vsVsm = loadStage("Cyveyl.VsmVS", "cyveyl/raster/VirtualShadowMap.slang",
+                               "vsVsmShadowDepth", rhi::ShaderStage::Vertex,
+                               "VsmShadowDepth.vs.spv");
+        auto fsVsm = loadStage("Cyveyl.VsmFS", "cyveyl/raster/VirtualShadowMap.slang",
+                               "fsVsmShadowDepth", rhi::ShaderStage::Fragment,
+                               "VsmShadowDepth.fs.spv");
+        if (csVsmMark && csVsmAlloc && csVsmDraws && vsVsm && fsVsm) {
+            auto pm = device_->createComputePipeline({csVsmMark.value(), "Cyveyl.Pipeline.VsmMark"});
+            auto pa =
+                device_->createComputePipeline({csVsmAlloc.value(), "Cyveyl.Pipeline.VsmAlloc"});
+            auto pd =
+                device_->createComputePipeline({csVsmDraws.value(), "Cyveyl.Pipeline.VsmBuildDraws"});
+            rhi::GraphicsPipelineDesc vsmGfx{};
+            vsmGfx.vertexShader = vsVsm.value();
+            vsmGfx.fragmentShader = fsVsm.value();
+            vsmGfx.depthFormat = rhi::Format::D32_FLOAT;
+            vsmGfx.depthTestEnable = true;
+            vsmGfx.depthWriteEnable = true;
+            vsmGfx.depthCompareOp = rhi::CompareOp::GreaterOrEqual;
+            vsmGfx.debugName = "Cyveyl.Pipeline.VsmShadowDepth";
+            auto pg = device_->createGraphicsPipeline(vsmGfx);
+            if (pm) vsmMarkPipeline_ = pm.value();
+            if (pa) vsmAllocPipeline_ = pa.value();
+            if (pd) vsmBuildDrawsPipeline_ = pd.value();
+            if (pg) vsmShadowGfxPipeline_ = pg.value();
+            if (pm && pa && pd && pg) {
+                Status s = createRingParamBuf(sizeof(VsmParamsGpu), "Cyveyl.VsmParams",
+                                              vsmParamsBuf_);
+                auto makeVsmBuf = [&](u64 sz, rhi::BufferUsage usage, rhi::MemoryUsage mem,
+                                      const char* name, rhi::BufferHandle& dst) {
+                    if (!s.isOk()) {
+                        return;
+                    }
+                    rhi::BufferDesc bd{};
+                    bd.size = alignUp(sz, 64ull);
+                    bd.usage = usage;
+                    bd.memory = mem;
+                    bd.debugName = name;
+                    if (auto r = device_->createBuffer(bd)) {
+                        dst = r.value();
+                    } else {
+                        s = r.status();
+                    }
+                };
+                constexpr u64 kVsmMaxDraws = 65536ull;
+                const auto gpuRw = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
+                                   rhi::BufferUsage::TransferDst;
+                makeVsmBuf(256ull * 4ull, gpuRw, rhi::MemoryUsage::GpuOnly, "Cyveyl.VsmPageReqs",
+                           vsmPageRequestsBuf_);
+                makeVsmBuf(256ull * 4ull, gpuRw, rhi::MemoryUsage::GpuOnly, "Cyveyl.VsmPageTable",
+                           vsmPageTableBuf_);
+                makeVsmBuf(64ull * 80ull, gpuRw, rhi::MemoryUsage::GpuOnly, "Cyveyl.VsmActivePages",
+                           vsmActivePagesBuf_);
+                makeVsmBuf(kVsmMaxDraws * 16ull, gpuRw, rhi::MemoryUsage::GpuOnly,
+                           "Cyveyl.VsmDrawItems", vsmDrawItemsBuf_);
+                makeVsmBuf(kVsmMaxDraws * 16ull, gpuRw | rhi::BufferUsage::Indirect,
+                           rhi::MemoryUsage::GpuOnly, "Cyveyl.VsmDrawArgs", vsmDrawArgsBuf_);
+                makeVsmBuf(64ull, gpuRw | rhi::BufferUsage::Indirect, rhi::MemoryUsage::GpuOnly,
+                           "Cyveyl.VsmDrawCount", vsmDrawCountBuf_);
+                // GPU-local atomics target, copied to per-slot readback buffers each frame
+                makeVsmBuf(64ull, gpuRw | rhi::BufferUsage::TransferSrc, rhi::MemoryUsage::GpuOnly,
+                           "Cyveyl.VsmStats", vsmStatsBuf_);
+                for (u32 slot = 0u; slot < kMaxFramesInFlight; ++slot) {
+                    makeVsmBuf(64ull, rhi::BufferUsage::TransferDst, rhi::MemoryUsage::GpuToCpu,
+                               "Cyveyl.VsmStatsReadback", vsmStatsReadbackBuf_[slot]);
+                }
+                if (s.isOk()) {
+                    s = ensureVsmPool();
+                }
+                if (!s.isOk()) {
+                    disableFeature("Virtual Shadow Maps", s,
+                                   {&vsmMarkPipeline_, &vsmAllocPipeline_, &vsmBuildDrawsPipeline_,
+                                    &vsmShadowGfxPipeline_},
+                                   {&vsmParamsBuf_, &vsmStatsReadbackBuf_});
+                    for (rhi::BufferHandle* b :
+                         {&vsmPageRequestsBuf_, &vsmPageTableBuf_, &vsmActivePagesBuf_,
+                          &vsmDrawItemsBuf_, &vsmDrawArgsBuf_, &vsmDrawCountBuf_, &vsmStatsBuf_}) {
+                        device_->destroyBuffer(*b);
+                        *b = {};
+                    }
+                    device_->destroyTexture(vsmPhysicalPoolTex_);
+                    vsmPhysicalPoolTex_ = {};
+                }
+            } else {
+                disableFeature("Virtual Shadow Maps", Status::error(StatusCode::PipelineCreationFailed,
+                                                                    "pipeline creation failed"),
+                               {&vsmMarkPipeline_, &vsmAllocPipeline_, &vsmBuildDrawsPipeline_,
+                                &vsmShadowGfxPipeline_},
+                               {});
+            }
+        }
+    }
+
+    // Order-Independent Transparency: McGuire & Bavoil (2013) WBOIT
+    {
+        auto vsWboit = loadStage("Cyveyl.WboitAccumVS", "cyveyl/raster/Wboit.slang", "vsWboitAccum",
+                                 rhi::ShaderStage::Vertex, "WboitAccum.vs.spv");
+        auto fsWboit = loadStage("Cyveyl.WboitAccumFS", "cyveyl/raster/Wboit.slang", "fsWboitAccum",
+                                 rhi::ShaderStage::Fragment, "WboitAccum.fs.spv");
+        auto csWboitComp =
+            loadStage("Cyveyl.WboitCompositeCS", "cyveyl/raster/Wboit.slang", "csWboitComposite",
+                      rhi::ShaderStage::Compute, "WboitComposite.cs.spv");
+        if (vsWboit && fsWboit && csWboitComp) {
+            rhi::GraphicsPipelineDesc wboitGfx{};
+            wboitGfx.vertexShader = vsWboit.value();
+            wboitGfx.fragmentShader = fsWboit.value();
+            wboitGfx.colorFormats = {rhi::Format::RGBA32_FLOAT, rhi::Format::R16_FLOAT};
+            wboitGfx.attachmentBlendModes = {rhi::BlendMode::Additive,
+                                             rhi::BlendMode::WboitRevealage};
+            wboitGfx.depthFormat = rhi::Format::D32_FLOAT;
+            wboitGfx.cullMode = rhi::CullMode::None;
+            wboitGfx.depthTestEnable = true;
+            wboitGfx.depthWriteEnable = false;
+            wboitGfx.depthCompareOp = rhi::CompareOp::GreaterOrEqual;
+            wboitGfx.debugName = "Cyveyl.Pipeline.WboitAccumulate";
+            auto pAcc = device_->createGraphicsPipeline(wboitGfx);
+            auto pComp = device_->createComputePipeline(
+                {csWboitComp.value(), "Cyveyl.Pipeline.WboitComposite"});
+            if (pAcc) wboitAccumPipeline_ = pAcc.value();
+            if (pComp) wboitCompositePipeline_ = pComp.value();
+            Status s = (pAcc && pComp) ? createRingParamBuf(sizeof(WboitAccumParamsGpu),
+                                                            "Cyveyl.WboitParams", wboitParamsBuf_)
+                                       : Status::error(StatusCode::PipelineCreationFailed,
+                                                       "pipeline creation failed");
+            if (!s.isOk()) {
+                disableFeature("WBOIT", s, {&wboitAccumPipeline_, &wboitCompositePipeline_},
+                               {&wboitParamsBuf_});
+            }
+        }
+    }
+
+    // v0.7 — Hi-Z Screen-Space Reflections (Mode 1 RasterPure)
+    {
+        if (auto csSsr = loadStage("Cyveyl.HizSsrCS", "cyveyl/raster/HizSsr.slang", "csHizSsr",
+                                   rhi::ShaderStage::Compute, "HizSsr.cs.spv")) {
+            if (auto pSsr = device_->createComputePipeline({csSsr.value(), "Cyveyl.Pipeline.HizSsr"})) {
+                hizSsrPipeline_ = pSsr.value();
+                Status s = createRingParamBuf(sizeof(HizSsrParamsGpu), "Cyveyl.SsrParams",
+                                              ssrParamsBuf_);
+                if (!s.isOk()) {
+                    disableFeature("Hi-Z SSR", s, {&hizSsrPipeline_}, {&ssrParamsBuf_});
+                }
+            }
+        }
+    }
+
+    // v0.7 — GPU Texture Streaming Mip-Feedback (GPU-local atomics + per-slot readback copies)
+    {
+        if (auto csFb = loadStage("Cyveyl.MipFeedbackCS", "cyveyl/scene/MipFeedback.slang",
+                                  "csTextureMipFeedback", rhi::ShaderStage::Compute,
+                                  "MipFeedback.cs.spv")) {
+            if (auto pFb = device_->createComputePipeline(
+                    {csFb.value(), "Cyveyl.Pipeline.TextureMipFeedback"})) {
+                mipFeedbackPipeline_ = pFb.value();
+                Status s = createRingParamBuf(sizeof(MipFeedbackParamsGpu),
+                                              "Cyveyl.MipFeedbackParams", mipFeedbackParamsBuf_);
+                const u64 fbBytes = static_cast<u64>(kMaxMipFeedbackSlots) * sizeof(u32);
+                if (s.isOk()) {
+                    rhi::BufferDesc fbDesc{};
+                    fbDesc.size = fbBytes;
+                    fbDesc.usage = rhi::BufferUsage::Storage |
+                                   rhi::BufferUsage::ShaderDeviceAddress |
+                                   rhi::BufferUsage::TransferDst | rhi::BufferUsage::TransferSrc;
+                    fbDesc.memory = rhi::MemoryUsage::GpuOnly;
+                    fbDesc.registerBindless = false;
+                    fbDesc.debugName = "Cyveyl.MipFeedbackOut";
+                    if (auto bFb = device_->createBuffer(fbDesc)) {
+                        mipFeedbackOutBuf_ = bFb.value();
+                    } else {
+                        s = bFb.status();
+                    }
+                }
+                for (u32 slot = 0u; slot < kMaxFramesInFlight && s.isOk(); ++slot) {
+                    rhi::BufferDesc rbDesc{};
+                    rbDesc.size = fbBytes;
+                    rbDesc.usage = rhi::BufferUsage::TransferDst;
+                    rbDesc.memory = rhi::MemoryUsage::GpuToCpu;
+                    rbDesc.registerBindless = false;
+                    rbDesc.debugName = "Cyveyl.MipFeedbackReadback";
+                    if (auto bRb = device_->createBuffer(rbDesc)) {
+                        mipFeedbackReadbackBuf_[slot] = bRb.value();
+                    } else {
+                        s = bRb.status();
+                    }
+                }
+                if (!s.isOk()) {
+                    disableFeature("Texture mip feedback", s, {&mipFeedbackPipeline_},
+                                   {&mipFeedbackParamsBuf_, &mipFeedbackReadbackBuf_});
+                    device_->destroyBuffer(mipFeedbackOutBuf_);
+                    mipFeedbackOutBuf_ = {};
+                }
+            }
+        }
+    }
+
+    // v0.7 — Stereo VR Multiview (VK_KHR_multiview + optional VK_KHR_fragment_shading_rate VRS)
+    if (device_->capabilities().hasMultiview && device_->capabilities().maxMultiviewViewCount >= 2u) {
+        auto vsSt = loadStage("Cyveyl.StereoVS", "cyveyl/raster/StereoMultiview.slang",
+                              "vsStereoMultiview", rhi::ShaderStage::Vertex,
+                              "StereoMultiview.vs.spv");
+        auto fsSt = loadStage("Cyveyl.StereoFS", "cyveyl/raster/StereoMultiview.slang",
+                              "fsStereoMultiview", rhi::ShaderStage::Fragment,
+                              "StereoMultiview.fs.spv");
+        auto csStTm = loadStage("Cyveyl.StereoToneMapCS", "cyveyl/raster/StereoMultiview.slang",
+                                "csStereoToneMap", rhi::ShaderStage::Compute,
+                                "StereoToneMap.cs.spv");
+        if (vsSt && fsSt && csStTm) {
+            rhi::GraphicsPipelineDesc stGfx{};
+            stGfx.vertexShader = vsSt.value();
+            stGfx.fragmentShader = fsSt.value();
+            stGfx.colorFormats = {rhi::Format::RGBA16_FLOAT};
+            stGfx.depthFormat = rhi::Format::D32_FLOAT;
+            stGfx.cullMode = rhi::CullMode::None;
+            stGfx.depthTestEnable = true;
+            stGfx.depthWriteEnable = true;
+            stGfx.depthCompareOp = rhi::CompareOp::GreaterOrEqual;
+            stGfx.viewMask = 0x3u; // Render Left (bit 0) + Right (bit 1) eyes in a single pass!
+            stGfx.enableFragmentShadingRate = true;
+            stGfx.debugName = "Cyveyl.Pipeline.StereoMultiview";
+            auto pSt = device_->createGraphicsPipeline(stGfx);
+            auto pStTm = device_->createComputePipeline(
+                {csStTm.value(), "Cyveyl.Pipeline.StereoToneMap"});
+            if (pSt) stereoMultiviewPipeline_ = pSt.value();
+            if (pStTm) stereoToneMapPipeline_ = pStTm.value();
+            Status s = (pSt && pStTm)
+                           ? createRingParamBuf(sizeof(StereoMultiviewParamsGpu),
+                                                "Cyveyl.StereoParams", stereoParamsBuf_)
+                           : Status::error(StatusCode::PipelineCreationFailed,
+                                           "pipeline creation failed");
+            if (s.isOk()) {
+                s = createRingParamBuf(sizeof(scene::GpuCameraData) * 2ull,
+                                       "Cyveyl.StereoCameras", stereoCamerasBuf_);
+            }
+            if (!s.isOk()) {
+                disableFeature("Stereo multiview", s,
+                               {&stereoMultiviewPipeline_, &stereoToneMapPipeline_},
+                               {&stereoParamsBuf_, &stereoCamerasBuf_});
+            }
+        }
+    }
+
+    // v0.7 — 256-Bin Log-Luminance Histogram Auto-Exposure + Light Shafts + FXAA/LensFX
+    {
+        auto csAeH = loadStage("Cyveyl.AutoExpHistCS", "cyveyl/postprocess/AutoExposure.slang",
+                               "csAutoExposureHistogram", rhi::ShaderStage::Compute,
+                               "AutoExposureHistogram.cs.spv");
+        auto csAeR = loadStage("Cyveyl.AutoExpRedCS", "cyveyl/postprocess/AutoExposure.slang",
+                               "csAutoExposureReduce", rhi::ShaderStage::Compute,
+                               "AutoExposureReduce.cs.spv");
+        if (csAeH && csAeR) {
+            auto pH = device_->createComputePipeline({csAeH.value(), "Cyveyl.Pipeline.AutoExpHist"});
+            auto pR = device_->createComputePipeline({csAeR.value(), "Cyveyl.Pipeline.AutoExpRed"});
+            rhi::BufferDesc hbDesc{};
+            hbDesc.size = 256ull * sizeof(u32);
+            hbDesc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
+                           rhi::BufferUsage::TransferDst;
+            hbDesc.memory = rhi::MemoryUsage::GpuOnly;
+            hbDesc.registerBindless = false;
+            hbDesc.debugName = "Cyveyl.AutoExposureHistogram";
+            auto bH = device_->createBuffer(hbDesc);
+            if (pH) autoExposureHistPipeline_ = pH.value();
+            if (pR) autoExposureReducePipeline_ = pR.value();
+            if (bH) autoExposureHistBuf_ = bH.value();
+            if (pH && pR && bH) {
+                // Zero-initialize histogram buffer once
+                if (auto initCmd = device_->beginCommandList(rhi::QueueType::Graphics)) {
+                    initCmd.value()->fillBuffer(autoExposureHistBuf_, 0ull, 256ull * sizeof(u32), 0u);
+                    (void)device_->submitAndWait(initCmd.takeValue());
+                }
+            } else {
+                disableFeature("Histogram auto-exposure",
+                               Status::error(StatusCode::AllocationFailed,
+                                             "pipeline or histogram buffer creation failed"),
+                               {&autoExposureHistPipeline_, &autoExposureReducePipeline_}, {});
+                device_->destroyBuffer(autoExposureHistBuf_);
+                autoExposureHistBuf_ = {};
+            }
+        }
+
+        if (auto csLs = loadStage("Cyveyl.LightShaftsCS", "cyveyl/postprocess/CinematicPostFx.slang",
+                                  "csLightShafts", rhi::ShaderStage::Compute, "LightShafts.cs.spv")) {
+            if (auto pLs = device_->createComputePipeline(
+                    {csLs.value(), "Cyveyl.Pipeline.LightShafts"})) {
+                lightShaftsPipeline_ = pLs.value();
+            }
+        }
+        if (auto csFx = loadStage("Cyveyl.FxaaLensCS", "cyveyl/postprocess/CinematicPostFx.slang",
+                                  "csFxaaAndLensFx", rhi::ShaderStage::Compute,
+                                  "FxaaLensFx.cs.spv")) {
+            if (auto pFx = device_->createComputePipeline(
+                    {csFx.value(), "Cyveyl.Pipeline.FxaaLensFx"})) {
+                fxaaLensPipeline_ = pFx.value();
+            }
+        }
+    }
+
+    // (Re-)register extensions registered before initialize() or across a re-initialization
+    {
+        std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
+        const ExtensionContext extCtx = makeExtensionContext();
+        for (auto& entry : extensions_) {
+            if (!entry.registeredWithContext && entry.extension != nullptr) {
+                ExtensionContext ctxCopy = extCtx;
+                Status extSt = entry.extension->onRegister(ctxCopy);
+                if (!extSt.isOk()) {
+                    return fail(extSt);
+                }
+                entry.registeredWithContext = true;
+            }
+        }
     }
 
     return Status::ok();
+}
+
+// ============================================================================
+// Extensions
+// ============================================================================
+
+ExtensionContext Renderer::makeExtensionContext() const {
+    return ExtensionContext{
+        *device_,
+        device_->bindlessHeap(),
+        *shaderSys_,
+        shaderSourceRoot_,
+        precompiledSpvDir_,
+        kMaxFramesInFlight,
+    };
+}
+
+usize Renderer::extensionCount() const noexcept {
+    std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
+    return extensions_.size();
+}
+
+Status Renderer::registerExtension(IRenderExtension* extension, i32 priority) {
+    return registerExtension(extension, ExtensionStagePriorities(priority));
+}
+
+Status Renderer::registerExtension(IRenderExtension* extension,
+                                   const ExtensionStagePriorities& stagePriorities) {
+    RegisteredExtension entry{};
+    entry.extension = extension;
+    entry.stagePriorities = stagePriorities;
+    return registerExtensionImpl(std::move(entry));
+}
+
+Status Renderer::registerExtension(std::shared_ptr<IRenderExtension> extension, i32 priority) {
+    return registerExtension(std::move(extension), ExtensionStagePriorities(priority));
+}
+
+Status Renderer::registerExtension(std::shared_ptr<IRenderExtension> extension,
+                                   const ExtensionStagePriorities& stagePriorities) {
+    RegisteredExtension entry{};
+    entry.extension = extension.get();
+    entry.owner = std::move(extension);
+    entry.stagePriorities = stagePriorities;
+    return registerExtensionImpl(std::move(entry));
+}
+
+Status Renderer::registerExtensionImpl(RegisteredExtension entry) {
+    if (entry.extension == nullptr) {
+        return Status::error(StatusCode::InvalidArgument, "Cannot register null IRenderExtension");
+    }
+    std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
+    const auto isPendingRegister = [&](const IRenderExtension* ext) {
+        bool registered = false;
+        for (const auto& op : pendingExtensionOps_) {
+            if (op.entry.extension == ext) {
+                registered = op.isRegister;
+            }
+        }
+        return registered;
+    };
+    for (const auto& e : extensions_) {
+        if (e.extension == entry.extension) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 "IRenderExtension is already registered");
+        }
+    }
+    if (isPendingRegister(entry.extension)) {
+        return Status::error(StatusCode::InvalidArgument, "IRenderExtension is already registered");
+    }
+    entry.registrationOrder = nextExtensionOrder_++;
+    if (frameInProgress_) {
+        // Deferred: never mutate extensions_ while a frame (and dispatchExtensions) is running
+        PendingExtensionOp op{};
+        op.isRegister = true;
+        op.entry = std::move(entry);
+        pendingExtensionOps_.push_back(std::move(op));
+        return Status::ok();
+    }
+    return addExtensionLocked(std::move(entry));
+}
+
+Status Renderer::addExtensionLocked(RegisteredExtension entry) {
+    if (device_ != nullptr && shaderSys_ != nullptr) {
+        ExtensionContext extCtx = makeExtensionContext();
+        Status st = entry.extension->onRegister(extCtx);
+        if (!st.isOk()) {
+            return st;
+        }
+        entry.registeredWithContext = true;
+    }
+    extensions_.push_back(std::move(entry));
+    rebuildExtensionStageOrder();
+    return Status::ok();
+}
+
+bool Renderer::unregisterExtension(IRenderExtension* extension) {
+    if (extension == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
+    if (frameInProgress_) {
+        bool known = false;
+        for (const auto& e : extensions_) {
+            known = known || (e.extension == extension);
+        }
+        for (const auto& op : pendingExtensionOps_) {
+            if (op.entry.extension == extension) {
+                known = op.isRegister;
+            }
+        }
+        if (!known) {
+            return false;
+        }
+        PendingExtensionOp op{};
+        op.isRegister = false;
+        op.entry.extension = extension;
+        pendingExtensionOps_.push_back(std::move(op));
+        return true;
+    }
+    return removeExtensionLocked(extension);
+}
+
+bool Renderer::removeExtensionLocked(IRenderExtension* extension) {
+    for (auto it = extensions_.begin(); it != extensions_.end(); ++it) {
+        if (it->extension == extension) {
+            if (device_ != nullptr && it->registeredWithContext) {
+                // The extension's GPU resources may still be referenced by in-flight frames
+                (void)flushInFlightFrames();
+            }
+            if (it->registeredWithContext) {
+                it->extension->onUnregister();
+            }
+            extensions_.erase(it);
+            rebuildExtensionStageOrder();
+            return true;
+        }
+    }
+    return false;
+}
+
+Status Renderer::applyPendingExtensionOps() {
+    std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
+    Status firstErr = Status::ok();
+    // Swap first: onRegister()/onUnregister() may themselves (re-)register extensions
+    std::vector<PendingExtensionOp> ops;
+    ops.swap(pendingExtensionOps_);
+    for (auto& op : ops) {
+        if (op.isRegister) {
+            Status st = addExtensionLocked(std::move(op.entry));
+            if (!st.isOk() && firstErr.isOk()) {
+                firstErr = st;
+            }
+        } else {
+            (void)removeExtensionLocked(op.entry.extension);
+        }
+    }
+    return firstErr;
+}
+
+void Renderer::rebuildExtensionStageOrder() {
+    // Pre-sorted per stage at (un)registration time: dispatchExtensions() never allocates/sorts
+    for (usize stageIdx = 0u; stageIdx < extensionStageOrder_.size(); ++stageIdx) {
+        auto& order = extensionStageOrder_[stageIdx];
+        order.clear();
+        const RenderStage stage = static_cast<RenderStage>(stageIdx);
+        for (u32 i = 0u; i < static_cast<u32>(extensions_.size()); ++i) {
+            const auto& e = extensions_[i];
+            if (e.extension != nullptr && hasStage(e.extension->getSupportedStages(), stage)) {
+                order.push_back(i);
+            }
+        }
+        std::stable_sort(order.begin(), order.end(), [&](u32 a, u32 b) {
+            const i32 pa = extensions_[a].stagePriorities.priorities[stageIdx];
+            const i32 pb = extensions_[b].stagePriorities.priorities[stageIdx];
+            if (pa != pb) {
+                return pa < pb;
+            }
+            return extensions_[a].registrationOrder < extensions_[b].registrationOrder;
+        });
+    }
+}
+
+Status Renderer::dispatchExtensions(RenderStage stage, graph::RenderGraph& rg,
+                                    const FrameBlackboard& blackboard, u32& invocationCounter) {
+    std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
+    const auto& order = extensionStageOrder_[static_cast<usize>(stage)];
+    // Indices stay valid: extensions_ is never mutated while frameInProgress_ (ops are queued)
+    for (const u32 idx : order) {
+        RegisteredExtension& entry = extensions_[idx];
+        Status st = entry.extension->recordPasses(stage, rg, blackboard);
+        entry.recordedThisFrame = true;
+        if (!st.isOk()) {
+            return st;
+        }
+        ++invocationCounter;
+    }
+    return Status::ok();
+}
+
+void Renderer::notifyExtensionsFrameEnd(u32 frameSlot, bool committed) noexcept {
+    std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
+    for (auto& entry : extensions_) {
+        if (entry.recordedThisFrame && entry.extension != nullptr) {
+            if (committed) {
+                entry.extension->onFrameCommitted(frameSlot);
+            } else {
+                entry.extension->onFrameDiscarded(frameSlot);
+            }
+        }
+        entry.recordedThisFrame = false;
+    }
+}
+
+// ============================================================================
+// Frame slots, in-flight tracking & telemetry readbacks
+// ============================================================================
+
+Status Renderer::flushInFlightFrames() {
+    if (device_ == nullptr) {
+        return Status::ok();
+    }
+    Status lastErr = Status::ok();
+    for (auto& s : inFlightSlots_) {
+        if (s.active) {
+            if (!device_->isDeviceLost()) {
+                Status st = s.receipt.waitAll(*device_);
+                if (!st.isOk()) {
+                    lastErr = st;
+                }
+            }
+            s.receipt.transients.release(*device_);
+            s.receipt = {};
+            s.active = false;
+        }
+    }
+    return lastErr;
+}
+
+Status Renderer::reclaimFrameSlot(u32 slot) {
+    InFlightSlot& s = inFlightSlots_[slot];
+    if (!s.active) {
+        return Status::ok();
+    }
+    Status waitSt = device_->isDeviceLost() ? Status::ok() : s.receipt.waitAll(*device_);
+    s.receipt.transients.release(*device_);
+    s.receipt = {};
+    s.active = false;
+    return waitSt;
+}
+
+Status Renderer::reclaimSlotsForFrame(u32 configuredFif, u32 slot) {
+    // Slots beyond the configured ring (framesInFlight lowered at runtime) are drained too, so
+    // their transients and per-slot buffers are never left behind.
+    for (u32 i = configuredFif; i < kMaxFramesInFlight; ++i) {
+        Status st = reclaimFrameSlot(i);
+        if (!st.isOk()) {
+            return st;
+        }
+    }
+    return reclaimFrameSlot(slot);
+}
+
+void Renderer::buildCrossFrameWaits() {
+    // Every persistent resource (history textures, ReSTIR reservoirs, wavefront queues, VSM/DDGI
+    // state, extension buffers...) is imported without inter-frame state. The previous frame's
+    // graphics AND compute timelines are therefore waited on by the first batch of BOTH queues of
+    // the new frame: frame N+1 can neither overwrite (WAR) nor read before completion (RAW) what
+    // frame N touches, on either queue. CPU recording of frame N+1 still overlaps frame N's GPU.
+    crossFrameWaits_.clear();
+    if (lastSubmittedGraphicsTimeline_ > 0ull) {
+        rhi::TimelineWait w{};
+        w.queue = rhi::QueueType::Graphics;
+        w.value = lastSubmittedGraphicsTimeline_;
+        w.stage = rhi::PipelineStage::AllCommands;
+        crossFrameWaits_.push_back(w);
+    }
+    if (lastSubmittedComputeTimeline_ > 0ull) {
+        rhi::TimelineWait w{};
+        w.queue = rhi::QueueType::AsyncCompute;
+        w.value = lastSubmittedComputeTimeline_;
+        w.stage = rhi::PipelineStage::AllCommands;
+        crossFrameWaits_.push_back(w);
+    }
+}
+
+u32 Renderer::inFlightFrameCount() const noexcept {
+    if (device_ == nullptr) {
+        return 0u;
+    }
+    u32 count = 0u;
+    for (const auto& s : inFlightSlots_) {
+        if (!s.active) continue;
+        const bool gfxDone =
+            device_->isTimelineComplete(rhi::QueueType::Graphics, s.receipt.graphicsTimelineValue);
+        const bool cmpDone =
+            device_->isTimelineComplete(rhi::QueueType::AsyncCompute, s.receipt.computeTimelineValue);
+        if (!gfxDone || !cmpDone) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+i32 Renderer::latestCompletedReadbackSlot(ReadbackKind kind) const noexcept {
+    if (device_ == nullptr) {
+        return -1;
+    }
+    i32 best = -1;
+    u64 bestSerial = 0ull;
+    for (u32 i = 0u; i < kMaxFramesInFlight; ++i) {
+        const FrameReadbackState& r = readbackState_[i];
+        const bool has = (kind == ReadbackKind::Vsm)           ? r.vsm
+                         : (kind == ReadbackKind::MipFeedback) ? r.mipFeedback
+                                                               : r.visTelemetry;
+        if (!has || r.frameSerial <= bestSerial) {
+            continue;
+        }
+        const bool gfxDone = r.graphicsTimeline == 0ull ||
+                             device_->isTimelineComplete(rhi::QueueType::Graphics,
+                                                         r.graphicsTimeline);
+        const bool cmpDone = r.computeTimeline == 0ull ||
+                             device_->isTimelineComplete(rhi::QueueType::AsyncCompute,
+                                                         r.computeTimeline);
+        if (gfxDone && cmpDone) {
+            best = static_cast<i32>(i);
+            bestSerial = r.frameSerial;
+        }
+    }
+    return best;
+}
+
+VsmStats Renderer::readVsmStats() const {
+    VsmStats stats{};
+    const i32 slot = latestCompletedReadbackSlot(ReadbackKind::Vsm);
+    if (slot < 0 || !vsmStatsReadbackBuf_[static_cast<u32>(slot)].valid()) {
+        return stats;
+    }
+    u32 raw[4]{0u, 0u, 0u, 0u};
+    if (device_->readBuffer(vsmStatsReadbackBuf_[static_cast<u32>(slot)], raw, sizeof(raw))
+            .isOk()) {
+        stats.requestedPages = raw[0];
+        stats.allocatedPhysicalPages = raw[1];
+        stats.emittedDraws = raw[2];
+    }
+    return stats;
+}
+
+MassiveInstancingStats Renderer::readMassiveInstancingStats() const {
+    const i32 slot = latestCompletedReadbackSlot(ReadbackKind::VisTelemetry);
+    if (slot < 0) {
+        return {};
+    }
+    return visPipeline_.readMassiveInstancingStats(static_cast<u32>(slot));
+}
+
+TwoPassCullStats Renderer::readTwoPassCullStats() const {
+    const i32 slot = latestCompletedReadbackSlot(ReadbackKind::VisTelemetry);
+    if (slot < 0) {
+        return {};
+    }
+    return visPipeline_.readTwoPassCullStats(static_cast<u32>(slot));
+}
+
+Status Renderer::processTextureStreaming() {
+    if (textureManager_ == nullptr) {
+        return Status::ok();
+    }
+    // Feed the latest COMPLETED frame's mip-feedback readback exactly once; frames without new
+    // feedback still run the streaming update (empty span).
+    std::span<const u32> feedback{};
+    const i32 slot = latestCompletedReadbackSlot(ReadbackKind::MipFeedback);
+    if (slot >= 0 && mipFeedbackReadbackBuf_[static_cast<u32>(slot)].valid() &&
+        readbackState_[static_cast<u32>(slot)].frameSerial > lastConsumedMipFeedbackSerial_) {
+        mipFeedbackScratch_.resize(kMaxMipFeedbackSlots);
+        Status rd = device_->readBuffer(mipFeedbackReadbackBuf_[static_cast<u32>(slot)],
+                                        mipFeedbackScratch_.data(),
+                                        mipFeedbackScratch_.size() * sizeof(u32));
+        if (rd.isOk()) {
+            feedback = mipFeedbackScratch_;
+            lastConsumedMipFeedbackSerial_ = readbackState_[static_cast<u32>(slot)].frameSerial;
+        }
+    }
+    auto res = textureManager_->processMipFeedbackFrame(feedback, frameSerial_ + 1ull);
+    if (!res) {
+        return res.status();
+    }
+    return Status::ok();
+}
+
+std::vector<u32> Renderer::readTextureMipFeedback() const {
+    std::vector<u32> out;
+    const i32 slot = latestCompletedReadbackSlot(ReadbackKind::MipFeedback);
+    if (slot < 0 || !mipFeedbackReadbackBuf_[static_cast<u32>(slot)].valid()) {
+        return out;
+    }
+    out.resize(kMaxMipFeedbackSlots, 0xFFFFFFFFu);
+    (void)device_->readBuffer(mipFeedbackReadbackBuf_[static_cast<u32>(slot)], out.data(),
+                              out.size() * sizeof(u32));
+    return out;
+}
+
+Status Renderer::captureLdrTextureToFile(rhi::TextureHandle texture, Extent2D extent,
+                                         rhi::TextureLayout currentLayout,
+                                         const std::filesystem::path& outputPath,
+                                         rhi::TextureLayout restoreLayout) {
+    if (device_ == nullptr || !texture.valid() || extent.width == 0u || extent.height == 0u) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "Invalid texture or extent for LDR frame capture");
+    }
+    Status flushSt = flushInFlightFrames();
+    if (!flushSt.isOk()) {
+        return flushSt;
+    }
+
+    auto texInfoRes = device_->textureInfo(texture);
+    const bool isBgra =
+        texInfoRes.isOk() && (texInfoRes.value().format == rhi::Format::BGRA8_UNORM ||
+                              texInfoRes.value().format == rhi::Format::BGRA8_SRGB);
+
+    const u64 bytes = static_cast<u64>(extent.width) * extent.height * 4ull;
+    rhi::BufferDesc rbDesc{};
+    rbDesc.size = bytes;
+    rbDesc.usage = rhi::BufferUsage::TransferDst;
+    rbDesc.memory = rhi::MemoryUsage::GpuToCpu;
+    rbDesc.registerBindless = false;
+    rbDesc.debugName = "Cyveyl.CaptureLdrReadback";
+    auto rbRes = device_->createBuffer(rbDesc);
+    if (!rbRes) {
+        return rbRes.status();
+    }
+    const rhi::BufferHandle rb = rbRes.value();
+
+    auto cmdRes = device_->beginCommandList(rhi::QueueType::Graphics);
+    if (!cmdRes) {
+        device_->destroyBuffer(rb);
+        return cmdRes.status();
+    }
+    auto cmd = cmdRes.takeValue();
+
+    if (currentLayout != rhi::TextureLayout::TransferSrc) {
+        rhi::BarrierBatch b{};
+        rhi::TextureBarrierDesc tb{};
+        tb.texture = texture;
+        tb.srcStage = rhi::PipelineStage::AllCommands;
+        tb.srcAccess = rhi::AccessFlags::MemoryWrite | rhi::AccessFlags::MemoryRead;
+        tb.dstStage = rhi::PipelineStage::Transfer;
+        tb.dstAccess = rhi::AccessFlags::TransferRead;
+        tb.oldLayout = currentLayout;
+        tb.newLayout = rhi::TextureLayout::TransferSrc;
+        b.textureBarriers.push_back(tb);
+        cmd->pipelineBarrier(b);
+    }
+
+    rhi::BufferTextureCopyRegion reg{};
+    reg.textureExtent = {extent.width, extent.height, 1u};
+    cmd->copyTextureToBuffer(texture, rhi::TextureLayout::TransferSrc, rb, reg);
+
+    const rhi::TextureLayout targetRestore =
+        (restoreLayout == rhi::TextureLayout::Undefined) ? currentLayout : restoreLayout;
+    if (targetRestore != rhi::TextureLayout::TransferSrc &&
+        targetRestore != rhi::TextureLayout::Undefined) {
+        rhi::BarrierBatch b{};
+        rhi::TextureBarrierDesc tb{};
+        tb.texture = texture;
+        tb.srcStage = rhi::PipelineStage::Transfer;
+        tb.srcAccess = rhi::AccessFlags::TransferRead;
+        tb.dstStage = rhi::PipelineStage::AllCommands;
+        tb.dstAccess = rhi::AccessFlags::MemoryRead | rhi::AccessFlags::MemoryWrite;
+        tb.oldLayout = rhi::TextureLayout::TransferSrc;
+        tb.newLayout = targetRestore;
+        b.textureBarriers.push_back(tb);
+        cmd->pipelineBarrier(b);
+    }
+
+    Status subSt = device_->submitAndWait(std::move(cmd));
+    if (!subSt.isOk()) {
+        device_->destroyBuffer(rb);
+        return subSt;
+    }
+
+    std::vector<u8> pixels(static_cast<usize>(bytes));
+    Status readSt = device_->readBuffer(rb, pixels.data(), bytes);
+    device_->destroyBuffer(rb);
+    if (!readSt.isOk()) {
+        return readSt;
+    }
+
+    if (outputPath.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(outputPath.parent_path(), ec);
+    }
+    std::ofstream ofs(outputPath, std::ios::binary);
+    if (!ofs) {
+        return Status::error(StatusCode::IoError,
+                             "Failed to open output capture file: " + outputPath.string());
+    }
+
+    std::string ext = outputPath.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    if (ext == ".ppm") {
+        const std::string header =
+            "P6\n" + std::to_string(extent.width) + " " + std::to_string(extent.height) + "\n255\n";
+        ofs.write(header.data(), static_cast<std::streamsize>(header.size()));
+        std::vector<u8> row(static_cast<usize>(extent.width) * 3u);
+        for (u32 y = 0u; y < extent.height; ++y) {
+            for (u32 x = 0u; x < extent.width; ++x) {
+                const usize s = (static_cast<usize>(y) * extent.width + x) * 4u;
+                row[x * 3u + 0u] = isBgra ? pixels[s + 2u] : pixels[s + 0u];
+                row[x * 3u + 1u] = pixels[s + 1u];
+                row[x * 3u + 2u] = isBgra ? pixels[s + 0u] : pixels[s + 2u];
+            }
+            ofs.write(reinterpret_cast<const char*>(row.data()),
+                      static_cast<std::streamsize>(row.size()));
+        }
+    } else {
+        // Default: uncompressed 24-bit BMP (universally viewable on Windows/Linux/macOS)
+        const u32 rowBytes = ((extent.width * 3u + 3u) / 4u) * 4u;
+        const u32 pixelBytes = rowBytes * extent.height;
+        const u32 fileBytes = 54u + pixelBytes;
+        u8 hdr[54]{};
+        hdr[0] = 'B';
+        hdr[1] = 'M';
+        std::memcpy(&hdr[2], &fileBytes, 4u);
+        const u32 dataOff = 54u;
+        std::memcpy(&hdr[10], &dataOff, 4u);
+        const u32 dibSize = 40u;
+        std::memcpy(&hdr[14], &dibSize, 4u);
+        const i32 bmpW = static_cast<i32>(extent.width);
+        const i32 bmpH = static_cast<i32>(extent.height);
+        std::memcpy(&hdr[18], &bmpW, 4u);
+        std::memcpy(&hdr[22], &bmpH, 4u);
+        const u16 planes = 1u;
+        const u16 bpp = 24u;
+        std::memcpy(&hdr[26], &planes, 2u);
+        std::memcpy(&hdr[28], &bpp, 2u);
+        std::memcpy(&hdr[34], &pixelBytes, 4u);
+        ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+
+        std::vector<u8> row(rowBytes, 0u);
+        for (u32 y = 0u; y < extent.height; ++y) {
+            const u32 srcY = extent.height - 1u - y; // Bottom-up BMP scanline order
+            for (u32 x = 0u; x < extent.width; ++x) {
+                const usize s = (static_cast<usize>(srcY) * extent.width + x) * 4u;
+                const u8 r = isBgra ? pixels[s + 2u] : pixels[s + 0u];
+                const u8 g = pixels[s + 1u];
+                const u8 b = isBgra ? pixels[s + 0u] : pixels[s + 2u];
+                row[x * 3u + 0u] = b;
+                row[x * 3u + 1u] = g;
+                row[x * 3u + 2u] = r;
+            }
+            ofs.write(reinterpret_cast<const char*>(row.data()),
+                      static_cast<std::streamsize>(row.size()));
+        }
+    }
+
+    return ofs.good()
+               ? Status::ok()
+               : Status::error(StatusCode::IoError, "Write failed for " + outputPath.string());
+}
+
+Status Renderer::capturePathTraceHdrToFile(const std::filesystem::path& outputPath) {
+    if (device_ == nullptr || !ptAccumTex_.valid() || ptAccumSampleCount_ == 0u ||
+        ptAccumExtent_.width == 0u || ptAccumExtent_.height == 0u) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "No PathTraceOffline HDR accumulation available to capture");
+    }
+    Status flushSt = flushInFlightFrames();
+    if (!flushSt.isOk()) {
+        return flushSt;
+    }
+
+    const u32 w = ptAccumExtent_.width;
+    const u32 h = ptAccumExtent_.height;
+    const u64 bytes = static_cast<u64>(w) * h * 4ull * sizeof(f32);
+    rhi::BufferDesc rbDesc{};
+    rbDesc.size = bytes;
+    rbDesc.usage = rhi::BufferUsage::TransferDst;
+    rbDesc.memory = rhi::MemoryUsage::GpuToCpu;
+    rbDesc.registerBindless = false;
+    rbDesc.debugName = "Cyveyl.CaptureHdrReadback";
+    auto rbRes = device_->createBuffer(rbDesc);
+    if (!rbRes) {
+        return rbRes.status();
+    }
+    const rhi::BufferHandle rb = rbRes.value();
+
+    auto cmdRes = device_->beginCommandList(rhi::QueueType::Graphics);
+    if (!cmdRes) {
+        device_->destroyBuffer(rb);
+        return cmdRes.status();
+    }
+    auto cmd = cmdRes.takeValue();
+
+    rhi::BarrierBatch toSrc{};
+    rhi::TextureBarrierDesc tb0{};
+    tb0.texture = ptAccumTex_;
+    tb0.srcStage = rhi::PipelineStage::AllCommands;
+    tb0.srcAccess = rhi::AccessFlags::ShaderWrite;
+    tb0.dstStage = rhi::PipelineStage::Transfer;
+    tb0.dstAccess = rhi::AccessFlags::TransferRead;
+    tb0.oldLayout = rhi::TextureLayout::General;
+    tb0.newLayout = rhi::TextureLayout::TransferSrc;
+    toSrc.textureBarriers.push_back(tb0);
+    cmd->pipelineBarrier(toSrc);
+
+    rhi::BufferTextureCopyRegion reg{};
+    reg.textureExtent = {w, h, 1u};
+    cmd->copyTextureToBuffer(ptAccumTex_, rhi::TextureLayout::TransferSrc, rb, reg);
+
+    rhi::BarrierBatch toGen{};
+    rhi::TextureBarrierDesc tb1{};
+    tb1.texture = ptAccumTex_;
+    tb1.srcStage = rhi::PipelineStage::Transfer;
+    tb1.srcAccess = rhi::AccessFlags::TransferRead;
+    tb1.dstStage = rhi::PipelineStage::AllCommands;
+    tb1.dstAccess = rhi::AccessFlags::ShaderRead | rhi::AccessFlags::ShaderWrite;
+    tb1.oldLayout = rhi::TextureLayout::TransferSrc;
+    tb1.newLayout = rhi::TextureLayout::General;
+    toGen.textureBarriers.push_back(tb1);
+    cmd->pipelineBarrier(toGen);
+
+    Status subSt = device_->submitAndWait(std::move(cmd));
+    if (!subSt.isOk()) {
+        device_->destroyBuffer(rb);
+        return subSt;
+    }
+
+    scene::HdrImageData img{};
+    img.width = w;
+    img.height = h;
+    img.rgba32f.resize(static_cast<usize>(w) * h * 4u);
+    Status readSt = device_->readBuffer(rb, img.rgba32f.data(), bytes);
+    device_->destroyBuffer(rb);
+    if (!readSt.isOk()) {
+        return readSt;
+    }
+
+    // `ptAccumTex_` already stores running average radiance in rgb; sanitize non-finite values
+    for (f32& v : img.rgba32f) {
+        if (!std::isfinite(v) || v < 0.0f) {
+            v = 0.0f;
+        }
+    }
+
+    auto hdrBytes = scene::TextureManager::writeRadianceHdrToMemory(img);
+    if (!hdrBytes) {
+        return hdrBytes.status();
+    }
+    if (outputPath.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(outputPath.parent_path(), ec);
+    }
+    std::ofstream ofs(outputPath, std::ios::binary);
+    if (!ofs) {
+        return Status::error(StatusCode::IoError,
+                             "Failed to open HDR capture file: " + outputPath.string());
+    }
+    ofs.write(reinterpret_cast<const char*>(hdrBytes.value().data()),
+              static_cast<std::streamsize>(hdrBytes.value().size()));
+    return ofs.good()
+               ? Status::ok()
+               : Status::error(StatusCode::IoError, "Write failed for " + outputPath.string());
+}
+
+Result<IblEnvironmentSet> Renderer::buildAndBindIblEnvironment(scene::GpuScene& scene,
+                                                               u32 envSampledIndex,
+                                                               u32 samplerIndex, f32 intensity,
+                                                               f32 rotationRad) {
+    if (device_ == nullptr || !iblIrradiancePipeline_.valid() || !iblSpecularPipeline_.valid()) {
+        return Result<IblEnvironmentSet>::error(StatusCode::InvalidArgument,
+                                                "Renderer not initialized for IBL prefiltering");
+    }
+    if (envSampledIndex == kInvalidBindlessIndex || samplerIndex == kInvalidBindlessIndex) {
+        return Result<IblEnvironmentSet>::error(StatusCode::InvalidArgument,
+                                                "Invalid environment texture or sampler index");
+    }
+
+    constexpr u32 kIrrW = 128u;
+    constexpr u32 kIrrH = 64u;
+    constexpr u32 kSpecW = 256u;
+    constexpr u32 kSpecH = 128u;
+    constexpr u32 kSpecMips = 5u;
+
+    rhi::TextureDesc irrDesc{};
+    irrDesc.extent = {kIrrW, kIrrH, 1u};
+    irrDesc.mipLevels = 1u;
+    irrDesc.format = rhi::Format::RGBA16_FLOAT;
+    irrDesc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
+    irrDesc.debugName = "Cyveyl.IblIrradiance";
+    auto irrRes = device_->createTexture(irrDesc);
+    if (!irrRes) {
+        return irrRes.status();
+    }
+
+    rhi::TextureDesc specDesc{};
+    specDesc.extent = {kSpecW, kSpecH, 1u};
+    specDesc.mipLevels = kSpecMips;
+    specDesc.format = rhi::Format::RGBA16_FLOAT;
+    specDesc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
+    specDesc.debugName = "Cyveyl.IblSpecularPrefiltered";
+    auto specRes = device_->createTexture(specDesc);
+    if (!specRes) {
+        device_->destroyTexture(irrRes.value());
+        return specRes.status();
+    }
+
+    const auto irrInfo = device_->textureInfo(irrRes.value()).value();
+    const auto specInfo = device_->textureInfo(specRes.value()).value();
+
+    auto cmdRes = device_->beginCommandList(rhi::QueueType::Graphics);
+    if (!cmdRes) {
+        device_->destroyTexture(irrRes.value());
+        device_->destroyTexture(specRes.value());
+        return cmdRes.status();
+    }
+    auto cmd = cmdRes.takeValue();
+
+    // Transition Undefined -> General
+    {
+        rhi::BarrierBatch b{};
+        rhi::TextureBarrierDesc tbIrr{};
+        tbIrr.texture = irrRes.value();
+        tbIrr.srcStage = rhi::PipelineStage::TopOfPipe;
+        tbIrr.dstStage = rhi::PipelineStage::ComputeShader;
+        tbIrr.dstAccess = rhi::AccessFlags::ShaderWrite;
+        tbIrr.oldLayout = rhi::TextureLayout::Undefined;
+        tbIrr.newLayout = rhi::TextureLayout::General;
+        tbIrr.mipLevelCount = 1u;
+        b.textureBarriers.push_back(tbIrr);
+
+        rhi::TextureBarrierDesc tbSpec = tbIrr;
+        tbSpec.texture = specRes.value();
+        tbSpec.mipLevelCount = kSpecMips;
+        b.textureBarriers.push_back(tbSpec);
+        cmd->pipelineBarrier(b);
+    }
+
+    // 1. Diffuse Irradiance convolution
+    {
+        IblPrefilterPushGpu p{};
+        p.srcEnvSampledIndex = envSampledIndex;
+        p.samplerIndex = samplerIndex;
+        p.dstStorageIndex = irrInfo.bindlessStorageIndex;
+        p.dstWidth = kIrrW;
+        p.dstHeight = kIrrH;
+        p.roughness = 1.0f;
+        p.sampleCount = 128u;
+        cmd->bindComputePipeline(iblIrradiancePipeline_);
+        cmd->pushConstants(p);
+        cmd->dispatch((kIrrW + 7u) / 8u, (kIrrH + 7u) / 8u, 1u);
+    }
+
+    // 2. Specular GGX Prefiltered Mip Chain (roughness 0.0 -> 1.0)
+    cmd->bindComputePipeline(iblSpecularPipeline_);
+    for (u32 mip = 0u; mip < kSpecMips; ++mip) {
+        const u32 mw = std::max(1u, kSpecW >> mip);
+        const u32 mh = std::max(1u, kSpecH >> mip);
+        IblPrefilterPushGpu p{};
+        p.srcEnvSampledIndex = envSampledIndex;
+        p.samplerIndex = samplerIndex;
+        p.dstStorageIndex = specInfo.bindlessMipStorageIndices[mip];
+        p.dstWidth = mw;
+        p.dstHeight = mh;
+        p.roughness = static_cast<f32>(mip) / static_cast<f32>(kSpecMips - 1u);
+        p.sampleCount = 64u;
+        cmd->pushConstants(p);
+        cmd->dispatch((mw + 7u) / 8u, (mh + 7u) / 8u, 1u);
+    }
+
+    // Transition General -> ShaderReadOnly
+    {
+        rhi::BarrierBatch b{};
+        rhi::TextureBarrierDesc tbIrr{};
+        tbIrr.texture = irrRes.value();
+        tbIrr.srcStage = rhi::PipelineStage::ComputeShader;
+        tbIrr.srcAccess = rhi::AccessFlags::ShaderWrite;
+        tbIrr.dstStage = rhi::PipelineStage::AllCommands;
+        tbIrr.dstAccess = rhi::AccessFlags::ShaderRead;
+        tbIrr.oldLayout = rhi::TextureLayout::General;
+        tbIrr.newLayout = rhi::TextureLayout::ShaderReadOnly;
+        tbIrr.mipLevelCount = 1u;
+        b.textureBarriers.push_back(tbIrr);
+
+        rhi::TextureBarrierDesc tbSpec = tbIrr;
+        tbSpec.texture = specRes.value();
+        tbSpec.mipLevelCount = kSpecMips;
+        b.textureBarriers.push_back(tbSpec);
+        cmd->pipelineBarrier(b);
+    }
+
+    Status subSt = device_->submitAndWait(std::move(cmd));
+    if (!subSt.isOk()) {
+        device_->destroyTexture(irrRes.value());
+        device_->destroyTexture(specRes.value());
+        return subSt;
+    }
+
+    IblEnvironmentSet out{};
+    out.irradianceTex = irrRes.value();
+    out.specularTex = specRes.value();
+    out.envSampledIndex = envSampledIndex;
+    out.irradianceSampledIndex = irrInfo.bindlessSampledIndex;
+    out.specularSampledIndex = specInfo.bindlessSampledIndex;
+    out.samplerIndex = samplerIndex;
+    out.specularMipCount = kSpecMips;
+    out.intensity = intensity;
+
+    scene.setIblEnvironment(envSampledIndex, out.irradianceSampledIndex, out.specularSampledIndex,
+                            samplerIndex, intensity, static_cast<f32>(kSpecMips - 1u), rotationRad);
+    return out;
+}
+
+void Renderer::destroyIblEnvironment(IblEnvironmentSet& ibl) {
+    if (device_ == nullptr) {
+        return;
+    }
+    (void)flushInFlightFrames();
+    device_->destroyTexture(ibl.irradianceTex);
+    device_->destroyTexture(ibl.specularTex);
+    ibl = {};
 }
 
 void Renderer::shutdown() {
     if (device_ == nullptr) {
         return;
     }
+    (void)flushInFlightFrames();
+    {
+        // Extensions stay registered (re-registered by the next initialize()); their GPU objects
+        // belong to this device and must be released now.
+        std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
+        (void)applyPendingExtensionOps();
+        for (auto& entry : extensions_) {
+            if (entry.registeredWithContext && entry.extension != nullptr) {
+                entry.extension->onUnregister();
+                entry.registeredWithContext = false;
+            }
+            entry.recordedThisFrame = false;
+        }
+        deferredExtensionError_ = Status::ok();
+        frameInProgress_ = false;
+    }
     visPipeline_.shutdown();
     if (rtScene_) {
         rtScene_->clear();
         rtScene_.reset();
     }
-    device_->destroyPipeline(shadowPipeline_);
-    device_->destroyPipeline(gtaoPipeline_);
-    device_->destroyPipeline(resolvePipeline_);
-    device_->destroyPipeline(hybridPipeline_);
-    device_->destroyPipeline(offlinePtPipeline_);
-    device_->destroyPipeline(wfPrimaryPipeline_);
-    device_->destroyPipeline(wfBucketPrefixPipeline_);
-    device_->destroyPipeline(wfBucketScatterPipeline_);
-    device_->destroyPipeline(restirDiInitialPipeline_);
-    device_->destroyPipeline(restirDiReusePipeline_);
-    device_->destroyPipeline(wfTracePipeline_);
-    device_->destroyPipeline(restirGiReusePipeline_);
-    device_->destroyPipeline(svgfTemporalPipeline_);
-    device_->destroyPipeline(svgfAtrousPipeline_);
-    device_->destroyPipeline(taaPipeline_);
-    device_->destroyPipeline(autoExposurePipeline_);
-    device_->destroyPipeline(bloomPipeline_);
-    device_->destroyPipeline(toneMapPipeline_);
+    for (rhi::PipelineHandle* p :
+         {&shadowPipeline_, &gtaoPipeline_, &resolvePipeline_, &ssRefractionPipeline_,
+          &wboitAccumPipeline_, &wboitCompositePipeline_, &hizSsrPipeline_, &mipFeedbackPipeline_,
+          &stereoMultiviewPipeline_, &stereoToneMapPipeline_, &autoExposureHistPipeline_,
+          &autoExposureReducePipeline_, &lightShaftsPipeline_, &fxaaLensPipeline_,
+          &volumetricInjectPipeline_, &volumetricAccumPipeline_, &volumetricCompositePipeline_,
+          &iblIrradiancePipeline_, &iblSpecularPipeline_, &clusterLightCullPipeline_, &dofPipeline_,
+          &motionBlurPipeline_, &hybridPipeline_, &offlinePtPipeline_, &hwRtPathTracePipeline_,
+          &vsmMarkPipeline_, &vsmAllocPipeline_, &vsmBuildDrawsPipeline_, &vsmShadowGfxPipeline_,
+          &ddgiTracePipeline_, &ddgiIrrPipeline_, &ddgiVisPipeline_, &wfPrimaryPipeline_,
+          &wfBucketPrefixPipeline_, &wfBucketScatterPipeline_, &restirDiInitialPipeline_,
+          &restirDiReusePipeline_, &wfTracePipeline_, &restirGiReusePipeline_,
+          &svgfTemporalPipeline_, &svgfAtrousPipeline_, &taaPipeline_, &autoExposurePipeline_,
+          &bloomPipeline_, &toneMapPipeline_}) {
+        device_->destroyPipeline(*p);
+        *p = {};
+    }
+    hwRtPipelineUsesSer_ = false;
     device_->destroySampler(linearSampler_);
-    device_->destroyBuffer(resolveParamsBuf_);
-    device_->destroyBuffer(hybridParamsBuf_);
-    device_->destroyBuffer(ptParamsBuf_);
-    device_->destroyBuffer(wfPrimaryParamsBuf_);
-    device_->destroyBuffer(wfSortParamsBuf_);
-    device_->destroyBuffer(restirDiParamsBuf_);
-    device_->destroyBuffer(wfTraceParamsBuf_);
-    device_->destroyBuffer(restirGiParamsBuf_);
-    device_->destroyBuffer(exposureBuf_);
-
-    device_->destroyBuffer(wfSurfacesBuf_);
-    device_->destroyBuffer(wfRayQueueBuf_);
-    device_->destroyBuffer(wfSortedRayQueueBuf_);
-    device_->destroyBuffer(wfQueueCounterBuf_);
-    device_->destroyBuffer(wfBucketCountsBuf_);
-    device_->destroyBuffer(wfBucketOffsetsBuf_);
-    device_->destroyBuffer(restirDiCurBuf_);
-    device_->destroyBuffer(restirDiHistoryBuf_[0]);
-    device_->destroyBuffer(restirDiHistoryBuf_[1]);
-    device_->destroyBuffer(restirGiCurBuf_);
-    device_->destroyBuffer(restirGiHistoryBuf_[0]);
-    device_->destroyBuffer(restirGiHistoryBuf_[1]);
-    device_->destroyTexture(svgfColorHistory_[0]);
-    device_->destroyTexture(svgfColorHistory_[1]);
-    device_->destroyTexture(svgfMomentsHistory_[0]);
-    device_->destroyTexture(svgfMomentsHistory_[1]);
-    device_->destroyTexture(svgfNormalDepthHistory_[0]);
-    device_->destroyTexture(svgfNormalDepthHistory_[1]);
-
-    device_->destroyTexture(taaHistoryTex_);
-    device_->destroyTexture(ptAccumTex_);
-
-    shadowPipeline_ = {};
-    gtaoPipeline_ = {};
-    resolvePipeline_ = {};
-    hybridPipeline_ = {};
-    offlinePtPipeline_ = {};
-    wfPrimaryPipeline_ = {};
-    wfBucketPrefixPipeline_ = {};
-    wfBucketScatterPipeline_ = {};
-    restirDiInitialPipeline_ = {};
-    restirDiReusePipeline_ = {};
-    wfTracePipeline_ = {};
-    restirGiReusePipeline_ = {};
-    svgfTemporalPipeline_ = {};
-    svgfAtrousPipeline_ = {};
-    taaPipeline_ = {};
-    autoExposurePipeline_ = {};
-    bloomPipeline_ = {};
-    toneMapPipeline_ = {};
     linearSampler_ = {};
-    resolveParamsBuf_ = {};
-    hybridParamsBuf_ = {};
-    ptParamsBuf_ = {};
-    wfPrimaryParamsBuf_ = {};
-    wfSortParamsBuf_ = {};
-    restirDiParamsBuf_ = {};
-    wfTraceParamsBuf_ = {};
-    restirGiParamsBuf_ = {};
-    exposureBuf_ = {};
-    wfSurfacesBuf_ = {};
-    wfRayQueueBuf_ = {};
-    wfSortedRayQueueBuf_ = {};
-    wfQueueCounterBuf_ = {};
-    wfBucketCountsBuf_ = {};
-    wfBucketOffsetsBuf_ = {};
-    restirDiCurBuf_ = {};
-    restirDiHistoryBuf_[0] = {};
-    restirDiHistoryBuf_[1] = {};
-    restirGiCurBuf_ = {};
-    restirGiHistoryBuf_[0] = {};
-    restirGiHistoryBuf_[1] = {};
-    svgfColorHistory_[0] = {};
-    svgfColorHistory_[1] = {};
-    svgfMomentsHistory_[0] = {};
-    svgfMomentsHistory_[1] = {};
-    svgfNormalDepthHistory_[0] = {};
-    svgfNormalDepthHistory_[1] = {};
+
+    for (SlotBuffers* ring :
+         {&resolveParamsBuf_, &ssRefractionParamsBuf_, &wboitParamsBuf_, &ssrParamsBuf_,
+          &mipFeedbackParamsBuf_, &stereoParamsBuf_, &stereoCamerasBuf_, &volumetricFogParamsBuf_,
+          &clusterLightParamsBuf_, &dofParamsBuf_, &hybridParamsBuf_, &ptParamsBuf_,
+          &wfPrimaryParamsBuf_, &wfSortParamsBuf_, &restirDiParamsBuf_, &wfTraceParamsBuf_,
+          &restirGiParamsBuf_, &vsmParamsBuf_, &ddgiParamsBuf_, &clusterLightGridBuf_,
+          &clusterLightIndicesBuf_, &mipFeedbackReadbackBuf_, &vsmStatsReadbackBuf_}) {
+        for (auto& b : *ring) {
+            device_->destroyBuffer(b);
+            b = {};
+        }
+    }
+    for (rhi::BufferHandle* b :
+         {&mipFeedbackOutBuf_, &vsmStatsBuf_, &autoExposureHistBuf_, &vsmPageRequestsBuf_,
+          &vsmPageTableBuf_, &vsmActivePagesBuf_, &vsmDrawItemsBuf_, &vsmDrawArgsBuf_,
+          &vsmDrawCountBuf_, &ddgiRayBuf_, &exposureBuf_, &taskDrawArgsBuf_}) {
+        device_->destroyBuffer(*b);
+        *b = {};
+    }
+    taskDrawArgsCapacity_ = 0u;
+    for (rhi::TextureHandle* t :
+         {&vsmPhysicalPoolTex_, &ddgiIrradianceTex_, &ddgiVisibilityTex_, &taaHistoryTex_,
+          &ptAccumTex_}) {
+        device_->destroyTexture(*t);
+        *t = {};
+    }
+    releaseRealtimePtResources(true);
+    for (auto& r : readbackState_) {
+        r = {};
+    }
+    frameSerial_ = 0ull;
+    lastConsumedMipFeedbackSerial_ = 0ull;
+    lastSubmittedGraphicsTimeline_ = 0ull;
+    lastSubmittedComputeTimeline_ = 0ull;
+    crossFrameWaits_.clear();
+
+    ddgiHistoryValid_ = false;
+    taaHistoryExtent_ = {0u, 0u};
+    taaHistoryValid_ = false;
+    upscalerHistoryValid_ = false;
+    upscalerHistoryHook_ = nullptr;
+    ptAccumExtent_ = {0u, 0u};
+    ptAccumSampleCount_ = 0u;
+    ptAccumKey_ = {};
+    transientPool_.reset(); // all frames drained above: every pooled transient is idle
+    shaderSys_ = nullptr;
+    device_ = nullptr;
+}
+
+void Renderer::releaseRealtimePtResources(bool immediate) noexcept {
+    if (device_ == nullptr) {
+        return;
+    }
+    // GPU-safe deferred destruction: frames in flight may still use the previous allocation
+    for (rhi::BufferHandle* b :
+         {&wfSurfacesBuf_, &wfRayQueueBuf_, &wfSortedRayQueueBuf_, &wfQueueCounterBuf_,
+          &wfBucketCountsBuf_, &wfBucketOffsetsBuf_, &restirDiCurBuf_, &restirDiHistoryBuf_[0],
+          &restirDiHistoryBuf_[1], &restirGiCurBuf_, &restirGiHistoryBuf_[0],
+          &restirGiHistoryBuf_[1]}) {
+        if (b->valid()) {
+            if (immediate) {
+                device_->destroyBuffer(*b);
+            } else {
+                device_->retireBuffer(*b);
+            }
+        }
+        *b = {};
+    }
+    for (rhi::TextureHandle* t :
+         {&svgfColorHistory_[0], &svgfColorHistory_[1], &svgfMomentsHistory_[0],
+          &svgfMomentsHistory_[1], &svgfNormalDepthHistory_[0], &svgfNormalDepthHistory_[1]}) {
+        if (t->valid()) {
+            if (immediate) {
+                device_->destroyTexture(*t);
+            } else {
+                device_->retireTexture(*t);
+            }
+        }
+        *t = {};
+    }
     rtPtExtent_ = {0u, 0u};
     rtPtHistoryValid_ = false;
+    svgfHistoryValid_ = false;
     rtPtPingPong_ = 0u;
-    taaHistoryTex_ = {};
-    ptAccumTex_ = {};
-    historyExtent_ = {0u, 0u};
-    taaHistoryValid_ = false;
-    ptAccumSampleCount_ = 0u;
-    device_ = nullptr;
 }
 
 Status Renderer::ensureRealtimePtResources(Extent2D viewport) {
     if (wfSurfacesBuf_.valid() && svgfColorHistory_[0].valid() && rtPtExtent_ == viewport) {
         return Status::ok();
     }
-    if (wfSurfacesBuf_.valid() || svgfColorHistory_[0].valid()) {
-        (void)device_->waitIdle();
-        device_->destroyBuffer(wfSurfacesBuf_);
-        device_->destroyBuffer(wfRayQueueBuf_);
-        device_->destroyBuffer(wfSortedRayQueueBuf_);
-        device_->destroyBuffer(wfQueueCounterBuf_);
-        device_->destroyBuffer(wfBucketCountsBuf_);
-        device_->destroyBuffer(wfBucketOffsetsBuf_);
-        device_->destroyBuffer(restirDiCurBuf_);
-        device_->destroyBuffer(restirDiHistoryBuf_[0]);
-        device_->destroyBuffer(restirDiHistoryBuf_[1]);
-        device_->destroyBuffer(restirGiCurBuf_);
-        device_->destroyBuffer(restirGiHistoryBuf_[0]);
-        device_->destroyBuffer(restirGiHistoryBuf_[1]);
-        device_->destroyTexture(svgfColorHistory_[0]);
-        device_->destroyTexture(svgfColorHistory_[1]);
-        device_->destroyTexture(svgfMomentsHistory_[0]);
-        device_->destroyTexture(svgfMomentsHistory_[1]);
-        device_->destroyTexture(svgfNormalDepthHistory_[0]);
-        device_->destroyTexture(svgfNormalDepthHistory_[1]);
-        wfSurfacesBuf_ = {};
-        wfRayQueueBuf_ = {};
-        wfSortedRayQueueBuf_ = {};
-        wfQueueCounterBuf_ = {};
-        wfBucketCountsBuf_ = {};
-        wfBucketOffsetsBuf_ = {};
-        restirDiCurBuf_ = {};
-        restirDiHistoryBuf_[0] = {};
-        restirDiHistoryBuf_[1] = {};
-        restirGiCurBuf_ = {};
-        restirGiHistoryBuf_[0] = {};
-        restirGiHistoryBuf_[1] = {};
-        svgfColorHistory_[0] = {};
-        svgfColorHistory_[1] = {};
-        svgfMomentsHistory_[0] = {};
-        svgfMomentsHistory_[1] = {};
-        svgfNormalDepthHistory_[0] = {};
-        svgfNormalDepthHistory_[1] = {};
-    }
+    // Resize (e.g. renderScale change): retire (no waitIdle / no frame drain) and reallocate
+    releaseRealtimePtResources(false);
 
     rtPtExtent_ = viewport;
     rtPtHistoryValid_ = false;
+    svgfHistoryValid_ = false;
     rtPtPingPong_ = 0u;
 
     const u64 pixelCount = std::max<u64>(1ull, static_cast<u64>(viewport.width) * viewport.height);
@@ -733,32 +2546,29 @@ Status Renderer::ensureRealtimePtResources(Extent2D viewport) {
         return Status::ok();
     };
 
-    Status st = makeGpuBuf(pixelCount * 64ull, "Cyveyl.WfSurfaces", wfSurfacesBuf_);
-    if (!st.isOk()) return st;
-    st = makeGpuBuf(pixelCount * 64ull, "Cyveyl.WfRayQueue", wfRayQueueBuf_);
-    if (!st.isOk()) return st;
-    st = makeGpuBuf(pixelCount * 64ull, "Cyveyl.WfSortedRayQueue", wfSortedRayQueueBuf_);
-    if (!st.isOk()) return st;
-    st = makeGpuBuf(64ull, "Cyveyl.WfQueueCounter", wfQueueCounterBuf_);
-    if (!st.isOk()) return st;
-    st = makeGpuBuf(32ull * sizeof(u32), "Cyveyl.WfBucketCounts", wfBucketCountsBuf_);
-    if (!st.isOk()) return st;
-    st = makeGpuBuf(32ull * sizeof(u32), "Cyveyl.WfBucketOffsets", wfBucketOffsetsBuf_);
-    if (!st.isOk()) return st;
-    st = makeGpuBuf(pixelCount * 32ull, "Cyveyl.RestirDiCur", restirDiCurBuf_);
-    if (!st.isOk()) return st;
-    st = makeGpuBuf(pixelCount * 32ull, "Cyveyl.RestirDiHist0", restirDiHistoryBuf_[0]);
-    if (!st.isOk()) return st;
-    st = makeGpuBuf(pixelCount * 32ull, "Cyveyl.RestirDiHist1", restirDiHistoryBuf_[1]);
-    if (!st.isOk()) return st;
-    st = makeGpuBuf(pixelCount * 48ull, "Cyveyl.RestirGiCur", restirGiCurBuf_);
-    if (!st.isOk()) return st;
-    st = makeGpuBuf(pixelCount * 48ull, "Cyveyl.RestirGiHist0", restirGiHistoryBuf_[0]);
-    if (!st.isOk()) return st;
-    st = makeGpuBuf(pixelCount * 48ull, "Cyveyl.RestirGiHist1", restirGiHistoryBuf_[1]);
-    if (!st.isOk()) return st;
+    Status st = Status::ok();
+    auto chain = [&](u64 bytes, const char* name, rhi::BufferHandle& dst) {
+        if (st.isOk()) {
+            st = makeGpuBuf(bytes, name, dst);
+        }
+    };
+    chain(pixelCount * 64ull, "Cyveyl.WfSurfaces", wfSurfacesBuf_);
+    chain(pixelCount * 64ull, "Cyveyl.WfRayQueue", wfRayQueueBuf_);
+    chain(pixelCount * 64ull, "Cyveyl.WfSortedRayQueue", wfSortedRayQueueBuf_);
+    chain(64ull, "Cyveyl.WfQueueCounter", wfQueueCounterBuf_);
+    chain(32ull * sizeof(u32), "Cyveyl.WfBucketCounts", wfBucketCountsBuf_);
+    chain(32ull * sizeof(u32), "Cyveyl.WfBucketOffsets", wfBucketOffsetsBuf_);
+    chain(pixelCount * 32ull, "Cyveyl.RestirDiCur", restirDiCurBuf_);
+    chain(pixelCount * 32ull, "Cyveyl.RestirDiHist0", restirDiHistoryBuf_[0]);
+    chain(pixelCount * 32ull, "Cyveyl.RestirDiHist1", restirDiHistoryBuf_[1]);
+    chain(pixelCount * 48ull, "Cyveyl.RestirGiCur", restirGiCurBuf_);
+    chain(pixelCount * 48ull, "Cyveyl.RestirGiHist0", restirGiHistoryBuf_[0]);
+    chain(pixelCount * 48ull, "Cyveyl.RestirGiHist1", restirGiHistoryBuf_[1]);
 
-    auto makeHistTex = [&](rhi::Format fmt, const char* name, rhi::TextureHandle& dst) -> Status {
+    auto makeHistTex = [&](rhi::Format fmt, const char* name, rhi::TextureHandle& dst) {
+        if (!st.isOk()) {
+            return;
+        }
         rhi::TextureDesc td{};
         td.extent = {viewport.width, viewport.height, 1u};
         td.format = fmt;
@@ -766,44 +2576,38 @@ Status Renderer::ensureRealtimePtResources(Extent2D viewport) {
         td.debugName = name;
         auto res = device_->createTexture(td);
         if (!res) {
-            return res.status();
+            st = res.status();
+            return;
         }
         dst = res.value();
-        return Status::ok();
     };
-
     for (int i = 0; i < 2; ++i) {
-        st = makeHistTex(rhi::Format::RGBA16_FLOAT,
-                         i == 0 ? "Cyveyl.SvgfColorHist0" : "Cyveyl.SvgfColorHist1",
-                         svgfColorHistory_[i]);
-        if (!st.isOk()) return st;
-        st = makeHistTex(rhi::Format::RGBA32_FLOAT,
-                         i == 0 ? "Cyveyl.SvgfMomentsHist0" : "Cyveyl.SvgfMomentsHist1",
-                         svgfMomentsHistory_[i]);
-        if (!st.isOk()) return st;
-        st = makeHistTex(rhi::Format::RGBA32_FLOAT,
-                         i == 0 ? "Cyveyl.SvgfNormDepthHist0" : "Cyveyl.SvgfNormDepthHist1",
-                         svgfNormalDepthHistory_[i]);
-        if (!st.isOk()) return st;
+        makeHistTex(rhi::Format::RGBA16_FLOAT,
+                    i == 0 ? "Cyveyl.SvgfColorHist0" : "Cyveyl.SvgfColorHist1",
+                    svgfColorHistory_[i]);
+        makeHistTex(rhi::Format::RGBA32_FLOAT,
+                    i == 0 ? "Cyveyl.SvgfMomentsHist0" : "Cyveyl.SvgfMomentsHist1",
+                    svgfMomentsHistory_[i]);
+        makeHistTex(rhi::Format::RGBA32_FLOAT,
+                    i == 0 ? "Cyveyl.SvgfNormDepthHist0" : "Cyveyl.SvgfNormDepthHist1",
+                    svgfNormalDepthHistory_[i]);
     }
-
-    return Status::ok();
+    if (!st.isOk()) {
+        releaseRealtimePtResources(false);
+    }
+    return st;
 }
 
-Status Renderer::ensureHistoryResources(Extent2D viewport) {
-    if (taaHistoryTex_.valid() && ptAccumTex_.valid() && historyExtent_ == viewport) {
+Status Renderer::ensureTaaHistory(Extent2D viewport) {
+    if (taaHistoryTex_.valid() && taaHistoryExtent_ == viewport) {
         return Status::ok();
     }
-    if (taaHistoryTex_.valid() || ptAccumTex_.valid()) {
-        (void)device_->waitIdle();
-        device_->destroyTexture(taaHistoryTex_);
-        device_->destroyTexture(ptAccumTex_);
+    if (taaHistoryTex_.valid()) {
+        device_->retireTexture(taaHistoryTex_); // GPU-safe, no waitIdle / frame drain
         taaHistoryTex_ = {};
-        ptAccumTex_ = {};
     }
-    historyExtent_ = viewport;
+    taaHistoryExtent_ = viewport;
     taaHistoryValid_ = false;
-    ptAccumSampleCount_ = 0u;
 
     rhi::TextureDesc td{};
     td.extent = {viewport.width, viewport.height, 1u};
@@ -812,25 +2616,97 @@ Status Renderer::ensureHistoryResources(Extent2D viewport) {
     td.debugName = "Cyveyl.TaaHistory";
     auto res = device_->createTexture(td);
     if (!res) {
+        taaHistoryExtent_ = {0u, 0u};
         return res.status();
     }
     taaHistoryTex_ = res.value();
+    return Status::ok();
+}
+
+Status Renderer::ensurePtAccumResources(Extent2D viewport) {
+    // Lazily allocated: the RGBA32F accumulation (~133 MB at 4K) only exists in PathTraceOffline
+    if (ptAccumTex_.valid() && ptAccumExtent_ == viewport) {
+        return Status::ok();
+    }
+    if (ptAccumTex_.valid()) {
+        device_->retireTexture(ptAccumTex_);
+        ptAccumTex_ = {};
+    }
+    ptAccumExtent_ = viewport;
+    ptAccumSampleCount_ = 0u;
 
     rhi::TextureDesc accDesc{};
     accDesc.extent = {viewport.width, viewport.height, 1u};
     accDesc.format = rhi::Format::RGBA32_FLOAT;
-    accDesc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
+    accDesc.usage =
+        rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage | rhi::TextureUsage::TransferSrc;
     accDesc.debugName = "Cyveyl.PathTraceAccum";
     auto accRes = device_->createTexture(accDesc);
     if (!accRes) {
+        ptAccumExtent_ = {0u, 0u};
         return accRes.status();
     }
     ptAccumTex_ = accRes.value();
     return Status::ok();
 }
 
-cyprisme::Mat4 Renderer::computeDirectionalShadowViewProj(
-    const scene::GpuScene& scene) const noexcept {
+Status Renderer::ensureTaskDrawArgs(u32 taskCount) {
+    if (taskCount <= taskDrawArgsCapacity_ && taskDrawArgsBuf_.valid()) {
+        return Status::ok();
+    }
+    // Immutable content (draw i = {124*3, 1, 0, i}): growing only replaces the buffer, so frames in
+    // flight keep reading the retired one untouched.
+    const u32 capacity = std::max(1024u, std::max(taskCount, taskDrawArgsCapacity_ * 2u));
+    rhi::BufferDesc bd{};
+    bd.size = static_cast<u64>(capacity) * 16ull;
+    bd.usage = rhi::BufferUsage::Indirect | rhi::BufferUsage::TransferDst;
+    bd.memory = rhi::MemoryUsage::CpuToGpu;
+    bd.registerBindless = false;
+    bd.debugName = "Cyveyl.SequentialClusterDrawArgs";
+    auto res = device_->createBuffer(bd);
+    if (!res) {
+        return res.status();
+    }
+    std::vector<u32> args(static_cast<usize>(capacity) * 4u);
+    for (u32 i = 0u; i < capacity; ++i) {
+        args[i * 4u + 0u] = 124u * 3u;
+        args[i * 4u + 1u] = 1u;
+        args[i * 4u + 2u] = 0u;
+        args[i * 4u + 3u] = i;
+    }
+    Status st = device_->uploadBuffer(res.value(), args.data(), args.size() * sizeof(u32));
+    if (!st.isOk()) {
+        device_->destroyBuffer(res.value());
+        return st;
+    }
+    if (taskDrawArgsBuf_.valid()) {
+        device_->retireBuffer(taskDrawArgsBuf_);
+    }
+    taskDrawArgsBuf_ = res.value();
+    taskDrawArgsCapacity_ = capacity;
+    return Status::ok();
+}
+
+Status Renderer::ensureVsmPool() {
+    if (vsmPhysicalPoolTex_.valid()) {
+        return Status::ok();
+    }
+    rhi::TextureDesc poolDesc{};
+    poolDesc.extent = {2048u, 2048u, 1u};
+    poolDesc.format = rhi::Format::D32_FLOAT;
+    poolDesc.usage = rhi::TextureUsage::DepthStencilAttachment | rhi::TextureUsage::Sampled;
+    poolDesc.debugName = "Cyveyl.VsmPhysicalPagePool";
+    auto res = device_->createTexture(poolDesc);
+    if (!res) {
+        return res.status();
+    }
+    vsmPhysicalPoolTex_ = res.value();
+    return Status::ok();
+}
+
+void Renderer::computeCsmCascades(const scene::GpuScene& scene,
+                                  std::array<cyprisme::Mat4, 4>& outViewProj,
+                                  cyprisme::Vec4& outSplits) const noexcept {
     cyprisme::Vec3 sunDir = {0.4f, 0.85f, 0.35f};
     for (const auto& l : scene.lights()) {
         if (l.type == scene::LightType::Directional) {
@@ -838,11 +2714,153 @@ cyprisme::Mat4 Renderer::computeDirectionalShadowViewProj(
             break;
         }
     }
-    const cyprisme::Vec3 lightEye = sunDir * 25.0f;
-    const cyprisme::Mat4 view = makeLookAtView(lightEye, {0.0f, 0.0f, 0.0f});
-    const cyprisme::Mat4 proj = makeOrthoReversedZ(16.0f, 0.5f, 60.0f);
-    return cyprisme::multiply(proj, view);
+    // 4 practical logarithmic-linear cascade splits (meters from camera)
+    outSplits = {10.0f, 28.0f, 75.0f, 220.0f};
+    static constexpr f32 kHalfExtents[4] = {9.0f, 24.0f, 65.0f, 180.0f};
+    static constexpr f32 kDepthRanges[4] = {60.0f, 120.0f, 240.0f, 480.0f};
+
+    for (u32 c = 0u; c < 4u; ++c) {
+        const f32 dist = kDepthRanges[c] * 0.45f;
+        const cyprisme::Vec3 lightEye = sunDir * dist;
+        const cyprisme::Mat4 view = makeLookAtView(lightEye, {0.0f, 0.0f, 0.0f});
+        const cyprisme::Mat4 proj =
+            makeOrthoReversedZ(kHalfExtents[c], 0.5f, kDepthRanges[c]);
+        outViewProj[c] = cyprisme::multiply(proj, view);
+    }
 }
+
+u32 Renderer::computeLocalShadowMatrices(const scene::GpuScene& scene, const scene::Camera& camera,
+                                         std::array<cyprisme::Mat4, 4>& outViewProj) const noexcept {
+    u32 count = 0u;
+    for (const auto& l : scene.lights()) {
+        if (!l.castShadows || l.type == scene::LightType::Directional || count >= 4u) {
+            continue;
+        }
+        const cyprisme::Vec3 eye = cyprisme::toCameraRelative(l.worldPos, camera.worldPosition());
+        const cyprisme::Vec3 dir = cyprisme::normalizeSafe(l.direction, {0.0f, -1.0f, 0.0f});
+        const f32 fovY = (l.type == scene::LightType::Spot)
+                             ? std::clamp(l.spotOuterConeRad * 2.2f, 0.45f, 2.35f)
+                             : 1.75f;
+        const f32 zFar = std::max(l.range, 4.0f);
+        const cyprisme::Mat4 view = makeLookAtView(eye, eye + dir);
+        const cyprisme::Mat4 proj = makePerspectiveReversedZ(fovY, 0.15f, zFar);
+        outViewProj[count++] = cyprisme::multiply(proj, view);
+    }
+    return count;
+}
+
+
+// ============================================================================
+// Frame recording
+// ============================================================================
+
+// Per-frame recording state. Lives on renderFrame()'s stack until the graph has been executed,
+// so pass callbacks may capture pointers into it (e.g. `&fc.settings`, a snapshot of the caller's
+// RenderSettings) instead of copying large structures into every std::function.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324) // padded: GpuCameraData is alignas(16)
+#endif
+struct Renderer::FrameContext {
+    scene::GpuScene* scene = nullptr;
+    scene::Camera* camera = nullptr;
+    const RenderTargetDesc* target = nullptr;
+    graph::GpuProfiler* profiler = nullptr;
+    RenderSettings settings{};
+
+    u32 frameSlot = 0u;
+    u32 configuredFif = 1u;
+    bool immediateWait = true;
+    RenderMode effectiveMode = RenderMode::RasterPure;
+    Extent2D displayVp{0u, 0u};
+    Extent2D vp{0u, 0u};
+    scene::GpuSceneBuffers sceneBufs{};
+    scene::GpuCameraData camGpu{};
+    std::array<cyprisme::Mat4, 4> csmViewProj{};
+    cyprisme::Vec4 csmSplits{10.0f, 28.0f, 75.0f, 220.0f};
+    std::array<cyprisme::Mat4, 4> localShadowViewProj{};
+    u32 localShadowCount = 0u;
+
+    graph::RenderGraph rg;
+    FrameBlackboard blackboard{};
+    u32 extensionInvocations = 0u;
+    rhi::TextureDesc hdrDesc{};
+    graph::RgTextureHandle rgOutLdr{};
+    bool useAsyncCompute = false;
+    rhi::QueueType asyncQueue = rhi::QueueType::Graphics;
+
+    VisibilityPassOutputs visOut{};
+    bool visibilityRecorded = false;
+    graph::RgTextureHandle rgHdrRaw{};
+    graph::RgTextureHandle rgMotion{};
+    graph::RgTextureHandle rgHdrCurrent{};
+    graph::RgTextureHandle rgDenoisedOverride{};
+    graph::RgTextureHandle rgLinearDepthForHooks{};
+    graph::RgTextureHandle rgCsmAtlasForFog{};
+    graph::RgTextureHandle rgVsmPool{};
+    graph::RgBufferHandle rgVsmPageTable{};
+    graph::RgBufferHandle rgExpBuf{};
+    Extent2D postVp{0u, 0u};
+    rhi::TextureDesc postHdrDesc{};
+
+    // Feature decisions taken once while recording (also used for telemetry)
+    bool useDdgi = false;
+    bool activeDdgi = false;
+    bool useWboit = false;
+    bool useRasterRefraction = false;
+    bool useVsm = false;
+    bool useSsr = false;
+    bool useClusteredLights = false;
+    bool useMipFeedback = false;
+    bool useHistAutoExp = false;
+    bool useLightShafts = false;
+    bool useFxaaLens = false;
+    bool useHwRt = false;
+    bool useHwSer = false;
+    bool usedTwoPassHiz = false;
+    GpuDdgiVolume ddgiVol{};
+    graph::RgTextureHandle rgDdgiIrr{};
+    graph::RgTextureHandle rgDdgiVis{};
+
+    // Temporal state to commit once the graph executed successfully
+    bool taaWritten = false;
+    bool upscalerWritten = false;
+    bool ddgiWritten = false;
+    bool rtPtWritten = false;
+    bool svgfWritten = false;
+    bool ptOfflineFrame = false;
+    u32 ptSamplesAdded = 0u;
+    bool usedDenoiserHook = false;
+    bool usedUpscalerHook = false;
+    bool vsmReadback = false;
+    bool mipFeedbackReadback = false;
+    bool visTelemetryReadback = false;
+};
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
+namespace {
+
+[[nodiscard]] bool isRayTracedMode(RenderMode m) noexcept {
+    return m != RenderMode::RasterPure;
+}
+
+[[nodiscard]] bool sameMatrix(const cyprisme::Mat4& a, const cyprisme::Mat4& b) noexcept {
+    return std::memcmp(a.m, b.m, sizeof(a.m)) == 0;
+}
+
+[[nodiscard]] Extent2D computeRenderExtent(Extent2D display, f32 renderScale,
+                                           bool scaled) noexcept {
+    if (!scaled || renderScale >= 0.999f) {
+        return display;
+    }
+    const f32 rScale = std::clamp(renderScale, 0.35f, 1.0f);
+    return {std::max(16u, static_cast<u32>(std::round(static_cast<f32>(display.width) * rScale))),
+            std::max(16u, static_cast<u32>(std::round(static_cast<f32>(display.height) * rScale)))};
+}
+
+} // namespace
 
 Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
                              const RenderTargetDesc& target, const RenderSettings& settings,
@@ -851,1144 +2869,3217 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
         return Status::error(StatusCode::InvalidArgument,
                              "Renderer not initialized or invalid render target");
     }
+    if (device_->isDeviceLost()) {
+        return Status::error(StatusCode::DeviceLost, "Cannot renderFrame: Vulkan device is lost");
+    }
+    {
+        std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
+        if (!deferredExtensionError_.isOk()) {
+            Status err = deferredExtensionError_;
+            deferredExtensionError_ = Status::ok();
+            return err;
+        }
+    }
+    device_->collectGarbage();
+    lastFrameGraphStats_ = {};
 
-    Status st = ensureHistoryResources(target.extent);
+    FrameContext fc{};
+    fc.scene = &scene;
+    fc.camera = &camera;
+    fc.target = &target;
+    fc.profiler = profiler;
+    fc.settings = settings;
+    fc.configuredFif = std::clamp(settings.framesInFlight, 1u, kMaxFramesInFlight);
+    fc.immediateWait = (fc.configuredFif <= 1u) || settings.enablePick || (profiler != nullptr);
+    // framesInFlight = N uses exactly N slots (frameCounter_ % N), never more
+    fc.frameSlot = frameCounter_ % fc.configuredFif;
+
+    // Reclaim ONLY the oldest in-flight frame occupying `frameSlot` (never stalls current frame!)
+    Status st = reclaimSlotsForFrame(fc.configuredFif, fc.frameSlot);
     if (!st.isOk()) {
         return st;
     }
 
     if (settings.resetAccumulation) {
-        ptAccumSampleCount_ = 0u;
-        taaHistoryValid_ = false;
-        rtPtHistoryValid_ = false;
-        rtPtPingPong_ = 0u;
+        resetTemporalHistory(); // non-blocking: in-flight frames are not drained
     }
 
-    // Resolve effective render mode with graceful portability fallback if GPU lacks RayQuery
-    RenderMode effectiveMode = settings.mode;
-    if (effectiveMode != RenderMode::RasterPure &&
-        (!device_->capabilities().hasRayQuery || !rtScene_)) {
-        effectiveMode = RenderMode::RasterPure;
-    }
-
-    if (effectiveMode == RenderMode::PathTraceRealtime) {
-        st = ensureRealtimePtResources(target.extent);
-        if (!st.isOk()) {
-            return st;
-        }
-    }
-
-    camera.setJitterEnabled(settings.enableTaa &&
-                            (effectiveMode == RenderMode::RasterPure ||
-                             effectiveMode == RenderMode::Hybrid));
-    camera.beginFrame(frameCounter_++);
-    st = scene.syncToGpu(camera, visPipeline_.hizMipCount());
+    st = processTextureStreaming();
     if (!st.isOk()) {
         return st;
     }
 
-    if (effectiveMode != RenderMode::RasterPure && rtScene_) {
+    // Resolve the render mode ONCE: capability + pipeline availability now, TLAS readiness after
+    // RtScene::syncFromScene() below. Every later decision uses fc.effectiveMode only.
+    const bool rtCapable = device_->capabilities().hasRayQuery && rtScene_ != nullptr;
+    RenderMode candidate = settings.mode;
+    switch (candidate) {
+    case RenderMode::Hybrid:
+        if (!rtCapable || !hybridPipeline_.valid()) candidate = RenderMode::RasterPure;
+        break;
+    case RenderMode::PathTraceRealtime:
+        if (!rtCapable || !wfPrimaryPipeline_.valid() || !wfBucketPrefixPipeline_.valid() ||
+            !wfBucketScatterPipeline_.valid() || !restirDiInitialPipeline_.valid() ||
+            !restirDiReusePipeline_.valid() || !wfTracePipeline_.valid() ||
+            !restirGiReusePipeline_.valid() || !svgfTemporalPipeline_.valid() ||
+            !svgfAtrousPipeline_.valid()) {
+            candidate = RenderMode::RasterPure;
+        }
+        break;
+    case RenderMode::PathTraceOffline:
+        if (!rtCapable || (!offlinePtPipeline_.valid() && !hwRtPathTracePipeline_.valid())) {
+            candidate = RenderMode::RasterPure;
+        }
+        break;
+    default:
+        candidate = RenderMode::RasterPure;
+        break;
+    }
+
+    fc.displayVp = target.extent;
+    fc.vp = computeRenderExtent(fc.displayVp, settings.renderScale,
+                                upscalerHook_ != nullptr &&
+                                    candidate != RenderMode::PathTraceOffline);
+    fc.useDdgi = settings.enableDdgi && rtCapable && ddgiTracePipeline_.valid() &&
+                 ddgiIrradianceTex_.valid() && ddgiVisibilityTex_.valid() &&
+                 (candidate == RenderMode::RasterPure || candidate == RenderMode::Hybrid);
+
+    // Camera state is rolled back if the frame fails (prev matrices / jitter / frame index)
+    const scene::Camera cameraBackup = camera;
+    const u32 savedCamW = camera.viewportWidth();
+    const u32 savedCamH = camera.viewportHeight();
+    const bool cameraResized = (fc.vp.width != savedCamW || fc.vp.height != savedCamH);
+    if (cameraResized) {
+        camera.setPerspective(camera.fovYRadians(), fc.vp.width, fc.vp.height, camera.nearPlane());
+    }
+    camera.setJitterEnabled((settings.enableTaa || upscalerHook_ != nullptr) &&
+                            (candidate == RenderMode::RasterPure ||
+                             candidate == RenderMode::Hybrid));
+    camera.beginFrame(frameCounter_);
+    // Snapshot built with the RENDER viewport, exactly what the GPU camera buffer receives
+    fc.camGpu = camera.buildGpuData(visPipeline_.hizMipCount());
+    const cyprisme::FrustumPlanes frustum = camera.extractFrustumPlanes();
+    st = scene.syncToGpu(camera, visPipeline_.hizMipCount(), fc.frameSlot);
+    if (cameraResized) {
+        camera.setPerspective(camera.fovYRadians(), savedCamW, savedCamH, camera.nearPlane());
+    }
+    if (!st.isOk()) {
+        camera = cameraBackup;
+        return st;
+    }
+
+    // From here on every exit path either commits (submitFrame success) or discards the frame
+    struct FrameScope {
+        Renderer& self;
+        FrameContext& frame;
+        scene::Camera& cam;
+        const scene::Camera& backup;
+        bool committed = false;
+        bool executionAttempted = false;
+        ~FrameScope() {
+            if (!committed) {
+                self.discardFrame(frame, executionAttempted);
+                cam = backup;
+            }
+            std::lock_guard<std::recursive_mutex> lock(self.extensionsMutex_);
+            self.frameInProgress_ = false;
+            Status extSt = self.applyPendingExtensionOps();
+            if (!extSt.isOk() && self.deferredExtensionError_.isOk()) {
+                self.deferredExtensionError_ = extSt;
+            }
+        }
+    } scope{*this, fc, camera, cameraBackup};
+    {
+        std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
+        frameInProgress_ = true;
+    }
+
+    graph::RenderGraph& rg = fc.rg;
+    rg.setTransientResourcePool(transientPool_.get());
+    fc.sceneBufs = scene.gpuBuffers();
+
+    rhi::TextureDesc outDesc{};
+    outDesc.extent = {fc.displayVp.width, fc.displayVp.height, 1u};
+    outDesc.format = target.format;
+    outDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::TransferSrc;
+    if (auto tInfo = device_->textureInfo(target.colorTarget); tInfo.isOk()) {
+        outDesc.usage = tInfo.value().usage;
+    }
+    fc.rgOutLdr = rg.importTexture("FinalLdrOutput", target.colorTarget, outDesc,
+                                   target.initialLayout, target.finalLayout);
+
+    fc.hdrDesc.extent = {fc.vp.width, fc.vp.height, 1u};
+    fc.hdrDesc.format = rhi::Format::RGBA16_FLOAT;
+    fc.hdrDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Storage |
+                       rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferSrc |
+                       rhi::TextureUsage::TransferDst;
+
+    // Shared FrameBlackboard for external render extensions (VFX, Terrain, HUD, Debug, CyFold)
+    FrameBlackboard& bb = fc.blackboard;
+    bb.ldrOutputTarget = fc.rgOutLdr;
+    bb.cameraUniforms.worldPosition = camera.worldPosition();
+    bb.cameraUniforms.prevWorldPosition = camera.prevWorldPosition();
+    bb.cameraUniforms.view = fc.camGpu.view;
+    bb.cameraUniforms.proj = fc.camGpu.proj;
+    bb.cameraUniforms.viewProj = fc.camGpu.viewProj;
+    bb.cameraUniforms.invViewProj = fc.camGpu.invViewProj;
+    bb.cameraUniforms.prevViewProj = fc.camGpu.prevViewProj;
+    bb.cameraUniforms.frustum = frustum;
+    bb.cameraUniforms.jitterNdc = {fc.camGpu.jitterCurPrev.x, fc.camGpu.jitterCurPrev.y};
+    bb.cameraUniforms.prevJitterNdc = {fc.camGpu.jitterCurPrev.z, fc.camGpu.jitterCurPrev.w};
+    bb.cameraUniforms.nearPlane = camera.nearPlane();
+    bb.cameraUniforms.fovYRadians = camera.fovYRadians();
+    bb.cameraUniforms.deltaTime = settings.deltaTime;
+    bb.cameraUniforms.frameIndex = camera.frameIndex();
+    bb.cameraUniforms.gpuCameraBufferAddr = fc.sceneBufs.cameraAddr;
+    bb.renderExtent = (candidate == RenderMode::PathTraceOffline) ? fc.displayVp : fc.vp;
+    bb.displayExtent = fc.displayVp;
+    bb.activeMode = candidate;
+    bb.frameSlot = fc.frameSlot;
+    bb.device = device_;
+    bb.bindlessHeap = &device_->bindlessHeap();
+    bb.shaderSystem = shaderSys_;
+    bb.scene = &scene;
+    bb.rtScene = rtScene_.get();
+    bb.settings = &fc.settings;
+    bb.maxVisibleClusters = visPipeline_.maxClusters();
+    // PreRayTrace sees the previous frame's TLAS (the current one is built right after it)
+    if (rtScene_ != nullptr && rtScene_->isReady()) {
+        bb.tlasHandle = rtScene_->tlasHandle();
+        bb.tlasBindlessIndex = rtScene_->tlasBindlessIndex();
+    }
+
+    st = dispatchExtensions(RenderStage::FrameUpload, rg, bb, fc.extensionInvocations);
+    if (!st.isOk()) {
+        return st;
+    }
+    // PreRayTrace BEFORE the TLAS is frozen: CPU-side scene/BLAS mutations land in this frame
+    st = dispatchExtensions(RenderStage::PreRayTrace, rg, bb, fc.extensionInvocations);
+    if (!st.isOk()) {
+        return st;
+    }
+
+    if ((isRayTracedMode(candidate) || fc.useDdgi) && rtScene_) {
         st = rtScene_->syncFromScene(scene, camera);
         if (!st.isOk()) {
             return st;
         }
     }
+    const bool tlasReady = rtScene_ != nullptr && rtScene_->isReady();
+    fc.effectiveMode = (isRayTracedMode(candidate) && !tlasReady) ? RenderMode::RasterPure
+                                                                  : candidate;
+    fc.useDdgi = fc.useDdgi && tlasReady;
+    if (fc.effectiveMode != candidate) {
+        bb.renderExtent = fc.vp; // raster fallback renders at the (possibly scaled) render size
+    }
+    bb.activeMode = fc.effectiveMode;
+    bb.tlasHandle = tlasReady ? rtScene_->tlasHandle() : rhi::AccelerationStructureHandle{};
+    bb.tlasBindlessIndex = tlasReady ? rtScene_->tlasBindlessIndex() : kInvalidBindlessIndex;
 
-    const auto sceneBufs = scene.gpuBuffers();
-    const Extent2D vp = target.extent;
-    const cyprisme::Mat4 shadowVP = computeDirectionalShadowViewProj(scene);
-
-    graph::RenderGraph rg;
-
-    rhi::TextureDesc outDesc{};
-    outDesc.extent = {vp.width, vp.height, 1u};
-    outDesc.format = target.format;
-    outDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::TransferSrc;
-    const auto rgOutLdr = rg.importTexture("FinalLdrOutput", target.colorTarget, outDesc,
-                                           target.initialLayout, target.finalLayout);
-
-    rhi::TextureDesc hdrDesc{};
-    hdrDesc.extent = {vp.width, vp.height, 1u};
-    hdrDesc.format = rhi::Format::RGBA16_FLOAT;
-    hdrDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled |
-                    rhi::TextureUsage::TransferSrc | rhi::TextureUsage::TransferDst;
-
-    // -------------------------------------------------------------------------
-    // MODE 3 (Offline Ground-Truth Path Tracer via VK_KHR_ray_query)
-    // -------------------------------------------------------------------------
-    if (effectiveMode == RenderMode::PathTraceOffline && offlinePtPipeline_.valid() &&
-        rtScene_->isReady()) {
-        rhi::TextureDesc accDesc{};
-        accDesc.extent = {vp.width, vp.height, 1u};
-        accDesc.format = rhi::Format::RGBA32_FLOAT;
-        accDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
-
-        const u32 curSample = ptAccumSampleCount_;
-        const auto rgAccum = rg.importTexture(
-            "PtAccum", ptAccumTex_, accDesc,
-            curSample > 0u ? rhi::TextureLayout::General : rhi::TextureLayout::Undefined,
-            rhi::TextureLayout::General);
-        const auto rgHdrRaw = rg.createTexture("PtHdrOut", hdrDesc);
-
-        rg.addPass(
-            "OfflinePathTracer_OpenPBR", rhi::QueueType::Graphics,
-            [&](graph::PassBuilder& b) {
-                b.writeStorageTexture(rgAccum);
-                b.writeStorageTexture(rgHdrRaw);
-            },
-            [this, sceneBufs, vp, settings, curSample, rgAccum,
-             rgHdrRaw](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
-                PathTraceParamsGpu pp{};
-                pp.cameraAddr = sceneBufs.cameraAddr;
-                pp.rtMeshesAddr = rtScene_->rtMeshesAddr();
-                pp.rtInstancesAddr = rtScene_->rtInstancesAddr();
-                pp.materialsAddr = sceneBufs.materialsAddr;
-                pp.lightsAddr = sceneBufs.lightsAddr;
-                pp.skyAddr = sceneBufs.skyAddr;
-                pp.lightCount = sceneBufs.lightCount;
-                pp.tlasIndex = rtScene_->tlasBindlessIndex();
-                pp.accumStorageIndex =
-                    device_->textureInfo(ctx.texture(rgAccum)).value().bindlessStorageIndex;
-                pp.outHdrStorageIndex =
-                    device_->textureInfo(ctx.texture(rgHdrRaw)).value().bindlessStorageIndex;
-                pp.width = vp.width;
-                pp.height = vp.height;
-                pp.maxBounces = settings.maxBounces;
-                pp.sampleIndex = curSample;
-                pp.flags = settings.enableMultiScaleAtmosphere ? 1u : 0u;
-
-                (void)device_->uploadBuffer(ptParamsBuf_, &pp, sizeof(pp));
-                ResolvePushConstants push{device_->getBufferDeviceAddress(ptParamsBuf_)};
-                cmd.bindComputePipeline(offlinePtPipeline_);
-                cmd.pushConstants(push);
-                cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
-            });
-
-        // ToneMapAgX directly from unbiased accumulated HDR
-        rg.addPass(
-            "ToneMapAgX_PT", rhi::QueueType::Graphics,
-            [&](graph::PassBuilder& b) {
-                b.readSampledTexture(rgHdrRaw, rhi::PipelineStage::ComputeShader);
-                b.writeStorageTexture(rgOutLdr);
-            },
-            [this, vp, settings, rgHdrRaw, rgOutLdr](const graph::RenderGraphContext& ctx,
-                                                     rhi::CommandList& cmd) {
-                ToneMapPushConstants tpc{};
-                tpc.exposureBufferAddr = device_->getBufferDeviceAddress(exposureBuf_);
-                tpc.hdrSampledIndex =
-                    device_->textureInfo(ctx.texture(rgHdrRaw)).value().bindlessSampledIndex;
-                tpc.outLdrStorageIndex =
-                    device_->textureInfo(ctx.texture(rgOutLdr)).value().bindlessStorageIndex;
-                tpc.width = vp.width;
-                tpc.height = vp.height;
-                tpc.toneMapOp = static_cast<u32>(settings.toneMapper);
-                tpc.manualExposure = std::exp2(settings.exposureBias);
-                tpc.useAutoExposure = 0u;
-                cmd.bindComputePipeline(toneMapPipeline_);
-                cmd.pushConstants(tpc);
-                cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
-            });
-
-        st = rg.compile(device_);
+    if (fc.effectiveMode == RenderMode::PathTraceRealtime) {
+        st = ensureRealtimePtResources(fc.vp);
         if (!st.isOk()) {
             return st;
         }
-        auto cmdRes = device_->beginCommandList(rhi::QueueType::Graphics);
-        if (!cmdRes) {
-            return cmdRes.status();
-        }
-        auto allocsRes = rg.execute(*device_, *cmdRes.value(), profiler);
-        if (!allocsRes) {
-            return allocsRes.status();
-        }
-        st = device_->submitAndWait(cmdRes.takeValue());
-        allocsRes.value().release(*device_);
-        if (st.isOk()) {
-            ++ptAccumSampleCount_;
-        }
-        return st;
     }
 
-    // -------------------------------------------------------------------------
-    // MODE 1 (Pure Raster) & MODE 2 (Hybrid: VisibilityBuffer + RayQuery)
-    // -------------------------------------------------------------------------
-    VisibilityBufferSettings visSettings{};
-    visSettings.enableFrustumCull = settings.enableFrustumCull;
-    visSettings.enableNormalConeCull = settings.enableNormalConeCull;
-    visSettings.enableHizOcclusionCull = settings.enableHizOcclusionCull;
-    visSettings.preferMeshShaders = settings.preferMeshShaders;
+    computeCsmCascades(scene, fc.csmViewProj, fc.csmSplits);
+    fc.localShadowCount = (settings.enableShadows && settings.enableLocalShadows)
+                              ? computeLocalShadowMatrices(scene, camera, fc.localShadowViewProj)
+                              : 0u;
+    buildCrossFrameWaits();
 
-    VisibilityPassOutputs visOut{};
-    st = visPipeline_.addPasses(rg, scene, vp, visSettings, visOut);
+    if (fc.effectiveMode == RenderMode::PathTraceOffline) {
+        st = recordPathTraceOffline(fc);
+    } else {
+        st = recordVisibility(fc);
+    }
+    if (!st.isOk()) {
+        return st;
+    }
+    recordTelemetryReadback(fc);
+
+    scope.executionAttempted = true;
+    st = submitFrame(fc);
+    if (!st.isOk()) {
+        return st;
+    }
+    commitFrame(fc);
+    scope.committed = true;
+    return Status::ok();
+}
+
+// ---------------------------------------------------------------------------------------------
+// MODE 3 (Offline Ground-Truth Path Tracer: VK_KHR_ray_tracing_pipeline (+SER) OR VK_KHR_ray_query)
+// ---------------------------------------------------------------------------------------------
+Status Renderer::recordPathTraceOffline(FrameContext& fc) {
+    graph::RenderGraph& rg = fc.rg;
+    FrameBlackboard& bb = fc.blackboard;
+    const RenderSettings* cfg = &fc.settings;
+    const Extent2D displayVp = fc.displayVp;
+    fc.ptOfflineFrame = true;
+
+    Status st = ensurePtAccumResources(displayVp);
     if (!st.isOk()) {
         return st;
     }
 
-    if (settings.enablePick) {
-        visPipeline_.addPickPass(rg, scene, visOut, vp, settings.pickPixelX, settings.pickPixelY);
+    st = dispatchExtensions(RenderStage::PreCullCompute, rg, bb, fc.extensionInvocations);
+    if (!st.isOk()) return st;
+    st = dispatchExtensions(RenderStage::GeometryOpaque, rg, bb, fc.extensionInvocations);
+    if (!st.isOk()) return st;
+
+    fc.useHwRt = cfg->preferHardwareRtPipeline && hwRtPathTracePipeline_.valid();
+    // SER is a property of the loaded ray-gen binary (only loaded when the device supports it)
+    fc.useHwSer = fc.useHwRt && cfg->enableHardwareSer && hwRtPipelineUsesSer_;
+
+    // Automatic accumulation restart: camera, scene content, bounce count, HW-RT/compute path,
+    // atmosphere flags, resolution or mode change (previous frame not PathTraceOffline).
+    PtAccumKey key{};
+    key.viewProj = fc.camGpu.viewProj;
+    key.cameraPos = fc.camera->worldPosition();
+    // GpuScene::contentVersion() covers instances/transforms/materials/lights/sky/decals/
+    // animation/streaming/skinning; RtScene::contentVersion() covers BLAS builds/refits.
+    key.sceneVersion = fc.scene->contentVersion();
+    key.rtSceneVersion = rtScene_ ? rtScene_->contentVersion() : 0ull;
+    key.maxBounces = cfg->maxBounces;
+    key.flags = (cfg->enableMultiScaleAtmosphere ? 1u : 0u) |
+                (cfg->enableVolumetricClouds ? 2u : 0u) | (fc.useHwSer ? 4u : 0u);
+    key.cloudCoverage = cfg->cloudCoverage;
+    key.extent = displayVp;
+    key.useHwRt = fc.useHwRt;
+    key.valid = true;
+    const bool keyChanged =
+        !ptAccumKey_.valid || !sameMatrix(key.viewProj, ptAccumKey_.viewProj) ||
+        key.cameraPos.x != ptAccumKey_.cameraPos.x || key.cameraPos.y != ptAccumKey_.cameraPos.y ||
+        key.cameraPos.z != ptAccumKey_.cameraPos.z ||
+        key.sceneVersion != ptAccumKey_.sceneVersion ||
+        key.rtSceneVersion != ptAccumKey_.rtSceneVersion ||
+        key.maxBounces != ptAccumKey_.maxBounces || key.flags != ptAccumKey_.flags ||
+        key.cloudCoverage != ptAccumKey_.cloudCoverage || key.extent != ptAccumKey_.extent ||
+        key.useHwRt != ptAccumKey_.useHwRt;
+    if (keyChanged) {
+        ptAccumSampleCount_ = 0u;
+    }
+    ptAccumKey_ = key;
+
+    const u32 spp = std::clamp(cfg->samplesPerPixel, 1u, kMaxPathTraceSamplesPerFrame);
+    const u32 curSample = ptAccumSampleCount_;
+    fc.ptSamplesAdded = spp;
+
+    rhi::TextureDesc accDesc{};
+    accDesc.extent = {displayVp.width, displayVp.height, 1u};
+    accDesc.format = rhi::Format::RGBA32_FLOAT;
+    accDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
+
+    rhi::TextureDesc ptHdrDesc = fc.hdrDesc;
+    ptHdrDesc.extent = {displayVp.width, displayVp.height, 1u};
+
+    const auto rgAccum = rg.importTexture(
+        "PtAccum", ptAccumTex_, accDesc,
+        curSample > 0u ? rhi::TextureLayout::General : rhi::TextureLayout::Undefined,
+        rhi::TextureLayout::General);
+    const auto rgHdrRaw = rg.createTexture("PtHdrOut", ptHdrDesc);
+    const bool useHwRt = fc.useHwRt;
+    const bool useHwSer = fc.useHwSer;
+    const u32 frameSlot = fc.frameSlot;
+    const auto sceneBufs = fc.sceneBufs;
+
+    rg.addPass(
+        useHwRt ? (useHwSer ? "OfflinePathTracer_HwRT_SER_OpenPBR" : "OfflinePathTracer_HwRT_OpenPBR")
+                : "OfflinePathTracer_OpenPBR",
+        rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            const auto stage = useHwRt ? rhi::PipelineStage::RayTracingShader
+                                       : rhi::PipelineStage::ComputeShader;
+            b.writeTexture(rgAccum, stage,
+                           rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead,
+                           rhi::TextureLayout::General);
+            b.writeTexture(rgHdrRaw, stage, rhi::AccessFlags::ShaderWrite,
+                           rhi::TextureLayout::General);
+        },
+        [this, cfg, sceneBufs, displayVp, curSample, spp, frameSlot, useHwRt, useHwSer, rgAccum,
+         rgHdrRaw](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            PathTraceParamsGpu pp{};
+            pp.cameraAddr = sceneBufs.cameraAddr;
+            pp.rtMeshesAddr = rtScene_->rtMeshesAddr();
+            pp.rtInstancesAddr = rtScene_->rtInstancesAddr();
+            pp.materialsAddr = sceneBufs.materialsAddr;
+            pp.lightsAddr = sceneBufs.lightsAddr;
+            pp.skyAddr = sceneBufs.skyAddr;
+            pp.lightCount = sceneBufs.lightCount;
+            pp.tlasIndex = rtScene_->tlasBindlessIndex();
+            pp.accumStorageIndex =
+                device_->textureInfo(ctx.texture(rgAccum)).value().bindlessStorageIndex;
+            pp.outHdrStorageIndex =
+                device_->textureInfo(ctx.texture(rgHdrRaw)).value().bindlessStorageIndex;
+            pp.width = displayVp.width;
+            pp.height = displayVp.height;
+            pp.maxBounces = cfg->maxBounces;
+            pp.flags = (cfg->enableMultiScaleAtmosphere ? 1u : 0u) |
+                       (cfg->enableVolumetricClouds ? 2u : 0u) | (useHwSer ? 4u : 0u);
+            pp.cloudCoverage = cfg->cloudCoverage;
+
+            const rhi::BufferHandle paramsBuf = ptParamsBuf_[frameSlot];
+            const u64 baseAddr = device_->getBufferDeviceAddress(paramsBuf);
+            const rhi::PipelineStage stage = useHwRt ? rhi::PipelineStage::RayTracingShader
+                                                     : rhi::PipelineStage::ComputeShader;
+            if (useHwRt) {
+                cmd.bindRayTracingPipeline(hwRtPathTracePipeline_);
+            } else {
+                cmd.bindComputePipeline(offlinePtPipeline_);
+            }
+            // samplesPerPixel progressive samples per frame: one dispatch per sample, each reading
+            // the running average written by the previous one (storage-image RAW/WAW barrier).
+            for (u32 s = 0u; s < spp; ++s) {
+                pp.sampleIndex = curSample + s;
+                const u64 offset = static_cast<u64>(s) * sizeof(PathTraceParamsGpu);
+                (void)device_->uploadBuffer(paramsBuf, &pp, sizeof(pp), offset);
+                if (s > 0u) {
+                    rhi::BarrierBatch b{};
+                    for (const auto h : {rgAccum, rgHdrRaw}) {
+                        rhi::TextureBarrierDesc tb{};
+                        tb.texture = ctx.texture(h);
+                        tb.srcStage = stage;
+                        tb.srcAccess = rhi::AccessFlags::ShaderWrite;
+                        tb.dstStage = stage;
+                        tb.dstAccess = rhi::AccessFlags::ShaderRead | rhi::AccessFlags::ShaderWrite;
+                        tb.oldLayout = rhi::TextureLayout::General;
+                        tb.newLayout = rhi::TextureLayout::General;
+                        b.textureBarriers.push_back(tb);
+                    }
+                    cmd.pipelineBarrier(b);
+                }
+                ResolvePushConstants push{baseAddr + offset};
+                cmd.pushConstants(push);
+                if (useHwRt) {
+                    cmd.traceRays(hwRtPathTracePipeline_, displayVp.width, displayVp.height, 1u);
+                } else {
+                    cmd.dispatch((displayVp.width + 7u) / 8u, (displayVp.height + 7u) / 8u, 1u);
+                }
+            }
+        });
+
+    bb.hdrColorTarget = rgHdrRaw;
+    bb.renderExtent = displayVp;
+    st = dispatchExtensions(RenderStage::TransparentAndVolumetric, rg, bb,
+                            fc.extensionInvocations);
+    if (!st.isOk()) return st;
+    st = dispatchExtensions(RenderStage::DebugOverlay, rg, bb, fc.extensionInvocations);
+    if (!st.isOk()) return st;
+
+    // ToneMapAgX directly from unbiased accumulated HDR (+ optional 3D Color Grading LUT)
+    const auto rgOutLdr = fc.rgOutLdr;
+    rg.addPass(
+        "ToneMapAgX_PT", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readSampledTexture(rgHdrRaw, rhi::PipelineStage::ComputeShader);
+            b.writeStorageTexture(rgOutLdr);
+        },
+        [this, cfg, displayVp, rgHdrRaw, rgOutLdr](const graph::RenderGraphContext& ctx,
+                                                   rhi::CommandList& cmd) {
+            ToneMapPushConstants tpc{};
+            tpc.exposureBufferAddr = device_->getBufferDeviceAddress(exposureBuf_);
+            tpc.hdrSampledIndex =
+                device_->textureInfo(ctx.texture(rgHdrRaw)).value().bindlessSampledIndex;
+            tpc.outLdrStorageIndex =
+                device_->textureInfo(ctx.texture(rgOutLdr)).value().bindlessStorageIndex;
+            tpc.width = displayVp.width;
+            tpc.height = displayVp.height;
+            tpc.toneMapOp = static_cast<u32>(cfg->toneMapper);
+            tpc.manualExposure = std::exp2(cfg->exposureBias);
+            tpc.useAutoExposure = 0u;
+            tpc.lutSampledIndex = cfg->colorGradingLutIndex;
+            tpc.lutSamplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
+            tpc.lutSize = cfg->colorGradingLutSize;
+            tpc.lutStrength = cfg->colorGradingLutStrength;
+            cmd.bindComputePipeline(toneMapPipeline_);
+            cmd.pushConstants(tpc);
+            cmd.dispatch((displayVp.width + 7u) / 8u, (displayVp.height + 7u) / 8u, 1u);
+        });
+
+    return dispatchExtensions(RenderStage::UiOverlay, rg, bb, fc.extensionInvocations);
+}
+
+// ---------------------------------------------------------------------------------------------
+// MODE 1 (Pure Raster), MODE 2 (Hybrid) & real-time PT: VisibilityBuffer primary visibility
+// ---------------------------------------------------------------------------------------------
+Status Renderer::recordVisibility(FrameContext& fc) {
+    graph::RenderGraph& rg = fc.rg;
+    FrameBlackboard& bb = fc.blackboard;
+    const RenderSettings& s = fc.settings;
+    const scene::GpuScene& scene = *fc.scene;
+
+    fc.useWboit =
+        (fc.effectiveMode == RenderMode::RasterPure || fc.effectiveMode == RenderMode::Hybrid) &&
+        s.enableWboit && wboitAccumPipeline_.valid() && wboitCompositePipeline_.valid() &&
+        scene.hasTranslucentMaterials() && s.debugView == debug::DebugViewMode::None;
+    fc.useRasterRefraction = !fc.useWboit && fc.effectiveMode == RenderMode::RasterPure &&
+                             s.enableScreenSpaceRefraction && scene.hasTranslucentMaterials() &&
+                             s.debugView == debug::DebugViewMode::None;
+    fc.useAsyncCompute = s.enableAsyncCompute && device_->capabilities().hasDedicatedComputeQueue;
+    fc.asyncQueue = fc.useAsyncCompute ? rhi::QueueType::AsyncCompute : rhi::QueueType::Graphics;
+
+    auto preHizRes = visPipeline_.prepareHizForGraph(rg, fc.vp);
+    if (!preHizRes) {
+        return preHizRes.status();
+    }
+    bb.hiZPyramid = preHizRes.value();
+
+    // PreCullCompute (GPU particle/fluid simulation, procedural terrain meshlet gen)
+    Status st = dispatchExtensions(RenderStage::PreCullCompute, rg, bb, fc.extensionInvocations);
+    if (!st.isOk()) {
+        return st;
     }
 
+    VisibilityBufferSettings visSettings{};
+    visSettings.enableFrustumCull = s.enableFrustumCull;
+    visSettings.enableNormalConeCull = s.enableNormalConeCull;
+    visSettings.enableHizOcclusionCull = s.enableHizOcclusionCull;
+    visSettings.preferMeshShaders = s.preferMeshShaders;
+    visSettings.passMode = (fc.useWboit || fc.useRasterRefraction) ? 1u : 0u;
+    visSettings.enableAsyncComputeHiz = fc.useAsyncCompute;
+    visSettings.enableTwoPassHizCulling = s.enableTwoPassHizCulling;
+    visSettings.preImportedHiz = preHizRes.value();
+    visSettings.frameSlot = fc.frameSlot;
+    visSettings.deferHistoryCommit = true;
+
+    VisibilityPassOutputs& visOut = fc.visOut;
+    st = visPipeline_.addCullAndRasterPasses(rg, scene, fc.vp, visSettings, visOut);
+    if (!st.isOk()) {
+        return st;
+    }
+    fc.visibilityRecorded = true;
+    fc.usedTwoPassHiz = visOut.usedTwoPass;
+
+    bb.visibilityBuffer = visOut.visBuffer;
+    bb.depthBuffer = visOut.depthBuffer;
+    bb.visibleClusters = visOut.visibleClusters;
+    bb.visibleCount = visOut.visibleCount;
+    bb.indirectDrawArgs = visOut.indirectDrawArgs;
+
+    // GeometryOpaque: after the main VisibilityBuffer raster, before the Hi-Z build, so injected
+    // opaque geometry is lit, occludes and participates in the Hi-Z pyramid.
+    st = dispatchExtensions(RenderStage::GeometryOpaque, rg, bb, fc.extensionInvocations);
+    if (!st.isOk()) {
+        return st;
+    }
+    st = visPipeline_.addHizBuildPasses(rg, scene, fc.vp, visSettings, visOut);
+    if (!st.isOk()) {
+        return st;
+    }
+    bb.hiZPyramid = visOut.hizPyramid;
+
+    if (s.enablePick) {
+        visPipeline_.addPickPass(rg, scene, visOut, fc.vp, s.pickPixelX, s.pickPixelY);
+    }
+    recordMipFeedback(fc);
+
     // Direct Visibility Debug Views (MeshletId, DagLodLevel, NormalCone, DepthLinear)
-    if (settings.debugView == debug::DebugViewMode::MeshletId ||
-        settings.debugView == debug::DebugViewMode::DagLodLevel ||
-        settings.debugView == debug::DebugViewMode::NormalCone ||
-        settings.debugView == debug::DebugViewMode::DepthLinear) {
-        visPipeline_.addDebugViewPass(rg, scene, visOut, rgOutLdr, vp, settings.debugView);
-    } else {
-        const auto rgHdrRaw = rg.createTexture("HdrLitRaw", hdrDesc);
+    if (s.debugView == debug::DebugViewMode::MeshletId ||
+        s.debugView == debug::DebugViewMode::DagLodLevel ||
+        s.debugView == debug::DebugViewMode::NormalCone ||
+        s.debugView == debug::DebugViewMode::DepthLinear) {
+        visPipeline_.addDebugViewPass(rg, scene, visOut, fc.rgOutLdr, fc.vp, s.debugView);
+        st = dispatchExtensions(RenderStage::DebugOverlay, rg, bb, fc.extensionInvocations);
+        if (!st.isOk()) return st;
+        return dispatchExtensions(RenderStage::UiOverlay, rg, bb, fc.extensionInvocations);
+    }
 
-        rhi::TextureDesc mvDesc{};
-        mvDesc.extent = {vp.width, vp.height, 1u};
-        mvDesc.format = rhi::Format::RG16_FLOAT;
-        mvDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
-        const auto rgMotion = rg.createTexture("MotionVectors", mvDesc);
+    fc.rgHdrRaw = rg.createTexture("HdrLitRaw", fc.hdrDesc);
+    rhi::TextureDesc mvDesc{};
+    mvDesc.extent = {fc.vp.width, fc.vp.height, 1u};
+    mvDesc.format = rhi::Format::RG16_FLOAT;
+    mvDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
+    fc.rgMotion = rg.createTexture("MotionVectors", mvDesc);
+    bb.motionVectors = fc.rgMotion;
+    bb.hdrColorTarget = fc.rgHdrRaw;
 
-        graph::RgTextureHandle rgDenoisedOverride{};
-        graph::RgTextureHandle rgLinearDepthForHooks{};
+    recordDdgi(fc);
 
-        if (effectiveMode == RenderMode::PathTraceRealtime && wfPrimaryPipeline_.valid() &&
-            restirDiInitialPipeline_.valid() && restirDiReusePipeline_.valid() &&
-            wfTracePipeline_.valid() && restirGiReusePipeline_.valid() &&
-            svgfTemporalPipeline_.valid() && svgfAtrousPipeline_.valid() && rtScene_->isReady()) {
-            const u32 curSlot = rtPtPingPong_;
-            const u32 prevSlot = rtPtPingPong_ ^ 1u;
-            const bool rtHistValid = rtPtHistoryValid_;
-            const u32 maxRays = vp.width * vp.height;
-
-            rhi::TextureDesc guideDesc = hdrDesc;
-            rhi::TextureDesc depthGuideDesc{};
-            depthGuideDesc.extent = {vp.width, vp.height, 1u};
-            depthGuideDesc.format = rhi::Format::R32_FLOAT;
-            depthGuideDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
-
-            const auto rgAlbedo = rg.createTexture("PtAlbedoGuide", guideDesc);
-            const auto rgNormRough = rg.createTexture("PtNormalRoughGuide", guideDesc);
-            const auto rgLinDepth = rg.createTexture("PtLinearDepthGuide", depthGuideDesc);
-            const auto rgEmission = rg.createTexture("PtEmissionGuide", guideDesc);
-            const auto rgDirect = rg.createTexture("PtDirectRestirDi", hdrDesc);
-            rgLinearDepthForHooks = rgLinDepth;
-
-            rhi::BufferDesc dummyBuf{};
-            const auto rgSurfaces = rg.importBuffer("WfSurfaces", wfSurfacesBuf_, dummyBuf);
-            const auto rgRayQueue = rg.importBuffer("WfRayQueue", wfRayQueueBuf_, dummyBuf);
-            const auto rgSortedQueue =
-                rg.importBuffer("WfSortedRayQueue", wfSortedRayQueueBuf_, dummyBuf);
-            const auto rgQueueCnt = rg.importBuffer("WfQueueCounter", wfQueueCounterBuf_, dummyBuf);
-            const auto rgBucketCnt =
-                rg.importBuffer("WfBucketCounts", wfBucketCountsBuf_, dummyBuf);
-            const auto rgBucketOff =
-                rg.importBuffer("WfBucketOffsets", wfBucketOffsetsBuf_, dummyBuf);
-            const auto rgDiCur = rg.importBuffer("RestirDiCur", restirDiCurBuf_, dummyBuf);
-            const auto rgDiOut =
-                rg.importBuffer("RestirDiOut", restirDiHistoryBuf_[curSlot], dummyBuf);
-            const auto rgGiCur = rg.importBuffer("RestirGiCur", restirGiCurBuf_, dummyBuf);
-            const auto rgGiOut =
-                rg.importBuffer("RestirGiOut", restirGiHistoryBuf_[curSlot], dummyBuf);
-
-            rhi::TextureDesc momDesc{};
-            momDesc.extent = {vp.width, vp.height, 1u};
-            momDesc.format = rhi::Format::RGBA32_FLOAT;
-            momDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
-
-            const auto rgSvgfColCur =
-                rg.importTexture("SvgfColorCur", svgfColorHistory_[curSlot], hdrDesc,
-                                 rhi::TextureLayout::Undefined, rhi::TextureLayout::ShaderReadOnly);
-            const auto rgSvgfMomCur =
-                rg.importTexture("SvgfMomentsCur", svgfMomentsHistory_[curSlot], momDesc,
-                                 rhi::TextureLayout::Undefined, rhi::TextureLayout::ShaderReadOnly);
-            const auto rgSvgfNdCur =
-                rg.importTexture("SvgfNormDepthCur", svgfNormalDepthHistory_[curSlot], momDesc,
-                                 rhi::TextureLayout::Undefined, rhi::TextureLayout::ShaderReadOnly);
-
-            graph::RgTextureHandle rgSvgfColPrev{};
-            graph::RgTextureHandle rgSvgfMomPrev{};
-            graph::RgTextureHandle rgSvgfNdPrev{};
-            if (rtHistValid) {
-                rgSvgfColPrev = rg.importTexture(
-                    "SvgfColorPrev", svgfColorHistory_[prevSlot], hdrDesc,
-                    rhi::TextureLayout::ShaderReadOnly, rhi::TextureLayout::ShaderReadOnly);
-                rgSvgfMomPrev = rg.importTexture(
-                    "SvgfMomentsPrev", svgfMomentsHistory_[prevSlot], momDesc,
-                    rhi::TextureLayout::ShaderReadOnly, rhi::TextureLayout::ShaderReadOnly);
-                rgSvgfNdPrev = rg.importTexture(
-                    "SvgfNormDepthPrev", svgfNormalDepthHistory_[prevSlot], momDesc,
-                    rhi::TextureLayout::ShaderReadOnly, rhi::TextureLayout::ShaderReadOnly);
-            }
-
-            // 1. Clear Wavefront counters & initial GI reservoir buffer
-            rg.addPass(
-                "WavefrontClearQueues", rhi::QueueType::Graphics,
-                [&](graph::PassBuilder& b) {
-                    b.writeBuffer(rgQueueCnt, rhi::PipelineStage::Transfer,
-                                  rhi::AccessFlags::TransferWrite);
-                    b.writeBuffer(rgBucketCnt, rhi::PipelineStage::Transfer,
-                                  rhi::AccessFlags::TransferWrite);
-                    b.writeBuffer(rgGiCur, rhi::PipelineStage::Transfer,
-                                  rhi::AccessFlags::TransferWrite);
-                },
-                [this, maxRays](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
-                    cmd.fillBuffer(wfQueueCounterBuf_, 0ull, 16ull, 0u);
-                    cmd.fillBuffer(wfBucketCountsBuf_, 0ull, 32ull * sizeof(u32), 0u);
-                    cmd.fillBuffer(restirGiCurBuf_, 0ull,
-                                   static_cast<u64>(maxRays) * 48ull, 0u);
-                });
-
-            // 2. WavefrontPrimary: Visibility Buffer -> G-Buffer guides + compacted ray queue
-            rg.addPass(
-                "WavefrontPrimary", rhi::QueueType::Graphics,
-                [&](graph::PassBuilder& b) {
-                    b.readSampledTexture(visOut.visBuffer, rhi::PipelineStage::ComputeShader);
-                    b.readBuffer(visOut.visibleClusters, rhi::PipelineStage::ComputeShader,
-                                 rhi::AccessFlags::ShaderRead);
-                    b.writeBuffer(rgSurfaces, rhi::PipelineStage::ComputeShader,
-                                  rhi::AccessFlags::ShaderWrite);
-                    b.writeBuffer(rgRayQueue, rhi::PipelineStage::ComputeShader,
-                                  rhi::AccessFlags::ShaderWrite);
-                    b.writeBuffer(rgQueueCnt, rhi::PipelineStage::ComputeShader,
-                                  rhi::AccessFlags::ShaderRead | rhi::AccessFlags::ShaderWrite);
-                    b.writeBuffer(rgBucketCnt, rhi::PipelineStage::ComputeShader,
-                                  rhi::AccessFlags::ShaderRead | rhi::AccessFlags::ShaderWrite);
-                    b.writeStorageTexture(rgAlbedo);
-                    b.writeStorageTexture(rgNormRough);
-                    b.writeStorageTexture(rgLinDepth);
-                    b.writeStorageTexture(rgMotion);
-                    b.writeStorageTexture(rgEmission);
-                },
-                [this, sceneBufs, vp, settings, visH = visOut.visBuffer, rgAlbedo, rgNormRough,
-                 rgLinDepth, rgMotion, rgEmission](const graph::RenderGraphContext& ctx,
-                                                   rhi::CommandList& cmd) {
-                    WavefrontPrimaryParamsGpu wp{};
-                    wp.cameraAddr = sceneBufs.cameraAddr;
-                    wp.meshesAddr = sceneBufs.meshesAddr;
-                    wp.instancesAddr = sceneBufs.instancesAddr;
-                    wp.visibleClustersAddr =
-                        device_->getBufferDeviceAddress(visPipeline_.visibleClustersBuffer());
-                    wp.materialsAddr = sceneBufs.materialsAddr;
-                    wp.skyAddr = sceneBufs.skyAddr;
-                    wp.outSurfacesAddr = device_->getBufferDeviceAddress(wfSurfacesBuf_);
-                    wp.outRayQueueAddr = device_->getBufferDeviceAddress(wfRayQueueBuf_);
-                    wp.outQueueCounterAddr = device_->getBufferDeviceAddress(wfQueueCounterBuf_);
-                    wp.outBucketCountsAddr = device_->getBufferDeviceAddress(wfBucketCountsBuf_);
-                    wp.visBufferSampledIndex =
-                        device_->textureInfo(ctx.texture(visH)).value().bindlessSampledIndex;
-                    wp.outAlbedoStorageIndex =
-                        device_->textureInfo(ctx.texture(rgAlbedo)).value().bindlessStorageIndex;
-                    wp.outNormalRoughStorageIndex =
-                        device_->textureInfo(ctx.texture(rgNormRough))
-                            .value()
-                            .bindlessStorageIndex;
-                    wp.outDepthStorageIndex =
-                        device_->textureInfo(ctx.texture(rgLinDepth)).value().bindlessStorageIndex;
-                    wp.outMotionStorageIndex =
-                        device_->textureInfo(ctx.texture(rgMotion)).value().bindlessStorageIndex;
-                    wp.outEmissionStorageIndex =
-                        device_->textureInfo(ctx.texture(rgEmission)).value().bindlessStorageIndex;
-                    wp.width = vp.width;
-                    wp.height = vp.height;
-                    wp.flags = (settings.enableMultiScaleAtmosphere ? 1u : 0u) |
-                               (device_->capabilities().hasShaderExecutionReordering ? 2u : 0u);
-
-                    (void)device_->uploadBuffer(wfPrimaryParamsBuf_, &wp, sizeof(wp));
-                    ResolvePushConstants push{device_->getBufferDeviceAddress(wfPrimaryParamsBuf_)};
-                    cmd.bindComputePipeline(wfPrimaryPipeline_);
-                    cmd.pushConstants(push);
-                    cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
-                });
-
-            // 3. Wavefront Material Bucket Sort (prefix sum + coherent scatter, SER companion)
-            rg.addPass(
-                "WavefrontMaterialSort_Prefix", rhi::QueueType::Graphics,
-                [&](graph::PassBuilder& b) {
-                    b.readBuffer(rgBucketCnt, rhi::PipelineStage::ComputeShader,
-                                 rhi::AccessFlags::ShaderRead);
-                    b.writeBuffer(rgBucketOff, rhi::PipelineStage::ComputeShader,
-                                  rhi::AccessFlags::ShaderWrite);
-                },
-                [this, maxRays](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
-                    WavefrontSortParamsGpu sp{};
-                    sp.inRaysAddr = device_->getBufferDeviceAddress(wfRayQueueBuf_);
-                    sp.outSortedRaysAddr = device_->getBufferDeviceAddress(wfSortedRayQueueBuf_);
-                    sp.queueCounterAddr = device_->getBufferDeviceAddress(wfQueueCounterBuf_);
-                    sp.bucketCountsAddr = device_->getBufferDeviceAddress(wfBucketCountsBuf_);
-                    sp.bucketOffsetsAddr = device_->getBufferDeviceAddress(wfBucketOffsetsBuf_);
-                    sp.maxRays = maxRays;
-                    (void)device_->uploadBuffer(wfSortParamsBuf_, &sp, sizeof(sp));
-                    ResolvePushConstants push{device_->getBufferDeviceAddress(wfSortParamsBuf_)};
-                    cmd.bindComputePipeline(wfBucketPrefixPipeline_);
-                    cmd.pushConstants(push);
-                    cmd.dispatch(1u, 1u, 1u);
-                });
-
-            rg.addPass(
-                "WavefrontMaterialSort_Scatter", rhi::QueueType::Graphics,
-                [&](graph::PassBuilder& b) {
-                    b.readBuffer(rgRayQueue, rhi::PipelineStage::ComputeShader,
-                                 rhi::AccessFlags::ShaderRead);
-                    b.readBuffer(rgQueueCnt, rhi::PipelineStage::ComputeShader,
-                                 rhi::AccessFlags::ShaderRead);
-                    b.writeBuffer(rgBucketOff, rhi::PipelineStage::ComputeShader,
-                                  rhi::AccessFlags::ShaderRead | rhi::AccessFlags::ShaderWrite);
-                    b.writeBuffer(rgSortedQueue, rhi::PipelineStage::ComputeShader,
-                                  rhi::AccessFlags::ShaderWrite);
-                },
-                [this, maxRays](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
-                    ResolvePushConstants push{device_->getBufferDeviceAddress(wfSortParamsBuf_)};
-                    cmd.bindComputePipeline(wfBucketScatterPipeline_);
-                    cmd.pushConstants(push);
-                    cmd.dispatch((maxRays + 63u) / 64u, 1u, 1u);
-                });
-
-            // 4. ReSTIR DI (Initial RIS + Spatio-Temporal Reuse)
-            rg.addPass(
-                "RestirDi_Initial", rhi::QueueType::Graphics,
-                [&](graph::PassBuilder& b) {
-                    b.readBuffer(rgSurfaces, rhi::PipelineStage::ComputeShader,
-                                 rhi::AccessFlags::ShaderRead);
-                    b.writeBuffer(rgDiCur, rhi::PipelineStage::ComputeShader,
-                                  rhi::AccessFlags::ShaderWrite);
-                },
-                [this, sceneBufs, vp, settings, curSlot, prevSlot, rtHistValid, rgMotion,
-                 rgDirect](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
-                    RestirDiParamsGpu dp{};
-                    dp.cameraAddr = sceneBufs.cameraAddr;
-                    dp.surfacesAddr = device_->getBufferDeviceAddress(wfSurfacesBuf_);
-                    dp.materialsAddr = sceneBufs.materialsAddr;
-                    dp.lightsAddr = sceneBufs.lightsAddr;
-                    dp.rtMeshesAddr = rtScene_->rtMeshesAddr();
-                    dp.rtInstancesAddr = rtScene_->rtInstancesAddr();
-                    dp.prevReservoirsAddr =
-                        device_->getBufferDeviceAddress(restirDiHistoryBuf_[prevSlot]);
-                    dp.curReservoirsAddr = device_->getBufferDeviceAddress(restirDiCurBuf_);
-                    dp.outReservoirsAddr =
-                        device_->getBufferDeviceAddress(restirDiHistoryBuf_[curSlot]);
-                    dp.lightCount = sceneBufs.lightCount;
-                    dp.tlasIndex = rtScene_->tlasBindlessIndex();
-                    dp.motionSampledIndex =
-                        device_->textureInfo(ctx.texture(rgMotion)).value().bindlessSampledIndex;
-                    dp.prevNormalDepthSampledIndex =
-                        device_->textureInfo(svgfNormalDepthHistory_[prevSlot])
-                            .value()
-                            .bindlessSampledIndex;
-                    dp.outDirectStorageIndex =
-                        device_->textureInfo(ctx.texture(rgDirect)).value().bindlessStorageIndex;
-                    dp.width = vp.width;
-                    dp.height = vp.height;
-                    dp.historyValid = rtHistValid ? 1u : 0u;
-                    dp.enableRestir = settings.enableRestirDi ? 1u : 0u;
-
-                    (void)device_->uploadBuffer(restirDiParamsBuf_, &dp, sizeof(dp));
-                    ResolvePushConstants push{device_->getBufferDeviceAddress(restirDiParamsBuf_)};
-                    cmd.bindComputePipeline(restirDiInitialPipeline_);
-                    cmd.pushConstants(push);
-                    cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
-                });
-
-            rg.addPass(
-                "RestirDi_SpatioTemporal", rhi::QueueType::Graphics,
-                [&](graph::PassBuilder& b) {
-                    b.readBuffer(rgSurfaces, rhi::PipelineStage::ComputeShader,
-                                 rhi::AccessFlags::ShaderRead);
-                    b.readBuffer(rgDiCur, rhi::PipelineStage::ComputeShader,
-                                 rhi::AccessFlags::ShaderRead);
-                    b.readSampledTexture(rgMotion, rhi::PipelineStage::ComputeShader);
-                    if (rtHistValid) {
-                        b.readSampledTexture(rgSvgfNdPrev, rhi::PipelineStage::ComputeShader);
-                    }
-                    b.writeBuffer(rgDiOut, rhi::PipelineStage::ComputeShader,
-                                  rhi::AccessFlags::ShaderWrite);
-                    b.writeStorageTexture(rgDirect);
-                },
-                [this, vp](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
-                    ResolvePushConstants push{device_->getBufferDeviceAddress(restirDiParamsBuf_)};
-                    cmd.bindComputePipeline(restirDiReusePipeline_);
-                    cmd.pushConstants(push);
-                    cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
-                });
-
-            // 5. WavefrontTrace (compacted multi-bounce traversal -> initial ReSTIR GI reservoirs)
-            rg.addPass(
-                "WavefrontTrace_OpenPBR", rhi::QueueType::Graphics,
-                [&](graph::PassBuilder& b) {
-                    b.readBuffer(rgSortedQueue, rhi::PipelineStage::ComputeShader,
-                                 rhi::AccessFlags::ShaderRead);
-                    b.readBuffer(rgQueueCnt, rhi::PipelineStage::ComputeShader,
-                                 rhi::AccessFlags::ShaderRead);
-                    b.writeBuffer(rgGiCur, rhi::PipelineStage::ComputeShader,
-                                  rhi::AccessFlags::ShaderWrite);
-                },
-                [this, sceneBufs, settings, maxRays](const graph::RenderGraphContext&,
-                                                     rhi::CommandList& cmd) {
-                    WavefrontTraceParamsGpu tp{};
-                    tp.cameraAddr = sceneBufs.cameraAddr;
-                    tp.sortedRayQueueAddr = device_->getBufferDeviceAddress(wfSortedRayQueueBuf_);
-                    tp.queueCounterAddr = device_->getBufferDeviceAddress(wfQueueCounterBuf_);
-                    tp.materialsAddr = sceneBufs.materialsAddr;
-                    tp.lightsAddr = sceneBufs.lightsAddr;
-                    tp.skyAddr = sceneBufs.skyAddr;
-                    tp.rtMeshesAddr = rtScene_->rtMeshesAddr();
-                    tp.rtInstancesAddr = rtScene_->rtInstancesAddr();
-                    tp.outGiReservoirsAddr = device_->getBufferDeviceAddress(restirGiCurBuf_);
-                    tp.lightCount = sceneBufs.lightCount;
-                    tp.tlasIndex = rtScene_->tlasBindlessIndex();
-                    tp.maxRays = maxRays;
-                    tp.maxBounces = std::max(1u, settings.maxBounces);
-                    tp.flags = settings.enableMultiScaleAtmosphere ? 1u : 0u;
-
-                    (void)device_->uploadBuffer(wfTraceParamsBuf_, &tp, sizeof(tp));
-                    ResolvePushConstants push{device_->getBufferDeviceAddress(wfTraceParamsBuf_)};
-                    cmd.bindComputePipeline(wfTracePipeline_);
-                    cmd.pushConstants(push);
-                    cmd.dispatch((maxRays + 63u) / 64u, 1u, 1u);
-                });
-
-            // 6. ReSTIR GI Spatio-Temporal Reuse + Final Radiance Combine
-            rg.addPass(
-                "RestirGi_SpatioTemporal", rhi::QueueType::Graphics,
-                [&](graph::PassBuilder& b) {
-                    b.readBuffer(rgSurfaces, rhi::PipelineStage::ComputeShader,
-                                 rhi::AccessFlags::ShaderRead);
-                    b.readBuffer(rgGiCur, rhi::PipelineStage::ComputeShader,
-                                 rhi::AccessFlags::ShaderRead);
-                    b.readSampledTexture(rgDirect, rhi::PipelineStage::ComputeShader);
-                    b.readSampledTexture(rgMotion, rhi::PipelineStage::ComputeShader);
-                    if (rtHistValid) {
-                        b.readSampledTexture(rgSvgfNdPrev, rhi::PipelineStage::ComputeShader);
-                    }
-                    b.writeBuffer(rgGiOut, rhi::PipelineStage::ComputeShader,
-                                  rhi::AccessFlags::ShaderWrite);
-                    b.writeStorageTexture(rgHdrRaw);
-                },
-                [this, sceneBufs, vp, settings, curSlot, prevSlot, rtHistValid, rgDirect, rgMotion,
-                 rgHdrRaw](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
-                    RestirGiParamsGpu gp{};
-                    gp.cameraAddr = sceneBufs.cameraAddr;
-                    gp.surfacesAddr = device_->getBufferDeviceAddress(wfSurfacesBuf_);
-                    gp.materialsAddr = sceneBufs.materialsAddr;
-                    gp.rtMeshesAddr = rtScene_->rtMeshesAddr();
-                    gp.rtInstancesAddr = rtScene_->rtInstancesAddr();
-                    gp.prevGiReservoirsAddr =
-                        device_->getBufferDeviceAddress(restirGiHistoryBuf_[prevSlot]);
-                    gp.curGiReservoirsAddr = device_->getBufferDeviceAddress(restirGiCurBuf_);
-                    gp.outGiReservoirsAddr =
-                        device_->getBufferDeviceAddress(restirGiHistoryBuf_[curSlot]);
-                    gp.tlasIndex = rtScene_->tlasBindlessIndex();
-                    gp.directSampledIndex =
-                        device_->textureInfo(ctx.texture(rgDirect)).value().bindlessSampledIndex;
-                    gp.motionSampledIndex =
-                        device_->textureInfo(ctx.texture(rgMotion)).value().bindlessSampledIndex;
-                    gp.prevNormalDepthSampledIndex =
-                        device_->textureInfo(svgfNormalDepthHistory_[prevSlot])
-                            .value()
-                            .bindlessSampledIndex;
-                    gp.outNoisyHdrStorageIndex =
-                        device_->textureInfo(ctx.texture(rgHdrRaw)).value().bindlessStorageIndex;
-                    gp.width = vp.width;
-                    gp.height = vp.height;
-                    gp.historyValid = rtHistValid ? 1u : 0u;
-                    gp.enableRestirGi = settings.enableRestirGi ? 1u : 0u;
-
-                    (void)device_->uploadBuffer(restirGiParamsBuf_, &gp, sizeof(gp));
-                    ResolvePushConstants push{device_->getBufferDeviceAddress(restirGiParamsBuf_)};
-                    cmd.bindComputePipeline(restirGiReusePipeline_);
-                    cmd.pushConstants(push);
-                    cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
-                });
-
-            // 7. Denoiser Stage: Custom DenoiserHook (NRD/OIDN) OR Native SVGF (Temporal + 3x À-Trous)
-            if (denoiserHook_ != nullptr && settings.enableSvgf) {
-                const auto rgHookOut = rg.createTexture("DenoiserHookOut", hdrDesc);
-                DenoiserInputs dIn{};
-                dIn.noisyHdr = rgHdrRaw;
-                dIn.albedo = rgAlbedo;
-                dIn.normalRoughness = rgNormRough;
-                dIn.linearDepth = rgLinDepth;
-                dIn.motionVectors = rgMotion;
-                dIn.emission = rgEmission;
-                dIn.outDenoisedHdr = rgHookOut;
-                dIn.extent = vp;
-                dIn.frameIndex = camera.frameIndex();
-                dIn.resetHistory = !rtHistValid;
-                st = denoiserHook_->addDenoisePasses(rg, dIn);
-                if (!st.isOk()) {
-                    return st;
-                }
-                rgDenoisedOverride = rgHookOut;
-            } else if (settings.enableSvgf) {
-                const auto rgAtrousA = rg.createTexture("SvgfAtrousA", hdrDesc);
-                const auto rgAtrousB = rg.createTexture("SvgfAtrousB", hdrDesc);
-                const auto rgSvgfOut = rg.createTexture("SvgfDenoisedHdr", hdrDesc);
-
-                rg.addPass(
-                    "SVGF_TemporalMoments", rhi::QueueType::Graphics,
-                    [&](graph::PassBuilder& b) {
-                        b.readSampledTexture(rgHdrRaw, rhi::PipelineStage::ComputeShader);
-                        b.readSampledTexture(rgAlbedo, rhi::PipelineStage::ComputeShader);
-                        b.readSampledTexture(rgNormRough, rhi::PipelineStage::ComputeShader);
-                        b.readSampledTexture(rgLinDepth, rhi::PipelineStage::ComputeShader);
-                        b.readSampledTexture(rgMotion, rhi::PipelineStage::ComputeShader);
-                        b.readSampledTexture(rgEmission, rhi::PipelineStage::ComputeShader);
-                        if (rtHistValid) {
-                            b.readSampledTexture(rgSvgfColPrev, rhi::PipelineStage::ComputeShader);
-                            b.readSampledTexture(rgSvgfMomPrev, rhi::PipelineStage::ComputeShader);
-                            b.readSampledTexture(rgSvgfNdPrev, rhi::PipelineStage::ComputeShader);
-                        }
-                        b.writeStorageTexture(rgSvgfColCur);
-                        b.writeStorageTexture(rgSvgfMomCur);
-                        b.writeStorageTexture(rgSvgfNdCur);
-                    },
-                    [this, vp, prevSlot, rtHistValid, rgHdrRaw, rgAlbedo, rgNormRough, rgLinDepth,
-                     rgMotion, rgEmission, rgSvgfColCur, rgSvgfMomCur,
-                     rgSvgfNdCur](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
-                        SvgfTemporalPushGpu sp{};
-                        sp.noisyHdrSampledIndex =
-                            device_->textureInfo(ctx.texture(rgHdrRaw)).value().bindlessSampledIndex;
-                        sp.albedoSampledIndex =
-                            device_->textureInfo(ctx.texture(rgAlbedo)).value().bindlessSampledIndex;
-                        sp.normalRoughSampledIndex =
-                            device_->textureInfo(ctx.texture(rgNormRough))
-                                .value()
-                                .bindlessSampledIndex;
-                        sp.depthSampledIndex =
-                            device_->textureInfo(ctx.texture(rgLinDepth))
-                                .value()
-                                .bindlessSampledIndex;
-                        sp.motionSampledIndex =
-                            device_->textureInfo(ctx.texture(rgMotion)).value().bindlessSampledIndex;
-                        sp.emissionSampledIndex =
-                            device_->textureInfo(ctx.texture(rgEmission))
-                                .value()
-                                .bindlessSampledIndex;
-                        sp.prevColorSampledIndex =
-                            device_->textureInfo(svgfColorHistory_[prevSlot])
-                                .value()
-                                .bindlessSampledIndex;
-                        sp.prevMomentsSampledIndex =
-                            device_->textureInfo(svgfMomentsHistory_[prevSlot])
-                                .value()
-                                .bindlessSampledIndex;
-                        sp.prevNormalDepthSampledIndex =
-                            device_->textureInfo(svgfNormalDepthHistory_[prevSlot])
-                                .value()
-                                .bindlessSampledIndex;
-                        sp.samplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
-                        sp.outColorStorageIndex =
-                            device_->textureInfo(ctx.texture(rgSvgfColCur))
-                                .value()
-                                .bindlessStorageIndex;
-                        sp.outMomentsStorageIndex =
-                            device_->textureInfo(ctx.texture(rgSvgfMomCur))
-                                .value()
-                                .bindlessStorageIndex;
-                        sp.outNormalDepthStorageIndex =
-                            device_->textureInfo(ctx.texture(rgSvgfNdCur))
-                                .value()
-                                .bindlessStorageIndex;
-                        sp.width = vp.width;
-                        sp.height = vp.height;
-                        sp.historyValid = rtHistValid ? 1u : 0u;
-                        cmd.bindComputePipeline(svgfTemporalPipeline_);
-                        cmd.pushConstants(sp);
-                        cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
-                    });
-
-                auto addAtrousStep = [&](const char* passName, graph::RgTextureHandle srcH,
-                                         graph::RgTextureHandle dstH, u32 stepSize, bool isFinal) {
-                    const bool dbgVar =
-                        (settings.debugView == debug::DebugViewMode::Variance);
-                    rg.addPass(
-                        passName, rhi::QueueType::Graphics,
-                        [&](graph::PassBuilder& b) {
-                            b.readSampledTexture(srcH, rhi::PipelineStage::ComputeShader);
-                            b.readSampledTexture(rgAlbedo, rhi::PipelineStage::ComputeShader);
-                            b.readSampledTexture(rgNormRough, rhi::PipelineStage::ComputeShader);
-                            b.readSampledTexture(rgLinDepth, rhi::PipelineStage::ComputeShader);
-                            b.readSampledTexture(rgEmission, rhi::PipelineStage::ComputeShader);
-                            b.writeStorageTexture(dstH);
-                        },
-                        [this, vp, srcH, dstH, rgAlbedo, rgNormRough, rgLinDepth, rgEmission,
-                         stepSize, isFinal,
-                         dbgVar](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
-                            SvgfAtrousPushGpu ap{};
-                            ap.srcColorVarSampledIndex =
-                                device_->textureInfo(ctx.texture(srcH))
-                                    .value()
-                                    .bindlessSampledIndex;
-                            ap.albedoSampledIndex =
-                                device_->textureInfo(ctx.texture(rgAlbedo))
-                                    .value()
-                                    .bindlessSampledIndex;
-                            ap.normalRoughSampledIndex =
-                                device_->textureInfo(ctx.texture(rgNormRough))
-                                    .value()
-                                    .bindlessSampledIndex;
-                            ap.depthSampledIndex =
-                                device_->textureInfo(ctx.texture(rgLinDepth))
-                                    .value()
-                                    .bindlessSampledIndex;
-                            ap.emissionSampledIndex =
-                                device_->textureInfo(ctx.texture(rgEmission))
-                                    .value()
-                                    .bindlessSampledIndex;
-                            ap.outColorVarStorageIndex =
-                                device_->textureInfo(ctx.texture(dstH))
-                                    .value()
-                                    .bindlessStorageIndex;
-                            ap.width = vp.width;
-                            ap.height = vp.height;
-                            ap.stepSize = stepSize;
-                            ap.isFinalPass = isFinal ? 1u : 0u;
-                            ap.debugVariance = dbgVar ? 1u : 0u;
-                            cmd.bindComputePipeline(svgfAtrousPipeline_);
-                            cmd.pushConstants(ap);
-                            cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
-                        });
-                };
-
-                addAtrousStep("SVGF_Atrous_Step1", rgSvgfColCur, rgAtrousA, 1u, false);
-                addAtrousStep("SVGF_Atrous_Step2", rgAtrousA, rgAtrousB, 2u, false);
-                addAtrousStep("SVGF_Atrous_Step4_Remod", rgAtrousB, rgSvgfOut, 4u, true);
-                rgDenoisedOverride = rgSvgfOut;
-            }
-        } else if (effectiveMode == RenderMode::Hybrid && hybridPipeline_.valid() &&
-                   rtScene_->isReady()) {
-            // Mode 2 — Hybrid: Visibility Buffer primary + VK_KHR_ray_query soft shadows & reflections/GI
-            rg.addPass(
-                "HybridLighting_RayQuery_OpenPBR", rhi::QueueType::Graphics,
-                [&](graph::PassBuilder& b) {
-                    b.readSampledTexture(visOut.visBuffer, rhi::PipelineStage::ComputeShader);
-                    b.readBuffer(visOut.visibleClusters, rhi::PipelineStage::ComputeShader,
-                                 rhi::AccessFlags::ShaderRead);
-                    b.writeStorageTexture(rgHdrRaw);
-                    b.writeStorageTexture(rgMotion);
-                },
-                [this, sceneBufs, vp, settings, visH = visOut.visBuffer, rgHdrRaw,
-                 rgMotion](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
-                    HybridParamsGpu hp{};
-                    hp.cameraAddr = sceneBufs.cameraAddr;
-                    hp.meshesAddr = sceneBufs.meshesAddr;
-                    hp.instancesAddr = sceneBufs.instancesAddr;
-                    hp.visibleClustersAddr =
-                        device_->getBufferDeviceAddress(visPipeline_.visibleClustersBuffer());
-                    hp.rtMeshesAddr = rtScene_->rtMeshesAddr();
-                    hp.rtInstancesAddr = rtScene_->rtInstancesAddr();
-                    hp.materialsAddr = sceneBufs.materialsAddr;
-                    hp.lightsAddr = sceneBufs.lightsAddr;
-                    hp.skyAddr = sceneBufs.skyAddr;
-                    hp.lightCount = sceneBufs.lightCount;
-                    hp.tlasIndex = rtScene_->tlasBindlessIndex();
-                    hp.visBufferSampledIndex =
-                        device_->textureInfo(ctx.texture(visH)).value().bindlessSampledIndex;
-                    hp.outHdrStorageIndex =
-                        device_->textureInfo(ctx.texture(rgHdrRaw)).value().bindlessStorageIndex;
-                    hp.outMotionStorageIndex =
-                        device_->textureInfo(ctx.texture(rgMotion)).value().bindlessStorageIndex;
-                    hp.width = vp.width;
-                    hp.height = vp.height;
-                    hp.flags = settings.enableMultiScaleAtmosphere ? 1u : 0u;
-
-                    (void)device_->uploadBuffer(hybridParamsBuf_, &hp, sizeof(hp));
-                    ResolvePushConstants push{device_->getBufferDeviceAddress(hybridParamsBuf_)};
-                    cmd.bindComputePipeline(hybridPipeline_);
-                    cmd.pushConstants(push);
-                    cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
-                });
-        } else {
-            // Mode 1 — Pure Raster: Shadow Map + GTAO + VisibilityResolve (OpenPBR)
-            graph::RgTextureHandle rgShadowMap{};
-            if (settings.enableShadows) {
-                rhi::TextureDesc smDesc{};
-                smDesc.extent = {shadowMapResolution_, shadowMapResolution_, 1u};
-                smDesc.format = rhi::Format::D32_FLOAT;
-                smDesc.usage =
-                    rhi::TextureUsage::DepthStencilAttachment | rhi::TextureUsage::Sampled;
-                rgShadowMap = rg.createTexture("DirectionalShadowMap", smDesc);
-
-                rg.addPass(
-                    "DirectionalShadowMap", rhi::QueueType::Graphics,
-                    [&](graph::PassBuilder& b) { b.writeDepthAttachment(rgShadowMap); },
-                    [this, sceneBufs, shadowVP, rgShadowMap](const graph::RenderGraphContext& ctx,
-                                                             rhi::CommandList& cmd) {
-                        rhi::RenderingAttachment depthAtt{};
-                        depthAtt.texture = ctx.texture(rgShadowMap);
-                        depthAtt.layout = rhi::TextureLayout::DepthStencilAttachment;
-                        depthAtt.loadOp = rhi::LoadOp::Clear;
-                        depthAtt.storeOp = rhi::StoreOp::Store;
-                        depthAtt.clearDepthStencil = {0.0f, 0u};
-
-                        rhi::RenderingInfo ri{};
-                        ri.renderArea = {{0, 0}, {shadowMapResolution_, shadowMapResolution_}};
-                        ri.hasDepthAttachment = true;
-                        ri.depthAttachment = depthAtt;
-
-                        cmd.beginRendering(ri);
-                        cmd.setViewport(Viewport{0.0f, 0.0f, static_cast<f32>(shadowMapResolution_),
-                                                 static_cast<f32>(shadowMapResolution_), 0.0f,
-                                                 1.0f});
-                        cmd.setScissor(Rect2D{{0, 0}, {shadowMapResolution_, shadowMapResolution_}});
-                        cmd.bindGraphicsPipeline(shadowPipeline_);
-
-                        ShadowPushConstants spc{};
-                        spc.lightViewProj = shadowVP;
-                        spc.meshesAddr = sceneBufs.meshesAddr;
-                        spc.instancesAddr = sceneBufs.instancesAddr;
-                        spc.tasksAddr = sceneBufs.clusterTasksAddr;
-                        spc.taskCount = sceneBufs.totalClusterTasks;
-                        cmd.pushConstants(spc);
-
-                        for (u32 t = 0u; t < sceneBufs.totalClusterTasks; ++t) {
-                            cmd.draw(124u * 3u, 1u, 0u, t);
-                        }
-                        cmd.endRendering();
-                    });
-            }
-
-            graph::RgTextureHandle rgGtao{};
-            if (settings.enableGtao) {
-                rhi::TextureDesc aoDesc{};
-                aoDesc.extent = {vp.width, vp.height, 1u};
-                aoDesc.format = rhi::Format::R16_FLOAT;
-                aoDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
-                rgGtao = rg.createTexture("GTAO", aoDesc);
-
-                rg.addPass(
-                    "GTAO", rhi::QueueType::Graphics,
-                    [&](graph::PassBuilder& b) {
-                        b.readTexture(visOut.depthBuffer, rhi::PipelineStage::ComputeShader,
-                                      rhi::AccessFlags::ShaderRead,
-                                      rhi::TextureLayout::DepthStencilReadOnly);
-                        b.writeStorageTexture(rgGtao);
-                    },
-                    [this, sceneBufs, vp, depthH = visOut.depthBuffer,
-                     rgGtao](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
-                        GtaoPushConstants gpc{};
-                        gpc.cameraAddr = sceneBufs.cameraAddr;
-                        gpc.depthSampledIndex =
-                            device_->textureInfo(ctx.texture(depthH)).value().bindlessSampledIndex;
-                        gpc.outAoStorageIndex =
-                            device_->textureInfo(ctx.texture(rgGtao)).value().bindlessStorageIndex;
-                        gpc.width = vp.width;
-                        gpc.height = vp.height;
-                        cmd.bindComputePipeline(gtaoPipeline_);
-                        cmd.pushConstants(gpc);
-                        cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
-                    });
-            }
-
-            rg.addPass(
-                "VisibilityResolve_OpenPBR", rhi::QueueType::Graphics,
-                [&](graph::PassBuilder& b) {
-                    b.readSampledTexture(visOut.visBuffer, rhi::PipelineStage::ComputeShader);
-                    b.readTexture(visOut.depthBuffer, rhi::PipelineStage::ComputeShader,
-                                  rhi::AccessFlags::ShaderRead,
-                                  rhi::TextureLayout::DepthStencilReadOnly);
-                    b.readBuffer(visOut.visibleClusters, rhi::PipelineStage::ComputeShader,
-                                 rhi::AccessFlags::ShaderRead);
-                    if (settings.enableShadows && rgShadowMap.valid()) {
-                        b.readTexture(rgShadowMap, rhi::PipelineStage::ComputeShader,
-                                      rhi::AccessFlags::ShaderRead,
-                                      rhi::TextureLayout::DepthStencilReadOnly);
-                    }
-                    if (settings.enableGtao && rgGtao.valid()) {
-                        b.readSampledTexture(rgGtao, rhi::PipelineStage::ComputeShader);
-                    }
-                    b.writeStorageTexture(rgHdrRaw);
-                    b.writeStorageTexture(rgMotion);
-                },
-                [this, sceneBufs, shadowVP, vp, settings, visH = visOut.visBuffer,
-                 depthH = visOut.depthBuffer, rgShadowMap, rgGtao, rgHdrRaw,
-                 rgMotion](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
-                    ResolveScenePointers rp{};
-                    rp.cameraAddr = sceneBufs.cameraAddr;
-                    rp.meshesAddr = sceneBufs.meshesAddr;
-                    rp.instancesAddr = sceneBufs.instancesAddr;
-                    rp.visibleClustersAddr =
-                        device_->getBufferDeviceAddress(visPipeline_.visibleClustersBuffer());
-                    rp.materialsAddr = sceneBufs.materialsAddr;
-                    rp.lightsAddr = sceneBufs.lightsAddr;
-                    rp.skyAddr = sceneBufs.skyAddr;
-                    rp.shadowViewProj = shadowVP;
-                    rp.lightCount = sceneBufs.lightCount;
-                    rp.visBufferSampledIndex =
-                        device_->textureInfo(ctx.texture(visH)).value().bindlessSampledIndex;
-                    rp.depthSampledIndex =
-                        device_->textureInfo(ctx.texture(depthH)).value().bindlessSampledIndex;
-                    rp.shadowMapSampledIndex =
-                        (settings.enableShadows && rgShadowMap.valid())
-                            ? device_->textureInfo(ctx.texture(rgShadowMap))
-                                  .value()
-                                  .bindlessSampledIndex
-                            : kInvalidBindlessIndex;
-                    rp.shadowSamplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
-                    rp.gtaoSampledIndex =
-                        (settings.enableGtao && rgGtao.valid())
-                            ? device_->textureInfo(ctx.texture(rgGtao)).value().bindlessSampledIndex
-                            : kInvalidBindlessIndex;
-                    rp.outHdrStorageIndex =
-                        device_->textureInfo(ctx.texture(rgHdrRaw)).value().bindlessStorageIndex;
-                    rp.outMotionStorageIndex =
-                        device_->textureInfo(ctx.texture(rgMotion)).value().bindlessStorageIndex;
-                    rp.width = vp.width;
-                    rp.height = vp.height;
-                    rp.flags = (settings.enableShadows ? 1u : 0u) |
-                               (settings.enableGtao ? 2u : 0u) |
-                               (settings.enableMultiScaleAtmosphere ? 4u : 0u);
-                    rp.debugViewMode = static_cast<u32>(settings.debugView);
-
-                    (void)device_->uploadBuffer(resolveParamsBuf_, &rp, sizeof(rp));
-
-                    ResolvePushConstants rpc{device_->getBufferDeviceAddress(resolveParamsBuf_)};
-                    cmd.bindComputePipeline(resolvePipeline_);
-                    cmd.pushConstants(rpc);
-                    cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
-                });
+    if (fc.effectiveMode == RenderMode::PathTraceRealtime) {
+        st = recordPathTraceRealtime(fc);
+        if (!st.isOk()) {
+            return st;
         }
+    } else if (fc.effectiveMode == RenderMode::Hybrid) {
+        recordHybridLighting(fc);
+    } else {
+        recordRasterLighting(fc);
+    }
 
-        // 5. UpscalerHook (DLSS-RR/FSR/XeSS) OR Native TAA Pass
-        graph::RgTextureHandle rgHdrCurrent =
-            rgDenoisedOverride.valid() ? rgDenoisedOverride : rgHdrRaw;
-        if (upscalerHook_ != nullptr) {
-            const auto rgUpscaled = rg.createTexture("UpscalerHookOut", hdrDesc);
-            UpscalerInputs uIn{};
-            uIn.inputHdr = rgHdrCurrent;
-            uIn.motionVectors = rgMotion;
-            uIn.linearDepth = rgLinearDepthForHooks.valid() ? rgLinearDepthForHooks : visOut.depthBuffer;
-            uIn.outUpscaledHdr = rgUpscaled;
-            uIn.renderExtent = vp;
-            uIn.displayExtent = vp;
-            uIn.jitterNdcX = camera.currentJitterNdc().x;
-            uIn.jitterNdcY = camera.currentJitterNdc().y;
-            uIn.frameIndex = camera.frameIndex();
-            uIn.resetHistory = !taaHistoryValid_;
-            st = upscalerHook_->addUpscalePasses(rg, uIn);
+    recordScreenSpaceEffects(fc);
+
+    // TransparentAndVolumetric (VFX sprites, ribbons, smoke/fire into HDR before post)
+    bb.hdrColorTarget = fc.rgHdrCurrent;
+    st = dispatchExtensions(RenderStage::TransparentAndVolumetric, rg, bb,
+                            fc.extensionInvocations);
+    if (!st.isOk()) {
+        return st;
+    }
+    return recordTemporalAndPost(fc);
+}
+
+void Renderer::recordMipFeedback(FrameContext& fc) {
+    fc.useMipFeedback = fc.settings.enableTextureMipFeedback && mipFeedbackPipeline_.valid() &&
+                        mipFeedbackOutBuf_.valid();
+    if (!fc.useMipFeedback) {
+        return;
+    }
+    graph::RenderGraph& rg = fc.rg;
+    const Extent2D vp = fc.vp;
+    const u32 frameSlot = fc.frameSlot;
+    const auto sceneBufs = fc.sceneBufs;
+    rhi::BufferDesc fbDummy{};
+    const auto rgMipFb = rg.importBuffer("TextureMipFeedbackOut", mipFeedbackOutBuf_, fbDummy);
+    rg.addPass(
+        "TextureMipFeedback_Clear", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.writeBuffer(rgMipFb, rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite);
+        },
+        [rgMipFb](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            cmd.fillBuffer(ctx.buffer(rgMipFb), 0ull,
+                           static_cast<u64>(kMaxMipFeedbackSlots) * sizeof(u32), 0xFFFFFFFFu);
+        });
+
+    rg.addPass(
+        "TextureMipFeedback_Collect", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readSampledTexture(fc.visOut.visBuffer, rhi::PipelineStage::ComputeShader);
+            b.readBuffer(fc.visOut.visibleClusters, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.writeBuffer(rgMipFb, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+            b.setSideEffect();
+        },
+        [this, sceneBufs, vp, frameSlot,
+         visH = fc.visOut.visBuffer](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            MipFeedbackParamsGpu fp{};
+            fp.cameraAddr = sceneBufs.cameraAddr;
+            fp.meshesAddr = sceneBufs.meshesAddr;
+            fp.instancesAddr = sceneBufs.instancesAddr;
+            fp.visibleClustersAddr =
+                device_->getBufferDeviceAddress(visPipeline_.visibleClustersBuffer());
+            fp.materialsAddr = sceneBufs.materialsAddr;
+            fp.outMinMipAddr = device_->getBufferDeviceAddress(mipFeedbackOutBuf_);
+            fp.visBufferSampledIndex =
+                device_->textureInfo(ctx.texture(visH)).value().bindlessSampledIndex;
+            fp.width = vp.width;
+            fp.height = vp.height;
+            fp.maxTrackedSlots = kMaxMipFeedbackSlots;
+            fp.stridePixels = 4u;
+            (void)device_->uploadBuffer(mipFeedbackParamsBuf_[frameSlot], &fp, sizeof(fp));
+            ResolvePushConstants push{
+                device_->getBufferDeviceAddress(mipFeedbackParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(mipFeedbackPipeline_);
+            cmd.pushConstants(push);
+            const u32 gx = ((vp.width + fp.stridePixels - 1u) / fp.stridePixels + 7u) / 8u;
+            const u32 gy = ((vp.height + fp.stridePixels - 1u) / fp.stridePixels + 7u) / 8u;
+            cmd.dispatch(std::max(1u, gx), std::max(1u, gy), 1u);
+        });
+
+    // Host copy for this slot (read back only once this frame's timeline has completed)
+    rhi::BufferDesc rbDummy{};
+    const auto rgReadback =
+        rg.importBuffer("TextureMipFeedbackReadback", mipFeedbackReadbackBuf_[frameSlot], rbDummy);
+    rg.addPass(
+        "TextureMipFeedback_Readback", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readBuffer(rgMipFb, rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferRead);
+            b.writeBuffer(rgReadback, rhi::PipelineStage::Transfer,
+                          rhi::AccessFlags::TransferWrite);
+            b.setSideEffect();
+        },
+        [rgMipFb, rgReadback](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            cmd.copyBuffer(ctx.buffer(rgMipFb), ctx.buffer(rgReadback),
+                           static_cast<u64>(kMaxMipFeedbackSlots) * sizeof(u32));
+        });
+    fc.mipFeedbackReadback = true;
+}
+
+// Optional DDGI (Dynamic Diffuse Global Illumination) Ray-Traced Probe Update (v0.6)
+void Renderer::recordDdgi(FrameContext& fc) {
+    fc.activeDdgi = fc.useDdgi;
+    if (!fc.activeDdgi) {
+        return;
+    }
+    graph::RenderGraph& rg = fc.rg;
+    const RenderSettings* cfg = &fc.settings;
+    constexpr u32 kDdgiX = 8u;
+    constexpr u32 kDdgiY = 4u;
+    constexpr u32 kDdgiZ = 8u;
+    constexpr u32 kDdgiProbes = kDdgiX * kDdgiY * kDdgiZ;
+    constexpr u32 kDdgiRays = 64u;
+
+    GpuDdgiVolume& ddgiVol = fc.ddgiVol;
+    const cyprisme::Vec3 ddgiOriginCamRel = cyprisme::toCameraRelative(
+        cyprisme::WorldPos{cfg->ddgiOriginX, cfg->ddgiOriginY, cfg->ddgiOriginZ},
+        fc.camera->worldPosition());
+    ddgiVol.originCamRelAndSpacing = {ddgiOriginCamRel.x, ddgiOriginCamRel.y, ddgiOriginCamRel.z,
+                                      std::max(0.25f, cfg->ddgiProbeSpacing)};
+    ddgiVol.gridDimX = kDdgiX;
+    ddgiVol.gridDimY = kDdgiY;
+    ddgiVol.gridDimZ = kDdgiZ;
+    ddgiVol.raysPerProbe = kDdgiRays;
+    ddgiVol.biasAndStrength = {0.18f, 0.12f, std::max(0.0f, cfg->ddgiIntensity),
+                               std::clamp(cfg->ddgiHysteresis, 0.0f, 0.97f)};
+    ddgiVol.irradianceSampledIndex =
+        device_->textureInfo(ddgiIrradianceTex_).value().bindlessSampledIndex;
+    ddgiVol.visibilitySampledIndex =
+        device_->textureInfo(ddgiVisibilityTex_).value().bindlessSampledIndex;
+    ddgiVol.samplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
+    ddgiVol.flags = 1u | (ddgiHistoryValid_ ? 2u : 0u);
+
+    rhi::TextureDesc irrTd{};
+    irrTd.extent = {kDdgiX * kDdgiZ * 8u, kDdgiY * 8u, 1u};
+    irrTd.format = rhi::Format::RGBA16_FLOAT;
+    irrTd.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
+    rhi::TextureDesc visTd{};
+    visTd.extent = {kDdgiX * kDdgiZ * 16u, kDdgiY * 16u, 1u};
+    visTd.format = rhi::Format::RG16_FLOAT;
+    visTd.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
+
+    const bool histReady = ddgiHistoryValid_;
+    fc.rgDdgiIrr = rg.importTexture(
+        "DdgiIrradianceAtlas", ddgiIrradianceTex_, irrTd,
+        histReady ? rhi::TextureLayout::ShaderReadOnly : rhi::TextureLayout::Undefined,
+        rhi::TextureLayout::ShaderReadOnly);
+    fc.rgDdgiVis = rg.importTexture(
+        "DdgiVisibilityAtlas", ddgiVisibilityTex_, visTd,
+        histReady ? rhi::TextureLayout::ShaderReadOnly : rhi::TextureLayout::Undefined,
+        rhi::TextureLayout::ShaderReadOnly);
+    const auto rgDdgiIrr = fc.rgDdgiIrr;
+    const auto rgDdgiVis = fc.rgDdgiVis;
+
+    rhi::BufferDesc rayDummy{};
+    const auto rgDdgiRays = rg.importBuffer("DdgiRayBuffer", ddgiRayBuf_, rayDummy);
+    const auto sceneBufs = fc.sceneBufs;
+    const u32 frameSlot = fc.frameSlot;
+    const u32 frameIdx = fc.camera->frameIndex();
+
+    rg.addPass(
+        "DDGI_TraceProbes", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            if (histReady) {
+                b.readSampledTexture(rgDdgiIrr, rhi::PipelineStage::ComputeShader);
+                b.readSampledTexture(rgDdgiVis, rhi::PipelineStage::ComputeShader);
+            }
+            b.writeBuffer(rgDdgiRays, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+        },
+        [this, cfg, sceneBufs, ddgiVol, frameSlot, frameIdx](const graph::RenderGraphContext&,
+                                                             rhi::CommandList& cmd) {
+            DdgiUpdateParamsGpu dp{};
+            dp.volume = ddgiVol;
+            dp.rtMeshesAddr = rtScene_->rtMeshesAddr();
+            dp.rtInstancesAddr = rtScene_->rtInstancesAddr();
+            dp.materialsAddr = sceneBufs.materialsAddr;
+            dp.lightsAddr = sceneBufs.lightsAddr;
+            dp.skyAddr = sceneBufs.skyAddr;
+            dp.rayBufferAddr = device_->getBufferDeviceAddress(ddgiRayBuf_);
+            dp.lightCount = sceneBufs.lightCount;
+            dp.tlasIndex = rtScene_->tlasBindlessIndex();
+            dp.irrStorageIndex =
+                device_->textureInfo(ddgiIrradianceTex_).value().bindlessStorageIndex;
+            dp.visStorageIndex =
+                device_->textureInfo(ddgiVisibilityTex_).value().bindlessStorageIndex;
+            dp.frameIndex = frameIdx;
+            dp.flags = cfg->enableMultiScaleAtmosphere ? 1u : 0u;
+
+            (void)device_->uploadBuffer(ddgiParamsBuf_[frameSlot], &dp, sizeof(dp));
+            ResolvePushConstants push{device_->getBufferDeviceAddress(ddgiParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(ddgiTracePipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch((kDdgiProbes * kDdgiRays + 63u) / 64u, 1u, 1u);
+        });
+
+    rg.addPass(
+        "DDGI_UpdateIrradiance", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readBuffer(rgDdgiRays, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.writeStorageTexture(rgDdgiIrr);
+        },
+        [this, frameSlot](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
+            ResolvePushConstants push{device_->getBufferDeviceAddress(ddgiParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(ddgiIrrPipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch(kDdgiProbes, 1u, 1u);
+        });
+
+    rg.addPass(
+        "DDGI_UpdateVisibility", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readBuffer(rgDdgiRays, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.writeStorageTexture(rgDdgiVis);
+        },
+        [this, frameSlot](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
+            ResolvePushConstants push{device_->getBufferDeviceAddress(ddgiParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(ddgiVisPipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch(kDdgiProbes, 1u, 1u);
+        });
+    fc.ddgiWritten = true; // committed only if the frame executes
+}
+
+// ---------------------------------------------------------------------------------------------
+// Real-Time Wavefront Path Tracing + ReSTIR DI/GI + SVGF / DenoiserHook
+// ---------------------------------------------------------------------------------------------
+Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
+    graph::RenderGraph& rg = fc.rg;
+    const RenderSettings* cfg = &fc.settings;
+    const Extent2D vp = fc.vp;
+    const u32 frameSlot = fc.frameSlot;
+    const auto sceneBufs = fc.sceneBufs;
+    const rhi::TextureDesc& hdrDesc = fc.hdrDesc;
+    const rhi::QueueType asyncQueue = fc.asyncQueue;
+    const auto rgMotion = fc.rgMotion;
+    const auto rgHdrRaw = fc.rgHdrRaw;
+    const VisibilityPassOutputs& visOut = fc.visOut;
+
+    // History ping-pong: the current frame writes slot `cur` and reads `prev` (written by the
+    // previous frame). With frames in flight this is safe because every frame waits for the
+    // previous frame's graphics + compute timelines before its first batch on both queues.
+    const u32 curSlot = rtPtPingPong_;
+    const u32 prevSlot = rtPtPingPong_ ^ 1u;
+    const bool rtHistValid = rtPtHistoryValid_;
+    const bool useHookDenoiser = denoiserHook_ != nullptr && cfg->enableSvgf;
+    const bool useNativeSvgf = denoiserHook_ == nullptr && cfg->enableSvgf;
+    const bool svgfHistValid = rtHistValid && svgfHistoryValid_;
+    const u32 maxRays = vp.width * vp.height;
+
+    rhi::TextureDesc guideDesc = hdrDesc;
+    rhi::TextureDesc depthGuideDesc{};
+    depthGuideDesc.extent = {vp.width, vp.height, 1u};
+    depthGuideDesc.format = rhi::Format::R32_FLOAT;
+    depthGuideDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
+
+    const auto rgAlbedo = rg.createTexture("PtAlbedoGuide", guideDesc);
+    const auto rgNormRough = rg.createTexture("PtNormalRoughGuide", guideDesc);
+    const auto rgLinDepth = rg.createTexture("PtLinearDepthGuide", depthGuideDesc);
+    const auto rgEmission = rg.createTexture("PtEmissionGuide", guideDesc);
+    const auto rgDirect = rg.createTexture("PtDirectRestirDi", hdrDesc);
+    fc.rgLinearDepthForHooks = rgLinDepth;
+    fc.blackboard.gbufferNormals = rgNormRough;
+
+    rhi::BufferDesc dummyBuf{};
+    const auto rgSurfaces = rg.importBuffer("WfSurfaces", wfSurfacesBuf_, dummyBuf);
+    const auto rgRayQueue = rg.importBuffer("WfRayQueue", wfRayQueueBuf_, dummyBuf);
+    const auto rgSortedQueue = rg.importBuffer("WfSortedRayQueue", wfSortedRayQueueBuf_, dummyBuf);
+    const auto rgQueueCnt = rg.importBuffer("WfQueueCounter", wfQueueCounterBuf_, dummyBuf);
+    const auto rgBucketCnt = rg.importBuffer("WfBucketCounts", wfBucketCountsBuf_, dummyBuf);
+    const auto rgBucketOff = rg.importBuffer("WfBucketOffsets", wfBucketOffsetsBuf_, dummyBuf);
+    const auto rgDiCur = rg.importBuffer("RestirDiCur", restirDiCurBuf_, dummyBuf);
+    const auto rgDiOut = rg.importBuffer("RestirDiOut", restirDiHistoryBuf_[curSlot], dummyBuf);
+    const auto rgGiCur = rg.importBuffer("RestirGiCur", restirGiCurBuf_, dummyBuf);
+    const auto rgGiOut = rg.importBuffer("RestirGiOut", restirGiHistoryBuf_[curSlot], dummyBuf);
+
+    rhi::TextureDesc momDesc{};
+    momDesc.extent = {vp.width, vp.height, 1u};
+    momDesc.format = rhi::Format::RGBA32_FLOAT;
+    momDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
+
+    // Normal/depth history is written EVERY frame (by SVGF temporal or by the dedicated pass
+    // below) because ReSTIR DI/GI temporal reuse needs it whatever the denoiser is.
+    const auto rgSvgfNdCur =
+        rg.importTexture("SvgfNormDepthCur", svgfNormalDepthHistory_[curSlot], momDesc,
+                         rhi::TextureLayout::Undefined, rhi::TextureLayout::ShaderReadOnly);
+    graph::RgTextureHandle rgSvgfNdPrev{};
+    if (rtHistValid) {
+        rgSvgfNdPrev = rg.importTexture(
+            "SvgfNormDepthPrev", svgfNormalDepthHistory_[prevSlot], momDesc,
+            rhi::TextureLayout::ShaderReadOnly, rhi::TextureLayout::ShaderReadOnly);
+    }
+
+    // 1. Clear Wavefront counters & initial GI reservoir buffer
+    rg.addPass(
+        "WavefrontClearQueues", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.writeBuffer(rgQueueCnt, rhi::PipelineStage::Transfer,
+                          rhi::AccessFlags::TransferWrite);
+            b.writeBuffer(rgBucketCnt, rhi::PipelineStage::Transfer,
+                          rhi::AccessFlags::TransferWrite);
+        },
+        [this](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
+            // No per-frame clear of the current GI reservoirs (~100 MB at 1080p): WavefrontPrimary
+            // queues one item (real or null) per non-sky pixel and WavefrontTrace writes that
+            // pixel's reservoir every frame; RestirGi never reads sky pixels' reservoirs.
+            cmd.fillBuffer(wfQueueCounterBuf_, 0ull, 16ull, 0u);
+            cmd.fillBuffer(wfBucketCountsBuf_, 0ull, 32ull * sizeof(u32), 0u);
+        });
+
+    // 2. WavefrontPrimary: Visibility Buffer -> G-Buffer guides + compacted ray queue
+    rg.addPass(
+        "WavefrontPrimary", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readSampledTexture(visOut.visBuffer, rhi::PipelineStage::ComputeShader);
+            b.readBuffer(visOut.visibleClusters, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.writeBuffer(rgSurfaces, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+            b.writeBuffer(rgRayQueue, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+            b.writeBuffer(rgQueueCnt, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderRead | rhi::AccessFlags::ShaderWrite);
+            b.writeBuffer(rgBucketCnt, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderRead | rhi::AccessFlags::ShaderWrite);
+            b.writeStorageTexture(rgAlbedo);
+            b.writeStorageTexture(rgNormRough);
+            b.writeStorageTexture(rgLinDepth);
+            b.writeStorageTexture(rgMotion);
+            b.writeStorageTexture(rgEmission);
+        },
+        [this, cfg, sceneBufs, vp, frameSlot, visH = visOut.visBuffer, rgAlbedo, rgNormRough,
+         rgLinDepth, rgMotion, rgEmission](const graph::RenderGraphContext& ctx,
+                                           rhi::CommandList& cmd) {
+            WavefrontPrimaryParamsGpu wp{};
+            wp.cameraAddr = sceneBufs.cameraAddr;
+            wp.meshesAddr = sceneBufs.meshesAddr;
+            wp.instancesAddr = sceneBufs.instancesAddr;
+            wp.visibleClustersAddr =
+                device_->getBufferDeviceAddress(visPipeline_.visibleClustersBuffer());
+            wp.materialsAddr = sceneBufs.materialsAddr;
+            wp.skyAddr = sceneBufs.skyAddr;
+            wp.outSurfacesAddr = device_->getBufferDeviceAddress(wfSurfacesBuf_);
+            wp.outRayQueueAddr = device_->getBufferDeviceAddress(wfRayQueueBuf_);
+            wp.outQueueCounterAddr = device_->getBufferDeviceAddress(wfQueueCounterBuf_);
+            wp.outBucketCountsAddr = device_->getBufferDeviceAddress(wfBucketCountsBuf_);
+            wp.visBufferSampledIndex =
+                device_->textureInfo(ctx.texture(visH)).value().bindlessSampledIndex;
+            wp.outAlbedoStorageIndex =
+                device_->textureInfo(ctx.texture(rgAlbedo)).value().bindlessStorageIndex;
+            wp.outNormalRoughStorageIndex =
+                device_->textureInfo(ctx.texture(rgNormRough)).value().bindlessStorageIndex;
+            wp.outDepthStorageIndex =
+                device_->textureInfo(ctx.texture(rgLinDepth)).value().bindlessStorageIndex;
+            wp.outMotionStorageIndex =
+                device_->textureInfo(ctx.texture(rgMotion)).value().bindlessStorageIndex;
+            wp.outEmissionStorageIndex =
+                device_->textureInfo(ctx.texture(rgEmission)).value().bindlessStorageIndex;
+            wp.width = vp.width;
+            wp.height = vp.height;
+            wp.flags = (cfg->enableMultiScaleAtmosphere ? 1u : 0u) |
+                       (device_->capabilities().hasShaderExecutionReordering ? 2u : 0u);
+
+            (void)device_->uploadBuffer(wfPrimaryParamsBuf_[frameSlot], &wp, sizeof(wp));
+            ResolvePushConstants push{
+                device_->getBufferDeviceAddress(wfPrimaryParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(wfPrimaryPipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+        });
+
+    // 3. Wavefront Material Bucket Sort (prefix sum + coherent scatter, SER companion)
+    // Scheduled on AsyncCompute to overlap with ReSTIR DI on Graphics!
+    rg.addPass(
+        "WavefrontMaterialSort_Prefix", asyncQueue,
+        [&](graph::PassBuilder& b) {
+            b.readBuffer(rgBucketCnt, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.writeBuffer(rgBucketOff, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+        },
+        [this, maxRays, frameSlot](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
+            WavefrontSortParamsGpu sp{};
+            sp.inRaysAddr = device_->getBufferDeviceAddress(wfRayQueueBuf_);
+            sp.outSortedRaysAddr = device_->getBufferDeviceAddress(wfSortedRayQueueBuf_);
+            sp.queueCounterAddr = device_->getBufferDeviceAddress(wfQueueCounterBuf_);
+            sp.bucketCountsAddr = device_->getBufferDeviceAddress(wfBucketCountsBuf_);
+            sp.bucketOffsetsAddr = device_->getBufferDeviceAddress(wfBucketOffsetsBuf_);
+            sp.maxRays = maxRays;
+            (void)device_->uploadBuffer(wfSortParamsBuf_[frameSlot], &sp, sizeof(sp));
+            ResolvePushConstants push{device_->getBufferDeviceAddress(wfSortParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(wfBucketPrefixPipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch(1u, 1u, 1u);
+        });
+
+    rg.addPass(
+        "WavefrontMaterialSort_Scatter", asyncQueue,
+        [&](graph::PassBuilder& b) {
+            b.readBuffer(rgRayQueue, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.readBuffer(rgQueueCnt, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.writeBuffer(rgBucketOff, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderRead | rhi::AccessFlags::ShaderWrite);
+            b.writeBuffer(rgSortedQueue, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+        },
+        [this, maxRays, frameSlot](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
+            ResolvePushConstants push{device_->getBufferDeviceAddress(wfSortParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(wfBucketScatterPipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch((maxRays + 63u) / 64u, 1u, 1u);
+        });
+
+    // 4. ReSTIR DI (Initial RIS + Spatio-Temporal Reuse)
+    rg.addPass(
+        "RestirDi_Initial", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readBuffer(rgSurfaces, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.writeBuffer(rgDiCur, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+        },
+        [this, cfg, sceneBufs, vp, curSlot, prevSlot, rtHistValid, frameSlot, rgMotion,
+         rgDirect](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            RestirDiParamsGpu dp{};
+            dp.cameraAddr = sceneBufs.cameraAddr;
+            dp.surfacesAddr = device_->getBufferDeviceAddress(wfSurfacesBuf_);
+            dp.materialsAddr = sceneBufs.materialsAddr;
+            dp.lightsAddr = sceneBufs.lightsAddr;
+            dp.rtMeshesAddr = rtScene_->rtMeshesAddr();
+            dp.rtInstancesAddr = rtScene_->rtInstancesAddr();
+            dp.prevReservoirsAddr = device_->getBufferDeviceAddress(restirDiHistoryBuf_[prevSlot]);
+            dp.curReservoirsAddr = device_->getBufferDeviceAddress(restirDiCurBuf_);
+            dp.outReservoirsAddr = device_->getBufferDeviceAddress(restirDiHistoryBuf_[curSlot]);
+            dp.lightCount = sceneBufs.lightCount;
+            dp.tlasIndex = rtScene_->tlasBindlessIndex();
+            dp.motionSampledIndex =
+                device_->textureInfo(ctx.texture(rgMotion)).value().bindlessSampledIndex;
+            dp.prevNormalDepthSampledIndex =
+                device_->textureInfo(svgfNormalDepthHistory_[prevSlot]).value().bindlessSampledIndex;
+            dp.outDirectStorageIndex =
+                device_->textureInfo(ctx.texture(rgDirect)).value().bindlessStorageIndex;
+            dp.width = vp.width;
+            dp.height = vp.height;
+            dp.historyValid = rtHistValid ? 1u : 0u;
+            dp.enableRestir = cfg->enableRestirDi ? 1u : 0u;
+
+            (void)device_->uploadBuffer(restirDiParamsBuf_[frameSlot], &dp, sizeof(dp));
+            ResolvePushConstants push{
+                device_->getBufferDeviceAddress(restirDiParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(restirDiInitialPipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+        });
+
+    rg.addPass(
+        "RestirDi_SpatioTemporal", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readBuffer(rgSurfaces, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.readBuffer(rgDiCur, rhi::PipelineStage::ComputeShader, rhi::AccessFlags::ShaderRead);
+            b.readSampledTexture(rgMotion, rhi::PipelineStage::ComputeShader);
+            if (rtHistValid) {
+                b.readSampledTexture(rgSvgfNdPrev, rhi::PipelineStage::ComputeShader);
+            }
+            b.writeBuffer(rgDiOut, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+            b.writeStorageTexture(rgDirect);
+        },
+        [this, vp, frameSlot](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
+            ResolvePushConstants push{
+                device_->getBufferDeviceAddress(restirDiParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(restirDiReusePipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+        });
+
+    // 5. WavefrontTrace (compacted multi-bounce traversal -> initial ReSTIR GI reservoirs)
+    // Runs on AsyncCompute concurrently with ReSTIR DI on Graphics!
+    rg.addPass(
+        "WavefrontTrace_OpenPBR", asyncQueue,
+        [&](graph::PassBuilder& b) {
+            b.readBuffer(rgSortedQueue, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.readBuffer(rgQueueCnt, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.writeBuffer(rgGiCur, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+        },
+        [this, cfg, sceneBufs, maxRays, frameSlot](const graph::RenderGraphContext&,
+                                                   rhi::CommandList& cmd) {
+            WavefrontTraceParamsGpu tp{};
+            tp.cameraAddr = sceneBufs.cameraAddr;
+            tp.sortedRayQueueAddr = device_->getBufferDeviceAddress(wfSortedRayQueueBuf_);
+            tp.queueCounterAddr = device_->getBufferDeviceAddress(wfQueueCounterBuf_);
+            tp.materialsAddr = sceneBufs.materialsAddr;
+            tp.lightsAddr = sceneBufs.lightsAddr;
+            tp.skyAddr = sceneBufs.skyAddr;
+            tp.rtMeshesAddr = rtScene_->rtMeshesAddr();
+            tp.rtInstancesAddr = rtScene_->rtInstancesAddr();
+            tp.outGiReservoirsAddr = device_->getBufferDeviceAddress(restirGiCurBuf_);
+            tp.lightCount = sceneBufs.lightCount;
+            tp.tlasIndex = rtScene_->tlasBindlessIndex();
+            tp.maxRays = maxRays;
+            tp.maxBounces = std::max(1u, cfg->maxBounces);
+            tp.flags = cfg->enableMultiScaleAtmosphere ? 1u : 0u;
+
+            (void)device_->uploadBuffer(wfTraceParamsBuf_[frameSlot], &tp, sizeof(tp));
+            ResolvePushConstants push{device_->getBufferDeviceAddress(wfTraceParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(wfTracePipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch((maxRays + 63u) / 64u, 1u, 1u);
+        });
+
+    // 6. ReSTIR GI Spatio-Temporal Reuse + Final Radiance Combine
+    rg.addPass(
+        "RestirGi_SpatioTemporal", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readBuffer(rgSurfaces, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.readBuffer(rgGiCur, rhi::PipelineStage::ComputeShader, rhi::AccessFlags::ShaderRead);
+            b.readSampledTexture(rgDirect, rhi::PipelineStage::ComputeShader);
+            b.readSampledTexture(rgMotion, rhi::PipelineStage::ComputeShader);
+            if (rtHistValid) {
+                b.readSampledTexture(rgSvgfNdPrev, rhi::PipelineStage::ComputeShader);
+            }
+            b.writeBuffer(rgGiOut, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+            b.writeStorageTexture(rgHdrRaw);
+        },
+        [this, cfg, sceneBufs, vp, curSlot, prevSlot, rtHistValid, frameSlot, rgDirect, rgMotion,
+         rgHdrRaw](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            RestirGiParamsGpu gp{};
+            gp.cameraAddr = sceneBufs.cameraAddr;
+            gp.surfacesAddr = device_->getBufferDeviceAddress(wfSurfacesBuf_);
+            gp.materialsAddr = sceneBufs.materialsAddr;
+            gp.rtMeshesAddr = rtScene_->rtMeshesAddr();
+            gp.rtInstancesAddr = rtScene_->rtInstancesAddr();
+            gp.prevGiReservoirsAddr =
+                device_->getBufferDeviceAddress(restirGiHistoryBuf_[prevSlot]);
+            gp.curGiReservoirsAddr = device_->getBufferDeviceAddress(restirGiCurBuf_);
+            gp.outGiReservoirsAddr = device_->getBufferDeviceAddress(restirGiHistoryBuf_[curSlot]);
+            gp.tlasIndex = rtScene_->tlasBindlessIndex();
+            gp.directSampledIndex =
+                device_->textureInfo(ctx.texture(rgDirect)).value().bindlessSampledIndex;
+            gp.motionSampledIndex =
+                device_->textureInfo(ctx.texture(rgMotion)).value().bindlessSampledIndex;
+            gp.prevNormalDepthSampledIndex =
+                device_->textureInfo(svgfNormalDepthHistory_[prevSlot]).value().bindlessSampledIndex;
+            gp.outNoisyHdrStorageIndex =
+                device_->textureInfo(ctx.texture(rgHdrRaw)).value().bindlessStorageIndex;
+            gp.width = vp.width;
+            gp.height = vp.height;
+            gp.historyValid = rtHistValid ? 1u : 0u;
+            gp.enableRestirGi = cfg->enableRestirGi ? 1u : 0u;
+
+            (void)device_->uploadBuffer(restirGiParamsBuf_[frameSlot], &gp, sizeof(gp));
+            ResolvePushConstants push{
+                device_->getBufferDeviceAddress(restirGiParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(restirGiReusePipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+        });
+
+    // SVGF temporal pass (native denoiser) or normal/depth-history-only variant (any other
+    // denoiser configuration): same shader entry; with historyValid = 0 it only demodulates and
+    // writes the normal/depth history (color/moments go to throw-away transients).
+    auto addSvgfTemporal = [&](const char* passName, graph::RgTextureHandle outColor,
+                               graph::RgTextureHandle outMoments, bool useHistory,
+                               graph::RgTextureHandle prevColor,
+                               graph::RgTextureHandle prevMoments) {
+        rg.addPass(
+            passName, asyncQueue,
+            [&](graph::PassBuilder& b) {
+                b.readSampledTexture(rgHdrRaw, rhi::PipelineStage::ComputeShader);
+                b.readSampledTexture(rgAlbedo, rhi::PipelineStage::ComputeShader);
+                b.readSampledTexture(rgNormRough, rhi::PipelineStage::ComputeShader);
+                b.readSampledTexture(rgLinDepth, rhi::PipelineStage::ComputeShader);
+                b.readSampledTexture(rgMotion, rhi::PipelineStage::ComputeShader);
+                b.readSampledTexture(rgEmission, rhi::PipelineStage::ComputeShader);
+                if (useHistory) {
+                    b.readSampledTexture(prevColor, rhi::PipelineStage::ComputeShader);
+                    b.readSampledTexture(prevMoments, rhi::PipelineStage::ComputeShader);
+                    b.readSampledTexture(rgSvgfNdPrev, rhi::PipelineStage::ComputeShader);
+                }
+                b.writeStorageTexture(outColor);
+                b.writeStorageTexture(outMoments);
+                b.writeStorageTexture(rgSvgfNdCur);
+            },
+            [this, vp, prevSlot, useHistory, rgHdrRaw, rgAlbedo, rgNormRough, rgLinDepth,
+             rgMotion, rgEmission, outColor, outMoments,
+             rgSvgfNdCur](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+                auto sampled = [&](graph::RgTextureHandle h) {
+                    return device_->textureInfo(ctx.texture(h)).value().bindlessSampledIndex;
+                };
+                auto storage = [&](graph::RgTextureHandle h) {
+                    return device_->textureInfo(ctx.texture(h)).value().bindlessStorageIndex;
+                };
+                SvgfTemporalPushGpu sp{};
+                sp.noisyHdrSampledIndex = sampled(rgHdrRaw);
+                sp.albedoSampledIndex = sampled(rgAlbedo);
+                sp.normalRoughSampledIndex = sampled(rgNormRough);
+                sp.depthSampledIndex = sampled(rgLinDepth);
+                sp.motionSampledIndex = sampled(rgMotion);
+                sp.emissionSampledIndex = sampled(rgEmission);
+                sp.prevColorSampledIndex =
+                    device_->textureInfo(svgfColorHistory_[prevSlot]).value().bindlessSampledIndex;
+                sp.prevMomentsSampledIndex =
+                    device_->textureInfo(svgfMomentsHistory_[prevSlot]).value().bindlessSampledIndex;
+                sp.prevNormalDepthSampledIndex = device_->textureInfo(svgfNormalDepthHistory_[prevSlot])
+                                                     .value()
+                                                     .bindlessSampledIndex;
+                sp.samplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
+                sp.outColorStorageIndex = storage(outColor);
+                sp.outMomentsStorageIndex = storage(outMoments);
+                sp.outNormalDepthStorageIndex = storage(rgSvgfNdCur);
+                sp.width = vp.width;
+                sp.height = vp.height;
+                sp.historyValid = useHistory ? 1u : 0u;
+                cmd.bindComputePipeline(svgfTemporalPipeline_);
+                cmd.pushConstants(sp);
+                cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+            });
+    };
+
+    // 7. Denoiser Stage: Custom DenoiserHook (NRD/OIDN) OR Native SVGF (Temporal + 3x À-Trous)
+    if (useNativeSvgf) {
+        const auto rgSvgfColCur =
+            rg.importTexture("SvgfColorCur", svgfColorHistory_[curSlot], hdrDesc,
+                             rhi::TextureLayout::Undefined, rhi::TextureLayout::ShaderReadOnly);
+        const auto rgSvgfMomCur =
+            rg.importTexture("SvgfMomentsCur", svgfMomentsHistory_[curSlot], momDesc,
+                             rhi::TextureLayout::Undefined, rhi::TextureLayout::ShaderReadOnly);
+        graph::RgTextureHandle rgSvgfColPrev{};
+        graph::RgTextureHandle rgSvgfMomPrev{};
+        if (svgfHistValid) {
+            rgSvgfColPrev = rg.importTexture(
+                "SvgfColorPrev", svgfColorHistory_[prevSlot], hdrDesc,
+                rhi::TextureLayout::ShaderReadOnly, rhi::TextureLayout::ShaderReadOnly);
+            rgSvgfMomPrev = rg.importTexture(
+                "SvgfMomentsPrev", svgfMomentsHistory_[prevSlot], momDesc,
+                rhi::TextureLayout::ShaderReadOnly, rhi::TextureLayout::ShaderReadOnly);
+        }
+        const auto rgAtrousA = rg.createTexture("SvgfAtrousA", hdrDesc);
+        const auto rgAtrousB = rg.createTexture("SvgfAtrousB", hdrDesc);
+        const auto rgSvgfOut = rg.createTexture("SvgfDenoisedHdr", hdrDesc);
+
+        addSvgfTemporal("SVGF_TemporalMoments", rgSvgfColCur, rgSvgfMomCur, svgfHistValid,
+                        rgSvgfColPrev, rgSvgfMomPrev);
+
+        const bool dbgVar = (cfg->debugView == debug::DebugViewMode::Variance);
+        auto addAtrousStep = [&](const char* passName, graph::RgTextureHandle srcH,
+                                 graph::RgTextureHandle dstH, u32 stepSize, bool isFinal) {
+            rg.addPass(
+                passName, asyncQueue,
+                [&](graph::PassBuilder& b) {
+                    b.readSampledTexture(srcH, rhi::PipelineStage::ComputeShader);
+                    b.readSampledTexture(rgAlbedo, rhi::PipelineStage::ComputeShader);
+                    b.readSampledTexture(rgNormRough, rhi::PipelineStage::ComputeShader);
+                    b.readSampledTexture(rgLinDepth, rhi::PipelineStage::ComputeShader);
+                    b.readSampledTexture(rgEmission, rhi::PipelineStage::ComputeShader);
+                    b.writeStorageTexture(dstH);
+                },
+                [this, vp, srcH, dstH, rgAlbedo, rgNormRough, rgLinDepth, rgEmission, stepSize,
+                 isFinal, dbgVar](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+                    auto sampled = [&](graph::RgTextureHandle h) {
+                        return device_->textureInfo(ctx.texture(h)).value().bindlessSampledIndex;
+                    };
+                    SvgfAtrousPushGpu ap{};
+                    ap.srcColorVarSampledIndex = sampled(srcH);
+                    ap.albedoSampledIndex = sampled(rgAlbedo);
+                    ap.normalRoughSampledIndex = sampled(rgNormRough);
+                    ap.depthSampledIndex = sampled(rgLinDepth);
+                    ap.emissionSampledIndex = sampled(rgEmission);
+                    ap.outColorVarStorageIndex =
+                        device_->textureInfo(ctx.texture(dstH)).value().bindlessStorageIndex;
+                    ap.width = vp.width;
+                    ap.height = vp.height;
+                    ap.stepSize = stepSize;
+                    ap.isFinalPass = isFinal ? 1u : 0u;
+                    ap.debugVariance = dbgVar ? 1u : 0u;
+                    cmd.bindComputePipeline(svgfAtrousPipeline_);
+                    cmd.pushConstants(ap);
+                    cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+                });
+        };
+        addAtrousStep("SVGF_Atrous_Step1", rgSvgfColCur, rgAtrousA, 1u, false);
+        addAtrousStep("SVGF_Atrous_Step2", rgAtrousA, rgAtrousB, 2u, false);
+        addAtrousStep("SVGF_Atrous_Step4_Remod", rgAtrousB, rgSvgfOut, 4u, true);
+        fc.rgDenoisedOverride = rgSvgfOut;
+        fc.svgfWritten = true;
+    } else {
+        // DenoiserHook or no denoiser: still produce this frame's normal/depth history
+        const auto rgScratchColor = rg.createTexture("RtPtNdHistScratchColor", hdrDesc);
+        const auto rgScratchMoments = rg.createTexture("RtPtNdHistScratchMoments", momDesc);
+        addSvgfTemporal("RtPt_NormalDepthHistory", rgScratchColor, rgScratchMoments, false, {},
+                        {});
+        if (useHookDenoiser) {
+            const auto rgHookOut = rg.createTexture("DenoiserHookOut", hdrDesc);
+            DenoiserInputs dIn{};
+            dIn.noisyHdr = rgHdrRaw;
+            dIn.albedo = rgAlbedo;
+            dIn.normalRoughness = rgNormRough;
+            dIn.linearDepth = rgLinDepth;
+            dIn.motionVectors = rgMotion;
+            dIn.emission = rgEmission;
+            dIn.outDenoisedHdr = rgHookOut;
+            dIn.extent = vp;
+            dIn.frameIndex = fc.camera->frameIndex();
+            dIn.resetHistory = !rtHistValid;
+            fc.usedDenoiserHook = true;
+            Status st = denoiserHook_->addDenoisePasses(rg, dIn);
             if (!st.isOk()) {
                 return st;
             }
-            rgHdrCurrent = rgUpscaled;
-        } else if (settings.enableTaa) {
-            const auto rgTaaHistory = rg.importTexture(
-                "TaaHistory", taaHistoryTex_, hdrDesc,
-                taaHistoryValid_ ? rhi::TextureLayout::ShaderReadOnly
-                                 : rhi::TextureLayout::Undefined,
-                rhi::TextureLayout::ShaderReadOnly);
-            const auto rgHdrTaa = rg.createTexture("HdrTaaResolved", hdrDesc);
+            fc.rgDenoisedOverride = rgHookOut;
+        }
+    }
+    fc.rtPtWritten = true;
+    return Status::ok();
+}
 
-            const bool histValid = taaHistoryValid_;
-            rg.addPass(
-                "TAA", rhi::QueueType::Graphics,
-                [&](graph::PassBuilder& b) {
-                    b.readSampledTexture(rgHdrCurrent, rhi::PipelineStage::ComputeShader);
-                    b.readSampledTexture(rgMotion, rhi::PipelineStage::ComputeShader);
-                    if (histValid) {
-                        b.readSampledTexture(rgTaaHistory, rhi::PipelineStage::ComputeShader);
-                    }
-                    b.writeStorageTexture(rgHdrTaa);
-                },
-                [this, vp, histValid, rgHdrCurrent, rgTaaHistory, rgMotion,
-                 rgHdrTaa](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
-                    TaaPushConstants tpc{};
-                    tpc.currentHdrSampledIndex =
-                        device_->textureInfo(ctx.texture(rgHdrCurrent))
-                            .value()
-                            .bindlessSampledIndex;
-                    tpc.historyHdrSampledIndex =
-                        device_->textureInfo(ctx.texture(rgTaaHistory))
-                            .value()
-                            .bindlessSampledIndex;
-                    tpc.motionSampledIndex =
-                        device_->textureInfo(ctx.texture(rgMotion)).value().bindlessSampledIndex;
-                    tpc.samplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
-                    tpc.outHdrStorageIndex =
-                        device_->textureInfo(ctx.texture(rgHdrTaa)).value().bindlessStorageIndex;
-                    tpc.width = vp.width;
-                    tpc.height = vp.height;
-                    tpc.historyValid = histValid ? 1u : 0u;
-                    cmd.bindComputePipeline(taaPipeline_);
-                    cmd.pushConstants(tpc);
-                    cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
-                });
+// ---------------------------------------------------------------------------------------------
+// MODE 2 — Hybrid: VisibilityBuffer primary + RayQuery soft shadows & reflections/GI (+DDGI/WBOIT)
+// ---------------------------------------------------------------------------------------------
+void Renderer::recordHybridLighting(FrameContext& fc) {
+    graph::RenderGraph& rg = fc.rg;
+    const RenderSettings* cfg = &fc.settings;
+    const Extent2D vp = fc.vp;
+    const u32 frameSlot = fc.frameSlot;
+    const auto sceneBufs = fc.sceneBufs;
+    const bool activeDdgi = fc.activeDdgi;
+    const GpuDdgiVolume ddgiVol = fc.ddgiVol;
+    const auto rgDdgiIrr = fc.rgDdgiIrr;
+    const auto rgDdgiVis = fc.rgDdgiVis;
+    const auto rgMotion = fc.rgMotion;
+    const auto rgHybridHdrOut =
+        fc.useWboit ? rg.createTexture("HdrOpaqueBeforeWboit", fc.hdrDesc) : fc.rgHdrRaw;
 
-            // Copy resolved HDR into persistent history for next frame
-            rg.addPass(
-                "UpdateTaaHistory", rhi::QueueType::Graphics,
-                [&](graph::PassBuilder& b) {
-                    b.readSampledTexture(rgHdrTaa, rhi::PipelineStage::ComputeShader);
-                    b.writeStorageTexture(rgTaaHistory);
-                },
-                [this, vp, rgHdrTaa, rgTaaHistory](const graph::RenderGraphContext& ctx,
+    rg.addPass(
+        "HybridLighting_RayQuery_OpenPBR", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readSampledTexture(fc.visOut.visBuffer, rhi::PipelineStage::ComputeShader);
+            b.readBuffer(fc.visOut.visibleClusters, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            if (activeDdgi) {
+                b.readSampledTexture(rgDdgiIrr, rhi::PipelineStage::ComputeShader);
+                b.readSampledTexture(rgDdgiVis, rhi::PipelineStage::ComputeShader);
+            }
+            b.writeStorageTexture(rgHybridHdrOut);
+            b.writeStorageTexture(rgMotion);
+        },
+        [this, cfg, sceneBufs, vp, frameSlot, activeDdgi, ddgiVol, visH = fc.visOut.visBuffer,
+         rgHybridHdrOut, rgMotion](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            HybridParamsGpu hp{};
+            hp.cameraAddr = sceneBufs.cameraAddr;
+            hp.meshesAddr = sceneBufs.meshesAddr;
+            hp.instancesAddr = sceneBufs.instancesAddr;
+            hp.visibleClustersAddr =
+                device_->getBufferDeviceAddress(visPipeline_.visibleClustersBuffer());
+            hp.rtMeshesAddr = rtScene_->rtMeshesAddr();
+            hp.rtInstancesAddr = rtScene_->rtInstancesAddr();
+            hp.materialsAddr = sceneBufs.materialsAddr;
+            hp.lightsAddr = sceneBufs.lightsAddr;
+            hp.skyAddr = sceneBufs.skyAddr;
+            hp.ddgiVolume = activeDdgi ? ddgiVol : GpuDdgiVolume{};
+            hp.lightCount = sceneBufs.lightCount;
+            hp.tlasIndex = rtScene_->tlasBindlessIndex();
+            hp.visBufferSampledIndex =
+                device_->textureInfo(ctx.texture(visH)).value().bindlessSampledIndex;
+            hp.outHdrStorageIndex =
+                device_->textureInfo(ctx.texture(rgHybridHdrOut)).value().bindlessStorageIndex;
+            hp.outMotionStorageIndex =
+                device_->textureInfo(ctx.texture(rgMotion)).value().bindlessStorageIndex;
+            hp.width = vp.width;
+            hp.height = vp.height;
+            hp.flags = (cfg->enableMultiScaleAtmosphere ? 1u : 0u) |
+                       (cfg->enableVolumetricClouds ? 2u : 0u);
+            hp.cloudCoverage = cfg->cloudCoverage;
+
+            (void)device_->uploadBuffer(hybridParamsBuf_[frameSlot], &hp, sizeof(hp));
+            ResolvePushConstants push{device_->getBufferDeviceAddress(hybridParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(hybridPipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+        });
+
+    if (fc.useWboit) {
+        addWboitPasses(fc, rgHybridHdrOut, fc.rgHdrRaw, "WboitAccum_Hybrid",
+                       "WboitRevealage_Hybrid");
+    }
+}
+
+// McGuire & Bavoil (2013) WBOIT: accumulation over every visible cluster (translucent
+// fragments only, opaque depth test) + composite onto `opaqueHdr` into `outHdr`.
+void Renderer::addWboitPasses(FrameContext& fc, graph::RgTextureHandle opaqueHdr,
+                              graph::RgTextureHandle outHdr, const char* accumName,
+                              const char* revealName) {
+    graph::RenderGraph& rg = fc.rg;
+    const RenderSettings* cfg = &fc.settings;
+    const Extent2D vp = fc.vp;
+    const u32 frameSlot = fc.frameSlot;
+    const auto sceneBufs = fc.sceneBufs;
+    const VisibilityPassOutputs& visOut = fc.visOut;
+
+    rhi::TextureDesc accumDesc{};
+    accumDesc.extent = {vp.width, vp.height, 1u};
+    accumDesc.format = rhi::Format::RGBA32_FLOAT;
+    accumDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+    const auto rgWboitAccum = rg.createTexture(accumName, accumDesc);
+
+    rhi::TextureDesc revealDesc{};
+    revealDesc.extent = {vp.width, vp.height, 1u};
+    revealDesc.format = rhi::Format::R16_FLOAT;
+    revealDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+    const auto rgWboitReveal = rg.createTexture(revealName, revealDesc);
+
+    rg.addPass(
+        "WBOIT_Accumulate", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readBuffer(visOut.visibleClusters, rhi::PipelineStage::VertexShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.readBuffer(visOut.visibleCount, rhi::PipelineStage::DrawIndirect,
+                         rhi::AccessFlags::IndirectCommandRead);
+            b.readBuffer(visOut.indirectDrawArgs, rhi::PipelineStage::DrawIndirect,
+                         rhi::AccessFlags::IndirectCommandRead);
+            b.readTexture(visOut.depthBuffer,
+                          rhi::PipelineStage::EarlyFragmentTests |
+                              rhi::PipelineStage::LateFragmentTests,
+                          rhi::AccessFlags::DepthStencilRead,
+                          rhi::TextureLayout::DepthStencilReadOnly);
+            b.writeColorAttachment(rgWboitAccum);
+            b.writeColorAttachment(rgWboitReveal);
+        },
+        [this, cfg, sceneBufs, vp, frameSlot, depthH = visOut.depthBuffer, rgWboitAccum,
+         rgWboitReveal](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            WboitAccumParamsGpu wp{};
+            wp.cameraAddr = sceneBufs.cameraAddr;
+            wp.meshesAddr = sceneBufs.meshesAddr;
+            wp.instancesAddr = sceneBufs.instancesAddr;
+            wp.visibleClustersAddr =
+                device_->getBufferDeviceAddress(visPipeline_.visibleClustersBuffer());
+            wp.materialsAddr = sceneBufs.materialsAddr;
+            wp.lightsAddr = sceneBufs.lightsAddr;
+            wp.skyAddr = sceneBufs.skyAddr;
+            wp.lightCount = sceneBufs.lightCount;
+            wp.width = vp.width;
+            wp.height = vp.height;
+            wp.flags = (cfg->enableMultiScaleAtmosphere ? 1u : 0u) |
+                       (cfg->enableVolumetricClouds ? 2u : 0u);
+            wp.depthWeightScale = cfg->wboitDepthWeightScale;
+            wp.cloudCoverage = cfg->cloudCoverage;
+            (void)device_->uploadBuffer(wboitParamsBuf_[frameSlot], &wp, sizeof(wp));
+
+            rhi::RenderingAttachment attAccum{};
+            attAccum.texture = ctx.texture(rgWboitAccum);
+            attAccum.layout = rhi::TextureLayout::ColorAttachment;
+            attAccum.loadOp = rhi::LoadOp::Clear;
+            attAccum.storeOp = rhi::StoreOp::Store;
+            attAccum.clearColor = {{0.0f, 0.0f, 0.0f, 0.0f}};
+
+            rhi::RenderingAttachment attReveal{};
+            attReveal.texture = ctx.texture(rgWboitReveal);
+            attReveal.layout = rhi::TextureLayout::ColorAttachment;
+            attReveal.loadOp = rhi::LoadOp::Clear;
+            attReveal.storeOp = rhi::StoreOp::Store;
+            attReveal.clearColor = {{1.0f, 1.0f, 1.0f, 1.0f}};
+
+            rhi::RenderingAttachment depthAtt{};
+            depthAtt.texture = ctx.texture(depthH);
+            depthAtt.layout = rhi::TextureLayout::DepthStencilReadOnly;
+            depthAtt.loadOp = rhi::LoadOp::Load;
+            depthAtt.storeOp = rhi::StoreOp::Store;
+
+            rhi::RenderingInfo ri{};
+            ri.renderArea = {{0, 0}, vp};
+            ri.colorAttachments = {attAccum, attReveal};
+            ri.hasDepthAttachment = true;
+            ri.depthAttachment = depthAtt;
+
+            cmd.beginRendering(ri);
+            cmd.setViewport(Viewport{0.0f, 0.0f, static_cast<f32>(vp.width),
+                                     static_cast<f32>(vp.height), 0.0f, 1.0f});
+            cmd.setScissor(Rect2D{{0, 0}, vp});
+            cmd.bindGraphicsPipeline(wboitAccumPipeline_);
+            ResolvePushConstants push{device_->getBufferDeviceAddress(wboitParamsBuf_[frameSlot])};
+            cmd.pushConstants(push);
+            // Two-pass Hi-Z re-test also writes rescued clusters into IndirectDrawArgs, so this
+            // covers every visible cluster of the frame.
+            cmd.drawIndirectCount(visPipeline_.indirectDrawArgsBuffer(), 0ull,
+                                  visPipeline_.visibleCountBuffer(), 0ull,
+                                  visPipeline_.maxClusters(), 16u);
+            cmd.endRendering();
+        });
+
+    rg.addPass(
+        "WBOIT_Composite", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readSampledTexture(opaqueHdr, rhi::PipelineStage::ComputeShader);
+            b.readSampledTexture(rgWboitAccum, rhi::PipelineStage::ComputeShader);
+            b.readSampledTexture(rgWboitReveal, rhi::PipelineStage::ComputeShader);
+            b.writeStorageTexture(outHdr);
+        },
+        [this, vp, opaqueHdr, rgWboitAccum, rgWboitReveal,
+         outHdr](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            WboitCompositePushGpu cp{};
+            cp.opaqueHdrSampledIndex =
+                device_->textureInfo(ctx.texture(opaqueHdr)).value().bindlessSampledIndex;
+            cp.accumSampledIndex =
+                device_->textureInfo(ctx.texture(rgWboitAccum)).value().bindlessSampledIndex;
+            cp.revealageSampledIndex =
+                device_->textureInfo(ctx.texture(rgWboitReveal)).value().bindlessSampledIndex;
+            cp.outHdrStorageIndex =
+                device_->textureInfo(ctx.texture(outHdr)).value().bindlessStorageIndex;
+            cp.width = vp.width;
+            cp.height = vp.height;
+            cmd.bindComputePipeline(wboitCompositePipeline_);
+            cmd.pushConstants(cp);
+            cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+        });
+}
+
+// ---------------------------------------------------------------------------------------------
+// MODE 1 — Pure Raster: VSM OR 4-Cascade CSM + local shadows + GTAO + clustered lights + resolve
+// ---------------------------------------------------------------------------------------------
+void Renderer::recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle& outPool,
+                                       graph::RgBufferHandle& outPageTable) {
+    graph::RenderGraph& rg = fc.rg;
+    const Extent2D vp = fc.vp;
+    const u32 frameSlot = fc.frameSlot;
+    const auto sceneBufs = fc.sceneBufs;
+    const auto csmViewProj = fc.csmViewProj;
+    const auto csmSplits = fc.csmSplits;
+    const auto depthH = fc.visOut.depthBuffer;
+    constexpr u32 kVsmPoolRes = 2048u;
+    constexpr u32 kVsmMaxDraws = 65536u;
+    constexpr u32 kVsmMaxPhysicalPages = 64u;
+
+    // Persistent physical page pool (no per-frame allocation). Pages are re-allocated and
+    // re-rendered every frame: there is no cross-frame page cache yet, so the pool is cleared.
+    rhi::TextureDesc vsmPoolDesc{};
+    vsmPoolDesc.extent = {kVsmPoolRes, kVsmPoolRes, 1u};
+    vsmPoolDesc.format = rhi::Format::D32_FLOAT;
+    vsmPoolDesc.usage = rhi::TextureUsage::DepthStencilAttachment | rhi::TextureUsage::Sampled;
+    const auto rgVsmPool =
+        rg.importTexture("VsmPhysicalPagePool_2048", vsmPhysicalPoolTex_, vsmPoolDesc,
+                         rhi::TextureLayout::Undefined, rhi::TextureLayout::DepthStencilReadOnly);
+    outPool = rgVsmPool;
+
+    rhi::BufferDesc dBuf{};
+    const auto rgVsmReqs = rg.importBuffer("VsmPageReqs", vsmPageRequestsBuf_, dBuf);
+    const auto rgVsmPageTable = rg.importBuffer("VsmPageTable", vsmPageTableBuf_, dBuf);
+    outPageTable = rgVsmPageTable;
+    const auto rgVsmActive = rg.importBuffer("VsmActivePages", vsmActivePagesBuf_, dBuf);
+    const auto rgVsmItems = rg.importBuffer("VsmDrawItems", vsmDrawItemsBuf_, dBuf);
+    const auto rgVsmArgs = rg.importBuffer("VsmDrawArgs", vsmDrawArgsBuf_, dBuf);
+    const auto rgVsmCnt = rg.importBuffer("VsmDrawCount", vsmDrawCountBuf_, dBuf);
+    const auto rgVsmStats = rg.importBuffer("VsmStats", vsmStatsBuf_, dBuf);
+
+    // csVsmBuildDraws: Y = physical page slot, X = cluster tasks with a grid-stride loop, so the
+    // X group count is bounded by maxComputeWorkGroupCount[0] whatever the task count.
+    const u32 maxGroupsX = device_->capabilities().maxComputeWorkGroupCount[0] > 0u
+                               ? device_->capabilities().maxComputeWorkGroupCount[0]
+                               : 65535u;
+    const u32 buildGroupsX =
+        std::max(1u, std::min((sceneBufs.totalClusterTasks + 63u) / 64u, maxGroupsX));
+
+    rg.addPass(
+        "VSM_ClearCounters", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.writeBuffer(rgVsmReqs, rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite);
+            b.writeBuffer(rgVsmCnt, rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite);
+            b.writeBuffer(rgVsmStats, rhi::PipelineStage::Transfer,
+                          rhi::AccessFlags::TransferWrite);
+        },
+        [rgVsmReqs, rgVsmCnt, rgVsmStats](const graph::RenderGraphContext& ctx,
+                                          rhi::CommandList& cmd) {
+            // The page table is fully rewritten by csVsmAllocatePages (all 256 entries)
+            cmd.fillBuffer(ctx.buffer(rgVsmReqs), 0ull, 256ull * 4ull, 0u);
+            cmd.fillBuffer(ctx.buffer(rgVsmCnt), 0ull, 16ull, 0u);
+            cmd.fillBuffer(ctx.buffer(rgVsmStats), 0ull, 16ull, 0u);
+        });
+
+    rg.addPass(
+        "VSM_MarkPages", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readTexture(depthH, rhi::PipelineStage::ComputeShader, rhi::AccessFlags::ShaderRead,
+                          rhi::TextureLayout::DepthStencilReadOnly);
+            b.writeBuffer(rgVsmReqs, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+        },
+        [this, sceneBufs, csmViewProj, csmSplits, vp, frameSlot, depthH,
+         buildGroupsX](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            VsmParamsGpu vpm{};
+            vpm.cameraAddr = sceneBufs.cameraAddr;
+            vpm.meshesAddr = sceneBufs.meshesAddr;
+            vpm.instancesAddr = sceneBufs.instancesAddr;
+            vpm.tasksAddr = sceneBufs.clusterTasksAddr;
+            vpm.pageRequestsAddr = device_->getBufferDeviceAddress(vsmPageRequestsBuf_);
+            vpm.pageTableAddr = device_->getBufferDeviceAddress(vsmPageTableBuf_);
+            vpm.activePagesAddr = device_->getBufferDeviceAddress(vsmActivePagesBuf_);
+            vpm.drawItemsAddr = device_->getBufferDeviceAddress(vsmDrawItemsBuf_);
+            vpm.drawArgsAddr = device_->getBufferDeviceAddress(vsmDrawArgsBuf_);
+            vpm.drawCountAddr = device_->getBufferDeviceAddress(vsmDrawCountBuf_);
+            vpm.vsmStatsAddr = device_->getBufferDeviceAddress(vsmStatsBuf_);
+            for (u32 c = 0u; c < 4u; ++c) {
+                vpm.clipmapViewProj[c] = csmViewProj[c];
+            }
+            vpm.clipmapSplits = csmSplits;
+            vpm.depthSampledIndex =
+                device_->textureInfo(ctx.texture(depthH)).value().bindlessSampledIndex;
+            vpm.width = vp.width;
+            vpm.height = vp.height;
+            vpm.taskCount = sceneBufs.totalClusterTasks;
+            vpm.maxDraws = kVsmMaxDraws;
+            vpm.taskStride = buildGroupsX * 64u;
+
+            (void)device_->uploadBuffer(vsmParamsBuf_[frameSlot], &vpm, sizeof(vpm));
+            ResolvePushConstants push{device_->getBufferDeviceAddress(vsmParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(vsmMarkPipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+        });
+
+    rg.addPass(
+        "VSM_AllocatePages", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readBuffer(rgVsmReqs, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.writeBuffer(rgVsmPageTable, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+            b.writeBuffer(rgVsmActive, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+            b.writeBuffer(rgVsmStats, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+        },
+        [this, frameSlot](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
+            ResolvePushConstants push{device_->getBufferDeviceAddress(vsmParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(vsmAllocPipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch(256u / 64u, 1u, 1u);
+        });
+
+    rg.addPass(
+        "VSM_BuildDraws", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readBuffer(rgVsmActive, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.writeBuffer(rgVsmItems, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+            b.writeBuffer(rgVsmArgs, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+            b.writeBuffer(rgVsmCnt, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+            b.writeBuffer(rgVsmStats, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+        },
+        [this, sceneBufs, frameSlot, buildGroupsX](const graph::RenderGraphContext&,
                                                    rhi::CommandList& cmd) {
-                    // Reuse TAA shader with historyValid=0 as a fast HDR copy into history
-                    TaaPushConstants copyPc{};
-                    copyPc.currentHdrSampledIndex =
-                        device_->textureInfo(ctx.texture(rgHdrTaa)).value().bindlessSampledIndex;
-                    copyPc.historyHdrSampledIndex = copyPc.currentHdrSampledIndex;
-                    copyPc.motionSampledIndex = copyPc.currentHdrSampledIndex;
-                    copyPc.samplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
-                    copyPc.outHdrStorageIndex =
-                        device_->textureInfo(ctx.texture(rgTaaHistory))
-                            .value()
-                            .bindlessStorageIndex;
-                    copyPc.width = vp.width;
-                    copyPc.height = vp.height;
-                    copyPc.historyValid = 0u;
-                    cmd.bindComputePipeline(taaPipeline_);
-                    cmd.pushConstants(copyPc);
-                    cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
-                });
+            if (sceneBufs.totalClusterTasks == 0u) {
+                return;
+            }
+            ResolvePushConstants push{device_->getBufferDeviceAddress(vsmParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(vsmBuildDrawsPipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch(buildGroupsX, kVsmMaxPhysicalPages, 1u);
+        });
 
-            rgHdrCurrent = rgHdrTaa;
-            taaHistoryValid_ = true;
-        }
+    rg.addPass(
+        "VSM_RenderPhysicalPages", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readBuffer(rgVsmActive, rhi::PipelineStage::VertexShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.readBuffer(rgVsmItems, rhi::PipelineStage::VertexShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.readBuffer(rgVsmArgs, rhi::PipelineStage::DrawIndirect,
+                         rhi::AccessFlags::IndirectCommandRead);
+            b.readBuffer(rgVsmCnt, rhi::PipelineStage::DrawIndirect,
+                         rhi::AccessFlags::IndirectCommandRead);
+            b.writeDepthAttachment(rgVsmPool);
+        },
+        [this, frameSlot, rgVsmPool](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            rhi::RenderingAttachment depthAtt{};
+            depthAtt.texture = ctx.texture(rgVsmPool);
+            depthAtt.layout = rhi::TextureLayout::DepthStencilAttachment;
+            depthAtt.loadOp = rhi::LoadOp::Clear;
+            depthAtt.storeOp = rhi::StoreOp::Store;
+            depthAtt.clearDepthStencil = {0.0f, 0u};
 
-        // 6. Auto-Exposure Pass
-        rhi::BufferDesc expDummy{};
-        const auto rgExpBuf = rg.importBuffer("AutoExposureBuffer", exposureBuf_, expDummy);
-        if (settings.enableAutoExposure) {
-            rg.addPass(
-                "AutoExposure", rhi::QueueType::Graphics,
-                [&](graph::PassBuilder& b) {
-                    b.readSampledTexture(rgHdrCurrent, rhi::PipelineStage::ComputeShader);
-                    b.writeBuffer(rgExpBuf, rhi::PipelineStage::ComputeShader,
-                                  rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
-                },
-                [this, vp, settings, rgHdrCurrent](const graph::RenderGraphContext& ctx,
-                                                   rhi::CommandList& cmd) {
-                    AutoExposurePushConstants epc{};
-                    epc.exposureBufferAddr = device_->getBufferDeviceAddress(exposureBuf_);
-                    epc.hdrSampledIndex =
-                        device_->textureInfo(ctx.texture(rgHdrCurrent))
-                            .value()
-                            .bindlessSampledIndex;
-                    epc.width = vp.width;
-                    epc.height = vp.height;
-                    epc.adaptSpeed = 0.25f;
-                    epc.exposureBias = settings.exposureBias;
-                    cmd.bindComputePipeline(autoExposurePipeline_);
-                    cmd.pushConstants(epc);
-                    cmd.dispatch(1u, 1u, 1u);
-                });
-        }
+            rhi::RenderingInfo ri{};
+            ri.renderArea = {{0, 0}, {kVsmPoolRes, kVsmPoolRes}};
+            ri.hasDepthAttachment = true;
+            ri.depthAttachment = depthAtt;
 
-        // 7. Bloom Pass (optional)
-        if (settings.enableBloom) {
-            const auto rgBloomTemp = rg.createTexture("BloomExtractBlur", hdrDesc);
-            const auto rgHdrBloomed = rg.createTexture("HdrBloomed", hdrDesc);
+            cmd.beginRendering(ri);
+            cmd.setViewport(Viewport{0.0f, 0.0f, static_cast<f32>(kVsmPoolRes),
+                                     static_cast<f32>(kVsmPoolRes), 0.0f, 1.0f});
+            cmd.setScissor(Rect2D{{0, 0}, {kVsmPoolRes, kVsmPoolRes}});
+            cmd.bindGraphicsPipeline(vsmShadowGfxPipeline_);
+            ResolvePushConstants push{device_->getBufferDeviceAddress(vsmParamsBuf_[frameSlot])};
+            cmd.pushConstants(push);
+            cmd.drawIndirectCount(vsmDrawArgsBuf_, 0ull, vsmDrawCountBuf_, 0ull, kVsmMaxDraws, 16u);
+            cmd.endRendering();
+        });
 
-            rg.addPass(
-                "BloomExtractBlur", rhi::QueueType::Graphics,
-                [&](graph::PassBuilder& b) {
-                    b.readSampledTexture(rgHdrCurrent, rhi::PipelineStage::ComputeShader);
-                    b.writeStorageTexture(rgBloomTemp);
-                },
-                [this, vp, settings, rgHdrCurrent,
-                 rgBloomTemp](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
-                    BloomPushConstants bpc{};
-                    bpc.srcSampledIndex =
-                        device_->textureInfo(ctx.texture(rgHdrCurrent))
-                            .value()
-                            .bindlessSampledIndex;
-                    bpc.dstStorageIndex =
-                        device_->textureInfo(ctx.texture(rgBloomTemp))
-                            .value()
-                            .bindlessStorageIndex;
-                    bpc.width = vp.width;
-                    bpc.height = vp.height;
-                    bpc.threshold = settings.bloomThreshold;
-                    bpc.intensity = settings.bloomIntensity;
-                    bpc.passMode = 0u;
-                    cmd.bindComputePipeline(bloomPipeline_);
-                    cmd.pushConstants(bpc);
-                    cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
-                });
+    // Host copy of this frame's VSM stats (read once the frame's timeline completed)
+    rhi::BufferDesc rbDummy{};
+    const auto rgVsmReadback =
+        rg.importBuffer("VsmStatsReadback", vsmStatsReadbackBuf_[frameSlot], rbDummy);
+    rg.addPass(
+        "VSM_StatsReadback", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readBuffer(rgVsmStats, rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferRead);
+            b.writeBuffer(rgVsmReadback, rhi::PipelineStage::Transfer,
+                          rhi::AccessFlags::TransferWrite);
+            b.setSideEffect();
+        },
+        [rgVsmStats, rgVsmReadback](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            cmd.copyBuffer(ctx.buffer(rgVsmStats), ctx.buffer(rgVsmReadback), 16ull);
+        });
+    fc.vsmReadback = true;
+}
 
-            rg.addPass(
-                "BloomComposite", rhi::QueueType::Graphics,
-                [&](graph::PassBuilder& b) {
-                    b.readSampledTexture(rgHdrCurrent, rhi::PipelineStage::ComputeShader);
-                    b.readSampledTexture(rgBloomTemp, rhi::PipelineStage::ComputeShader);
-                    b.writeStorageTexture(rgHdrBloomed);
-                },
-                [this, vp, settings, rgHdrCurrent, rgBloomTemp,
-                 rgHdrBloomed](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
-                    BloomPushConstants bpc{};
-                    bpc.srcSampledIndex =
-                        device_->textureInfo(ctx.texture(rgHdrCurrent))
-                            .value()
-                            .bindlessSampledIndex;
-                    bpc.dstStorageIndex =
-                        device_->textureInfo(ctx.texture(rgHdrBloomed))
-                            .value()
-                            .bindlessStorageIndex;
-                    bpc.bloomSampledIndex =
-                        device_->textureInfo(ctx.texture(rgBloomTemp))
-                            .value()
-                            .bindlessSampledIndex;
-                    bpc.width = vp.width;
-                    bpc.height = vp.height;
-                    bpc.threshold = settings.bloomThreshold;
-                    bpc.intensity = settings.bloomIntensity;
-                    bpc.passMode = 1u;
-                    cmd.bindComputePipeline(bloomPipeline_);
-                    cmd.pushConstants(bpc);
-                    cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
-                });
+void Renderer::recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& outCsm,
+                                   graph::RgTextureHandle& outLocal) {
+    graph::RenderGraph& rg = fc.rg;
+    const auto sceneBufs = fc.sceneBufs;
+    const u32 smRes = shadowMapResolution_;
+    const u32 csmAtlasRes = smRes * 2u;
 
-            rgHdrCurrent = rgHdrBloomed;
-        }
+    // One INSTANCED draw per cascade / local light (instance = cluster task, see Shadows.slang);
+    // orthographic cascades additionally reject clusters outside the light frustum in the VS.
+    if (fc.settings.enableShadows && !fc.useVsm) {
+        rhi::TextureDesc smDesc{};
+        smDesc.extent = {csmAtlasRes, csmAtlasRes, 1u};
+        smDesc.format = rhi::Format::D32_FLOAT;
+        smDesc.usage = rhi::TextureUsage::DepthStencilAttachment | rhi::TextureUsage::Sampled;
+        const auto rgShadowMap = rg.createTexture("Csm4CascadeShadowAtlas", smDesc);
+        outCsm = rgShadowMap;
+        fc.rgCsmAtlasForFog = rgShadowMap;
+        const auto csmViewProj = fc.csmViewProj;
 
-        // 8. AgX / ACES Tone Mapping + sRGB OETF
         rg.addPass(
-            "ToneMapAgX", rhi::QueueType::Graphics,
+            "DirectionalShadowMap_CSM4", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) { b.writeDepthAttachment(rgShadowMap); },
+            [this, sceneBufs, csmViewProj, csmAtlasRes, smRes,
+             rgShadowMap](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+                rhi::RenderingAttachment depthAtt{};
+                depthAtt.texture = ctx.texture(rgShadowMap);
+                depthAtt.layout = rhi::TextureLayout::DepthStencilAttachment;
+                depthAtt.loadOp = rhi::LoadOp::Clear;
+                depthAtt.storeOp = rhi::StoreOp::Store;
+                depthAtt.clearDepthStencil = {0.0f, 0u};
+
+                rhi::RenderingInfo ri{};
+                ri.renderArea = {{0, 0}, {csmAtlasRes, csmAtlasRes}};
+                ri.hasDepthAttachment = true;
+                ri.depthAttachment = depthAtt;
+
+                cmd.beginRendering(ri);
+                cmd.bindGraphicsPipeline(shadowPipeline_);
+                for (u32 c = 0u; c < 4u; ++c) {
+                    const u32 tileX = (c & 1u) * smRes;
+                    const u32 tileY = (c >> 1u) * smRes;
+                    cmd.setViewport(Viewport{static_cast<f32>(tileX), static_cast<f32>(tileY),
+                                             static_cast<f32>(smRes), static_cast<f32>(smRes),
+                                             0.0f, 1.0f});
+                    cmd.setScissor(Rect2D{{static_cast<i32>(tileX), static_cast<i32>(tileY)},
+                                          {smRes, smRes}});
+                    ShadowPushConstants spc{};
+                    spc.lightViewProj = csmViewProj[c];
+                    spc.meshesAddr = sceneBufs.meshesAddr;
+                    spc.instancesAddr = sceneBufs.instancesAddr;
+                    spc.tasksAddr = sceneBufs.clusterTasksAddr;
+                    spc.taskCount = sceneBufs.totalClusterTasks;
+                    cmd.pushConstants(spc);
+                    if (sceneBufs.totalClusterTasks > 0u) {
+                        cmd.draw(124u * 3u, sceneBufs.totalClusterTasks, 0u, 0u);
+                    }
+                }
+                cmd.endRendering();
+            });
+    }
+
+    // Local Light 2x2 Shadow Atlas (up to 4 shadow-casting Spot/Point lights)
+    if (fc.localShadowCount > 0u) {
+        constexpr u32 kLocalTileRes = 512u;
+        constexpr u32 kLocalAtlasRes = kLocalTileRes * 2u;
+        rhi::TextureDesc lsmDesc{};
+        lsmDesc.extent = {kLocalAtlasRes, kLocalAtlasRes, 1u};
+        lsmDesc.format = rhi::Format::D32_FLOAT;
+        lsmDesc.usage = rhi::TextureUsage::DepthStencilAttachment | rhi::TextureUsage::Sampled;
+        const auto rgLocalShadowMap = rg.createTexture("LocalShadowAtlas_2x2", lsmDesc);
+        outLocal = rgLocalShadowMap;
+        const auto localShadowViewProj = fc.localShadowViewProj;
+        const u32 localShadowCount = fc.localShadowCount;
+
+        rg.addPass(
+            "LocalLightShadowAtlas", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) { b.writeDepthAttachment(rgLocalShadowMap); },
+            [this, sceneBufs, localShadowViewProj, localShadowCount,
+             rgLocalShadowMap](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+                rhi::RenderingAttachment depthAtt{};
+                depthAtt.texture = ctx.texture(rgLocalShadowMap);
+                depthAtt.layout = rhi::TextureLayout::DepthStencilAttachment;
+                depthAtt.loadOp = rhi::LoadOp::Clear;
+                depthAtt.storeOp = rhi::StoreOp::Store;
+                depthAtt.clearDepthStencil = {0.0f, 0u};
+
+                rhi::RenderingInfo ri{};
+                ri.renderArea = {{0, 0}, {kLocalAtlasRes, kLocalAtlasRes}};
+                ri.hasDepthAttachment = true;
+                ri.depthAttachment = depthAtt;
+
+                cmd.beginRendering(ri);
+                cmd.bindGraphicsPipeline(shadowPipeline_);
+                for (u32 sIdx = 0u; sIdx < localShadowCount; ++sIdx) {
+                    const u32 tx = (sIdx & 1u) * kLocalTileRes;
+                    const u32 ty = (sIdx >> 1u) * kLocalTileRes;
+                    cmd.setViewport(Viewport{static_cast<f32>(tx), static_cast<f32>(ty),
+                                             static_cast<f32>(kLocalTileRes),
+                                             static_cast<f32>(kLocalTileRes), 0.0f, 1.0f});
+                    cmd.setScissor(Rect2D{{static_cast<i32>(tx), static_cast<i32>(ty)},
+                                          {kLocalTileRes, kLocalTileRes}});
+                    ShadowPushConstants spc{};
+                    spc.lightViewProj = localShadowViewProj[sIdx];
+                    spc.meshesAddr = sceneBufs.meshesAddr;
+                    spc.instancesAddr = sceneBufs.instancesAddr;
+                    spc.tasksAddr = sceneBufs.clusterTasksAddr;
+                    spc.taskCount = sceneBufs.totalClusterTasks;
+                    cmd.pushConstants(spc);
+                    if (sceneBufs.totalClusterTasks > 0u) {
+                        cmd.draw(124u * 3u, sceneBufs.totalClusterTasks, 0u, 0u);
+                    }
+                }
+                cmd.endRendering();
+            });
+    }
+}
+
+void Renderer::recordRasterLighting(FrameContext& fc) {
+    graph::RenderGraph& rg = fc.rg;
+    const RenderSettings* cfg = &fc.settings;
+    const Extent2D vp = fc.vp;
+    const u32 frameSlot = fc.frameSlot;
+    const auto sceneBufs = fc.sceneBufs;
+    const VisibilityPassOutputs& visOut = fc.visOut;
+    constexpr u32 kLocalAtlasRes = 1024u;
+
+    fc.useVsm = cfg->enableShadows && cfg->enableVirtualShadowMaps && vsmMarkPipeline_.valid() &&
+                vsmShadowGfxPipeline_.valid() && vsmPhysicalPoolTex_.valid();
+
+    graph::RgTextureHandle rgShadowMap{};
+    graph::RgTextureHandle rgVsmPool{};
+    graph::RgBufferHandle rgVsmPageTable{};
+    graph::RgTextureHandle rgLocalShadowMap{};
+    if (fc.useVsm) {
+        recordVirtualShadowMaps(fc, rgVsmPool, rgVsmPageTable);
+        fc.rgVsmPool = rgVsmPool;
+        fc.rgVsmPageTable = rgVsmPageTable;
+    }
+    recordShadowAtlases(fc, rgShadowMap, rgLocalShadowMap);
+    const u32 csmAtlasRes = shadowMapResolution_ * 2u;
+
+    graph::RgTextureHandle rgGtao{};
+    if (cfg->enableGtao) {
+        rhi::TextureDesc aoDesc{};
+        aoDesc.extent = {vp.width, vp.height, 1u};
+        aoDesc.format = rhi::Format::R16_FLOAT;
+        aoDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
+        rgGtao = rg.createTexture("GTAO", aoDesc);
+        rg.addPass(
+            "GTAO", fc.asyncQueue,
             [&](graph::PassBuilder& b) {
-                b.readSampledTexture(rgHdrCurrent, rhi::PipelineStage::ComputeShader);
-                if (settings.enableAutoExposure) {
-                    b.readBuffer(rgExpBuf, rhi::PipelineStage::ComputeShader,
+                b.readTexture(visOut.depthBuffer, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderRead,
+                              rhi::TextureLayout::DepthStencilReadOnly);
+                b.writeStorageTexture(rgGtao);
+            },
+            [this, sceneBufs, vp, depthH = visOut.depthBuffer,
+             rgGtao](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+                GtaoPushConstants gpc{};
+                gpc.cameraAddr = sceneBufs.cameraAddr;
+                gpc.depthSampledIndex =
+                    device_->textureInfo(ctx.texture(depthH)).value().bindlessSampledIndex;
+                gpc.outAoStorageIndex =
+                    device_->textureInfo(ctx.texture(rgGtao)).value().bindlessStorageIndex;
+                gpc.width = vp.width;
+                gpc.height = vp.height;
+                cmd.bindComputePipeline(gtaoPipeline_);
+                cmd.pushConstants(gpc);
+                cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+            });
+    }
+
+    // Clustered 3D Frustum Light Culling (16x9x24 grid on AsyncCompute, per-slot buffers)
+    fc.useClusteredLights = cfg->enableClusteredLights && clusterLightCullPipeline_.valid() &&
+                            sceneBufs.lightCount > 0u;
+    const bool useClusteredLights = fc.useClusteredLights;
+    graph::RgBufferHandle rgClusterGrid{};
+    graph::RgBufferHandle rgClusterIndices{};
+    const f32 clusterNearZ = std::max(0.05f, fc.camera->nearPlane());
+    const f32 clusterFarZ = 200.0f;
+    const rhi::BufferHandle clusterGridBuf = clusterLightGridBuf_[frameSlot];
+    const rhi::BufferHandle clusterIndicesBuf = clusterLightIndicesBuf_[frameSlot];
+    if (useClusteredLights) {
+        rhi::BufferDesc dummyBuf{};
+        rgClusterGrid = rg.importBuffer("ClusterLightGrid", clusterGridBuf, dummyBuf);
+        rgClusterIndices = rg.importBuffer("ClusterLightIndices", clusterIndicesBuf, dummyBuf);
+        rg.addPass(
+            "ClusteredLightCull_3D", fc.asyncQueue,
+            [&](graph::PassBuilder& b) {
+                b.writeBuffer(rgClusterGrid, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderWrite);
+                b.writeBuffer(rgClusterIndices, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderWrite);
+            },
+            [this, sceneBufs, clusterNearZ, clusterFarZ, frameSlot, clusterGridBuf,
+             clusterIndicesBuf](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
+                ClusterLightCullParamsGpu cp{};
+                cp.cameraAddr = sceneBufs.cameraAddr;
+                cp.lightsAddr = sceneBufs.lightsAddr;
+                cp.clusterGridAddr = device_->getBufferDeviceAddress(clusterGridBuf);
+                cp.clusterLightIndicesAddr = device_->getBufferDeviceAddress(clusterIndicesBuf);
+                cp.lightCount = sceneBufs.lightCount;
+                cp.gridX = 16u;
+                cp.gridY = 9u;
+                cp.gridZ = 24u;
+                cp.maxLightsPerCluster = 128u;
+                cp.nearZ = clusterNearZ;
+                cp.farZ = clusterFarZ;
+                (void)device_->uploadBuffer(clusterLightParamsBuf_[frameSlot], &cp, sizeof(cp));
+                ResolvePushConstants push{
+                    device_->getBufferDeviceAddress(clusterLightParamsBuf_[frameSlot])};
+                cmd.bindComputePipeline(clusterLightCullPipeline_);
+                cmd.pushConstants(push);
+                cmd.dispatch(16u / 4u, (9u + 3u) / 4u, 24u / 4u);
+            });
+    }
+
+    const auto rgOpaqueHdr = (fc.useWboit || fc.useRasterRefraction)
+                                 ? rg.createTexture("HdrOpaqueBeforeTranslucent", fc.hdrDesc)
+                                 : fc.rgHdrRaw;
+    const bool useVsm = fc.useVsm;
+    const bool activeDdgi = fc.activeDdgi;
+    const GpuDdgiVolume ddgiVol = fc.ddgiVol;
+    const auto rgDdgiIrr = fc.rgDdgiIrr;
+    const auto rgDdgiVis = fc.rgDdgiVis;
+    const auto rgMotion = fc.rgMotion;
+    const auto csmViewProj = fc.csmViewProj;
+    const auto localShadowViewProj = fc.localShadowViewProj;
+    const auto csmSplits = fc.csmSplits;
+
+    rg.addPass(
+        "VisibilityResolve_OpenPBR", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readSampledTexture(visOut.visBuffer, rhi::PipelineStage::ComputeShader);
+            b.readTexture(visOut.depthBuffer, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderRead, rhi::TextureLayout::DepthStencilReadOnly);
+            b.readBuffer(visOut.visibleClusters, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            if (rgShadowMap.valid()) {
+                b.readTexture(rgShadowMap, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderRead,
+                              rhi::TextureLayout::DepthStencilReadOnly);
+            }
+            if (useVsm) {
+                b.readTexture(rgVsmPool, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderRead,
+                              rhi::TextureLayout::DepthStencilReadOnly);
+                b.readBuffer(rgVsmPageTable, rhi::PipelineStage::ComputeShader,
+                             rhi::AccessFlags::ShaderRead);
+            }
+            if (activeDdgi) {
+                b.readSampledTexture(rgDdgiIrr, rhi::PipelineStage::ComputeShader);
+                b.readSampledTexture(rgDdgiVis, rhi::PipelineStage::ComputeShader);
+            }
+            if (rgLocalShadowMap.valid()) {
+                b.readTexture(rgLocalShadowMap, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderRead,
+                              rhi::TextureLayout::DepthStencilReadOnly);
+            }
+            if (useClusteredLights) {
+                b.readBuffer(rgClusterGrid, rhi::PipelineStage::ComputeShader,
+                             rhi::AccessFlags::ShaderRead);
+                b.readBuffer(rgClusterIndices, rhi::PipelineStage::ComputeShader,
+                             rhi::AccessFlags::ShaderRead);
+            }
+            if (rgGtao.valid()) {
+                b.readSampledTexture(rgGtao, rhi::PipelineStage::ComputeShader);
+            }
+            b.writeStorageTexture(rgOpaqueHdr);
+            b.writeStorageTexture(rgMotion);
+        },
+        [this, cfg, sceneBufs, csmViewProj, localShadowViewProj, csmSplits, csmAtlasRes,
+         clusterNearZ, clusterFarZ, useClusteredLights, clusterGridBuf, clusterIndicesBuf, useVsm,
+         activeDdgi, ddgiVol, vp, frameSlot, visH = visOut.visBuffer, depthH = visOut.depthBuffer,
+         rgShadowMap, rgVsmPool, rgLocalShadowMap, rgGtao, rgOpaqueHdr,
+         rgMotion](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            auto sampled = [&](graph::RgTextureHandle h) {
+                return device_->textureInfo(ctx.texture(h)).value().bindlessSampledIndex;
+            };
+            ResolveScenePointers rp{};
+            rp.cameraAddr = sceneBufs.cameraAddr;
+            rp.meshesAddr = sceneBufs.meshesAddr;
+            rp.instancesAddr = sceneBufs.instancesAddr;
+            rp.visibleClustersAddr =
+                device_->getBufferDeviceAddress(visPipeline_.visibleClustersBuffer());
+            rp.materialsAddr = sceneBufs.materialsAddr;
+            rp.lightsAddr = sceneBufs.lightsAddr;
+            rp.skyAddr = sceneBufs.skyAddr;
+            rp.decalsAddr = sceneBufs.decalsAddr;
+            rp.clusterGridAddr =
+                useClusteredLights ? device_->getBufferDeviceAddress(clusterGridBuf) : 0ull;
+            rp.clusterLightIndicesAddr =
+                useClusteredLights ? device_->getBufferDeviceAddress(clusterIndicesBuf) : 0ull;
+            rp.vsmPageTableAddr = useVsm ? device_->getBufferDeviceAddress(vsmPageTableBuf_) : 0ull;
+            for (u32 c = 0u; c < 4u; ++c) {
+                rp.cascadeViewProj[c] = csmViewProj[c];
+                rp.localShadowViewProj[c] = localShadowViewProj[c];
+            }
+            rp.cascadeSplits = csmSplits;
+            rp.clusterDepthParams = {clusterNearZ, clusterFarZ, 16.0f, 9.0f};
+            rp.ddgiVolume = activeDdgi ? ddgiVol : GpuDdgiVolume{};
+            rp.lightCount = sceneBufs.lightCount;
+            rp.decalCount = sceneBufs.decalCount;
+            rp.clusterGridZ = 24u;
+            rp.useClusteredLights = useClusteredLights ? 1u : 0u;
+            rp.visBufferSampledIndex = sampled(visH);
+            rp.depthSampledIndex = sampled(depthH);
+            rp.shadowMapSampledIndex =
+                rgShadowMap.valid() ? sampled(rgShadowMap) : kInvalidBindlessIndex;
+            rp.localShadowMapSampledIndex =
+                rgLocalShadowMap.valid() ? sampled(rgLocalShadowMap) : kInvalidBindlessIndex;
+            rp.vsmPhysicalPoolSampledIndex = useVsm ? sampled(rgVsmPool) : kInvalidBindlessIndex;
+            rp.shadowSamplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
+            rp.gtaoSampledIndex = rgGtao.valid() ? sampled(rgGtao) : kInvalidBindlessIndex;
+            rp.outHdrStorageIndex =
+                device_->textureInfo(ctx.texture(rgOpaqueHdr)).value().bindlessStorageIndex;
+            rp.outMotionStorageIndex =
+                device_->textureInfo(ctx.texture(rgMotion)).value().bindlessStorageIndex;
+            rp.width = vp.width;
+            rp.height = vp.height;
+            rp.flags = (cfg->enableShadows ? 1u : 0u) | (cfg->enableGtao ? 2u : 0u) |
+                       (cfg->enableMultiScaleAtmosphere ? 4u : 0u) |
+                       (cfg->enableVolumetricClouds ? 8u : 0u) | (useVsm ? 16u : 0u);
+            rp.debugViewMode = static_cast<u32>(cfg->debugView);
+            rp.cloudCoverage = cfg->cloudCoverage;
+            rp.shadowAtlasRes = static_cast<f32>(csmAtlasRes);
+            rp.localShadowAtlasRes = static_cast<f32>(kLocalAtlasRes);
+
+            (void)device_->uploadBuffer(resolveParamsBuf_[frameSlot], &rp, sizeof(rp));
+            ResolvePushConstants rpc{device_->getBufferDeviceAddress(resolveParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(resolvePipeline_);
+            cmd.pushConstants(rpc);
+            cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+        });
+
+    if (fc.useWboit) {
+        addWboitPasses(fc, rgOpaqueHdr, fc.rgHdrRaw, "WboitAccum", "WboitRevealage");
+    } else if (fc.useRasterRefraction) {
+        graph::RgTextureHandle rgTransVis{};
+        visPipeline_.addTranslucentPass(rg, *fc.scene, visOut, vp, rgTransVis);
+        const auto rgHdrRaw = fc.rgHdrRaw;
+        rg.addPass(
+            "ScreenSpaceRefraction_BeerLambert", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                b.readSampledTexture(rgOpaqueHdr, rhi::PipelineStage::ComputeShader);
+                b.readSampledTexture(rgTransVis, rhi::PipelineStage::ComputeShader);
+                b.readBuffer(visOut.visibleClusters, rhi::PipelineStage::ComputeShader,
+                             rhi::AccessFlags::ShaderRead);
+                b.writeStorageTexture(rgHdrRaw);
+            },
+            [this, cfg, sceneBufs, vp, frameSlot, rgOpaqueHdr, rgTransVis,
+             rgHdrRaw](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+                ScreenSpaceRefractionParamsGpu sp{};
+                sp.cameraAddr = sceneBufs.cameraAddr;
+                sp.meshesAddr = sceneBufs.meshesAddr;
+                sp.instancesAddr = sceneBufs.instancesAddr;
+                sp.visibleClustersAddr =
+                    device_->getBufferDeviceAddress(visPipeline_.visibleClustersBuffer());
+                sp.materialsAddr = sceneBufs.materialsAddr;
+                sp.lightsAddr = sceneBufs.lightsAddr;
+                sp.skyAddr = sceneBufs.skyAddr;
+                sp.lightCount = sceneBufs.lightCount;
+                sp.opaqueHdrSampledIndex =
+                    device_->textureInfo(ctx.texture(rgOpaqueHdr)).value().bindlessSampledIndex;
+                sp.translucentVisSampledIndex =
+                    device_->textureInfo(ctx.texture(rgTransVis)).value().bindlessSampledIndex;
+                sp.linearSamplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
+                sp.outHdrStorageIndex =
+                    device_->textureInfo(ctx.texture(rgHdrRaw)).value().bindlessStorageIndex;
+                sp.width = vp.width;
+                sp.height = vp.height;
+                sp.flags = (cfg->enableMultiScaleAtmosphere ? 1u : 0u) |
+                           (cfg->enableVolumetricClouds ? 2u : 0u);
+                (void)device_->uploadBuffer(ssRefractionParamsBuf_[frameSlot], &sp, sizeof(sp));
+                ResolvePushConstants push{
+                    device_->getBufferDeviceAddress(ssRefractionParamsBuf_[frameSlot])};
+                cmd.bindComputePipeline(ssRefractionPipeline_);
+                cmd.pushConstants(push);
+                cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+            });
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Render-resolution screen-space effects: Hi-Z SSR, froxel volumetric fog, light shafts
+// ---------------------------------------------------------------------------------------------
+void Renderer::recordScreenSpaceEffects(FrameContext& fc) {
+    graph::RenderGraph& rg = fc.rg;
+    const RenderSettings* cfg = &fc.settings;
+    const Extent2D vp = fc.vp;
+    const u32 frameSlot = fc.frameSlot;
+    const auto sceneBufs = fc.sceneBufs;
+    const VisibilityPassOutputs& visOut = fc.visOut;
+
+    fc.rgHdrCurrent = fc.rgDenoisedOverride.valid() ? fc.rgDenoisedOverride : fc.rgHdrRaw;
+
+    // Optional Mode 1 Hierarchical Hi-Z Screen-Space Reflections (SSR)
+    fc.useSsr = (fc.effectiveMode == RenderMode::RasterPure) && cfg->enableSsr &&
+                hizSsrPipeline_.valid() && !fc.rgDenoisedOverride.valid();
+    if (fc.useSsr) {
+        const auto rgHdrIn = fc.rgHdrCurrent;
+        const auto rgHdrSsr = rg.createTexture("HdrWithHizSsr", fc.hdrDesc);
+        rg.addPass(
+            "HiZ_SSR_RayMarch", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                b.readSampledTexture(visOut.visBuffer, rhi::PipelineStage::ComputeShader);
+                b.readTexture(visOut.depthBuffer, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderRead,
+                              rhi::TextureLayout::DepthStencilReadOnly);
+                b.readSampledTexture(visOut.hizPyramid, rhi::PipelineStage::ComputeShader);
+                b.readSampledTexture(rgHdrIn, rhi::PipelineStage::ComputeShader);
+                b.readBuffer(visOut.visibleClusters, rhi::PipelineStage::ComputeShader,
+                             rhi::AccessFlags::ShaderRead);
+                b.writeStorageTexture(rgHdrSsr);
+            },
+            [this, cfg, sceneBufs, vp, frameSlot, visH = visOut.visBuffer,
+             depthH = visOut.depthBuffer, hizH = visOut.hizPyramid, rgHdrIn,
+             rgHdrSsr](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+                auto sampled = [&](graph::RgTextureHandle h) {
+                    return device_->textureInfo(ctx.texture(h)).value().bindlessSampledIndex;
+                };
+                HizSsrParamsGpu sp{};
+                sp.cameraAddr = sceneBufs.cameraAddr;
+                sp.meshesAddr = sceneBufs.meshesAddr;
+                sp.instancesAddr = sceneBufs.instancesAddr;
+                sp.visibleClustersAddr =
+                    device_->getBufferDeviceAddress(visPipeline_.visibleClustersBuffer());
+                sp.materialsAddr = sceneBufs.materialsAddr;
+                sp.skyAddr = sceneBufs.skyAddr;
+                sp.visBufferSampledIndex = sampled(visH);
+                sp.depthSampledIndex = sampled(depthH);
+                sp.hizSampledIndex = sampled(hizH);
+                sp.hdrInSampledIndex = sampled(rgHdrIn);
+                sp.linearSamplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
+                sp.hdrOutStorageIndex =
+                    device_->textureInfo(ctx.texture(rgHdrSsr)).value().bindlessStorageIndex;
+                sp.width = vp.width;
+                sp.height = vp.height;
+                sp.intensity = cfg->ssrIntensity;
+                sp.maxRoughness = cfg->ssrMaxRoughness;
+                sp.maxDistance = cfg->ssrMaxDistance;
+                sp.thickness = cfg->ssrThickness;
+                (void)device_->uploadBuffer(ssrParamsBuf_[frameSlot], &sp, sizeof(sp));
+                ResolvePushConstants push{device_->getBufferDeviceAddress(ssrParamsBuf_[frameSlot])};
+                cmd.bindComputePipeline(hizSsrPipeline_);
+                cmd.pushConstants(push);
+                cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+            });
+        fc.rgHdrCurrent = rgHdrSsr;
+    }
+
+    // Optional Froxel Volumetric Fog (3-pass: Inject -> Accumulate -> Composite)
+    // Shadowing: RT (TLAS) in Hybrid/PT, VSM page table + physical pool or CSM atlas in raster.
+    if (cfg->enableVolumetricFog && volumetricInjectPipeline_.valid() &&
+        volumetricAccumPipeline_.valid() && volumetricCompositePipeline_.valid()) {
+        constexpr u32 kFroxelW = 64u;
+        constexpr u32 kFroxelH = 36u;
+        constexpr u32 kFroxelSlices = 32u;
+
+        rhi::TextureDesc froxelDesc{};
+        froxelDesc.extent = {kFroxelW, kFroxelH * kFroxelSlices, 1u};
+        froxelDesc.format = rhi::Format::RGBA16_FLOAT;
+        froxelDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
+        const auto rgFroxelScatter = rg.createTexture("VolumetricFroxelScatter", froxelDesc);
+        const auto rgFroxelAccum = rg.createTexture("VolumetricFroxelAccum", froxelDesc);
+        const auto rgHdrFogged = rg.createTexture("HdrVolumetricFogged", fc.hdrDesc);
+        const auto rgHdrIn = fc.rgHdrCurrent;
+        const auto rgCsmAtlas = fc.rgCsmAtlasForFog;
+
+        const bool useRtFogShadows = (fc.effectiveMode != RenderMode::RasterPure) &&
+                                     rtScene_ != nullptr && rtScene_->isReady();
+        const auto rgVsmPool = fc.rgVsmPool;
+        const auto rgVsmPageTable = fc.rgVsmPageTable;
+        const bool useVsmFogShadows =
+            !useRtFogShadows && fc.useVsm && rgVsmPool.valid() && rgVsmPageTable.valid();
+        const bool useCsmFogShadows = !useRtFogShadows && !useVsmFogShadows && rgCsmAtlas.valid();
+        // Fog base height is camera-relative in the shader (worldBaseHeight - cameraWorldY)
+        const f32 fogBaseRel = static_cast<f32>(static_cast<f64>(cfg->fogBaseHeight) -
+                                                fc.camera->worldPosition().y);
+        const auto csmViewProj = fc.csmViewProj;
+        const auto csmSplits = fc.csmSplits;
+        const u32 smAtlasRes = shadowMapResolution_ * 2u;
+
+        rg.addPass(
+            "VolumetricFog_Inject", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                if (useCsmFogShadows) {
+                    b.readTexture(rgCsmAtlas, rhi::PipelineStage::ComputeShader,
+                                  rhi::AccessFlags::ShaderRead,
+                                  rhi::TextureLayout::DepthStencilReadOnly);
+                }
+                if (useVsmFogShadows) {
+                    b.readTexture(rgVsmPool, rhi::PipelineStage::ComputeShader,
+                                  rhi::AccessFlags::ShaderRead,
+                                  rhi::TextureLayout::DepthStencilReadOnly);
+                    b.readBuffer(rgVsmPageTable, rhi::PipelineStage::ComputeShader,
                                  rhi::AccessFlags::ShaderRead);
                 }
-                b.writeStorageTexture(rgOutLdr);
+                b.writeStorageTexture(rgFroxelScatter);
             },
-            [this, vp, settings, rgHdrCurrent,
-             rgOutLdr](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
-                ToneMapPushConstants tpc{};
-                tpc.exposureBufferAddr = device_->getBufferDeviceAddress(exposureBuf_);
-                tpc.hdrSampledIndex =
-                    device_->textureInfo(ctx.texture(rgHdrCurrent)).value().bindlessSampledIndex;
-                tpc.outLdrStorageIndex =
-                    device_->textureInfo(ctx.texture(rgOutLdr)).value().bindlessStorageIndex;
+            [this, cfg, sceneBufs, csmViewProj, csmSplits, vp, frameSlot, smAtlasRes,
+             useRtFogShadows, useCsmFogShadows, useVsmFogShadows, fogBaseRel, rgCsmAtlas,
+             rgVsmPool, rgFroxelScatter, rgFroxelAccum,
+             depthH = visOut.depthBuffer, rgHdrIn,
+             rgHdrFogged](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+                auto info = [&](graph::RgTextureHandle h) {
+                    return device_->textureInfo(ctx.texture(h)).value();
+                };
+                VolumetricFogParamsGpu fp{};
+                fp.cameraAddr = sceneBufs.cameraAddr;
+                fp.skyAddr = sceneBufs.skyAddr;
+                fp.rtMeshesAddr = useRtFogShadows ? rtScene_->rtMeshesAddr() : 0ull;
+                fp.rtInstancesAddr = useRtFogShadows ? rtScene_->rtInstancesAddr() : 0ull;
+                fp.materialsAddr = sceneBufs.materialsAddr;
+                for (u32 c = 0u; c < 4u; ++c) {
+                    fp.cascadeViewProj[c] = csmViewProj[c];
+                }
+                fp.cascadeSplits = csmSplits;
+                fp.fogParams = {cfg->fogDensity, cfg->fogHeightFalloff, cfg->fogAnisotropy,
+                                fogBaseRel};
+                fp.rangeParams = {0.25f, 120.0f, static_cast<f32>(smAtlasRes), 0.0f};
+                fp.froxelW = kFroxelW;
+                fp.froxelH = kFroxelH;
+                fp.froxelSlices = kFroxelSlices;
+                fp.tlasIndex =
+                    useRtFogShadows ? rtScene_->tlasBindlessIndex() : kInvalidBindlessIndex;
+                fp.shadowMapSampledIndex =
+                    useCsmFogShadows ? info(rgCsmAtlas).bindlessSampledIndex : kInvalidBindlessIndex;
+                fp.shadowSamplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
+                fp.scatterStorageIndex = info(rgFroxelScatter).bindlessStorageIndex;
+                fp.scatterSampledIndex = info(rgFroxelScatter).bindlessSampledIndex;
+                fp.accumStorageIndex = info(rgFroxelAccum).bindlessStorageIndex;
+                fp.accumSampledIndex = info(rgFroxelAccum).bindlessSampledIndex;
+                fp.depthSampledIndex = info(depthH).bindlessSampledIndex;
+                fp.hdrInSampledIndex = info(rgHdrIn).bindlessSampledIndex;
+                fp.hdrOutStorageIndex = info(rgHdrFogged).bindlessStorageIndex;
+                fp.width = vp.width;
+                fp.height = vp.height;
+                fp.flags = ((useRtFogShadows || useCsmFogShadows || useVsmFogShadows) ? 1u : 0u) |
+                           (useVsmFogShadows ? 2u : 0u);
+                fp.vsmPageTableAddr =
+                    useVsmFogShadows ? device_->getBufferDeviceAddress(vsmPageTableBuf_) : 0ull;
+                fp.vsmPhysicalPoolSampledIndex =
+                    useVsmFogShadows ? info(rgVsmPool).bindlessSampledIndex : kInvalidBindlessIndex;
+
+                (void)device_->uploadBuffer(volumetricFogParamsBuf_[frameSlot], &fp, sizeof(fp));
+                ResolvePushConstants push{
+                    device_->getBufferDeviceAddress(volumetricFogParamsBuf_[frameSlot])};
+                cmd.bindComputePipeline(volumetricInjectPipeline_);
+                cmd.pushConstants(push);
+                cmd.dispatch((kFroxelW + 7u) / 8u, (kFroxelH + 3u) / 4u, (kFroxelSlices + 3u) / 4u);
+            });
+
+        rg.addPass(
+            "VolumetricFog_Accumulate", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                b.readSampledTexture(rgFroxelScatter, rhi::PipelineStage::ComputeShader);
+                b.writeStorageTexture(rgFroxelAccum);
+            },
+            [this, frameSlot](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
+                ResolvePushConstants push{
+                    device_->getBufferDeviceAddress(volumetricFogParamsBuf_[frameSlot])};
+                cmd.bindComputePipeline(volumetricAccumPipeline_);
+                cmd.pushConstants(push);
+                cmd.dispatch((kFroxelW + 7u) / 8u, (kFroxelH + 7u) / 8u, 1u);
+            });
+
+        rg.addPass(
+            "VolumetricFog_Composite", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                b.readSampledTexture(rgFroxelAccum, rhi::PipelineStage::ComputeShader);
+                b.readSampledTexture(rgHdrIn, rhi::PipelineStage::ComputeShader);
+                b.readTexture(visOut.depthBuffer, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderRead,
+                              rhi::TextureLayout::DepthStencilReadOnly);
+                b.writeStorageTexture(rgHdrFogged);
+            },
+            [this, vp, frameSlot](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
+                ResolvePushConstants push{
+                    device_->getBufferDeviceAddress(volumetricFogParamsBuf_[frameSlot])};
+                cmd.bindComputePipeline(volumetricCompositePipeline_);
+                cmd.pushConstants(push);
+                cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+            });
+        fc.rgHdrCurrent = rgHdrFogged;
+    }
+
+    // Optional Volumetric Screen-Space Light Shafts / God Rays
+    fc.useLightShafts = cfg->enableLightShafts && lightShaftsPipeline_.valid();
+    if (fc.useLightShafts) {
+        cyprisme::Vec3 sunDir{0.4f, 0.85f, 0.35f};
+        for (const auto& l : fc.scene->lights()) {
+            if (l.type == scene::LightType::Directional) {
+                sunDir = cyprisme::normalizeSafe(l.direction, sunDir);
+                break;
+            }
+        }
+        const cyprisme::Vec4 sunFar = {sunDir.x * 1000.0f, sunDir.y * 1000.0f, sunDir.z * 1000.0f,
+                                       1.0f};
+        const auto& vpM = fc.camGpu.viewProj;
+        const cyprisme::Vec4 sunClip = {
+            vpM.at(0, 0) * sunFar.x + vpM.at(1, 0) * sunFar.y + vpM.at(2, 0) * sunFar.z + vpM.at(3, 0),
+            vpM.at(0, 1) * sunFar.x + vpM.at(1, 1) * sunFar.y + vpM.at(2, 1) * sunFar.z + vpM.at(3, 1),
+            vpM.at(0, 2) * sunFar.x + vpM.at(1, 2) * sunFar.y + vpM.at(2, 2) * sunFar.z + vpM.at(3, 2),
+            vpM.at(0, 3) * sunFar.x + vpM.at(1, 3) * sunFar.y + vpM.at(2, 3) * sunFar.z + vpM.at(3, 3),
+        };
+        const f32 sunVis = (sunClip.w > 1e-4f) ? 1.0f : 0.0f;
+        const f32 sunUvX = (sunClip.w > 1e-4f) ? ((sunClip.x / sunClip.w) * 0.5f + 0.5f) : 0.5f;
+        const f32 sunUvY = (sunClip.w > 1e-4f) ? ((sunClip.y / sunClip.w) * 0.5f + 0.5f) : 0.5f;
+
+        const auto rgHdrIn = fc.rgHdrCurrent;
+        const auto rgHdrShafts = rg.createTexture("HdrLightShafts", fc.hdrDesc);
+        rg.addPass(
+            "LightShafts_GodRays", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                b.readSampledTexture(rgHdrIn, rhi::PipelineStage::ComputeShader);
+                b.readTexture(visOut.depthBuffer, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderRead,
+                              rhi::TextureLayout::DepthStencilReadOnly);
+                b.writeStorageTexture(rgHdrShafts);
+            },
+            [this, cfg, vp, sunUvX, sunUvY, sunVis, rgHdrIn, depthH = visOut.depthBuffer,
+             rgHdrShafts](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+                LightShaftsPushGpu lsp{};
+                lsp.hdrInSampledIndex =
+                    device_->textureInfo(ctx.texture(rgHdrIn)).value().bindlessSampledIndex;
+                lsp.depthSampledIndex =
+                    device_->textureInfo(ctx.texture(depthH)).value().bindlessSampledIndex;
+                lsp.linearSamplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
+                lsp.hdrOutStorageIndex =
+                    device_->textureInfo(ctx.texture(rgHdrShafts)).value().bindlessStorageIndex;
+                lsp.width = vp.width;
+                lsp.height = vp.height;
+                lsp.sunUvX = sunUvX;
+                lsp.sunUvY = sunUvY;
+                lsp.intensity = cfg->lightShaftIntensity;
+                lsp.decay = cfg->lightShaftDecay;
+                lsp.density = cfg->lightShaftDensity;
+                lsp.sunVisibility = sunVis;
+                cmd.bindComputePipeline(lightShaftsPipeline_);
+                cmd.pushConstants(lsp);
+                cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+            });
+        fc.rgHdrCurrent = rgHdrShafts;
+    }
+}
+
+// Depth of Field + Motion Blur at `extent` (render resolution: they need the render-resolution
+// depth and motion vectors). With an upscaler they run BEFORE the upscale, otherwise after bloom.
+void Renderer::recordDepthOfFieldAndMotionBlur(FrameContext& fc, Extent2D extent) {
+    graph::RenderGraph& rg = fc.rg;
+    const RenderSettings* cfg = &fc.settings;
+    const u32 frameSlot = fc.frameSlot;
+    const auto sceneBufs = fc.sceneBufs;
+    rhi::TextureDesc desc = fc.hdrDesc;
+    desc.extent = {extent.width, extent.height, 1u};
+    const auto depthH = fc.visOut.depthBuffer;
+
+    // 7b. Physical Depth of Field (Thin-lens CoC + 16-tap Vogel bokeh gather)
+    if (cfg->enableDepthOfField && dofPipeline_.valid() && depthH.valid()) {
+        const auto rgHdrIn = fc.rgHdrCurrent;
+        const auto rgHdrDof = rg.createTexture("HdrDepthOfField", desc);
+        rg.addPass(
+            "DepthOfField_Bokeh", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                b.readSampledTexture(rgHdrIn, rhi::PipelineStage::ComputeShader);
+                b.readTexture(depthH, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderRead,
+                              rhi::TextureLayout::DepthStencilReadOnly);
+                b.writeStorageTexture(rgHdrDof);
+            },
+            [this, cfg, sceneBufs, extent, frameSlot, rgHdrIn, depthH,
+             rgHdrDof](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+                DepthOfFieldParamsGpu dp{};
+                dp.cameraAddr = sceneBufs.cameraAddr;
+                dp.hdrInSampledIndex =
+                    device_->textureInfo(ctx.texture(rgHdrIn)).value().bindlessSampledIndex;
+                dp.depthSampledIndex =
+                    device_->textureInfo(ctx.texture(depthH)).value().bindlessSampledIndex;
+                dp.linearSamplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
+                dp.hdrOutStorageIndex =
+                    device_->textureInfo(ctx.texture(rgHdrDof)).value().bindlessStorageIndex;
+                dp.width = extent.width;
+                dp.height = extent.height;
+                dp.focusDistance = cfg->dofFocusDistance;
+                dp.apertureFStop = cfg->dofApertureFStop;
+                dp.focalLengthMm = cfg->dofFocalLengthMm;
+                dp.maxBlurPixels = cfg->dofMaxBlurPixels;
+                (void)device_->uploadBuffer(dofParamsBuf_[frameSlot], &dp, sizeof(dp));
+                ResolvePushConstants push{device_->getBufferDeviceAddress(dofParamsBuf_[frameSlot])};
+                cmd.bindComputePipeline(dofPipeline_);
+                cmd.pushConstants(push);
+                cmd.dispatch((extent.width + 7u) / 8u, (extent.height + 7u) / 8u, 1u);
+            });
+        fc.rgHdrCurrent = rgHdrDof;
+    }
+
+    // 7c. Camera & Per-Object Velocity Motion Blur
+    if (cfg->enableMotionBlur && motionBlurPipeline_.valid() && fc.rgMotion.valid()) {
+        const auto rgHdrIn = fc.rgHdrCurrent;
+        const auto rgMotion = fc.rgMotion;
+        const auto rgHdrMb = rg.createTexture("HdrMotionBlur", desc);
+        rg.addPass(
+            "MotionBlur_Velocity", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                b.readSampledTexture(rgHdrIn, rhi::PipelineStage::ComputeShader);
+                b.readSampledTexture(rgMotion, rhi::PipelineStage::ComputeShader);
+                b.writeStorageTexture(rgHdrMb);
+            },
+            [this, cfg, extent, rgHdrIn, rgMotion, rgHdrMb](const graph::RenderGraphContext& ctx,
+                                                            rhi::CommandList& cmd) {
+                MotionBlurPushGpu mb{};
+                mb.hdrInSampledIndex =
+                    device_->textureInfo(ctx.texture(rgHdrIn)).value().bindlessSampledIndex;
+                mb.motionSampledIndex =
+                    device_->textureInfo(ctx.texture(rgMotion)).value().bindlessSampledIndex;
+                mb.linearSamplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
+                mb.hdrOutStorageIndex =
+                    device_->textureInfo(ctx.texture(rgHdrMb)).value().bindlessStorageIndex;
+                mb.width = extent.width;
+                mb.height = extent.height;
+                mb.strength = cfg->motionBlurStrength;
+                mb.maxVelocityPixels = cfg->motionBlurMaxPixels;
+                cmd.bindComputePipeline(motionBlurPipeline_);
+                cmd.pushConstants(mb);
+                cmd.dispatch((extent.width + 7u) / 8u, (extent.height + 7u) / 8u, 1u);
+            });
+        fc.rgHdrCurrent = rgHdrMb;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Temporal reconstruction (UpscalerHook OR native TAA) + auto-exposure + bloom + DoF/MB + overlays
+// ---------------------------------------------------------------------------------------------
+Status Renderer::recordTemporalAndPost(FrameContext& fc) {
+    graph::RenderGraph& rg = fc.rg;
+    FrameBlackboard& bb = fc.blackboard;
+    const RenderSettings* cfg = &fc.settings;
+    const Extent2D vp = fc.vp;
+    const Extent2D displayVp = fc.displayVp;
+    const rhi::TextureDesc& hdrDesc = fc.hdrDesc;
+    const auto rgMotion = fc.rgMotion;
+
+    fc.postVp = vp;
+    fc.postHdrDesc = hdrDesc;
+    if (upscalerHook_ != nullptr) {
+        // DoF and motion blur need render-resolution depth/motion: run them before the upscale
+        recordDepthOfFieldAndMotionBlur(fc, vp);
+
+        // Upscaler history: own validity flag, reset on hook / mode / extent change or when the
+        // previous frame did not run the upscaler.
+        const bool keyMatches = upscalerHistoryHook_ == upscalerHook_ &&
+                                upscalerHistoryMode_ == fc.effectiveMode &&
+                                upscalerHistoryRenderExtent_ == vp &&
+                                upscalerHistoryDisplayExtent_ == displayVp;
+        fc.postVp = displayVp;
+        fc.postHdrDesc.extent = {displayVp.width, displayVp.height, 1u};
+        const auto rgUpscaled = rg.createTexture("UpscalerHookOut", fc.postHdrDesc);
+        UpscalerInputs uIn{};
+        uIn.inputHdr = fc.rgHdrCurrent;
+        uIn.motionVectors = rgMotion;
+        uIn.linearDepth =
+            fc.rgLinearDepthForHooks.valid() ? fc.rgLinearDepthForHooks : fc.visOut.depthBuffer;
+        uIn.outUpscaledHdr = rgUpscaled;
+        uIn.renderExtent = vp;
+        uIn.displayExtent = displayVp;
+        uIn.jitterNdcX = fc.camera->currentJitterNdc().x;
+        uIn.jitterNdcY = fc.camera->currentJitterNdc().y;
+        uIn.frameIndex = fc.camera->frameIndex();
+        uIn.resetHistory = !(upscalerHistoryValid_ && keyMatches);
+        uIn.depthIsReversedZAttachment = !fc.rgLinearDepthForHooks.valid();
+        fc.usedUpscalerHook = true;
+        Status st = upscalerHook_->addUpscalePasses(rg, uIn);
+        if (!st.isOk()) {
+            return st;
+        }
+        fc.rgHdrCurrent = rgUpscaled;
+        fc.upscalerWritten = true;
+    } else if (cfg->enableTaa) {
+        Status st = ensureTaaHistory(vp);
+        if (!st.isOk()) {
+            return st;
+        }
+        const bool histValid = taaHistoryValid_ && taaHistoryMode_ == fc.effectiveMode;
+        const auto rgTaaHistory = rg.importTexture(
+            "TaaHistory", taaHistoryTex_, hdrDesc,
+            histValid ? rhi::TextureLayout::ShaderReadOnly : rhi::TextureLayout::Undefined,
+            rhi::TextureLayout::ShaderReadOnly);
+        const auto rgHdrTaa = rg.createTexture("HdrTaaResolved", hdrDesc);
+        const auto rgHdrIn = fc.rgHdrCurrent;
+
+        rg.addPass(
+            "TAA", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                b.readSampledTexture(rgHdrIn, rhi::PipelineStage::ComputeShader);
+                b.readSampledTexture(rgMotion, rhi::PipelineStage::ComputeShader);
+                if (histValid) {
+                    b.readSampledTexture(rgTaaHistory, rhi::PipelineStage::ComputeShader);
+                }
+                b.writeStorageTexture(rgHdrTaa);
+            },
+            [this, vp, histValid, rgHdrIn, rgTaaHistory, rgMotion,
+             rgHdrTaa](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+                TaaPushConstants tpc{};
+                tpc.currentHdrSampledIndex =
+                    device_->textureInfo(ctx.texture(rgHdrIn)).value().bindlessSampledIndex;
+                tpc.historyHdrSampledIndex =
+                    device_->textureInfo(ctx.texture(rgTaaHistory)).value().bindlessSampledIndex;
+                tpc.motionSampledIndex =
+                    device_->textureInfo(ctx.texture(rgMotion)).value().bindlessSampledIndex;
+                tpc.samplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
+                tpc.outHdrStorageIndex =
+                    device_->textureInfo(ctx.texture(rgHdrTaa)).value().bindlessStorageIndex;
                 tpc.width = vp.width;
                 tpc.height = vp.height;
-                tpc.toneMapOp = static_cast<u32>(settings.toneMapper);
-                tpc.manualExposure = std::exp2(settings.exposureBias);
-                tpc.useAutoExposure = settings.enableAutoExposure ? 1u : 0u;
-                cmd.bindComputePipeline(toneMapPipeline_);
+                tpc.historyValid = histValid ? 1u : 0u;
+                cmd.bindComputePipeline(taaPipeline_);
                 cmd.pushConstants(tpc);
                 cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
             });
+
+        // Copy resolved HDR into persistent history for next frame
+        rg.addPass(
+            "UpdateTaaHistory", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                b.readSampledTexture(rgHdrTaa, rhi::PipelineStage::ComputeShader);
+                b.writeStorageTexture(rgTaaHistory);
+            },
+            [this, vp, rgHdrTaa, rgTaaHistory](const graph::RenderGraphContext& ctx,
+                                               rhi::CommandList& cmd) {
+                // Reuse TAA shader with historyValid=0 as a fast HDR copy into history
+                TaaPushConstants copyPc{};
+                copyPc.currentHdrSampledIndex =
+                    device_->textureInfo(ctx.texture(rgHdrTaa)).value().bindlessSampledIndex;
+                copyPc.historyHdrSampledIndex = copyPc.currentHdrSampledIndex;
+                copyPc.motionSampledIndex = copyPc.currentHdrSampledIndex;
+                copyPc.samplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
+                copyPc.outHdrStorageIndex =
+                    device_->textureInfo(ctx.texture(rgTaaHistory)).value().bindlessStorageIndex;
+                copyPc.width = vp.width;
+                copyPc.height = vp.height;
+                copyPc.historyValid = 0u;
+                cmd.bindComputePipeline(taaPipeline_);
+                cmd.pushConstants(copyPc);
+                cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+            });
+        fc.rgHdrCurrent = rgHdrTaa;
+        fc.taaWritten = true;
+    }
+
+    const Extent2D postVp = fc.postVp;
+
+    // 6. Auto-Exposure Pass (256-bin Log-Luminance Trimmed Histogram OR Legacy 8x8 fallback)
+    rhi::BufferDesc expDummy{};
+    fc.rgExpBuf = rg.importBuffer("AutoExposureBuffer", exposureBuf_, expDummy);
+    const auto rgExpBuf = fc.rgExpBuf;
+    fc.useHistAutoExp = cfg->enableAutoExposure && cfg->enableHistogramAutoExposure &&
+                        autoExposureHistPipeline_.valid() && autoExposureReducePipeline_.valid() &&
+                        autoExposureHistBuf_.valid();
+    if (fc.useHistAutoExp) {
+        const auto rgHistBuf =
+            rg.importBuffer("AutoExposureHistogram", autoExposureHistBuf_, expDummy);
+        const auto rgHdrIn = fc.rgHdrCurrent;
+        auto makeHistPush = [this, cfg, postVp](u32 hdrSampledIndex) {
+            HistogramExposurePushGpu hp{};
+            hp.histogramBufferAddr = device_->getBufferDeviceAddress(autoExposureHistBuf_);
+            hp.exposureBufferAddr = device_->getBufferDeviceAddress(exposureBuf_);
+            hp.hdrSampledIndex = hdrSampledIndex;
+            hp.width = postVp.width;
+            hp.height = postVp.height;
+            hp.minLogLum = -8.0f;
+            hp.invLogLumRange = 1.0f / 14.0f;
+            hp.adaptSpeed = 0.25f;
+            hp.exposureBias = cfg->exposureBias;
+            return hp;
+        };
+        rg.addPass(
+            "AutoExposure_Histogram256", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                b.readSampledTexture(rgHdrIn, rhi::PipelineStage::ComputeShader);
+                b.writeBuffer(rgHistBuf, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+            },
+            [this, postVp, makeHistPush, rgHdrIn](const graph::RenderGraphContext& ctx,
+                                                  rhi::CommandList& cmd) {
+                const auto hp = makeHistPush(
+                    device_->textureInfo(ctx.texture(rgHdrIn)).value().bindlessSampledIndex);
+                cmd.bindComputePipeline(autoExposureHistPipeline_);
+                cmd.pushConstants(hp);
+                cmd.dispatch((postVp.width + 15u) / 16u, (postVp.height + 15u) / 16u, 1u);
+            });
+        rg.addPass(
+            "AutoExposure_Reduce256", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                b.writeBuffer(rgHistBuf, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+                b.writeBuffer(rgExpBuf, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+            },
+            [this, makeHistPush, rgHdrIn](const graph::RenderGraphContext& ctx,
+                                          rhi::CommandList& cmd) {
+                const auto hp = makeHistPush(
+                    device_->textureInfo(ctx.texture(rgHdrIn)).value().bindlessSampledIndex);
+                cmd.bindComputePipeline(autoExposureReducePipeline_);
+                cmd.pushConstants(hp);
+                cmd.dispatch(1u, 1u, 1u);
+            });
+    } else if (cfg->enableAutoExposure) {
+        const auto rgHdrIn = fc.rgHdrCurrent;
+        rg.addPass(
+            "AutoExposure", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                b.readSampledTexture(rgHdrIn, rhi::PipelineStage::ComputeShader);
+                b.writeBuffer(rgExpBuf, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+            },
+            [this, cfg, postVp, rgHdrIn](const graph::RenderGraphContext& ctx,
+                                         rhi::CommandList& cmd) {
+                AutoExposurePushConstants epc{};
+                epc.exposureBufferAddr = device_->getBufferDeviceAddress(exposureBuf_);
+                epc.hdrSampledIndex =
+                    device_->textureInfo(ctx.texture(rgHdrIn)).value().bindlessSampledIndex;
+                epc.width = postVp.width;
+                epc.height = postVp.height;
+                epc.adaptSpeed = 0.25f;
+                epc.exposureBias = cfg->exposureBias;
+                cmd.bindComputePipeline(autoExposurePipeline_);
+                cmd.pushConstants(epc);
+                cmd.dispatch(1u, 1u, 1u);
+            });
+    }
+
+    // 7. Bloom Pass (optional)
+    if (cfg->enableBloom) {
+        const auto rgHdrIn = fc.rgHdrCurrent;
+        const auto rgBloomTemp = rg.createTexture("BloomExtractBlur", fc.postHdrDesc);
+        const auto rgHdrBloomed = rg.createTexture("HdrBloomed", fc.postHdrDesc);
+        rg.addPass(
+            "BloomExtractBlur", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                b.readSampledTexture(rgHdrIn, rhi::PipelineStage::ComputeShader);
+                b.writeStorageTexture(rgBloomTemp);
+            },
+            [this, cfg, postVp, rgHdrIn, rgBloomTemp](const graph::RenderGraphContext& ctx,
+                                                      rhi::CommandList& cmd) {
+                BloomPushConstants bpc{};
+                bpc.srcSampledIndex =
+                    device_->textureInfo(ctx.texture(rgHdrIn)).value().bindlessSampledIndex;
+                bpc.dstStorageIndex =
+                    device_->textureInfo(ctx.texture(rgBloomTemp)).value().bindlessStorageIndex;
+                bpc.width = postVp.width;
+                bpc.height = postVp.height;
+                bpc.threshold = cfg->bloomThreshold;
+                bpc.intensity = cfg->bloomIntensity;
+                bpc.passMode = 0u;
+                cmd.bindComputePipeline(bloomPipeline_);
+                cmd.pushConstants(bpc);
+                cmd.dispatch((postVp.width + 7u) / 8u, (postVp.height + 7u) / 8u, 1u);
+            });
+        rg.addPass(
+            "BloomComposite", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                b.readSampledTexture(rgHdrIn, rhi::PipelineStage::ComputeShader);
+                b.readSampledTexture(rgBloomTemp, rhi::PipelineStage::ComputeShader);
+                b.writeStorageTexture(rgHdrBloomed);
+            },
+            [this, cfg, postVp, rgHdrIn, rgBloomTemp,
+             rgHdrBloomed](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+                BloomPushConstants bpc{};
+                bpc.srcSampledIndex =
+                    device_->textureInfo(ctx.texture(rgHdrIn)).value().bindlessSampledIndex;
+                bpc.dstStorageIndex =
+                    device_->textureInfo(ctx.texture(rgHdrBloomed)).value().bindlessStorageIndex;
+                bpc.bloomSampledIndex =
+                    device_->textureInfo(ctx.texture(rgBloomTemp)).value().bindlessSampledIndex;
+                bpc.width = postVp.width;
+                bpc.height = postVp.height;
+                bpc.threshold = cfg->bloomThreshold;
+                bpc.intensity = cfg->bloomIntensity;
+                bpc.passMode = 1u;
+                cmd.bindComputePipeline(bloomPipeline_);
+                cmd.pushConstants(bpc);
+                cmd.dispatch((postVp.width + 7u) / 8u, (postVp.height + 7u) / 8u, 1u);
+            });
+        fc.rgHdrCurrent = rgHdrBloomed;
+    }
+
+    // Without upscaler: DoF + motion blur after bloom (historical order, render == post res)
+    if (upscalerHook_ == nullptr) {
+        recordDepthOfFieldAndMotionBlur(fc, vp);
+    }
+
+    // DebugOverlay (Cyphys/CyPhonyr debug shapes & lines before ToneMap AgX)
+    bb.hdrColorTarget = fc.rgHdrCurrent;
+    bb.renderExtent = postVp;
+    if (postVp != vp) {
+        bb.depthBuffer = {};
+    }
+    Status st = dispatchExtensions(RenderStage::DebugOverlay, rg, bb, fc.extensionInvocations);
+    if (!st.isOk()) {
+        return st;
+    }
+
+    recordToneMapAndLens(fc);
+
+    // UiOverlay (In-game HUD & CyUI/ImGui viewport overlay after ToneMap AgX)
+    return dispatchExtensions(RenderStage::UiOverlay, rg, bb, fc.extensionInvocations);
+}
+
+// AgX / ACES Tone Mapping + sRGB OETF + Optional 3D Color Grading LUT (+ FXAA / lens FX)
+void Renderer::recordToneMapAndLens(FrameContext& fc) {
+    graph::RenderGraph& rg = fc.rg;
+    const RenderSettings* cfg = &fc.settings;
+    const Extent2D postVp = fc.postVp;
+    const auto rgOutLdr = fc.rgOutLdr;
+    const auto rgHdrIn = fc.rgHdrCurrent;
+    const auto rgExpBuf = fc.rgExpBuf;
+
+    fc.useFxaaLens = fxaaLensPipeline_.valid() &&
+                     (cfg->enableFxaa || cfg->chromaticAberration > 1e-5f ||
+                      cfg->vignetteIntensity > 1e-5f || cfg->filmGrainIntensity > 1e-5f);
+    graph::RgTextureHandle rgToneMapOut = rgOutLdr;
+    if (fc.useFxaaLens) {
+        rhi::TextureDesc ldrMidDesc{};
+        ldrMidDesc.extent = {postVp.width, postVp.height, 1u};
+        ldrMidDesc.format = rhi::Format::RGBA8_UNORM;
+        ldrMidDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::Sampled;
+        rgToneMapOut = rg.createTexture("LdrPreFxaaLens", ldrMidDesc);
+    }
+
+    rg.addPass(
+        "ToneMapAgX", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readSampledTexture(rgHdrIn, rhi::PipelineStage::ComputeShader);
+            if (cfg->enableAutoExposure) {
+                b.readBuffer(rgExpBuf, rhi::PipelineStage::ComputeShader,
+                             rhi::AccessFlags::ShaderRead);
+            }
+            b.writeStorageTexture(rgToneMapOut);
+        },
+        [this, cfg, postVp, rgHdrIn, rgToneMapOut](const graph::RenderGraphContext& ctx,
+                                                   rhi::CommandList& cmd) {
+            ToneMapPushConstants tpc{};
+            tpc.exposureBufferAddr = device_->getBufferDeviceAddress(exposureBuf_);
+            tpc.hdrSampledIndex =
+                device_->textureInfo(ctx.texture(rgHdrIn)).value().bindlessSampledIndex;
+            tpc.outLdrStorageIndex =
+                device_->textureInfo(ctx.texture(rgToneMapOut)).value().bindlessStorageIndex;
+            tpc.width = postVp.width;
+            tpc.height = postVp.height;
+            tpc.toneMapOp = static_cast<u32>(cfg->toneMapper);
+            tpc.manualExposure = std::exp2(cfg->exposureBias);
+            tpc.useAutoExposure = cfg->enableAutoExposure ? 1u : 0u;
+            tpc.lutSampledIndex = cfg->colorGradingLutIndex;
+            tpc.lutSamplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
+            tpc.lutSize = cfg->colorGradingLutSize;
+            tpc.lutStrength = cfg->colorGradingLutStrength;
+            cmd.bindComputePipeline(toneMapPipeline_);
+            cmd.pushConstants(tpc);
+            cmd.dispatch((postVp.width + 7u) / 8u, (postVp.height + 7u) / 8u, 1u);
+        });
+
+    if (fc.useFxaaLens) {
+        const u32 frameIdx = fc.camera->frameIndex();
+        rg.addPass(
+            "FXAA_And_LensFX", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                b.readSampledTexture(rgToneMapOut, rhi::PipelineStage::ComputeShader);
+                b.writeStorageTexture(rgOutLdr);
+            },
+            [this, cfg, postVp, frameIdx, rgToneMapOut,
+             rgOutLdr](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+                FxaaLensPushGpu fx{};
+                fx.ldrInSampledIndex =
+                    device_->textureInfo(ctx.texture(rgToneMapOut)).value().bindlessSampledIndex;
+                fx.linearSamplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
+                fx.ldrOutStorageIndex =
+                    device_->textureInfo(ctx.texture(rgOutLdr)).value().bindlessStorageIndex;
+                fx.width = postVp.width;
+                fx.height = postVp.height;
+                fx.flags = (cfg->enableFxaa ? 1u : 0u) |
+                           (cfg->chromaticAberration > 1e-5f ? 2u : 0u) |
+                           (cfg->vignetteIntensity > 1e-5f ? 4u : 0u) |
+                           (cfg->filmGrainIntensity > 1e-5f ? 8u : 0u);
+                fx.chromaticAberration = cfg->chromaticAberration;
+                fx.vignetteIntensity = cfg->vignetteIntensity;
+                fx.filmGrainIntensity = cfg->filmGrainIntensity;
+                fx.frameIndex = frameIdx;
+                cmd.bindComputePipeline(fxaaLensPipeline_);
+                cmd.pushConstants(fx);
+                cmd.dispatch((postVp.width + 7u) / 8u, (postVp.height + 7u) / 8u, 1u);
+            });
+    }
+}
+
+void Renderer::recordTelemetryReadback(FrameContext& fc) {
+    if (fc.visibilityRecorded) {
+        visPipeline_.addTelemetryReadbackPass(fc.rg, fc.visOut, fc.frameSlot);
+        fc.visTelemetryReadback = true;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Submission, commit & rollback
+// ---------------------------------------------------------------------------------------------
+Status Renderer::submitFrame(FrameContext& fc) {
+    graph::RenderGraph& rg = fc.rg;
+    rg.setTransientResourcePool(transientPool_.get());
+    Status st = rg.compile(device_);
+    if (!st.isOk()) {
+        return st;
+    }
+    auto execRes = rg.executeMultiQueue(*device_, fc.profiler, crossFrameWaits_,
+                                        fc.settings.enableParallelCommandRecording);
+    if (!execRes) {
+        return execRes.status();
+    }
+    graph::ExecutionReceipt& receipt = execRes.value();
+    if (receipt.graphicsTimelineValue > 0ull) {
+        lastSubmittedGraphicsTimeline_ = receipt.graphicsTimelineValue;
+    }
+    if (receipt.computeTimelineValue > 0ull) {
+        lastSubmittedComputeTimeline_ = receipt.computeTimelineValue;
+    }
+
+    // Telemetry derived from the decisions actually taken while recording
+    FrameGraphStats& stats = lastFrameGraphStats_;
+    stats.totalPasses = static_cast<u32>(rg.report().executionOrder.size());
+    stats.asyncComputePasses = rg.report().asyncComputePassCount;
+    stats.submissionCount = receipt.submissionCount;
+    stats.crossQueueSyncCount = receipt.crossQueueSyncCount;
+    stats.hasAsyncComputeOverlap = rg.report().hasAsyncComputeOverlap;
+    stats.framesInFlightConfigured = fc.configuredFif;
+    stats.effectiveMode = fc.effectiveMode;
+    stats.localShadowCasters =
+        (fc.effectiveMode == RenderMode::RasterPure) ? fc.localShadowCount : 0u;
+    stats.usedClusteredLights = fc.useClusteredLights;
+    stats.usedVirtualShadowMaps = fc.useVsm;
+    stats.usedDdgi = fc.ddgiWritten;
+    stats.usedHardwareRtPipeline = fc.useHwRt;
+    stats.usedHardwareSer = fc.useHwSer;
+    stats.usedWboit = fc.useWboit;
+    stats.usedTwoPassHiz = fc.usedTwoPassHiz;
+    stats.usedSsr = fc.useSsr;
+    stats.usedMipFeedback = fc.useMipFeedback;
+    stats.usedHistogramAutoExposure = fc.useHistAutoExp;
+    stats.usedLightShafts = fc.useLightShafts;
+    stats.usedFxaaLensFx = fc.useFxaaLens;
+    stats.parallelRecordedBatches = receipt.parallelRecordedBatches;
+    stats.extensionStageInvocations = fc.extensionInvocations;
+    stats.massiveInstancedSubmitted = fc.sceneBufs.massiveTotalInstances;
+
+    FrameReadbackState& rb = readbackState_[fc.frameSlot];
+    rb.frameSerial = ++frameSerial_;
+    rb.graphicsTimeline = receipt.graphicsTimelineValue;
+    rb.computeTimeline = receipt.computeTimelineValue;
+    rb.vsm = fc.vsmReadback;
+    rb.mipFeedback = fc.mipFeedbackReadback;
+    rb.visTelemetry = fc.visTelemetryReadback;
+
+    if (fc.immediateWait) {
+        st = receipt.waitAll(*device_);
+        receipt.transients.release(*device_);
+        stats.framesInFlightActive = 0u;
+    } else {
+        inFlightSlots_[fc.frameSlot] = {std::move(receipt), true};
+        stats.framesInFlightActive = inFlightFrameCount();
+        st = Status::ok();
+    }
+    stats.lastGpuBreadcrumb = device_->readLastGpuBreadcrumb(rhi::QueueType::Graphics);
+    stats.lastGpuBreadcrumbAsyncCompute =
+        device_->readLastGpuBreadcrumb(rhi::QueueType::AsyncCompute);
+    if (st.isOk() && fc.settings.enablePick && fc.visibilityRecorded) {
+        lastPickResult_ = visPipeline_.readPickResult(fc.camera->worldPosition());
+    }
+    return st;
+}
+
+void Renderer::commitFrame(FrameContext& fc) {
+    // Histories not written this frame become stale (feature toggled off / other path taken)
+    taaHistoryValid_ = fc.taaWritten;
+    taaHistoryMode_ = fc.effectiveMode;
+    upscalerHistoryValid_ = fc.upscalerWritten;
+    upscalerHistoryHook_ = upscalerHook_;
+    upscalerHistoryMode_ = fc.effectiveMode;
+    upscalerHistoryRenderExtent_ = fc.vp;
+    upscalerHistoryDisplayExtent_ = fc.displayVp;
+    if (fc.ddgiWritten) {
+        ddgiHistoryValid_ = true;
+    }
+    if (fc.rtPtWritten) {
+        rtPtHistoryValid_ = true;
+        svgfHistoryValid_ = fc.svgfWritten;
+        rtPtPingPong_ ^= 1u;
+    } else {
+        rtPtHistoryValid_ = false;
+        svgfHistoryValid_ = false;
+    }
+    if (fc.ptOfflineFrame) {
+        ptAccumSampleCount_ += fc.ptSamplesAdded;
+    } else {
+        ptAccumKey_.valid = false; // leaving PathTraceOffline restarts accumulation on return
+    }
+    if (fc.visibilityRecorded) {
+        visPipeline_.commitFrame();
+    } else {
+        visPipeline_.invalidateHizHistory(); // pyramid not refreshed: stale for culling
+    }
+    if (fc.usedDenoiserHook && denoiserHook_ != nullptr) {
+        denoiserHook_->onFrameCommitted();
+    }
+    if (fc.usedUpscalerHook && upscalerHook_ != nullptr) {
+        upscalerHook_->onFrameCommitted();
+    }
+    notifyExtensionsFrameEnd(fc.frameSlot, true);
+    ++frameCounter_;
+}
+
+void Renderer::discardFrame(FrameContext& fc, bool executionAttempted) {
+    visPipeline_.discardFrame();
+    if (fc.usedDenoiserHook && denoiserHook_ != nullptr) {
+        denoiserHook_->onFrameDiscarded();
+    }
+    if (fc.usedUpscalerHook && upscalerHook_ != nullptr) {
+        upscalerHook_->onFrameDiscarded();
+    }
+    notifyExtensionsFrameEnd(fc.frameSlot, false);
+    if (executionAttempted) {
+        // Work may have been (partially) submitted: persistent histories can be half written
+        taaHistoryValid_ = false;
+        upscalerHistoryValid_ = false;
+        rtPtHistoryValid_ = false;
+        svgfHistoryValid_ = false;
+        ddgiHistoryValid_ = false;
+        ptAccumSampleCount_ = 0u;
+        ptAccumKey_.valid = false;
+        visPipeline_.invalidateHizHistory();
+    }
+}
+
+// ============================================================================
+// Stereo VR (VK_KHR_multiview)
+// ============================================================================
+
+Status Renderer::renderStereoFrame(scene::GpuScene& scene, scene::Camera& leftEye,
+                                   scene::Camera& rightEye, const StereoRenderTargetDesc& target,
+                                   const RenderSettings& settings, graph::GpuProfiler* profiler) {
+    if (device_ == nullptr || !target.colorTargetArray.valid()) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "Renderer not initialized or invalid stereo target");
+    }
+    if (!stereoMultiviewPipeline_.valid() || !stereoToneMapPipeline_.valid()) {
+        return Status::error(StatusCode::UnsupportedFeature,
+                             "VK_KHR_multiview stereo pipeline is unavailable on this GPU");
+    }
+    if (device_->isDeviceLost()) {
+        return Status::error(StatusCode::DeviceLost, "Cannot render: Vulkan device is lost");
+    }
+    device_->collectGarbage();
+
+    FrameContext fc{};
+    fc.scene = &scene;
+    fc.camera = &leftEye;
+    fc.profiler = profiler;
+    fc.settings = settings;
+    fc.configuredFif = std::clamp(settings.framesInFlight, 1u, kMaxFramesInFlight);
+    fc.frameSlot = frameCounter_ % fc.configuredFif;
+    fc.immediateWait = true; // stereo frames are synchronous
+    fc.effectiveMode = RenderMode::RasterPure;
+    const u32 frameSlot = fc.frameSlot;
+
+    // The slot's per-slot buffers (scene sync, stereo params/cameras) may still be in use
+    Status st = reclaimSlotsForFrame(fc.configuredFif, frameSlot);
+    if (!st.isOk()) {
+        return st;
+    }
+
+    const scene::Camera leftBackup = leftEye;
+    const scene::Camera rightBackup = rightEye;
+    leftEye.setJitterEnabled(false);
+    rightEye.setJitterEnabled(false);
+    leftEye.beginFrame(frameCounter_);
+    rightEye.beginFrame(frameCounter_);
+
+    st = scene.syncToGpu(leftEye, 1u, frameSlot);
+    if (st.isOk()) {
+        st = ensureTaskDrawArgs(scene.gpuBuffers().totalClusterTasks);
+    }
+    if (!st.isOk()) {
+        leftEye = leftBackup;
+        rightEye = rightBackup;
+        return st;
+    }
+    fc.sceneBufs = scene.gpuBuffers();
+    const auto sceneBufs = fc.sceneBufs;
+
+    struct StereoScope {
+        Renderer& self;
+        FrameContext& frame;
+        scene::Camera& left;
+        scene::Camera& right;
+        const scene::Camera& leftB;
+        const scene::Camera& rightB;
+        bool committed = false;
+        bool executionAttempted = false;
+        ~StereoScope() {
+            if (!committed) {
+                self.notifyExtensionsFrameEnd(frame.frameSlot, false);
+                left = leftB;
+                right = rightB;
+            }
+            std::lock_guard<std::recursive_mutex> lock(self.extensionsMutex_);
+            self.frameInProgress_ = false;
+            Status extSt = self.applyPendingExtensionOps();
+            if (!extSt.isOk() && self.deferredExtensionError_.isOk()) {
+                self.deferredExtensionError_ = extSt;
+            }
+        }
+    } scope{*this, fc, leftEye, rightEye, leftBackup, rightBackup};
+    {
+        std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
+        frameInProgress_ = true;
+    }
+
+    // Upload both eyes' GpuCameraData into stereoCamerasBuf_[frameSlot]
+    std::array<scene::GpuCameraData, 2> eyeCams = {
+        leftEye.buildGpuData(1u),
+        rightEye.buildGpuData(1u),
+    };
+    (void)device_->uploadBuffer(stereoCamerasBuf_[frameSlot], eyeCams.data(), sizeof(eyeCams));
+
+    // Exact LWC double-precision offset from reference (left) eye to each eye
+    const cyprisme::Vec3 rightShift =
+        cyprisme::toCameraRelative(leftEye.worldPosition(), rightEye.worldPosition());
+
+    const Extent2D eyeVp = target.eyeExtent;
+    graph::RenderGraph& rg = fc.rg;
+    rg.setTransientResourcePool(transientPool_.get());
+
+    rhi::TextureDesc outArrDesc{};
+    outArrDesc.extent = {eyeVp.width, eyeVp.height, 1u};
+    outArrDesc.arrayLayers = 2u;
+    outArrDesc.dimension = rhi::TextureDimension::Tex2D;
+    outArrDesc.format = target.format;
+    outArrDesc.usage = rhi::TextureUsage::Storage | rhi::TextureUsage::TransferSrc;
+    const auto rgOutArray = rg.importTexture("StereoLdrOutArray", target.colorTargetArray,
+                                             outArrDesc, target.initialLayout, target.finalLayout);
+
+    rhi::TextureDesc hdrArrDesc{};
+    hdrArrDesc.extent = {eyeVp.width, eyeVp.height, 1u};
+    hdrArrDesc.arrayLayers = 2u;
+    hdrArrDesc.dimension = rhi::TextureDimension::Tex2D;
+    hdrArrDesc.format = rhi::Format::RGBA16_FLOAT;
+    hdrArrDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+    const auto rgStereoHdr = rg.createTexture("StereoHdrMultiview", hdrArrDesc);
+
+    rhi::TextureDesc depthArrDesc{};
+    depthArrDesc.extent = {eyeVp.width, eyeVp.height, 1u};
+    depthArrDesc.arrayLayers = 2u;
+    depthArrDesc.dimension = rhi::TextureDimension::Tex2D;
+    depthArrDesc.format = rhi::Format::D32_FLOAT;
+    depthArrDesc.usage = rhi::TextureUsage::DepthStencilAttachment | rhi::TextureUsage::Sampled;
+    const auto rgStereoDepth = rg.createTexture("StereoDepthMultiview", depthArrDesc);
+
+    // Blackboard: 2-layer array targets (layer = eye), left eye as reference camera
+    FrameBlackboard& bb = fc.blackboard;
+    const auto leftGpu = eyeCams[0];
+    bb.isStereo = true;
+    bb.viewCount = 2u;
+    bb.ldrOutputTarget = rgOutArray;
+    bb.cameraUniforms.worldPosition = leftEye.worldPosition();
+    bb.cameraUniforms.prevWorldPosition = leftEye.prevWorldPosition();
+    bb.cameraUniforms.view = leftGpu.view;
+    bb.cameraUniforms.proj = leftGpu.proj;
+    bb.cameraUniforms.viewProj = leftGpu.viewProj;
+    bb.cameraUniforms.invViewProj = leftGpu.invViewProj;
+    bb.cameraUniforms.prevViewProj = leftGpu.prevViewProj;
+    bb.cameraUniforms.frustum = leftEye.extractFrustumPlanes();
+    bb.cameraUniforms.nearPlane = leftEye.nearPlane();
+    bb.cameraUniforms.fovYRadians = leftEye.fovYRadians();
+    bb.cameraUniforms.deltaTime = settings.deltaTime;
+    bb.cameraUniforms.frameIndex = leftEye.frameIndex();
+    bb.cameraUniforms.gpuCameraBufferAddr =
+        device_->getBufferDeviceAddress(stereoCamerasBuf_[frameSlot]);
+    bb.renderExtent = eyeVp;
+    bb.displayExtent = eyeVp;
+    bb.activeMode = RenderMode::RasterPure;
+    bb.frameSlot = frameSlot;
+    bb.device = device_;
+    bb.bindlessHeap = &device_->bindlessHeap();
+    bb.shaderSystem = shaderSys_;
+    bb.scene = &scene;
+    bb.rtScene = rtScene_.get();
+    bb.settings = &fc.settings;
+    if (rtScene_ != nullptr && rtScene_->isReady()) {
+        bb.tlasHandle = rtScene_->tlasHandle();
+        bb.tlasBindlessIndex = rtScene_->tlasBindlessIndex();
+    }
+
+    for (RenderStage stage :
+         {RenderStage::FrameUpload, RenderStage::PreRayTrace, RenderStage::PreCullCompute}) {
+        st = dispatchExtensions(stage, rg, bb, fc.extensionInvocations);
+        if (!st.isOk()) {
+            return st;
+        }
+    }
+
+    // Single-pass VK_KHR_multiview rendering of Left + Right eyes (+ optional VRS foveation).
+    // All cluster tasks drawn with ONE multi-draw-indirect call over an immutable argument array
+    // (draw i = {372, 1, 0, i}: the instance index selects the task in StereoMultiview.slang).
+    const RenderSettings* cfg = &fc.settings;
+    const rhi::BufferHandle taskArgs = taskDrawArgsBuf_;
+    rg.addPass(
+        "StereoMultiview_OpenPBR", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.writeColorAttachment(rgStereoHdr);
+            b.writeDepthAttachment(rgStereoDepth);
+        },
+        [this, cfg, sceneBufs, eyeVp, rightShift, frameSlot, taskArgs,
+         foveated = target.enableFoveatedVrs, vrsW = target.vrsFragmentWidth,
+         vrsH = target.vrsFragmentHeight, rgStereoHdr,
+         rgStereoDepth](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            StereoMultiviewParamsGpu sp{};
+            sp.eyeCamerasAddr = device_->getBufferDeviceAddress(stereoCamerasBuf_[frameSlot]);
+            sp.meshesAddr = sceneBufs.meshesAddr;
+            sp.instancesAddr = sceneBufs.instancesAddr;
+            sp.tasksAddr = sceneBufs.clusterTasksAddr;
+            sp.materialsAddr = sceneBufs.materialsAddr;
+            sp.lightsAddr = sceneBufs.lightsAddr;
+            sp.skyAddr = sceneBufs.skyAddr;
+            sp.eyeOffsetFromRef[0] = {0.0f, 0.0f, 0.0f, 0.0f};
+            sp.eyeOffsetFromRef[1] = {rightShift.x, rightShift.y, rightShift.z, 0.0f};
+            sp.taskCount = sceneBufs.totalClusterTasks;
+            sp.lightCount = sceneBufs.lightCount;
+            sp.eyeWidth = eyeVp.width;
+            sp.eyeHeight = eyeVp.height;
+            sp.flags = cfg->enableMultiScaleAtmosphere ? 1u : 0u;
+            (void)device_->uploadBuffer(stereoParamsBuf_[frameSlot], &sp, sizeof(sp));
+
+            rhi::RenderingAttachment colAtt{};
+            colAtt.texture = ctx.texture(rgStereoHdr);
+            colAtt.layout = rhi::TextureLayout::ColorAttachment;
+            colAtt.loadOp = rhi::LoadOp::Clear;
+            colAtt.storeOp = rhi::StoreOp::Store;
+            colAtt.clearColor = {{0.0f, 0.0f, 0.0f, 1.0f}};
+
+            rhi::RenderingAttachment depAtt{};
+            depAtt.texture = ctx.texture(rgStereoDepth);
+            depAtt.layout = rhi::TextureLayout::DepthStencilAttachment;
+            depAtt.loadOp = rhi::LoadOp::Clear;
+            depAtt.storeOp = rhi::StoreOp::Store;
+            depAtt.clearDepthStencil = {0.0f, 0u};
+
+            rhi::RenderingInfo ri{};
+            ri.renderArea = {{0, 0}, eyeVp};
+            ri.colorAttachments = {colAtt};
+            ri.hasDepthAttachment = true;
+            ri.depthAttachment = depAtt;
+            ri.viewMask = 0x3u; // Multiview: renders eye 0 & eye 1 simultaneously!
+
+            cmd.beginRendering(ri);
+            cmd.setViewport(Viewport{0.0f, 0.0f, static_cast<f32>(eyeVp.width),
+                                     static_cast<f32>(eyeVp.height), 0.0f, 1.0f});
+            cmd.setScissor(Rect2D{{0, 0}, eyeVp});
+            if (foveated) {
+                cmd.setFragmentShadingRate(vrsW, vrsH);
+            } else {
+                cmd.setFragmentShadingRate(1u, 1u);
+            }
+            cmd.bindGraphicsPipeline(stereoMultiviewPipeline_);
+            ResolvePushConstants push{device_->getBufferDeviceAddress(stereoParamsBuf_[frameSlot])};
+            cmd.pushConstants(push);
+            if (sceneBufs.totalClusterTasks > 0u) {
+                cmd.drawIndirect(taskArgs, 0ull, sceneBufs.totalClusterTasks, 16u);
+            }
+            cmd.endRendering();
+        });
+
+    bb.hdrColorTarget = rgStereoHdr;
+    bb.depthBuffer = rgStereoDepth;
+    for (RenderStage stage : {RenderStage::GeometryOpaque, RenderStage::TransparentAndVolumetric,
+                              RenderStage::DebugOverlay}) {
+        st = dispatchExtensions(stage, rg, bb, fc.extensionInvocations);
+        if (!st.isOk()) {
+            return st;
+        }
+    }
+
+    // Stereo Sky Fill + tone map (Texture2DArray -> RWTexture2DArray for both eyes). Manual
+    // exposure (exposureBias) is honored; flags bits 8..9 carry the requested ToneMapOperator.
+    rg.addPass(
+        "StereoToneMapAgX", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readSampledTexture(rgStereoHdr, rhi::PipelineStage::ComputeShader);
+            b.readTexture(rgStereoDepth, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderRead, rhi::TextureLayout::DepthStencilReadOnly);
+            b.writeStorageTexture(rgOutArray);
+        },
+        [this, cfg, sceneBufs, eyeVp, frameSlot, rgStereoHdr, rgStereoDepth,
+         rgOutArray](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            StereoToneMapPushGpu tm{};
+            tm.eyeCamerasAddr = device_->getBufferDeviceAddress(stereoCamerasBuf_[frameSlot]);
+            tm.skyAddr = sceneBufs.skyAddr;
+            tm.hdrArraySampledIndex =
+                device_->textureInfo(ctx.texture(rgStereoHdr)).value().bindlessSampledIndex;
+            tm.depthArraySampledIndex =
+                device_->textureInfo(ctx.texture(rgStereoDepth)).value().bindlessSampledIndex;
+            tm.outLdrArrayStorageIndex =
+                device_->textureInfo(ctx.texture(rgOutArray)).value().bindlessStorageIndex;
+            tm.eyeWidth = eyeVp.width;
+            tm.eyeHeight = eyeVp.height;
+            tm.exposure = std::exp2(cfg->exposureBias);
+            tm.flags = (cfg->enableMultiScaleAtmosphere ? 1u : 0u) |
+                       ((static_cast<u32>(cfg->toneMapper) & 0x3u) << 8u);
+            cmd.bindComputePipeline(stereoToneMapPipeline_);
+            cmd.pushConstants(tm);
+            cmd.dispatch((eyeVp.width + 7u) / 8u, (eyeVp.height + 7u) / 8u, 2u);
+        });
+
+    st = dispatchExtensions(RenderStage::UiOverlay, rg, bb, fc.extensionInvocations);
+    if (!st.isOk()) {
+        return st;
     }
 
     st = rg.compile(device_);
     if (!st.isOk()) {
         return st;
     }
-
-    auto cmdRes = device_->beginCommandList(rhi::QueueType::Graphics);
-    if (!cmdRes) {
-        return cmdRes.status();
+    buildCrossFrameWaits();
+    scope.executionAttempted = true;
+    auto execRes = rg.executeMultiQueue(*device_, profiler, crossFrameWaits_);
+    if (!execRes) {
+        return execRes.status();
     }
-    auto allocsRes = rg.execute(*device_, *cmdRes.value(), profiler);
-    if (!allocsRes) {
-        return allocsRes.status();
+    if (execRes.value().graphicsTimelineValue > 0ull) {
+        lastSubmittedGraphicsTimeline_ = execRes.value().graphicsTimelineValue;
     }
-    st = device_->submitAndWait(cmdRes.takeValue());
-    allocsRes.value().release(*device_);
-    if (st.isOk() && settings.enablePick) {
-        lastPickResult_ = visPipeline_.readPickResult(camera.worldPosition());
+    if (execRes.value().computeTimelineValue > 0ull) {
+        lastSubmittedComputeTimeline_ = execRes.value().computeTimelineValue;
     }
-    if (st.isOk() && effectiveMode == RenderMode::PathTraceRealtime && wfPrimaryPipeline_.valid() &&
-        rtScene_ && rtScene_->isReady()) {
-        rtPtHistoryValid_ = true;
-        rtPtPingPong_ ^= 1u;
+    st = execRes.value().waitAll(*device_);
+    execRes.value().transients.release(*device_);
+    lastFrameGraphStats_ = {};
+    lastFrameGraphStats_.totalPasses = static_cast<u32>(rg.report().executionOrder.size());
+    lastFrameGraphStats_.framesInFlightConfigured = fc.configuredFif;
+    lastFrameGraphStats_.effectiveMode = RenderMode::RasterPure;
+    lastFrameGraphStats_.extensionStageInvocations = fc.extensionInvocations;
+    lastFrameGraphStats_.lastGpuBreadcrumb =
+        device_->readLastGpuBreadcrumb(rhi::QueueType::Graphics);
+    if (!st.isOk()) {
+        return st;
     }
-    return st;
+    notifyExtensionsFrameEnd(frameSlot, true);
+    scope.committed = true;
+    ++frameCounter_;
+    return Status::ok();
 }
 
 } // namespace cyveyl::renderer

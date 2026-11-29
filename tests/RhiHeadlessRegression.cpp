@@ -1,4 +1,5 @@
 #include "cyveyl/Cyveyl.h"
+#include "TestSupport.h"
 
 #include <chrono>
 #include <cmath>
@@ -6,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -49,7 +51,15 @@ int main() {
     devDesc.headless = true;
     devDesc.preferDiscreteGpu = true;
 
+    cyveyl::test::applyValidationPolicy(devDesc);
+
     auto devRes = rhi::createVulkanDevice(devDesc);
+
+    if (cyveyl::test::isMissingMandatoryValidation(devRes)) {
+
+        return cyveyl::test::kSkipExitCode;
+
+    }
     if (!devRes) {
         std::fprintf(stderr, "[FAIL] createVulkanDevice failed: %s (%s)\n",
                      statusCodeName(devRes.code()), devRes.status().message.c_str());
@@ -359,10 +369,15 @@ int main() {
     CYVEYL_CHECK(timingsRes.hasValue());
     if (timingsRes) {
         CYVEYL_CHECK(timingsRes.value().size() == 5u);
+        double totalMs = 0.0;
         for (const auto& t : timingsRes.value()) {
             std::printf("[INFO] GPU Pass %-32s : %.4f ms\n", t.name.c_str(), t.durationMs);
-            CYVEYL_CHECK(t.durationMs >= 0.0);
+            // Real timestamps: finite, plausible for these tiny passes, and not all zero
+            CYVEYL_CHECK(std::isfinite(t.durationMs) && t.durationMs < 1000.0);
+            CYVEYL_CHECK(!t.name.empty());
+            totalMs += t.durationMs;
         }
+        CYVEYL_CHECK(totalMs > 0.0);
         const std::string traceJson = profiler.exportChromeTraceJson();
         CYVEYL_CHECK(traceJson.find("ComputeFill_BDA_Bindless") != std::string::npos);
     }
@@ -440,8 +455,11 @@ int main() {
 
     // 8. Test Slang Hot-Reload when a Slang compiler is available
     if (shaderSys.hasSlangCompiler() || shaderSys.hasInProcessSlangRuntime()) {
-        const auto tmpShader =
-            std::filesystem::temp_directory_path() / "cyveyl_hotreload_test.slang";
+        // Unique per process: concurrent ctest runs (several build trees) must not share the file.
+        const auto uniqueTag = static_cast<unsigned long long>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        const auto tmpShader = std::filesystem::temp_directory_path() /
+                               ("cyveyl_hotreload_test_" + std::to_string(uniqueTag) + ".slang");
         {
             std::ofstream ofs(tmpShader, std::ios::binary);
             ofs << "[shader(\"compute\")][numthreads(1,1,1)] void csHot() {}\n";
@@ -459,6 +477,10 @@ int main() {
                 reloadedHandle = h;
             });
         CYVEYL_CHECK(initHot.hasValue());
+        if (!initHot) {
+            std::fprintf(stderr, "[FAIL] hot-reload registerShader: %s\n",
+                         initHot.status().message.c_str());
+        }
 
         // Advance file write time & modify shader source
         std::this_thread::sleep_for(std::chrono::milliseconds(30));

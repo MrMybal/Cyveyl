@@ -1,8 +1,11 @@
 #include "cyveyl/scene/RtScene.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
+#include <set>
+#include <utility>
 
 namespace cyveyl::scene {
 
@@ -32,6 +35,162 @@ cyprisme::Mat4 invertRigidScale(const cyprisme::Vec3& t, const cyprisme::Quat& q
                               cyprisme::Mat4::translation({-t.x, -t.y, -t.z}));
 }
 
+bool sameTlasInstance(const rhi::TlasInstanceDesc& a, const rhi::TlasInstanceDesc& b) noexcept {
+    return a.transformRowMajor == b.transformRowMajor &&
+           a.instanceCustomIndex == b.instanceCustomIndex && a.mask == b.mask &&
+           a.forceOpaque == b.forceOpaque && a.blas == b.blas;
+}
+
+// RT normal stream w = bit-cast Cyprisme octahedral SNORM16x2 tangent (RayQueryCommon.slang reads
+// asuint(normal.w); 0 = no tangent, 0x7FFF = Cyprisme "source had no tangents" sentinel).
+f32 packedTangentAsFloat(const cyprisme::MeshletPageData& page, u32 v) noexcept {
+    return (v < page.attributes.size()) ? std::bit_cast<f32>(page.attributes[v].tangentOctPacked)
+                                        : std::bit_cast<f32>(0u);
+}
+
+// Number of vertices GpuScene uploads for `page` (size of the active position stream).
+u32 gpuScenePageVertexCount(const cyprisme::CyprismeAsset& asset,
+                            const cyprisme::MeshletPageData& page) noexcept {
+    switch (asset.quantization.positionMode) {
+    case cyprisme::PositionQuantizationMode::Float32:
+        return static_cast<u32>(page.positionsFloat.size());
+    case cyprisme::PositionQuantizationMode::Unorm21:
+        return static_cast<u32>(page.positionsQ21.size());
+    default:
+        return static_cast<u32>(page.positionsQ16.size());
+    }
+}
+
+// BLAS geometry expressed in the exact GpuScene vertex order (resident pages concatenated in
+// asset.pages order). Triangles are the ones selected by cyprisme::buildBlasBuildDesc(asset, 0)
+// in the SAME order (DAG LOD-0 meshlets stable-sorted by (material, surface flags)), so OMM
+// per-triangle indices stay valid, but vertices are shared and indexed exactly like the deformed
+// positions written by SkeletalRefitPipeline (vertexCount = sum of page vertex counts).
+struct GpuSceneOrderGeometry {
+    std::vector<cyprisme::Vec4> positions;
+    std::vector<cyprisme::Vec4> normals;
+    std::vector<cyprisme::Vec2> uvs;
+    std::vector<u32> indices;
+};
+
+GpuSceneOrderGeometry buildGpuSceneOrderGeometry(const cyprisme::CyprismeAsset& asset) {
+    GpuSceneOrderGeometry g{};
+    std::vector<u32> pageBase(asset.pages.size(), 0u);
+    std::vector<u8> hasAttribs;
+    u32 total = 0u;
+    for (usize p = 0u; p < asset.pages.size(); ++p) {
+        pageBase[p] = total;
+        total += gpuScenePageVertexCount(asset, asset.pages[p]);
+    }
+    g.positions.resize(total);
+    g.normals.resize(total);
+    g.uvs.resize(total, {0.0f, 0.0f});
+    hasAttribs.resize(total, 0u);
+    for (usize p = 0u; p < asset.pages.size(); ++p) {
+        const auto& page = asset.pages[p];
+        const u32 n = gpuScenePageVertexCount(asset, page);
+        for (u32 v = 0u; v < n; ++v) {
+            const auto pos = asset.decodePosition(page, v);
+            g.positions[pageBase[p] + v] = {pos.x, pos.y, pos.z, 0.0f};
+            if (v < page.attributes.size()) {
+                const auto nrm = asset.decodeNormal(page, v);
+                g.normals[pageBase[p] + v] = {nrm.x, nrm.y, nrm.z, packedTangentAsFloat(page, v)};
+                g.uvs[pageBase[p] + v] = asset.decodeUv0(page, v);
+                hasAttribs[pageBase[p] + v] = 1u;
+            }
+        }
+    }
+
+    struct MeshletRef {
+        usize pageSlot = 0u;
+        u32 localMeshletIndex = 0u;
+        u32 materialIndex = 0u;
+        u32 surfaceFlags = 0u;
+    };
+    std::vector<MeshletRef> refs;
+    auto pageSlotOf = [&](const cyprisme::MeshletPageData* page) -> usize {
+        return static_cast<usize>(page - asset.pages.data());
+    };
+    if (!asset.dagNodes.empty()) {
+        const u32 lod = 0u; // == min(targetLod 0, maxLodLevel) used by buildBlasBuildDesc(asset, 0)
+        std::set<std::pair<usize, u32>> seen;
+        for (const auto& node : asset.dagNodes) {
+            if (node.lodLevel != lod) {
+                continue;
+            }
+            const auto* page = asset.findResidentPage(node.pageIndex);
+            if (page == nullptr || node.childOffset >= page->meshlets.size()) {
+                continue;
+            }
+            const usize slot = pageSlotOf(page);
+            if (!seen.insert({slot, node.childOffset}).second) {
+                continue;
+            }
+            const auto& m = page->meshlets[node.childOffset];
+            refs.push_back({slot, node.childOffset, static_cast<u32>(m.materialIndex),
+                            static_cast<u32>(m.flags)});
+        }
+    } else {
+        for (usize p = 0u; p < asset.pages.size(); ++p) {
+            const auto& page = asset.pages[p];
+            for (u32 mi = 0u; mi < static_cast<u32>(page.meshlets.size()); ++mi) {
+                refs.push_back({p, mi, static_cast<u32>(page.meshlets[mi].materialIndex),
+                                static_cast<u32>(page.meshlets[mi].flags)});
+            }
+        }
+    }
+    std::stable_sort(refs.begin(), refs.end(), [](const MeshletRef& a, const MeshletRef& b) {
+        if (a.materialIndex != b.materialIndex) {
+            return a.materialIndex < b.materialIndex;
+        }
+        return a.surfaceFlags < b.surfaceFlags;
+    });
+
+    for (const auto& r : refs) {
+        const auto& page = asset.pages[r.pageSlot];
+        const auto& m = page.meshlets[r.localMeshletIndex];
+        for (u32 t = 0u; t < m.triangleCount * 3u; ++t) {
+            const u8 lv = page.meshletTriangles[m.triangleOffset + t];
+            const u32 pv = page.meshletVertices[m.vertexOffset + lv];
+            g.indices.push_back(pageBase[r.pageSlot] + pv);
+        }
+    }
+
+    // Vertices without decoded attributes get smooth face normals.
+    bool needFaceNormals = false;
+    for (const u8 h : hasAttribs) {
+        if (h == 0u) {
+            needFaceNormals = true;
+            break;
+        }
+    }
+    if (needFaceNormals) {
+        std::vector<cyprisme::Vec3> acc(total, {0.0f, 0.0f, 0.0f});
+        for (usize t = 0u; t + 2u < g.indices.size(); t += 3u) {
+            const u32 i0 = g.indices[t];
+            const u32 i1 = g.indices[t + 1u];
+            const u32 i2 = g.indices[t + 2u];
+            if (i0 >= total || i1 >= total || i2 >= total) {
+                continue;
+            }
+            const cyprisme::Vec3 p0{g.positions[i0].x, g.positions[i0].y, g.positions[i0].z};
+            const cyprisme::Vec3 p1{g.positions[i1].x, g.positions[i1].y, g.positions[i1].z};
+            const cyprisme::Vec3 p2{g.positions[i2].x, g.positions[i2].y, g.positions[i2].z};
+            const auto fn = cyprisme::cross(p1 - p0, p2 - p0);
+            acc[i0] += fn;
+            acc[i1] += fn;
+            acc[i2] += fn;
+        }
+        for (u32 v = 0u; v < total; ++v) {
+            if (hasAttribs[v] == 0u) {
+                const auto n = cyprisme::normalizeSafe(acc[v], {0.0f, 1.0f, 0.0f});
+                g.normals[v] = {n.x, n.y, n.z, 0.0f};
+            }
+        }
+    }
+    return g;
+}
+
 } // namespace
 
 RtScene::RtScene(rhi::Device& device) : device_(device) {}
@@ -40,31 +199,78 @@ RtScene::~RtScene() {
     clear();
 }
 
+void RtScene::retireEntry(MeshBlasEntry& e) {
+    if (e.blas.valid()) {
+        device_.retireAccelerationStructure(e.blas);
+    }
+    for (rhi::BufferHandle* h : {&e.positionsBuf, &e.normalsBuf, &e.uvsBuf, &e.indicesBuf,
+                                 &e.clusterTriOffsetsBuf}) {
+        if (h->valid()) {
+            device_.retireBuffer(*h);
+        }
+        *h = {};
+    }
+    e = MeshBlasEntry{};
+}
+
 void RtScene::clear() {
+    // GPU-safe: frames in flight may still trace the TLAS / BLASes and read the tables.
     if (tlas_.valid()) {
-        device_.destroyAccelerationStructure(tlas_);
+        device_.retireAccelerationStructure(tlas_);
         tlas_ = {};
     }
     tlasBindlessIndex_ = kInvalidBindlessIndex;
 
     for (auto& e : blasEntries_) {
-        device_.destroyAccelerationStructure(e.blas);
-        device_.destroyBuffer(e.positionsBuf);
-        device_.destroyBuffer(e.normalsBuf);
-        device_.destroyBuffer(e.uvsBuf);
-        device_.destroyBuffer(e.indicesBuf);
+        retireEntry(e);
     }
     blasEntries_.clear();
 
-    device_.destroyBuffer(rtMeshesBuf_);
-    device_.destroyBuffer(rtInstancesBuf_);
-    rtMeshesBuf_ = {};
-    rtInstancesBuf_ = {};
+    for (u32 s = 0u; s < kSlots; ++s) {
+        if (rtMeshesBuf_[s].valid()) {
+            device_.retireBuffer(rtMeshesBuf_[s]);
+        }
+        if (rtInstancesBuf_[s].valid()) {
+            device_.retireBuffer(rtInstancesBuf_[s]);
+        }
+        rtMeshesBuf_[s] = {};
+        rtInstancesBuf_[s] = {};
+        rtMeshesSlotVersion_[s] = 0ull;
+    }
+    ++rtMeshesVersion_;
+    lastTlasInstances_.clear();
+    tlasDirty_ = true;
+    ++contentVersion_;
     lastInstanceCount_ = 0u;
+    activeSlot_ = 0u;
+}
+
+Status RtScene::ensureSlotBuffer(rhi::BufferHandle& buf, u64 bytes, const char* name) {
+    const u64 needed = alignUp(std::max<u64>(256ull, bytes), 256ull);
+    if (buf.valid()) {
+        auto info = device_.bufferInfo(buf);
+        if (info && info.value().size >= needed) {
+            return Status::ok();
+        }
+        device_.retireBuffer(buf);
+        buf = {};
+    }
+    rhi::BufferDesc bd{};
+    bd.size = alignUp(needed + needed / 2ull, 256ull);
+    bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
+               rhi::BufferUsage::TransferDst;
+    bd.memory = rhi::MemoryUsage::CpuToGpu;
+    bd.debugName = name;
+    auto res = device_.createBuffer(bd);
+    if (!res) {
+        return res.status();
+    }
+    buf = res.value();
+    return Status::ok();
 }
 
 Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshIndex) {
-    // Consume Cyprisme API-agnostic RT descriptors directly (zero format duplication!)
+    // Cyprisme API-agnostic descriptors: flags / dynamic-update policy / CLAS / OMM metadata.
     auto blasDescRes = cyprisme::buildBlasBuildDesc(asset, 0u);
     if (!blasDescRes) {
         return Status::error(StatusCode::InvalidArgument,
@@ -81,48 +287,13 @@ Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshI
                              "Cyprisme BlasBuildDesc has empty geometry");
     }
 
-    const usize vCount = cBlas.positions.size();
-    const usize triCount = cBlas.indices.size() / 3u;
-
-    // Pack float4 positions, compute smooth vertex normals from triangles (fallback-safe) + UVs
-    std::vector<cyprisme::Vec4> pos4(vCount);
-    std::vector<cyprisme::Vec3> nAccum(vCount, {0.0f, 0.0f, 0.0f});
-    std::vector<cyprisme::Vec2> uvs(vCount, {0.0f, 0.0f});
-
-    for (usize i = 0; i < vCount; ++i) {
-        pos4[i] = {cBlas.positions[i].x, cBlas.positions[i].y, cBlas.positions[i].z, 0.0f};
+    // Geometry in GpuScene vertex order (build and refit MUST share vertex source/order/count).
+    GpuSceneOrderGeometry geo = buildGpuSceneOrderGeometry(asset);
+    if (geo.positions.empty() || geo.indices.size() < 3u) {
+        return Status::error(StatusCode::InvalidArgument, "RT BLAS geometry is empty");
     }
-
-    // If resident page vertex count matches, copy decoded Cyprisme normals & UV0 directly
-    bool copiedNormals = false;
-    if (!asset.pages.empty() && asset.pages[0].vertexCount == vCount) {
-        for (u32 i = 0u; i < static_cast<u32>(vCount); ++i) {
-            nAccum[i] = asset.decodeNormal(asset.pages[0], i);
-            uvs[i] = asset.decodeUv0(asset.pages[0], i);
-        }
-        copiedNormals = true;
-    }
-    if (!copiedNormals) {
-        for (usize t = 0; t < triCount; ++t) {
-            const u32 i0 = cBlas.indices[t * 3u + 0u];
-            const u32 i1 = cBlas.indices[t * 3u + 1u];
-            const u32 i2 = cBlas.indices[t * 3u + 2u];
-            if (i0 < vCount && i1 < vCount && i2 < vCount) {
-                const auto e1 = cBlas.positions[i1] - cBlas.positions[i0];
-                const auto e2 = cBlas.positions[i2] - cBlas.positions[i0];
-                const auto fn = cyprisme::cross(e1, e2);
-                nAccum[i0] += fn;
-                nAccum[i1] += fn;
-                nAccum[i2] += fn;
-            }
-        }
-    }
-
-    std::vector<cyprisme::Vec4> norm4(vCount);
-    for (usize i = 0; i < vCount; ++i) {
-        const auto n = cyprisme::normalizeSafe(nAccum[i], {0.0f, 1.0f, 0.0f});
-        norm4[i] = {n.x, n.y, n.z, 0.0f};
-    }
+    const usize vCount = geo.positions.size();
+    const usize triCount = geo.indices.size() / 3u;
 
     auto makeRtBuf = [&](const void* data, u64 bytes, rhi::BufferUsage extraUsage,
                          std::string name) -> Result<rhi::BufferHandle> {
@@ -152,82 +323,268 @@ Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshI
     entry.clasClusterCount = static_cast<u32>(clasDescs.size());
 
     auto cleanup = [&]() {
-        device_.destroyAccelerationStructure(entry.blas);
+        if (entry.blas.valid()) {
+            device_.destroyAccelerationStructure(entry.blas);
+        }
         device_.destroyBuffer(entry.positionsBuf);
         device_.destroyBuffer(entry.normalsBuf);
         device_.destroyBuffer(entry.uvsBuf);
         device_.destroyBuffer(entry.indicesBuf);
+        device_.destroyBuffer(entry.clusterTriOffsetsBuf);
+        entry.blas = {};
+        entry.positionsBuf = {};
+        entry.normalsBuf = {};
+        entry.uvsBuf = {};
+        entry.indicesBuf = {};
+        entry.clusterTriOffsetsBuf = {};
     };
 
-    auto bPos = makeRtBuf(pos4.data(), pos4.size() * sizeof(cyprisme::Vec4),
-                          rhi::BufferUsage::AccelerationStructureBuildInput,
-                          "Cyveyl.RtPos." + std::to_string(meshIndex));
-    auto bNorm = makeRtBuf(norm4.data(), norm4.size() * sizeof(cyprisme::Vec4),
-                           rhi::BufferUsage::None, "Cyveyl.RtNorm." + std::to_string(meshIndex));
-    auto bUv = makeRtBuf(uvs.data(), uvs.size() * sizeof(cyprisme::Vec2), rhi::BufferUsage::None,
-                         "Cyveyl.RtUv." + std::to_string(meshIndex));
-    auto bIdx = makeRtBuf(cBlas.indices.data(), cBlas.indices.size() * sizeof(u32),
-                          rhi::BufferUsage::AccelerationStructureBuildInput,
-                          "Cyveyl.RtIdx." + std::to_string(meshIndex));
-
-    if (!bPos || !bNorm || !bUv || !bIdx) {
-        if (bPos) device_.destroyBuffer(bPos.value());
-        if (bNorm) device_.destroyBuffer(bNorm.value());
-        if (bUv) device_.destroyBuffer(bUv.value());
-        if (bIdx) device_.destroyBuffer(bIdx.value());
-        return Status::error(StatusCode::AllocationFailed, "Failed to upload RT geometry buffers");
-    }
-
-    entry.positionsBuf = bPos.value();
-    entry.normalsBuf = bNorm.value();
-    entry.uvsBuf = bUv.value();
-    entry.indicesBuf = bIdx.value();
-
-    cyprisme::SurfaceFlags combinedFlags = cyprisme::SurfaceFlags::DefaultOpaque;
+    // OR-combine surface flags of every geometry slice (previously only the last one was kept).
+    u32 combinedFlags = 0u;
     bool isAllOpaque = true;
     for (const auto& slice : cBlas.geometries) {
-        combinedFlags = slice.surfaceFlags;
+        combinedFlags |= static_cast<u32>(slice.surfaceFlags);
         if (!slice.isOpaque()) {
             isAllOpaque = false;
         }
     }
+    if (cBlas.geometries.empty()) {
+        combinedFlags = static_cast<u32>(cyprisme::SurfaceFlags::DefaultOpaque);
+    }
     entry.opaque = isAllOpaque;
 
-    rhi::BlasDesc rhiBlas{};
-    rhiBlas.allowUpdate = cBlas.allowUpdate || refitDesc.allowUpdate ||
-                          !asset.skeletal.bones.empty() ||
-                          asset.rtMetadata.allowDynamicUpdate != 0u;
-    rhiBlas.preferFastTrace = cBlas.preferFastTrace && !rhiBlas.allowUpdate;
-    rhiBlas.debugName = "Cyveyl.BLAS." + std::to_string(meshIndex);
+    const bool allowDynamicUpdate = cBlas.allowUpdate || refitDesc.allowUpdate ||
+                                    !asset.skeletal.bones.empty() ||
+                                    asset.rtMetadata.allowDynamicUpdate != 0u;
 
-    rhi::BlasGeometryInput geom{};
-    geom.vertexBuffer = entry.positionsBuf;
-    geom.vertexCount = static_cast<u32>(vCount);
-    geom.vertexStride = sizeof(cyprisme::Vec4); // tightly packed float3 at offset 0 of float4
-    geom.indexBuffer = entry.indicesBuf;
-    geom.triangleCount = static_cast<u32>(triCount);
-    geom.opaque = isAllOpaque;
-    rhiBlas.geometries.push_back(geom);
-
-    auto blasRes = device_.createBlas(rhiBlas);
-    if (!blasRes) {
-        cleanup();
-        return blasRes.status();
+    // Optional Cyprisme Opacity Micromap (OMM) payload for hardware VK_EXT_opacity_micromap.
+    // Per-triangle OMM indices follow the buildBlasBuildDesc triangle order, which the GpuScene
+    // order geometry reproduces exactly (same triangle count is required).
+    rhi::OmmInputDesc ommInput{};
+    if (!asset.ommData.empty() && device_.capabilities().hasOpacityMicromap &&
+        triCount * 3u == cBlas.indices.size()) {
+        auto ommRes = cyprisme::buildOmmBuildDesc(asset);
+        if (ommRes && ommRes.value().triangleOmmIndices.size() >= triCount) {
+            const auto& od = ommRes.value();
+            ommInput.enabled = true;
+            ommInput.stateMode = od.stateMode;
+            if (od.micromapArrayData != nullptr && od.micromapArraySize > 0u) {
+                ommInput.micromapArrayData.assign(od.micromapArrayData,
+                                                  od.micromapArrayData + od.micromapArraySize);
+            }
+            const u16 vkFmt = (od.stateMode == 4u) ? 2u : 1u;
+            ommInput.entries.reserve(od.entries.size());
+            for (const auto& oe : od.entries) {
+                ommInput.entries.push_back(
+                    {oe.dataOffset, static_cast<u16>(oe.subdivisionLevel), vkFmt});
+            }
+            ommInput.triangleOmmIndices = od.triangleOmmIndices;
+            entry.opaque = false; // OMM evaluates per-microtriangle opacity states
+        }
     }
-    entry.blas = blasRes.value();
 
-    entry.gpuData.positionsAddr = device_.getBufferDeviceAddress(entry.positionsBuf);
-    entry.gpuData.normalsAddr = device_.getBufferDeviceAddress(entry.normalsBuf);
-    entry.gpuData.uvsAddr = device_.getBufferDeviceAddress(entry.uvsBuf);
-    entry.gpuData.indicesAddr = device_.getBufferDeviceAddress(entry.indicesBuf);
-    entry.gpuData.surfaceFlags = static_cast<u32>(combinedFlags);
-    entry.gpuData.triangleCount = static_cast<u32>(triCount);
-    entry.gpuData.vertexCount = static_cast<u32>(vCount);
+    // Hardware VK_NV_cluster_acceleration_structure (CLAS) path for static LOD-0 cluster meshes
+    // (never used for dynamic meshes: CLAS BLASes cannot be refit).
+    bool builtWithHardwareClas = false;
+    if (!ommInput.enabled && !allowDynamicUpdate &&
+        device_.capabilities().hasClusterAccelerationStructure && !clasDescs.empty() &&
+        !asset.pages.empty()) {
+        std::vector<cyprisme::Vec4> clasPos4;
+        std::vector<cyprisme::Vec4> clasNorm4;
+        std::vector<cyprisme::Vec2> clasUv2;
+        std::vector<u8> clasIdx8;
+        std::vector<u32> clasGlobalIdx32;
+        std::vector<u32> clusterTriOffsets;
+        std::vector<rhi::ClasClusterInput> clasInputs;
+
+        for (const auto& cd : clasDescs) {
+            const auto* page = asset.findResidentPage(cd.pageIndex);
+            if (page == nullptr || cd.localMeshletIndex >= page->meshlets.size()) {
+                continue;
+            }
+            const auto& m = page->meshlets[cd.localMeshletIndex];
+            const u32 mLod = (m.groupIndex < asset.dagGroups.size())
+                                 ? asset.dagGroups[m.groupIndex].lodLevel
+                                 : page->lodMin;
+            if (mLod != 0u || m.vertexCount == 0u || m.triangleCount == 0u) {
+                continue;
+            }
+            const u32 vBase = static_cast<u32>(clasPos4.size());
+            const u32 idxByteBase = static_cast<u32>(clasIdx8.size());
+            const u32 triBase = static_cast<u32>(clasGlobalIdx32.size() / 3u);
+
+            for (u32 lv = 0u; lv < m.vertexCount; ++lv) {
+                const u32 gv = page->meshletVertices[m.vertexOffset + lv];
+                const auto p = asset.decodePosition(*page, gv);
+                const auto n = asset.decodeNormal(*page, gv);
+                const auto uv = asset.decodeUv0(*page, gv);
+                clasPos4.push_back({p.x, p.y, p.z, 0.0f});
+                clasNorm4.push_back({n.x, n.y, n.z, packedTangentAsFloat(*page, gv)});
+                clasUv2.push_back(uv);
+            }
+            for (u32 ti = 0u; ti < m.triangleCount * 3u; ++ti) {
+                const u8 lv = page->meshletTriangles[m.triangleOffset + ti];
+                clasIdx8.push_back(lv);
+                clasGlobalIdx32.push_back(vBase + static_cast<u32>(lv));
+            }
+            clusterTriOffsets.push_back(triBase);
+
+            rhi::ClasClusterInput ci{};
+            ci.clusterId = static_cast<u32>(clasInputs.size());
+            ci.vertexOffset = vBase;
+            ci.vertexCount = m.vertexCount;
+            ci.triangleOffset = idxByteBase;
+            ci.triangleCount = m.triangleCount;
+            ci.opaque = isAllOpaque;
+            clasInputs.push_back(ci);
+        }
+
+        if (!clasInputs.empty() &&
+            clasInputs.size() - 1u <= device_.capabilities().maxClusterGeometryIndex) {
+            auto bPos = makeRtBuf(clasPos4.data(), clasPos4.size() * sizeof(cyprisme::Vec4),
+                                  rhi::BufferUsage::AccelerationStructureBuildInput,
+                                  "Cyveyl.ClasPos." + std::to_string(meshIndex));
+            auto bNorm = makeRtBuf(clasNorm4.data(), clasNorm4.size() * sizeof(cyprisme::Vec4),
+                                   rhi::BufferUsage::None,
+                                   "Cyveyl.ClasNorm." + std::to_string(meshIndex));
+            auto bUv = makeRtBuf(clasUv2.data(), clasUv2.size() * sizeof(cyprisme::Vec2),
+                                 rhi::BufferUsage::None,
+                                 "Cyveyl.ClasUv." + std::to_string(meshIndex));
+            auto bIdx32 =
+                makeRtBuf(clasGlobalIdx32.data(), clasGlobalIdx32.size() * sizeof(u32),
+                          rhi::BufferUsage::None,
+                          "Cyveyl.ClasGlobalIdx." + std::to_string(meshIndex));
+            auto bIdx8 = makeRtBuf(clasIdx8.data(), clasIdx8.size(),
+                                   rhi::BufferUsage::AccelerationStructureBuildInput,
+                                   "Cyveyl.ClasLocalIdx8." + std::to_string(meshIndex));
+            auto bTriOff =
+                makeRtBuf(clusterTriOffsets.data(), clusterTriOffsets.size() * sizeof(u32),
+                          rhi::BufferUsage::None,
+                          "Cyveyl.ClasTriOffsets." + std::to_string(meshIndex));
+
+            if (bPos && bNorm && bUv && bIdx32 && bIdx8 && bTriOff) {
+                rhi::ClasBlasDesc clasDesc{};
+                clasDesc.vertexBuffer = bPos.value();
+                clasDesc.vertexStride = sizeof(cyprisme::Vec4);
+                clasDesc.indexBuffer = bIdx8.value();
+                clasDesc.indexStrideBytes = 1u;
+                clasDesc.clusters = std::move(clasInputs);
+                clasDesc.preferFastTrace = cBlas.preferFastTrace;
+                clasDesc.debugName = "Cyveyl.CLAS." + std::to_string(meshIndex);
+
+                auto clasRes = device_.createClasBlas(clasDesc);
+                // Build input only: the (synchronous) CLAS build already consumed it.
+                device_.retireBuffer(bIdx8.value());
+                if (clasRes) {
+                    entry.blas = clasRes.value();
+                    entry.positionsBuf = bPos.value();
+                    entry.normalsBuf = bNorm.value();
+                    entry.uvsBuf = bUv.value();
+                    entry.indicesBuf = bIdx32.value();
+                    entry.clusterTriOffsetsBuf = bTriOff.value();
+                    entry.usedHardwareClas = true;
+                    entry.gpuData.positionsAddr = device_.getBufferDeviceAddress(entry.positionsBuf);
+                    entry.gpuData.normalsAddr = device_.getBufferDeviceAddress(entry.normalsBuf);
+                    entry.gpuData.uvsAddr = device_.getBufferDeviceAddress(entry.uvsBuf);
+                    entry.gpuData.indicesAddr = device_.getBufferDeviceAddress(entry.indicesBuf);
+                    entry.gpuData.clusterTriOffsetsAddr =
+                        device_.getBufferDeviceAddress(entry.clusterTriOffsetsBuf);
+                    entry.gpuData.surfaceFlags = combinedFlags;
+                    entry.gpuData.triangleCount = static_cast<u32>(clasGlobalIdx32.size() / 3u);
+                    entry.gpuData.vertexCount = static_cast<u32>(clasPos4.size());
+                    entry.gpuData.clusterCount = static_cast<u32>(clusterTriOffsets.size());
+                    entry.allowUpdate = false;
+                    builtWithHardwareClas = true;
+                } else {
+                    device_.destroyBuffer(bPos.value());
+                    device_.destroyBuffer(bNorm.value());
+                    device_.destroyBuffer(bUv.value());
+                    device_.destroyBuffer(bIdx32.value());
+                    device_.destroyBuffer(bTriOff.value());
+                }
+            } else {
+                if (bPos) device_.destroyBuffer(bPos.value());
+                if (bNorm) device_.destroyBuffer(bNorm.value());
+                if (bUv) device_.destroyBuffer(bUv.value());
+                if (bIdx32) device_.destroyBuffer(bIdx32.value());
+                if (bIdx8) device_.destroyBuffer(bIdx8.value());
+                if (bTriOff) device_.destroyBuffer(bTriOff.value());
+            }
+        }
+    }
+
+    if (!builtWithHardwareClas) {
+        auto bPos = makeRtBuf(geo.positions.data(), geo.positions.size() * sizeof(cyprisme::Vec4),
+                              rhi::BufferUsage::AccelerationStructureBuildInput,
+                              "Cyveyl.RtPos." + std::to_string(meshIndex));
+        auto bNorm = makeRtBuf(geo.normals.data(), geo.normals.size() * sizeof(cyprisme::Vec4),
+                               rhi::BufferUsage::None,
+                               "Cyveyl.RtNorm." + std::to_string(meshIndex));
+        auto bUv = makeRtBuf(geo.uvs.data(), geo.uvs.size() * sizeof(cyprisme::Vec2),
+                             rhi::BufferUsage::None, "Cyveyl.RtUv." + std::to_string(meshIndex));
+        auto bIdx = makeRtBuf(geo.indices.data(), geo.indices.size() * sizeof(u32),
+                              rhi::BufferUsage::AccelerationStructureBuildInput,
+                              "Cyveyl.RtIdx." + std::to_string(meshIndex));
+
+        if (!bPos || !bNorm || !bUv || !bIdx) {
+            if (bPos) device_.destroyBuffer(bPos.value());
+            if (bNorm) device_.destroyBuffer(bNorm.value());
+            if (bUv) device_.destroyBuffer(bUv.value());
+            if (bIdx) device_.destroyBuffer(bIdx.value());
+            return Status::error(StatusCode::AllocationFailed,
+                                 "Failed to upload RT geometry buffers");
+        }
+
+        entry.positionsBuf = bPos.value();
+        entry.normalsBuf = bNorm.value();
+        entry.uvsBuf = bUv.value();
+        entry.indicesBuf = bIdx.value();
+
+        rhi::BlasDesc rhiBlas{};
+        rhiBlas.allowUpdate = allowDynamicUpdate;
+        rhiBlas.preferFastTrace = cBlas.preferFastTrace && !rhiBlas.allowUpdate;
+        rhiBlas.debugName = "Cyveyl.BLAS." + std::to_string(meshIndex);
+
+        rhi::BlasGeometryInput geom{};
+        geom.vertexBuffer = entry.positionsBuf;
+        geom.vertexCount = static_cast<u32>(vCount);
+        geom.vertexStride = sizeof(cyprisme::Vec4);
+        geom.indexBuffer = entry.indicesBuf;
+        geom.triangleCount = static_cast<u32>(triCount);
+        geom.opaque = entry.opaque;
+        if (rhiBlas.allowUpdate) {
+            entry.buildOmm = ommInput; // replayed verbatim by refits
+        }
+        geom.omm = std::move(ommInput);
+        rhiBlas.geometries.push_back(std::move(geom));
+
+        auto blasRes = device_.createBlas(rhiBlas);
+        if (!blasRes) {
+            cleanup();
+            return blasRes.status();
+        }
+        entry.blas = blasRes.value();
+        entry.usedHardwareOmm = rhiBlas.geometries[0].omm.enabled;
+        entry.allowUpdate = rhiBlas.allowUpdate;
+        entry.buildPreferFastTrace = rhiBlas.preferFastTrace;
+        entry.buildVertexCount = static_cast<u32>(vCount);
+        entry.buildTriangleCount = static_cast<u32>(triCount);
+
+        entry.gpuData.positionsAddr = device_.getBufferDeviceAddress(entry.positionsBuf);
+        entry.gpuData.normalsAddr = device_.getBufferDeviceAddress(entry.normalsBuf);
+        entry.gpuData.uvsAddr = device_.getBufferDeviceAddress(entry.uvsBuf);
+        entry.gpuData.indicesAddr = device_.getBufferDeviceAddress(entry.indicesBuf);
+        entry.gpuData.clusterTriOffsetsAddr = 0ull;
+        entry.gpuData.surfaceFlags = combinedFlags;
+        entry.gpuData.triangleCount = static_cast<u32>(triCount);
+        entry.gpuData.vertexCount = static_cast<u32>(vCount);
+        entry.gpuData.clusterCount = 0u;
+    }
 
     if (meshIndex >= blasEntries_.size()) {
         blasEntries_.resize(meshIndex + 1u);
     }
-    blasEntries_[meshIndex] = entry;
+    blasEntries_[meshIndex] = std::move(entry);
     return Status::ok();
 }
 
@@ -236,26 +593,46 @@ Status RtScene::syncFromScene(const GpuScene& scene, const Camera& camera) {
         return Status::error(StatusCode::UnsupportedFeature,
                              "GPU does not support VK_KHR_ray_query");
     }
+    activeSlot_ = scene.activeFrameSlot() % kSlots;
 
-    // 1. Build missing BLASes for any newly uploaded meshes
+    // 1. Per-mesh invalidation: only meshes whose source geometry changed (streamed swap, new
+    //    upload, other scene) get a new BLAS; refit results of untouched meshes are kept.
     const u32 meshCount = scene.meshCount();
-    bool meshesChanged = false;
+    if (meshCount < blasEntries_.size()) {
+        for (usize mi = meshCount; mi < blasEntries_.size(); ++mi) {
+            retireEntry(blasEntries_[mi]);
+        }
+        blasEntries_.resize(meshCount);
+        ++rtMeshesVersion_;
+        ++contentVersion_;
+        tlasDirty_ = true;
+    }
     for (u32 mi = 0u; mi < meshCount; ++mi) {
-        if (mi < blasEntries_.size() && blasEntries_[mi].blas.valid()) {
+        const MeshHandle mh{mi, 1u};
+        const u64 version = scene.meshGeometryVersion(mh);
+        if (mi < blasEntries_.size() && blasEntries_[mi].blas.valid() &&
+            blasEntries_[mi].geometryVersion == version) {
             continue;
         }
-        const auto* asset = scene.meshAssetSnapshot(MeshHandle{mi, 1u});
+        const auto* asset = scene.meshAssetSnapshot(mh);
         if (asset == nullptr) {
             continue;
+        }
+        if (mi < blasEntries_.size()) {
+            retireEntry(blasEntries_[mi]);
         }
         Status st = buildBlasForMesh(*asset, mi);
         if (!st.isOk()) {
             return st;
         }
-        meshesChanged = true;
+        blasEntries_[mi].geometryVersion = version;
+        ++rtMeshesVersion_;
+        ++contentVersion_;
+        tlasDirty_ = true;
     }
 
-    if (meshesChanged || !rtMeshesBuf_.valid()) {
+    // 2. RT mesh table of this frame slot (re-uploaded only when stale).
+    if (rtMeshesSlotVersion_[activeSlot_] != rtMeshesVersion_ || !rtMeshesBuf_[activeSlot_].valid()) {
         std::vector<GpuRtMeshData> meshTable;
         meshTable.reserve(std::max<usize>(1u, blasEntries_.size()));
         for (const auto& e : blasEntries_) {
@@ -264,33 +641,22 @@ Status RtScene::syncFromScene(const GpuScene& scene, const Camera& camera) {
         if (meshTable.empty()) {
             meshTable.push_back(GpuRtMeshData{});
         }
-        if (rtMeshesBuf_.valid()) {
-            (void)device_.waitIdle();
-            device_.destroyBuffer(rtMeshesBuf_);
-            rtMeshesBuf_ = {};
-        }
-        rhi::BufferDesc bd{};
-        bd.size = alignUp(meshTable.size() * sizeof(GpuRtMeshData), 256ull);
-        bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
-                   rhi::BufferUsage::TransferDst;
-        bd.memory = rhi::MemoryUsage::CpuToGpu;
-        bd.debugName = "Cyveyl.RtMeshTable";
-        auto res = device_.createBuffer(bd);
-        if (!res) {
-            return res.status();
-        }
-        rtMeshesBuf_ = res.value();
-        Status st = device_.uploadBuffer(rtMeshesBuf_, meshTable.data(),
-                                         meshTable.size() * sizeof(GpuRtMeshData));
+        const u64 bytes = meshTable.size() * sizeof(GpuRtMeshData);
+        Status st = ensureSlotBuffer(rtMeshesBuf_[activeSlot_], bytes, "Cyveyl.RtMeshTable");
         if (!st.isOk()) {
             return st;
         }
+        st = device_.uploadBuffer(rtMeshesBuf_[activeSlot_], meshTable.data(), bytes);
+        if (!st.isOk()) {
+            return st;
+        }
+        rtMeshesSlotVersion_[activeSlot_] = rtMeshesVersion_;
     }
 
-    // 2. Build camera-relative TLAS instances & GPU instance metadata table
+    // 3. Camera-relative TLAS instances & GPU instance metadata table (this frame slot).
     const u32 instCount = scene.instanceCount();
-    rhi::TlasDesc tlasDesc{};
-    tlasDesc.debugName = "Cyveyl.SceneTLAS";
+    std::vector<rhi::TlasInstanceDesc> tlasInstances;
+    tlasInstances.reserve(instCount);
     std::vector<GpuRtInstanceData> gpuInstances;
     gpuInstances.reserve(std::max<usize>(1u, instCount));
 
@@ -309,14 +675,14 @@ Status RtScene::syncFromScene(const GpuScene& scene, const Camera& camera) {
         const cyprisme::Mat4 model = cyprisme::mat4FromTrs(relPos, desc->rotation, desc->scale);
         const cyprisme::Mat4 invModel = invertRigidScale(relPos, desc->rotation, desc->scale);
 
-        const u32 rtIdx = static_cast<u32>(tlasDesc.instances.size());
+        const u32 rtIdx = static_cast<u32>(tlasInstances.size());
         rhi::TlasInstanceDesc ti{};
         ti.transformRowMajor = mat4ToRowMajor3x4(model);
         ti.instanceCustomIndex = rtIdx;
         ti.mask = 0xFFu;
         ti.forceOpaque = blasEntry.opaque;
         ti.blas = blasEntry.blas;
-        tlasDesc.instances.push_back(ti);
+        tlasInstances.push_back(ti);
 
         GpuRtInstanceData gi{};
         gi.modelMatrix = model;
@@ -330,80 +696,99 @@ Status RtScene::syncFromScene(const GpuScene& scene, const Camera& camera) {
     if (gpuInstances.empty()) {
         gpuInstances.push_back(GpuRtInstanceData{});
     }
-    const u64 neededInstBytes = alignUp(gpuInstances.size() * sizeof(GpuRtInstanceData), 256ull);
-    bool recreateInstBuf = !rtInstancesBuf_.valid();
-    if (!recreateInstBuf) {
-        auto info = device_.bufferInfo(rtInstancesBuf_);
-        if (!info || info.value().size < neededInstBytes) {
-            recreateInstBuf = true;
-        }
+    const u64 instBytes = gpuInstances.size() * sizeof(GpuRtInstanceData);
+    Status st = ensureSlotBuffer(rtInstancesBuf_[activeSlot_], instBytes, "Cyveyl.RtInstanceTable");
+    if (!st.isOk()) {
+        return st;
     }
-    if (recreateInstBuf) {
-        if (rtInstancesBuf_.valid()) {
-            (void)device_.waitIdle();
-            device_.destroyBuffer(rtInstancesBuf_);
-            rtInstancesBuf_ = {};
-        }
-        rhi::BufferDesc bd{};
-        bd.size = neededInstBytes;
-        bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
-                   rhi::BufferUsage::TransferDst;
-        bd.memory = rhi::MemoryUsage::CpuToGpu;
-        bd.debugName = "Cyveyl.RtInstanceTable";
-        auto res = device_.createBuffer(bd);
-        if (!res) {
-            return res.status();
-        }
-        rtInstancesBuf_ = res.value();
-    }
-    Status upSt = device_.uploadBuffer(rtInstancesBuf_, gpuInstances.data(),
-                                       gpuInstances.size() * sizeof(GpuRtInstanceData));
-    if (!upSt.isOk()) {
-        return upSt;
+    st = device_.uploadBuffer(rtInstancesBuf_[activeSlot_], gpuInstances.data(), instBytes);
+    if (!st.isOk()) {
+        return st;
     }
 
-    // Rebuild TLAS cleanly (destroy old TLAS after waitIdle)
-    if (tlas_.valid()) {
-        (void)device_.waitIdle();
-        device_.destroyAccelerationStructure(tlas_);
-        tlas_ = {};
-        tlasBindlessIndex_ = kInvalidBindlessIndex;
+    // 4. TLAS: rebuilt only when something it references changed. The replaced TLAS is retired
+    //    (frames in flight keep tracing it through its own bindless slot), no waitIdle().
+    bool tlasChanged = tlasDirty_ || !tlas_.valid() ||
+                       tlasInstances.size() != lastTlasInstances_.size();
+    for (usize i = 0u; !tlasChanged && i < tlasInstances.size(); ++i) {
+        tlasChanged = !sameTlasInstance(tlasInstances[i], lastTlasInstances_[i]);
     }
-    auto tlasRes = device_.createTlas(tlasDesc);
-    if (!tlasRes) {
-        return tlasRes.status();
+    if (tlasChanged) {
+        rhi::TlasDesc tlasDesc{};
+        tlasDesc.debugName = "Cyveyl.SceneTLAS";
+        tlasDesc.instances = tlasInstances;
+        auto tlasRes = device_.createTlas(tlasDesc);
+        if (!tlasRes) {
+            return tlasRes.status();
+        }
+        if (tlas_.valid()) {
+            device_.retireAccelerationStructure(tlas_);
+        }
+        tlas_ = tlasRes.value();
+        tlasBindlessIndex_ = device_.getAccelerationStructureBindlessIndex(tlas_);
+        lastTlasInstances_ = std::move(tlasInstances);
+        tlasDirty_ = false;
     }
-    tlas_ = tlasRes.value();
-    tlasBindlessIndex_ = device_.getAccelerationStructureBindlessIndex(tlas_);
-    lastInstanceCount_ = static_cast<u32>(tlasDesc.instances.size());
+    lastInstanceCount_ = static_cast<u32>(lastTlasInstances_.size());
     return Status::ok();
 }
 
+bool RtScene::canRefitMesh(u32 meshIndex) const noexcept {
+    return meshIndex < blasEntries_.size() && blasEntries_[meshIndex].blas.valid() &&
+           blasEntries_[meshIndex].allowUpdate && !blasEntries_[meshIndex].usedHardwareClas;
+}
+
 Status RtScene::refitMeshBlas(u32 meshIndex, rhi::BufferHandle deformedPositionsBuf,
-                              u32 vertexCount, u32 vertexStride) {
+                              u32 vertexCount, u32 vertexStride,
+                              rhi::BufferHandle deformedNormalsBuf) {
     if (meshIndex >= blasEntries_.size() || !blasEntries_[meshIndex].blas.valid()) {
         return Status::error(StatusCode::NotFound, "Invalid RT meshIndex for BLAS refit");
     }
     auto& entry = blasEntries_[meshIndex];
+    if (entry.usedHardwareClas || !entry.allowUpdate) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "BLAS of mesh " + std::to_string(meshIndex) +
+                                 " was not built with allowUpdate (or is a CLAS): cannot refit");
+    }
+    if (vertexCount != entry.buildVertexCount) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "BLAS refit vertexCount (" + std::to_string(vertexCount) +
+                                 ") differs from the build vertexCount (" +
+                                 std::to_string(entry.buildVertexCount) +
+                                 "): deformed positions must follow the GpuScene vertex order");
+    }
+    if (!deformedPositionsBuf.valid() || vertexStride != sizeof(cyprisme::Vec4)) {
+        // Build layout: float4 positions (stride 16, offset 0); refit must use the same layout.
+        return Status::error(StatusCode::InvalidArgument,
+                             "Invalid deformed positions buffer (expected float4, stride 16)");
+    }
+
+    // Replay the build state: same index buffer, triangle count, maxVertex, opacity, OMM, flags.
     rhi::BlasDesc desc{};
     desc.allowUpdate = true;
-    desc.preferFastTrace = false;
+    desc.preferFastTrace = entry.buildPreferFastTrace;
     rhi::BlasGeometryInput geom{};
     geom.vertexBuffer = deformedPositionsBuf;
-    geom.vertexCount = vertexCount;
+    geom.vertexCount = entry.buildVertexCount;
     geom.vertexStride = vertexStride;
     geom.indexBuffer = entry.indicesBuf;
-    geom.triangleCount = entry.gpuData.triangleCount;
+    geom.triangleCount = entry.buildTriangleCount;
     geom.opaque = entry.opaque;
-    desc.geometries.push_back(geom);
+    geom.omm = entry.buildOmm;
+    desc.geometries.push_back(std::move(geom));
 
     Status st = device_.refitBlas(entry.blas, desc);
     if (st.isOk()) {
         entry.gpuData.positionsAddr = device_.getBufferDeviceAddress(deformedPositionsBuf);
-        if (rtMeshesBuf_.valid()) {
-            (void)device_.uploadBuffer(rtMeshesBuf_, &entry.gpuData, sizeof(GpuRtMeshData),
-                                       static_cast<u64>(meshIndex) * sizeof(GpuRtMeshData));
+        if (deformedNormalsBuf.valid()) {
+            entry.gpuData.normalsAddr = device_.getBufferDeviceAddress(deformedNormalsBuf);
         }
+        // Tables are per frame slot: the next syncFromScene() uploads the new addresses into the
+        // slot being recorded (never into a table an in-flight frame is reading).
+        ++rtMeshesVersion_;
+        // The BLAS bounds changed: the TLAS referencing it must be rebuilt.
+        tlasDirty_ = true;
+        ++contentVersion_;
     }
     return st;
 }
@@ -415,8 +800,16 @@ RtSceneStats RtScene::stats() const noexcept {
     for (const auto& e : blasEntries_) {
         s.clusterGroupCount += e.clusterGroupCount;
         s.clasClusterCount += e.clasClusterCount;
+        if (e.usedHardwareClas) {
+            ++s.clasHardwareBlasCount;
+        }
+        if (e.usedHardwareOmm) {
+            ++s.ommHardwareBlasCount;
+        }
     }
     s.clasHardwareSupported = device_.capabilities().hasClusterAccelerationStructure;
+    s.ommHardwareSupported = device_.capabilities().hasOpacityMicromap;
+    s.serHardwareSupported = device_.capabilities().hasShaderExecutionReordering;
     s.tlasValid = isReady();
     return s;
 }

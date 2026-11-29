@@ -85,9 +85,14 @@ struct SandboxState {
     cyprisme::WorldPos targetPos{0.0, 0.0, 0.0};
     bool reloadRequested = false;
     bool resetRequested = false;
+    bool captureRequested = false;
     bool pickPending = false;
     cyveyl::u32 pickX = 0u;
     cyveyl::u32 pickY = 0u;
+    bool resizePending = false;
+    bool minimized = false;
+    cyveyl::u32 pendingWidth = 960u;
+    cyveyl::u32 pendingHeight = 540u;
     bool quit = false;
 };
 
@@ -97,6 +102,17 @@ LRESULT CALLBACK sandboxWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_CLOSE || msg == WM_DESTROY) {
         if (st) st->quit = true;
         PostQuitMessage(0);
+        return 0;
+    }
+    if (msg == WM_SIZE && st != nullptr) {
+        const cyveyl::u32 w = static_cast<cyveyl::u32>(LOWORD(lp));
+        const cyveyl::u32 h = static_cast<cyveyl::u32>(HIWORD(lp));
+        st->minimized = (wp == SIZE_MINIMIZED || w == 0u || h == 0u);
+        if (!st->minimized) {
+            st->pendingWidth = w;
+            st->pendingHeight = h;
+            st->resizePending = true;
+        }
         return 0;
     }
     if (msg == WM_LBUTTONDOWN && st != nullptr) {
@@ -154,6 +170,49 @@ LRESULT CALLBACK sandboxWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             st->settings.enableMultiScaleAtmosphere = !st->settings.enableMultiScaleAtmosphere;
             st->resetRequested = true;
             break;
+        case 'F':
+            st->settings.enableVolumetricFog = !st->settings.enableVolumetricFog;
+            st->resetRequested = true;
+            break;
+        case 'C':
+            st->settings.enableVolumetricClouds = !st->settings.enableVolumetricClouds;
+            st->resetRequested = true;
+            break;
+        case 'Q':
+            st->settings.enableAsyncCompute = !st->settings.enableAsyncCompute;
+            break;
+        case 'B':
+            st->settings.enableMotionBlur = !st->settings.enableMotionBlur;
+            break;
+        case 'K':
+            st->settings.enableDepthOfField = !st->settings.enableDepthOfField;
+            break;
+        case 'V':
+            st->settings.enableVirtualShadowMaps = !st->settings.enableVirtualShadowMaps;
+            break;
+        case 'G':
+            st->settings.enableDdgi = !st->settings.enableDdgi;
+            st->resetRequested = true;
+            break;
+        case 'O':
+            st->settings.enableWboit = !st->settings.enableWboit;
+            st->resetRequested = true;
+            break;
+        case 'N':
+            st->settings.enableSsr = !st->settings.enableSsr;
+            break;
+        case 'L':
+            st->settings.enableLightShafts = !st->settings.enableLightShafts;
+            break;
+        case 'H':
+            st->settings.enableTwoPassHizCulling = !st->settings.enableTwoPassHizCulling;
+            break;
+        case 'X':
+            st->settings.enableFxaa = !st->settings.enableFxaa;
+            break;
+        case 'P':
+            st->captureRequested = true;
+            break;
         case 'R':
             st->reloadRequested = true;
             break;
@@ -209,6 +268,17 @@ int main(int argc, char** argv) {
     devDesc.applicationName = "CyveylSandbox";
     devDesc.enableValidation = true;
     devDesc.headless = headless;
+    devDesc.pipelineCachePath =
+        (std::filesystem::temp_directory_path() / "cyveyl_sandbox.vkcache").string();
+    devDesc.deviceLostCallback = [](const rhi::DeviceLostInfo& info) {
+        std::fprintf(stderr,
+                     "[CyveylSandbox] VK_ERROR_DEVICE_LOST in %s (Gfx=%llu, Compute=%llu, "
+                     "Transfer=%llu)\n",
+                     info.context.c_str(),
+                     static_cast<unsigned long long>(info.lastGraphicsTimeline),
+                     static_cast<unsigned long long>(info.lastComputeTimeline),
+                     static_cast<unsigned long long>(info.lastTransferTimeline));
+    };
     auto devRes = rhi::createVulkanDevice(devDesc);
     if (!devRes) {
         std::fprintf(stderr, "[CyveylSandbox] Device error: %s\n", devRes.status().message.c_str());
@@ -216,14 +286,22 @@ int main(int argc, char** argv) {
     }
     auto device = devRes.takeValue();
     const auto& caps = device->capabilities();
-    std::printf("[CyveylSandbox] GPU: %s (Vulkan %u.%u.%u, RayQuery=%d, MeshShaders=%d, BC=%d)\n",
+    std::printf("[CyveylSandbox] GPU: %s (Vulkan %u.%u.%u, RayQuery=%d, RtPipe=%d, CLAS=%d, "
+                "OMM=%d, SER=%d, MeshShaders=%d, AsyncCompute=%d, TransferQ=%d, CacheLoaded=%d)\n",
                 caps.deviceName.c_str(), caps.apiVersionMajor, caps.apiVersionMinor,
                 caps.apiVersionPatch, static_cast<int>(caps.hasRayQuery),
+                static_cast<int>(caps.hasRayTracingPipeline),
+                static_cast<int>(caps.hasClusterAccelerationStructure),
+                static_cast<int>(caps.hasOpacityMicromap),
+                static_cast<int>(caps.hasShaderExecutionReordering),
                 static_cast<int>(caps.hasMeshShaders),
-                static_cast<int>(caps.hasTextureCompressionBc));
+                static_cast<int>(caps.hasDedicatedComputeQueue),
+                static_cast<int>(caps.hasDedicatedTransferQueue),
+                static_cast<int>(device->pipelineCacheLoadedFromDisk()));
     std::printf("[CyveylSandbox] Controls: [1]Raster [2]Hybrid [3]RT-PT [4]GroundTruth | "
-                "[F1-F6]DebugViews | [LMB]GPU Pick | [WASD]Camera | [M]MultiScale | [R]HotReload | "
-                "[ESC]Quit\n");
+                "[F1-F6]DebugViews | [LMB]GPU Pick | [WASD]Camera | [V]VSM [G]DDGI [O]WBOIT "
+                "[N]SSR [L]Shafts [H]2PassHiZ [X]FXAA [F]Fog [C]Clouds [K]DoF [B]MotionBlur "
+                "[Q]AsyncComp [M]MultiScale | [P]Capture | [R]HotReload | [ESC]Quit\n");
 
     shader::ShaderSystem shaderSys(device.get());
     const std::filesystem::path srcRoot(CYVEYL_SOURCE_DIR);
@@ -243,6 +321,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[CyveylSandbox] TextureManager init failed\n");
         return 1;
     }
+    renderer.setTextureManager(&texMgr); // per-frame GPU mip-feedback driven streaming
 
     scene::GpuScene scene(*device);
     bool loadedCustomGltf = false;
@@ -420,6 +499,7 @@ int main(int argc, char** argv) {
     }
     auto swapchain = scRes.takeValue();
 
+    state.settings.framesInFlight = 3u;
     u32 frame = 0u;
     MSG msg{};
     while (!state.quit && (maxFrames == 0u || frame < maxFrames)) {
@@ -428,6 +508,33 @@ int main(int argc, char** argv) {
             DispatchMessageW(&msg);
         }
         if (state.quit) break;
+        if (device->isDeviceLost()) {
+            std::fprintf(stderr, "[CyveylSandbox] Stopping render loop due to VK_ERROR_DEVICE_LOST\n");
+            break;
+        }
+        if (state.minimized) {
+            Sleep(16);
+            continue;
+        }
+        if (state.resizePending || swapchain->needsResize()) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            const u32 w = static_cast<u32>(std::max<LONG>(0, rc.right - rc.left));
+            const u32 h = static_cast<u32>(std::max<LONG>(0, rc.bottom - rc.top));
+            if (w > 0u && h > 0u) {
+                Status rSt = swapchain->resize({w, h});
+                if (rSt.code == StatusCode::DeviceLost) {
+                    break;
+                }
+                if (rSt.isOk()) {
+                    renderer.resetTemporalHistory();
+                    state.resizePending = false;
+                }
+            } else {
+                Sleep(16);
+                continue;
+            }
+        }
         if (state.reloadRequested) {
             (void)shaderSys.pollHotReload();
             state.reloadRequested = false;
@@ -438,7 +545,16 @@ int main(int argc, char** argv) {
         }
 
         auto acq = swapchain->acquireNextImage();
-        if (!acq) continue;
+        if (!acq) {
+            if (acq.status().code == StatusCode::SwapchainOutOfDate) {
+                state.resizePending = true;
+                continue;
+            }
+            if (acq.status().code == StatusCode::DeviceLost) {
+                break;
+            }
+            continue;
+        }
         const auto& img = acq.value();
 
         const f64 ex =
@@ -459,7 +575,10 @@ int main(int argc, char** argv) {
         rt.format = swapchain->format();
         rt.initialLayout = rhi::TextureLayout::Undefined;
         rt.finalLayout = rhi::TextureLayout::PresentSrc;
-        (void)renderer.renderFrame(scene, cam, rt, state.settings);
+        Status renderSt = renderer.renderFrame(scene, cam, rt, state.settings);
+        if (renderSt.code == StatusCode::DeviceLost) {
+            break;
+        }
 
         if (state.pickPending) {
             state.pickPending = false;
@@ -475,7 +594,36 @@ int main(int argc, char** argv) {
             }
         }
 
-        (void)swapchain->present(img.imageIndex);
+        if (state.captureRequested) {
+            state.captureRequested = false;
+            const auto bmpPath =
+                std::filesystem::current_path() /
+                ("cyveyl_capture_" + std::to_string(frame) + ".bmp");
+            if (renderer
+                    .captureLdrTextureToFile(img.texture, swapchain->extent(),
+                                             rhi::TextureLayout::PresentSrc, bmpPath,
+                                             rhi::TextureLayout::PresentSrc)
+                    .isOk()) {
+                std::printf("[CyveylSandbox] Captured LDR screenshot -> %s\n",
+                            bmpPath.string().c_str());
+            }
+            if (state.settings.mode == renderer::RenderMode::PathTraceOffline) {
+                const auto hdrPath =
+                    std::filesystem::current_path() /
+                    ("cyveyl_capture_" + std::to_string(frame) + ".hdr");
+                if (renderer.capturePathTraceHdrToFile(hdrPath).isOk()) {
+                    std::printf("[CyveylSandbox] Captured linear HDR -> %s\n",
+                                hdrPath.string().c_str());
+                }
+            }
+        }
+
+        Status presSt = swapchain->present(img.imageIndex);
+        if (presSt.code == StatusCode::SwapchainOutOfDate || img.suboptimal) {
+            state.resizePending = true;
+        } else if (presSt.code == StatusCode::DeviceLost) {
+            break;
+        }
         ++frame;
     }
 

@@ -1,0 +1,287 @@
+import cyveyl.common.Bindless;
+import cyveyl.common.Camera;
+import cyveyl.common.Sampling;
+import cyveyl.material.OpenPbrBsdf;
+import cyveyl.atmosphere.SkyAndMultiScale;
+import cyveyl.pathtracing.RayQueryCommon;
+
+struct VolumetricFogParams {
+    GpuCameraData* camera;
+    GpuSkyParams* sky;
+    GpuRtMeshData* rtMeshes;
+    GpuRtInstanceData* rtInstances;
+    GpuMaterial* materials;
+    Mat4Col cascadeViewProj[4];
+    float4 cascadeSplits;
+    float4 fogParams; // x = density, y = heightFalloff, z = anisotropy(g),
+                      // w = fog base height RELATIVE TO THE CAMERA (worldBaseHeight - cameraWorldY)
+    float4 rangeParams; // x = nearZ, y = farZ, z = shadowAtlasRes, w = unused
+    uint froxelW;
+    uint froxelH;
+    uint froxelSlices;
+    uint tlasIndex; // 0xFFFFFFFF = use CSM shadow atlas
+    uint shadowMapSampledIndex;
+    uint shadowSamplerIndex;
+    uint scatterStorageIndex;
+    uint scatterSampledIndex;
+    uint accumStorageIndex;
+    uint accumSampledIndex;
+    uint depthSampledIndex;
+    uint hdrInSampledIndex;
+    uint hdrOutStorageIndex;
+    uint width;
+    uint height;
+    uint flags; // bit0=useShadows, bit1=use Virtual Shadow Map (vsmPageTableAddr) instead of CSM
+    // ---- appended (offset 408): VSM shadowing, same page table / pool as the raster resolve ----
+    uint64_t vsmPageTableAddr;        // uint* (256 u32: bit31=valid | physY<<8 | physX), 0 = none
+    uint vsmPhysicalPoolSampledIndex; // 2048x2048 physical pool (8x8 tiles of 256 px)
+    uint pad0;
+};
+// Scalar layout: 5 pointers (0..39), cascadeViewProj[4] @40, cascadeSplits @296, fogParams @312,
+// rangeParams @328, froxelW..flags (16 x u32) @344..407, vsmPageTableAddr @408,
+// vsmPhysicalPoolSampledIndex @416, pad0 @420 -> 424 bytes.
+
+struct VolumetricFogPush {
+    VolumetricFogParams* params;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<VolumetricFogPush> pc;
+
+float sliceToDepth(float sliceNorm, float nearZ, float farZ) {
+    return nearZ * pow(farZ / max(nearZ, 1e-3), saturate(sliceNorm));
+}
+
+float depthToSlice(float depth, float nearZ, float farZ) {
+    float d = clamp(depth, nearZ, farZ);
+    return log(d / max(nearZ, 1e-3)) / max(log(farZ / max(nearZ, 1e-3)), 1e-4);
+}
+
+// Froxel slices are distributed in VIEW-SPACE depth (same quantity as the composite pass, which
+// linearizes the reversed-Z depth buffer). For a froxel ray of unit direction viewDir, the
+// view-space depth grows by viewZPerUnit per unit of ray length.
+float viewZPerUnitLength(GpuCameraData cam, float3 viewDir) {
+    return max(-mulMat4Dir(cam.view, viewDir).z, 1e-3);
+}
+
+float sampleFroxelCsmShadow(float3 posCamRel, float linearDepth, VolumetricFogParams p) {
+    if ((p.flags & 1u) == 0u || p.shadowMapSampledIndex == 0xFFFFFFFFu) {
+        return 1.0;
+    }
+    uint c = 3u;
+    if (linearDepth < p.cascadeSplits.x) c = 0u;
+    else if (linearDepth < p.cascadeSplits.y) c = 1u;
+    else if (linearDepth < p.cascadeSplits.z) c = 2u;
+
+    float4 lClip = mulMat4(p.cascadeViewProj[c], float4(posCamRel, 1.0));
+    float3 ndc = lClip.xyz / max(abs(lClip.w), 1e-6);
+    float2 uv = ndc.xy * 0.5 + 0.5;
+    if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    float2 quadOrigin = float2(float(c & 1u) * 0.5, float(c >> 1u) * 0.5);
+    float2 atlasUv = quadOrigin + clamp(uv, float2(0.002), float2(0.998)) * 0.5;
+    Texture2D<float4> sm = gSampledTextures[NonUniformResourceIndex(p.shadowMapSampledIndex)];
+    SamplerState samp = gSamplers[NonUniformResourceIndex(p.shadowSamplerIndex)];
+    float mapZ = sm.SampleLevel(samp, atlasUv, 0.0).x;
+    return (ndc.z >= mapZ - 0.003) ? 1.0 : 0.0;
+}
+
+// Single-tap VSM lookup (fog integrates many froxels: no PCF needed). Mirrors
+// sampleVsmPcf3x3() of VisibilityResolve.slang; unmapped pages are treated as lit like there.
+float sampleFroxelVsmShadow(float3 posCamRel, float linearDepth, VolumetricFogParams p) {
+    if (p.vsmPageTableAddr == 0ull || p.vsmPhysicalPoolSampledIndex == 0xFFFFFFFFu) {
+        return sampleFroxelCsmShadow(posCamRel, linearDepth, p);
+    }
+    uint c = 3u;
+    if (linearDepth < p.cascadeSplits.x) c = 0u;
+    else if (linearDepth < p.cascadeSplits.y) c = 1u;
+    else if (linearDepth < p.cascadeSplits.z) c = 2u;
+    float4 lClip = mulMat4(p.cascadeViewProj[c], float4(posCamRel, 1.0));
+    float3 ndc = lClip.xyz / max(abs(lClip.w), 1e-6);
+    float2 uv = ndc.xy * 0.5 + 0.5;
+    if (uv.x <= 0.001 || uv.x >= 0.999 || uv.y <= 0.001 || uv.y >= 0.999 || ndc.z <= 0.0 ||
+        ndc.z >= 1.0) {
+        return 1.0;
+    }
+    uint* pageTable = reinterpret<uint*>(p.vsmPageTableAddr);
+    uint px = min(uint(uv.x * 8.0), 7u);
+    uint py = min(uint(uv.y * 8.0), 7u);
+    uint entry = pageTable[c * 64u + py * 8u + px];
+    if ((entry & 0x80000000u) == 0u) {
+        return 1.0;
+    }
+    float2 tileOrigin = float2(float(entry & 0xFFu), float((entry >> 8u) & 0xFFu)) / 8.0;
+    const float texel = 1.0 / 2048.0;
+    float2 poolUv = clamp(tileOrigin + frac(uv * 8.0) / 8.0, tileOrigin + float2(texel),
+                          tileOrigin + float2(1.0 / 8.0) - float2(texel));
+    Texture2D<float4> vsmTex = gSampledTextures[NonUniformResourceIndex(p.vsmPhysicalPoolSampledIndex)];
+    SamplerState samp = gSamplers[NonUniformResourceIndex(p.shadowSamplerIndex)];
+    float mapZ = vsmTex.SampleLevel(samp, poolUv, 0.0).x;
+    float depthBias = 0.0015 + 0.0006 * float(c);
+    return (ndc.z >= mapZ - depthBias) ? 1.0 : 0.0;
+}
+
+// Pass 1: Inject height-fog density + sunlit Henyey-Greenstein inscattering into 3D froxel grid
+[shader("compute")]
+[numthreads(8, 4, 4)]
+void csVolumetricInject(uint3 tid : SV_DispatchThreadID) {
+    VolumetricFogParams p = pc.params[0];
+    if (tid.x >= p.froxelW || tid.y >= p.froxelH || tid.z >= p.froxelSlices) {
+        return;
+    }
+
+    GpuCameraData cam = p.camera[0];
+    GpuSkyParams sky = p.sky[0];
+
+    float2 uv = (float2(tid.xy) + 0.5) / float2(float(p.froxelW), float(p.froxelH));
+    float nearZ = p.rangeParams.x;
+    float farZ = p.rangeParams.y;
+    float z0 = sliceToDepth(float(tid.z) / float(p.froxelSlices), nearZ, farZ);
+    float z1 = sliceToDepth(float(tid.z + 1u) / float(p.froxelSlices), nearZ, farZ);
+    float zMid = 0.5 * (z0 + z1);
+
+    float3 farPt = reconstructCameraRelativePos(uv, 0.0001, cam);
+    float3 viewDir = normalize(farPt);
+    // zMid is a view-space depth: convert to the distance along the froxel ray
+    float3 posCamRel = viewDir * (zMid / viewZPerUnitLength(cam, viewDir));
+
+    // Height-exponential density with subtle 3D organic FBM variation
+    float baseDensity = max(p.fogParams.x, 0.0);
+    float heightFalloff = max(p.fogParams.y, 0.0);
+    float baseH = p.fogParams.w;
+    float hDelta = max(0.0, posCamRel.y - baseH); // both camera-relative
+    float noiseMod = 0.75 + 0.5 * fbm3D(posCamRel * 0.12 + float3(1.7, 0.4, 2.3));
+    float sigmaT = baseDensity * exp(-hDelta * heightFalloff) * noiseMod;
+
+    float3 sunDir = normalize(sky.sunDirAndIntensity.xyz);
+    float sunVis = 1.0;
+    if (sigmaT > 1e-5 && (p.flags & 1u) != 0u) {
+        if (p.tlasIndex != 0xFFFFFFFFu) {
+            sunVis = traceShadowRay(p.tlasIndex, posCamRel, sunDir, 0.05, 500.0, p.rtMeshes,
+                                    p.rtInstances, p.materials)
+                         ? 0.0
+                         : 1.0;
+        } else if ((p.flags & 2u) != 0u) {
+            sunVis = sampleFroxelVsmShadow(posCamRel, zMid, p);
+        } else {
+            sunVis = sampleFroxelCsmShadow(posCamRel, zMid, p);
+        }
+    }
+
+    float phase = henyeyGreensteinPhase(dot(viewDir, sunDir), clamp(p.fogParams.z, -0.8, 0.92));
+    float3 sunRad = float3(1.0, 0.95, 0.86) * max(sky.sunDirAndIntensity.w, 0.0) * 2.4;
+    float3 ambSky = evaluateSkyAmbientIrradiance(float3(0.0, 1.0, 0.0), sky) * 0.25;
+    float3 inscatter = sigmaT * (sunRad * sunVis * phase + ambSky * (1.0 / (4.0 * kPi)));
+
+    RWTexture2D<float4> outScatter =
+        gStorageTextures[NonUniformResourceIndex(p.scatterStorageIndex)];
+    uint2 texCoord = uint2(tid.x, tid.z * p.froxelH + tid.y);
+    outScatter[texCoord] = float4(max(inscatter, float3(0.0)), sigmaT);
+}
+
+// Pass 2: Front-to-back analytical Beer-Lambert integration along Z slices
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csVolumetricAccumulate(uint3 tid : SV_DispatchThreadID) {
+    VolumetricFogParams p = pc.params[0];
+    if (tid.x >= p.froxelW || tid.y >= p.froxelH) {
+        return;
+    }
+
+    Texture2D<float4> scatterTex =
+        gSampledTextures[NonUniformResourceIndex(p.scatterSampledIndex)];
+    RWTexture2D<float4> accumOut =
+        gStorageTextures[NonUniformResourceIndex(p.accumStorageIndex)];
+
+    float nearZ = p.rangeParams.x;
+    float farZ = p.rangeParams.y;
+    float3 accumLight = float3(0.0);
+    float transmittance = 1.0;
+    GpuCameraData cam = p.camera[0];
+    float2 uv = (float2(tid.xy) + 0.5) / float2(float(p.froxelW), float(p.froxelH));
+    float3 viewDir = normalize(reconstructCameraRelativePos(uv, 0.0001, cam));
+    float invCos = 1.0 / viewZPerUnitLength(cam, viewDir);
+
+    for (uint s = 0u; s < p.froxelSlices; ++s) {
+        float z0 = sliceToDepth(float(s) / float(p.froxelSlices), nearZ, farZ);
+        float z1 = sliceToDepth(float(s + 1u) / float(p.froxelSlices), nearZ, farZ);
+        float ds = max((z1 - z0) * invCos, 1e-4); // ray length through the slice
+
+        uint2 coord = uint2(tid.x, s * p.froxelH + tid.y);
+        float4 val = scatterTex.Load(int3(int(coord.x), int(coord.y), 0));
+        float3 inscatter = val.rgb;
+        float sigmaT = max(val.a, 0.0);
+
+        float stepTrans = exp(-sigmaT * ds);
+        float3 sliceInt = (sigmaT > 1e-5) ? (inscatter * (1.0 - stepTrans) / sigmaT)
+                                          : (inscatter * ds);
+        accumLight += transmittance * sliceInt;
+        transmittance *= stepTrans;
+
+        // Stored value = integral from the camera to the END (far boundary) of slice s
+        accumOut[coord] = float4(accumLight, transmittance);
+    }
+}
+
+// Pass 3: Screen-space froxel lookup + Beer-Lambert composite over HDR color buffer
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csVolumetricComposite(uint3 tid : SV_DispatchThreadID) {
+    VolumetricFogParams p = pc.params[0];
+    if (tid.x >= p.width || tid.y >= p.height) {
+        return;
+    }
+
+    Texture2D<float4> hdrIn = gSampledTextures[NonUniformResourceIndex(p.hdrInSampledIndex)];
+    Texture2D<float4> depthTex = gSampledTextures[NonUniformResourceIndex(p.depthSampledIndex)];
+    Texture2D<float4> accumTex = gSampledTextures[NonUniformResourceIndex(p.accumSampledIndex)];
+    RWTexture2D<float4> hdrOut = gStorageTextures[NonUniformResourceIndex(p.hdrOutStorageIndex)];
+
+    GpuCameraData cam = p.camera[0];
+    float3 sceneCol = hdrIn.Load(int3(int(tid.x), int(tid.y), 0)).rgb;
+    float ndcZ = depthTex.Load(int3(int(tid.x), int(tid.y), 0)).x;
+
+    float nearZ = p.rangeParams.x;
+    float farZ = p.rangeParams.y;
+    float linDepth = (ndcZ > 1e-6) ? linearizeReversedZ(ndcZ, cam.cameraDeltaAndNear.w) : farZ;
+
+    float2 uv = (float2(tid.xy) + 0.5) * cam.viewportAndInv.zw;
+    float fx = clamp(uv.x * float(p.froxelW) - 0.5, 0.0, float(p.froxelW - 1u));
+    float fy = clamp(uv.y * float(p.froxelH) - 0.5, 0.0, float(p.froxelH - 1u));
+    // Accumulated texel s holds the integral up to the far boundary of slice s, i.e. continuous
+    // slice coordinate (s + 1): read at coordinate c - 1 (no half-slice offset), and blend from
+    // the camera (no fog) inside the first slice.
+    float c = depthToSlice(linDepth, nearZ, farZ) * float(p.froxelSlices);
+    float firstSliceBlend = saturate(c);
+    float sF = clamp(c - 1.0, 0.0, float(p.froxelSlices - 1u));
+
+    uint x0 = uint(floor(fx));
+    uint x1 = min(x0 + 1u, p.froxelW - 1u);
+    uint y0 = uint(floor(fy));
+    uint y1 = min(y0 + 1u, p.froxelH - 1u);
+    uint s0 = uint(floor(sF));
+    uint s1 = min(s0 + 1u, p.froxelSlices - 1u);
+    float tx = fx - float(x0);
+    float ty = fy - float(y0);
+    float ts = sF - float(s0);
+
+    float4 v000 = accumTex.Load(int3(int(x0), int(s0 * p.froxelH + y0), 0));
+    float4 v100 = accumTex.Load(int3(int(x1), int(s0 * p.froxelH + y0), 0));
+    float4 v010 = accumTex.Load(int3(int(x0), int(s0 * p.froxelH + y1), 0));
+    float4 v110 = accumTex.Load(int3(int(x1), int(s0 * p.froxelH + y1), 0));
+    float4 v001 = accumTex.Load(int3(int(x0), int(s1 * p.froxelH + y0), 0));
+    float4 v101 = accumTex.Load(int3(int(x1), int(s1 * p.froxelH + y0), 0));
+    float4 v011 = accumTex.Load(int3(int(x0), int(s1 * p.froxelH + y1), 0));
+    float4 v111 = accumTex.Load(int3(int(x1), int(s1 * p.froxelH + y1), 0));
+
+    float4 v0 = lerp(lerp(v000, v100, tx), lerp(v010, v110, tx), ty);
+    float4 v1 = lerp(lerp(v001, v101, tx), lerp(v011, v111, tx), ty);
+    float4 fog = lerp(v0, v1, ts);
+    if (c < 1.0) {
+        fog = lerp(float4(0.0, 0.0, 0.0, 1.0), fog, firstSliceBlend);
+    }
+
+    float3 composited = sceneCol * fog.a + fog.rgb;
+    hdrOut[tid.xy] = float4(min(max(composited, float3(0.0)), float3(64.0)), 1.0);
+}

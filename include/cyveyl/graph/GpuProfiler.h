@@ -33,10 +33,28 @@ public:
     [[nodiscard]] Status initialize(rhi::Device& device, u32 maxPasses = 128u);
     void shutdown();
 
+    // Clears the CPU-side scopes and records the query-pool reset into `cmd`.
     void beginFrame(rhi::CommandList& cmd);
     void beginPass(rhi::CommandList& cmd, std::string_view passName,
                    rhi::QueueType queue = rhi::QueueType::Graphics);
     void endPass(rhi::CommandList& cmd);
+
+    // Multi-queue / multi-threaded protocol:
+    //  1. beginFrameDeferredReset() on the host thread (clears CPU-side scopes only);
+    //  2. recordReset(cmd) into a command list that is submitted (and, for other queues, waited
+    //     on through a semaphore) before any command list writing this frame's timestamps;
+    //  3. reserveScope() for every pass on the host thread, BEFORE recording starts;
+    //  4. beginReservedScope()/endReservedScope() from any recording thread (distinct scopes
+    //     never touch shared state).
+    void beginFrameDeferredReset();
+    void recordReset(rhi::CommandList& cmd);
+    // Returns kInvalidIndex when the query pool is exhausted (debug labels are still emitted).
+    [[nodiscard]] u32 reserveScope(std::string_view passName, rhi::QueueType queue);
+    void beginReservedScope(rhi::CommandList& cmd, u32 scope, std::string_view passName);
+    void endReservedScope(rhi::CommandList& cmd, u32 scope);
+    [[nodiscard]] bool isActive() const noexcept {
+        return queryPool_.valid() && maxQueries_ > 0u;
+    }
 
     // Call after the submitted CommandList has completed execution on the GPU.
     [[nodiscard]] Result<std::vector<GpuPassTiming>> resolve();

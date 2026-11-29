@@ -32,9 +32,17 @@ public:
     [[nodiscard]] virtual std::string_view name() const noexcept = 0;
 
     // Appends the denoiser pass(es) to `rg`, reading `inputs.noisyHdr` + guide buffers
-    // and writing `inputs.outDenoisedHdr`.
+    // and writing `inputs.outDenoisedHdr`. Temporal state (history validity, ping-pong index)
+    // must NOT be committed here: the graph has not executed yet.
     [[nodiscard]] virtual Status addDenoisePasses(graph::RenderGraph& rg,
                                                   const DenoiserInputs& inputs) = 0;
+
+    // Called by the Renderer after the frame graph that contains this hook's passes executed
+    // successfully: commit pending temporal state here.
+    virtual void onFrameCommitted() noexcept {}
+    // Called when that frame graph failed to compile/execute: drop the pending temporal state
+    // (and invalidate history that may have been partially overwritten).
+    virtual void onFrameDiscarded() noexcept {}
 };
 
 } // namespace cyveyl::renderer

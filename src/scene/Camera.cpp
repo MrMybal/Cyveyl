@@ -118,16 +118,19 @@ void Camera::setPerspective(f32 fovYRadians, u32 viewportWidth, u32 viewportHeig
 }
 
 void Camera::beginFrame(u32 frameIndex) noexcept {
+    const cyprisme::Mat4 curVpNoJitter = viewProjectionMatrix(false);
     if (!hasPrevFrame_) {
         prevWorldPos_ = worldPos_;
         prevJitter_ = {0.0f, 0.0f};
-        prevViewProj_ = viewProjectionMatrix(false);
+        prevViewProj_ = curVpNoJitter;
         hasPrevFrame_ = true;
     } else {
-        prevViewProj_ = viewProjectionMatrix(false);
-        prevWorldPos_ = worldPos_;
+        prevWorldPos_ = lastFrameWorldPos_;
+        prevViewProj_ = lastFrameViewProj_;
         prevJitter_ = curJitter_;
     }
+    lastFrameWorldPos_ = worldPos_;
+    lastFrameViewProj_ = curVpNoJitter;
     frameIndex_ = frameIndex;
     curJitter_ = jitterEnabled_ ? haltonJitterNdc(frameIndex, viewportWidth_, viewportHeight_)
                                 : cyprisme::Vec2{0.0f, 0.0f};
@@ -222,7 +225,10 @@ GpuCameraData Camera::buildGpuData(u32 hizMipCount) const noexcept {
     data.proj = projectionMatrix(true);
     data.viewProj = cyprisme::multiply(data.proj, data.view);
     data.invViewProj = invertMat4(data.viewProj);
-    data.prevViewProj = hasPrevFrame_ ? prevViewProj_ : viewProjectionMatrix(false);
+    // Both prevViewProj and viewProjNoJitter are jitter-free: motion vectors must not contain the
+    // TAA sub-pixel offset (viewProj itself stays jittered for rasterization/reconstruction).
+    data.viewProjNoJitter = viewProjectionMatrix(false);
+    data.prevViewProj = hasPrevFrame_ ? prevViewProj_ : data.viewProjNoJitter;
 
     const auto frustum = extractFrustumPlanes();
     for (int i = 0; i < 6; ++i) {

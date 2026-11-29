@@ -8,6 +8,8 @@
 #include "cyveyl/rhi/Resources.h"
 
 #include <functional>
+#include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -51,12 +53,32 @@ struct CompiledPassBarrierPlan {
     rhi::BarrierBatch barriers;
 };
 
+struct CrossQueueSyncEdge {
+    u32 signalBatchIndex = 0u;
+    u32 waitBatchIndex = 0u;
+    rhi::QueueType signalQueue = rhi::QueueType::Graphics;
+    rhi::QueueType waitQueue = rhi::QueueType::AsyncCompute;
+    rhi::PipelineStage waitStage = rhi::PipelineStage::AllCommands;
+};
+
+struct SubmissionBatch {
+    u32 batchIndex = 0u;
+    rhi::QueueType queue = rhi::QueueType::Graphics;
+    std::vector<u32> execIndices;
+    std::vector<rhi::BarrierBatch> passBarriers;
+    rhi::BarrierBatch postBatchTransitions;
+};
+
 struct CompiledGraphReport {
     std::vector<u32> executionOrder;
     std::vector<u32> culledPasses;
     std::vector<CompiledPassBarrierPlan> passBarriers;
     rhi::BarrierBatch epilogueBarriers;
     AliasingPlan aliasing;
+    std::vector<SubmissionBatch> submissionBatches;
+    std::vector<CrossQueueSyncEdge> crossQueueSyncs;
+    u32 asyncComputePassCount = 0u;
+    bool hasAsyncComputeOverlap = false;
 };
 
 class RenderGraphContext {
@@ -101,6 +123,7 @@ public:
     void writeStorageTexture(RgTextureHandle texture,
                              rhi::PipelineStage stage = rhi::PipelineStage::ComputeShader);
     void writeColorAttachment(RgTextureHandle texture);
+    void readWriteColorAttachment(RgTextureHandle texture);
     void writeDepthAttachment(RgTextureHandle texture);
     void readTransferTexture(RgTextureHandle texture);
     void writeTransferTexture(RgTextureHandle texture);
@@ -116,14 +139,93 @@ private:
     u32 passIndex_ = 0u;
 };
 
+namespace detail {
+struct TransientPoolState;
+} // namespace detail
+
 // Holds transient GPU resources allocated for an executed RenderGraph frame.
 // Call release(device) once the submitted CommandList has finished executing on the GPU.
+// When the resources come from a TransientResourcePool (`pool` non-null), release() hands them
+// back to the pool (tagged with the current queue timelines) instead of destroying them.
 struct TransientAllocationSet {
     std::vector<rhi::TextureHandle> textures;
     std::vector<rhi::BufferHandle> buffers;
     std::vector<rhi::MemoryBlockHandle> memoryBlocks;
+    std::shared_ptr<detail::TransientPoolState> pool;
 
     void release(rhi::Device& device);
+};
+
+struct TransientPoolStats {
+    u32 idleMemoryBlocks = 0u;
+    u32 inUseMemoryBlocks = 0u;
+    u32 pooledAliasedTextures = 0u;
+    u32 idleBuffers = 0u;
+    u32 inUseBuffers = 0u;
+    u64 pooledMemoryBytes = 0ull;
+    u64 blockHits = 0ull;
+    u64 blockMisses = 0ull;
+    u64 textureHits = 0ull;
+    u64 textureMisses = 0ull;
+    u64 bufferHits = 0ull;
+    u64 bufferMisses = 0ull;
+};
+
+// Cross-frame cache of transient memory blocks, aliased textures and transient buffers.
+// Owned by the application/renderer (a RenderGraph is usually rebuilt every frame) and bound with
+// RenderGraph::setTransientResourcePool(). Entries are recycled only through
+// TransientAllocationSet::release() and are reused only once every queue timeline value that was
+// submitted before that release has completed, so a block can never be shared with a frame still
+// in flight. Entries idle for more than `maxIdleFrames` graph executions are destroyed.
+// Destroy the pool before the rhi::Device; sets released after the pool is gone are destroyed.
+class TransientResourcePool {
+public:
+    explicit TransientResourcePool(rhi::Device& device, u32 maxIdleFrames = 8u);
+    ~TransientResourcePool();
+
+    TransientResourcePool(const TransientResourcePool&) = delete;
+    TransientResourcePool& operator=(const TransientResourcePool&) = delete;
+    TransientResourcePool(TransientResourcePool&&) = delete;
+    TransientResourcePool& operator=(TransientResourcePool&&) = delete;
+
+    // Destroys idle entries not used during the last `maxIdleFrames` executions (0 = all idle
+    // entries whose GPU work has completed). In-flight entries are never touched.
+    void trim(u32 maxIdleFrames = 0u);
+    [[nodiscard]] TransientPoolStats stats() const;
+    [[nodiscard]] rhi::Device& device() const noexcept {
+        return *device_;
+    }
+
+private:
+    friend class RenderGraph;
+    rhi::Device* device_ = nullptr;
+    std::shared_ptr<detail::TransientPoolState> state_;
+};
+
+struct ExecutionReceipt {
+    TransientAllocationSet transients;
+    u64 graphicsTimelineValue = 0ull;
+    u64 computeTimelineValue = 0ull;
+    u64 transferTimelineValue = 0ull;
+    u32 submissionCount = 0u;
+    u32 crossQueueSyncCount = 0u;
+    u32 parallelRecordedBatches = 0u;
+
+    [[nodiscard]] Status waitAll(rhi::Device& device) const {
+        if (graphicsTimelineValue > 0ull) {
+            Status st = device.waitTimeline(rhi::QueueType::Graphics, graphicsTimelineValue);
+            if (!st.isOk()) return st;
+        }
+        if (computeTimelineValue > 0ull) {
+            Status st = device.waitTimeline(rhi::QueueType::AsyncCompute, computeTimelineValue);
+            if (!st.isOk()) return st;
+        }
+        if (transferTimelineValue > 0ull) {
+            Status st = device.waitTimeline(rhi::QueueType::Transfer, transferTimelineValue);
+            if (!st.isOk()) return st;
+        }
+        return Status::ok();
+    }
 };
 
 class RenderGraph {
@@ -140,6 +242,10 @@ public:
                   rhi::TextureLayout finalLayout = rhi::TextureLayout::Undefined);
 
     [[nodiscard]] RgBufferHandle createBuffer(std::string name, const rhi::BufferDesc& desc);
+    // Imported resources: an initial stage of None means "unknown prior GPU access" (e.g. a
+    // persistent resource written by the previous frame). The first access on each queue then
+    // waits on AllCommands/MemoryWrite. Imported textures always use that conservative rule
+    // (with `initialLayout` as the old layout of the first transition).
     [[nodiscard]] RgBufferHandle
     importBuffer(std::string name, rhi::BufferHandle handle, const rhi::BufferDesc& desc,
                  rhi::PipelineStage initialStage = rhi::PipelineStage::None,
@@ -160,12 +266,38 @@ public:
     }
 
     // Materialize transient resources, emit Sync2 barriers, record all alive passes & profiler
-    // timestamps, and return transient resources to be released after GPU completion.
+    // timestamps on a single command list, and return transient resources to release after GPU completion.
     [[nodiscard]] Result<TransientAllocationSet>
     execute(rhi::Device& device, rhi::CommandList& cmd, GpuProfiler* profiler = nullptr) const;
 
+    // Multi-queue execution with Timeline Semaphores: runs independent AsyncCompute passes
+    // concurrently with Graphics passes on the dedicated hardware compute queue when available.
+    // `externalWaits` are applied to the FIRST submission of EACH queue used by the graph (e.g.
+    // the previous frame's graphics and compute timelines).
+    // Set `enableParallelRecording = true` to record submission batches concurrently on a
+    // persistent worker-thread pool (each batch uses its own VkCommandPool). Pass execute
+    // callbacks must then be thread-safe with respect to each other. Profiling stays enabled:
+    // timestamp scopes are reserved up front on the calling thread.
+    [[nodiscard]] Result<ExecutionReceipt>
+    executeMultiQueue(rhi::Device& device, GpuProfiler* profiler = nullptr,
+                      std::span<const rhi::TimelineWait> externalWaits = {},
+                      bool enableParallelRecording = false) const;
+
+    // Optional cross-frame transient resource cache (not owned; survives clear()). nullptr =
+    // allocate and destroy transient memory every execution (previous behaviour).
+    void setTransientResourcePool(TransientResourcePool* pool) noexcept {
+        transientPool_ = pool;
+    }
+    [[nodiscard]] TransientResourcePool* transientResourcePool() const noexcept {
+        return transientPool_;
+    }
+
 private:
     friend class PassBuilder;
+
+    [[nodiscard]] Status materializeResources(rhi::Device& device, TransientAllocationSet& allocs,
+                                              std::vector<rhi::TextureHandle>& liveTextures,
+                                              std::vector<rhi::BufferHandle>& liveBuffers) const;
 
     struct TextureNode {
         std::string name;
@@ -220,6 +352,7 @@ private:
     std::vector<u32> texturePlacementIndex_;
     // Maps buffer index -> alive flag
     std::vector<bool> bufferUsed_;
+    TransientResourcePool* transientPool_ = nullptr;
 };
 
 } // namespace cyveyl::graph

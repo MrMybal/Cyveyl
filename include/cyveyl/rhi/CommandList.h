@@ -69,6 +69,7 @@ struct RenderingInfo {
     std::vector<RenderingAttachment> colorAttachments;
     bool hasDepthAttachment = false;
     RenderingAttachment depthAttachment{};
+    u32 viewMask = 0u; // Non-zero enables VK_KHR_multiview (e.g. 0x3u for stereo rendering)
 };
 
 struct BufferTextureCopyRegion {
@@ -95,9 +96,11 @@ public:
 
     virtual void setViewport(const Viewport& viewport) = 0;
     virtual void setScissor(const Rect2D& scissor) = 0;
+    virtual void setFragmentShadingRate(u32 fragmentWidth, u32 fragmentHeight) = 0;
 
     virtual void bindGraphicsPipeline(PipelineHandle pipeline) = 0;
     virtual void bindComputePipeline(PipelineHandle pipeline) = 0;
+    virtual void bindRayTracingPipeline(PipelineHandle pipeline) = 0;
 
     virtual void pushConstants(const void* data, u32 sizeBytes, u32 offsetBytes = 0u) = 0;
 
@@ -124,6 +127,7 @@ public:
 
     virtual void dispatch(u32 groupCountX, u32 groupCountY = 1u, u32 groupCountZ = 1u) = 0;
     virtual void dispatchIndirect(BufferHandle buffer, u64 offset = 0ull) = 0;
+    virtual void traceRays(PipelineHandle pipeline, u32 width, u32 height, u32 depth = 1u) = 0;
 
     virtual void fillBuffer(BufferHandle dst, u64 offset, u64 sizeBytes, u32 value) = 0;
     virtual void copyBuffer(BufferHandle src, BufferHandle dst, u64 sizeBytes,
@@ -143,6 +147,7 @@ public:
     virtual void beginDebugLabel(std::string_view label,
                                  const std::array<f32, 4>& color = {0.2f, 0.6f, 1.0f, 1.0f}) = 0;
     virtual void endDebugLabel() = 0;
+    virtual void writeBreadcrumb(u32 markerId) = 0;
 };
 
 } // namespace cyveyl::rhi

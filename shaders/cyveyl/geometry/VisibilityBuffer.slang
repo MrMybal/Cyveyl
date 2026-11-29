@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.material.OpenPbrBsdf;
+import cyveyl.material.MaterialSampling;
 #include "cyveyl/material/MaterialEval.slang"
 
 struct VisBufferPushConstants {
@@ -9,6 +10,8 @@ struct VisBufferPushConstants {
     GpuInstanceData* instances;
     GpuVisibleCluster* visibleClusters;
     GpuMaterial* materials;
+    uint passMode; // 0 = all, 1 = opaque only, 2 = translucent/transmissive only
+    uint pad0;
 };
 
 [[vk::push_constant]]
@@ -105,14 +108,16 @@ void msVisBuffer(
 
 void discardIfAlphaMasked(uint materialIndex, float2 uv) {
     GpuMaterial mat = pc.materials[materialIndex];
-    if ((mat.surfaceFlags & 2u) != 0u && mat.albedoTexIndex != 0xFFFFFFFFu &&
-        mat.samplerIndex != 0xFFFFFFFFu) {
-        float alpha = gSampledTextures[NonUniformResourceIndex(mat.albedoTexIndex)]
-                          .SampleLevel(gSamplers[NonUniformResourceIndex(mat.samplerIndex)], uv, 0.0)
-                          .a;
-        if (alpha < mat.alphaCutoff) {
-            discard;
-        }
+    bool isTransmissive = (mat.diffuseAndSubsurface.y > 0.01) || ((mat.surfaceFlags & 4u) != 0u);
+    if (pc.passMode == 1u && isTransmissive) {
+        discard;
+    }
+    if (pc.passMode == 2u && !isTransmissive) {
+        discard;
+    }
+    // Shared alpha test (MaterialSampling): identical to RayQuery traversal and HW any-hit
+    if (!materialAlphaTestPasses(mat, uv, 0.0)) {
+        discard;
     }
 }
 
@@ -210,7 +215,7 @@ void csDebugVisualize(uint3 tid : SV_DispatchThreadID) {
         float3 n0 = decodeMeshVertexNormal(mesh, v0);
         float3 n1 = decodeMeshVertexNormal(mesh, v1);
         float3 n2 = decodeMeshVertexNormal(mesh, v2);
-        float3 nWorld = normalize(mulMat4Dir(inst.modelMatrix, normalize(n0 + n1 + n2)));
+        float3 nWorld = transformNormalInvTranspose(inst.invModelMatrix, normalize(n0 + n1 + n2));
         outColor = nWorld * 0.5 + 0.5;
     } else if (dbgPc.debugMode == 5u) {
         // Linearized Reversed-Z depth

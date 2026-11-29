@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Lights;
 import cyveyl.material.SlabInterface;
 import cyveyl.material.OpenPbrBsdf;
 import cyveyl.material.MaterialSampling;
@@ -13,7 +14,7 @@ struct WavefrontTraceParams {
     GpuRayQueueItem* sortedRayQueue;
     uint* queueCounter;
     GpuMaterial* materials;
-    GpuRtLight* lights;
+    GpuLight* lights;
     GpuSkyParams* sky;
     GpuRtMeshData* rtMeshes;
     GpuRtInstanceData* rtInstances;
@@ -35,7 +36,15 @@ struct WavefrontTracePush {
 [[vk::push_constant]]
 ConstantBuffer<WavefrontTracePush> pc;
 
-// Stage 2: Compacted & Material-Sorted Wavefront Bounce Tracer -> populates initial ReSTIR GI reservoirs
+// Stage 2: Compacted & material-sorted wavefront bounce tracer -> INITIAL ReSTIR GI reservoirs.
+//
+// Radiance semantics (identical for sky misses and surface hits): the reservoir stores the
+// outgoing radiance Lo at the first secondary vertex x_s toward the visible point x_v, WITHOUT
+// the primary BSDF weight. ReSTIR GI (RestirGi.slang) applies f(x_v)·|cos|·W at resolve time.
+// Initial reservoir (Ouyang et al. 2021): M = 1, W = 1 / p_source(w) with p_source the solid
+// angle pdf of the primary BSDF sample (stored in the queue item). Delta primary samples
+// (smooth mirror/glass) cannot be re-evaluated: they are stored as non-reusable (W < 0) with
+// their final contribution primaryWeight·Lo.
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void csWavefrontTrace(uint3 tid : SV_DispatchThreadID) {
@@ -47,33 +56,59 @@ void csWavefrontTrace(uint3 tid : SV_DispatchThreadID) {
 
     GpuRayQueueItem item = p.sortedRayQueue[tid.x];
     uint pixelIdx = asuint(item.dirAndPixel.w);
+    uint rayFlags = asuint(item.metaAndRng.y);
+    if ((rayFlags & kRayFlagNull) != 0u) {
+        p.outGiReservoirs[pixelIdx] = emptyReservoirGi();
+        return;
+    }
+
     GpuSkyParams sky = p.sky[0];
     RngState rng = RngState(asuint(item.metaAndRng.w));
+    bool multiScale = (p.flags & 1u) != 0u;
+    bool sunIsNeeLight = (p.lightCount > 0u) && (lightType(p.lights[0]) == kLightDirectional);
 
     float3 rayOrigin = item.originAndTMin.xyz;
+    bool inMedium = (rayFlags & kRayFlagInMedium) != 0u;
     float3 rayDir = item.dirAndPixel.xyz;
     float3 primaryWeight = item.throughputAndKey.rgb;
+    float primaryPdf = item.metaAndRng.x;
+    bool primaryDelta = (rayFlags & kRayFlagDelta) != 0u;
+    uint primaryMaterial = asuint(item.metaAndRng.z);
+    float3 mediumSigmaA = inMedium ? computeBeerLambertSigmaA(p.materials[primaryMaterial]) : float3(0.0);
 
     // First bounce hit forms the ReSTIR GI sample point
-    RtSurfaceHit firstHit = traceClosestHit(p.tlasIndex, rayOrigin, rayDir, 1e-3, 1e5, p.rtMeshes,
+    RtSurfaceHit firstHit = traceClosestHit(p.tlasIndex, rayOrigin, rayDir, 1e-4, 1e5, p.rtMeshes,
                                             p.rtInstances, p.materials);
+    GpuReservoirGi gi = emptyReservoirGi();
     if (!firstHit.hit) {
-        float3 skyRad = evaluatePhysicalSky(rayDir, sky, (p.flags & 1u) != 0u);
-        GpuReservoirGi gi;
-        gi.samplePosAndM = float4(rayOrigin + rayDir * 1000.0, 1.0);
-        gi.sampleNormalAndW = float4(-rayDir, 1.0);
-        gi.sampleRadianceAndSum = float4(min(skyRad * primaryWeight, float3(32.0)),
-                                         luminanceRec709(skyRad * primaryWeight));
+        // The primary vertex already received the sun through ReSTIR DI unless the lobe was delta
+        float3 skyRad = evaluatePhysicalSkyWithCloudsEx(rayDir, sky, multiScale, 0.0,
+                                                        primaryDelta || !sunIsNeeLight);
+        if (inMedium) {
+            skyRad = float3(0.0); // a ray inside a closed medium cannot escape without a hit
+        }
+        if (primaryDelta) {
+            gi.sampleNormalAndW = float4(0.0, 0.0, 0.0, -1.0);
+            gi.sampleRadianceAndSum = float4(primaryWeight * skyRad, 0.0);
+        } else {
+            gi.samplePosAndM = float4(rayDir, 1.0);
+            gi.sampleNormalAndW = float4(0.0, 0.0, 0.0, 1.0 / max(primaryPdf, 1e-8));
+            gi.sampleRadianceAndSum = float4(skyRad, 0.0);
+        }
         p.outGiReservoirs[pixelIdx] = gi;
         return;
     }
 
-    // Multi-bounce path continuation from the first secondary hit (using unified OpenPBR BSDF)
-    float3 incomingAtFirstHit = float3(0.0);
+    // Segment transmittance x_v -> x_s (inside the primary object's medium) is folded into Lo
+    float3 segmentT = inMedium ? exp(-mediumSigmaA * firstHit.t) : float3(1.0);
+
+    // Multi-bounce path continuation from the first secondary hit (unified OpenPBR BSDF)
+    float3 Lo = float3(0.0);
     float3 subThroughput = float3(1.0);
     RtSurfaceHit hit = firstHit;
     float3 curDir = rayDir;
     uint bounces = max(1u, min(p.maxBounces, 5u));
+    bool prevSpecular = primaryDelta; // vertex that emitted curDir had no NEE for that lobe
 
     for (uint b = 0u; b < bounces; ++b) {
         ResolvedSurfaceMaterial rm = resolveMaterialTextures(
@@ -82,40 +117,38 @@ void csWavefrontTrace(uint3 tid : SV_DispatchThreadID) {
         OpenPbrSlab bsdf;
         bsdf.mat = mat;
 
-        incomingAtFirstHit += subThroughput * bsdf.emission();
+        Lo += subThroughput * bsdf.emission();
 
         float3 V = -curDir;
         float3 N = rm.normal;
         float3 T = rm.tangent;
         float3 B = rm.bitangent;
-        float3 offsetOrigin = hit.posCamRel + hit.geomNormal * 3e-3;
+        float3 P = hit.posCamRel;
 
-        // NEE at bounce vertex
-        if (p.lightCount > 0u) {
-            uint li = min(uint(rng.nextFloat() * float(p.lightCount)), p.lightCount - 1u);
-            float selectPdf = 1.0 / float(p.lightCount);
-            GpuRtLight l = p.lights[li];
-            uint lType = uint(l.posOrDirAndType.w + 0.5);
-            float3 L;
-            float maxDist = 1e5;
-            float3 lRad = l.colorAndIntensity.rgb * l.colorAndIntensity.w;
-            if (lType == 0u) {
-                L = normalize(l.posOrDirAndType.xyz);
-            } else {
-                float3 toL = l.posOrDirAndType.xyz - offsetOrigin;
-                float d2 = max(dot(toL, toL), 1e-4);
-                float d = sqrt(d2);
-                L = toL / d;
-                maxDist = max(d - 3e-3, 1e-3);
-                float rf = saturate(1.0 - pow(d / max(l.radiusAndRange.y, 0.1), 4.0));
-                lRad *= (rf * rf) / (d2 + 0.01);
-            }
-            float NdotL = max(dot(N, L), 0.0);
-            if (NdotL > 1e-4 &&
-                !traceShadowRay(p.tlasIndex, offsetOrigin, L, 1e-3, maxDist, p.rtMeshes,
-                                p.rtInstances, p.materials)) {
-                BsdfEval e = bsdf.eval(V, L, N, T, B);
-                incomingAtFirstHit += subThroughput * e.f * lRad * (NdotL / selectPdf);
+        // NEE at the bounce vertex (shared light model & selection; BSDF rays below never
+        // count analytic lights except after a delta lobe -> NEE weight is exactly 1)
+        bool didNee = false;
+        if (p.lightCount > 0u && !inMedium) {
+            didNee = true;
+            float pmf;
+            float total;
+            uint li = selectLight(p.lights, p.lightCount, P, rng.nextFloat(), pmf, total);
+            float2 uL = rng.nextFloat2();
+            if (li != 0xFFFFFFFFu && pmf > 0.0) {
+                LightSample ls = sampleLight(p.lights[li], P, uL);
+                float cosL = dot(N, ls.wi);
+                if (ls.valid && abs(cosL) > 1e-5) {
+                    BsdfEval e = bsdf.evalWithSide(V, ls.wi, N, T, B, hit.frontFace);
+                    if (any(e.f > float3(0.0))) {
+                        float3 so = offsetRayOrigin(P, hit.geomNormal, ls.wi);
+                        float maxDist = (ls.dist >= kLightInfiniteDistance) ? kLightInfiniteDistance
+                                                                            : ls.dist * (1.0 - 1e-4);
+                        if (!traceShadowRay(p.tlasIndex, so, ls.wi, 1e-4, maxDist, p.rtMeshes,
+                                            p.rtInstances, p.materials)) {
+                            Lo += subThroughput * e.f * ls.Li * (abs(cosL) / (pmf * ls.pdf));
+                        }
+                    }
+                }
             }
         }
 
@@ -123,38 +156,71 @@ void csWavefrontTrace(uint3 tid : SV_DispatchThreadID) {
             break;
         }
 
-        BsdfSample smp = bsdf.sample(V, N, T, B, rng.nextFloat2(), rng.nextFloat());
-        if (smp.pdf <= 1e-6 || all(smp.weight <= float3(1e-5))) {
+        BsdfSample smp = bsdf.sampleWithSide(V, N, T, B, rng.nextFloat2(), rng.nextFloat(),
+                                             hit.frontFace);
+        if (smp.pdf <= 0.0 || all(smp.weight <= float3(0.0))) {
             break;
         }
-        subThroughput *= clamp(smp.weight, float3(0.0), float3(6.0));
+        subThroughput *= smp.weight;
+        prevSpecular = smp.isDelta || !didNee;
         if (b >= 1u) {
-            float survive = clamp(max(subThroughput.r, max(subThroughput.g, subThroughput.b)), 0.1, 0.9);
+            float survive = clamp(max(subThroughput.r, max(subThroughput.g, subThroughput.b)), 0.1, 0.95);
             if (rng.nextFloat() > survive) {
                 break;
             }
             subThroughput /= survive;
         }
 
+        if (smp.isTransmission) {
+            inMedium = hit.frontFace;
+            mediumSigmaA = inMedium ? computeBeerLambertSigmaA(mat) : float3(0.0);
+        }
+        float3 nextOrigin = offsetRayOrigin(P, hit.geomNormal, smp.wi);
         curDir = smp.wi;
-        hit = traceClosestHit(p.tlasIndex, offsetOrigin, curDir, 1e-3, 1e5, p.rtMeshes,
-                              p.rtInstances, p.materials);
-        if (!hit.hit) {
-            float3 skyRad = evaluatePhysicalSky(curDir, sky, (p.flags & 1u) != 0u);
-            incomingAtFirstHit += subThroughput * skyRad;
+        RtSurfaceHit nextHit = traceClosestHit(p.tlasIndex, nextOrigin, curDir, 1e-4, 1e5, p.rtMeshes,
+                                               p.rtInstances, p.materials);
+        float tGeom = nextHit.hit ? nextHit.t : 1e30;
+        if (prevSpecular && !inMedium) {
+            // Analytic area lights are only reachable here after a delta lobe (no NEE for it)
+            for (uint li = 0u; li < p.lightCount; ++li) {
+                GpuLight l = p.lights[li];
+                if (!lightIsArea(l)) {
+                    continue;
+                }
+                float tl;
+                float3 Le;
+                float pdfL;
+                if (intersectAreaLight(l, nextOrigin, curDir, tGeom, tl, Le, pdfL)) {
+                    Lo += subThroughput * Le;
+                }
+            }
+        }
+        if (!nextHit.hit) {
+            if (!inMedium) {
+                Lo += subThroughput * evaluatePhysicalSkyWithCloudsEx(curDir, sky, multiScale, 0.0,
+                                                                      prevSpecular || !sunIsNeeLight);
+            }
             break;
         }
+        if (inMedium) {
+            subThroughput *= exp(-mediumSigmaA * nextHit.t);
+        }
+        hit = nextHit;
     }
 
-    float3 clampedBounceRad = min(max(incomingAtFirstHit, float3(0.0)), float3(32.0));
-    float3 indirectContrib = clampedBounceRad * primaryWeight;
+    Lo *= segmentT;
+    if (any(isnan(Lo)) || any(isinf(Lo))) {
+        Lo = float3(0.0);
+    }
+    Lo = max(Lo, float3(0.0));
 
-    GpuReservoirGi gi;
-    gi.samplePosAndM = float4(firstHit.posCamRel, 1.0);
-    gi.sampleNormalAndW = float4(firstHit.normal, 1.0);
-    // Store outgoing radiance at first secondary hit (for ReSTIR GI reuse, BSDF is re-evaluated)
-    // and weightSum initialized from luminance(indirectContrib).
-    gi.sampleRadianceAndSum =
-        float4(clampedBounceRad, max(luminanceRec709(indirectContrib), 1e-6));
+    if (primaryDelta) {
+        gi.sampleNormalAndW = float4(0.0, 0.0, 0.0, -1.0);
+        gi.sampleRadianceAndSum = float4(primaryWeight * Lo, 0.0);
+    } else {
+        gi.samplePosAndM = float4(firstHit.posCamRel, 1.0);
+        gi.sampleNormalAndW = float4(firstHit.normal, 1.0 / max(primaryPdf, 1e-8));
+        gi.sampleRadianceAndSum = float4(Lo, 0.0);
+    }
     p.outGiReservoirs[pixelIdx] = gi;
 }

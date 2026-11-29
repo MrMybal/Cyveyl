@@ -33,6 +33,7 @@ public struct GpuCameraData {
     public uint hizMipCount;
     public uint flags;
     public uint pad0;
+    public Mat4Col viewProjNoJitter;  // appended: unjittered current view-projection (offset 480, size 544)
 };
 
 // Reversed-Z infinite projection: z_ndc = near / linearDepth -> linearDepth = near / max(z_ndc, eps)
@@ -46,8 +47,11 @@ public float3 reconstructCameraRelativePos(float2 uv, float ndcDepth, GpuCameraD
     return world.xyz / max(abs(world.w), 1e-7) * (world.w >= 0.0 ? 1.0 : -1.0);
 }
 
+// Motion vector convention (used by EVERY consumer: TAA, FSR upscaler, SVGF, JointBilateral,
+// ReSTIR DI/GI, motion blur):  mv = prevUv - curUv  ->  history is fetched at  prevUv = uv + mv.
+// Both projections are jitter-free so the vector never contains the TAA sub-pixel jitter delta.
 public float2 computeMotionVector(float3 curCamRelPos, float3 prevCamRelPos, GpuCameraData cam) {
-    float4 curClip = mulMat4(cam.viewProj, float4(curCamRelPos, 1.0));
+    float4 curClip = mulMat4(cam.viewProjNoJitter, float4(curCamRelPos, 1.0));
     float4 prevClip = mulMat4(cam.prevViewProj, float4(prevCamRelPos, 1.0));
     float2 curUv = (curClip.xy / max(abs(curClip.w), 1e-6)) * 0.5 + 0.5;
     float2 prevUv = (prevClip.xy / max(abs(prevClip.w), 1e-6)) * 0.5 + 0.5;

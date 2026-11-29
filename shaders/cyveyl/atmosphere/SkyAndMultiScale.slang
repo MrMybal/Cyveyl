@@ -1,15 +1,31 @@
 module SkyAndMultiScale;
 
+import cyveyl.common.Bindless;
 import cyveyl.common.Sampling;
 
-// Matches cyveyl::scene::GpuSkyParams (80 bytes)
+// Matches cyveyl::scene::GpuSkyParams (112 bytes)
 public struct GpuSkyParams {
     public float4 sunDirAndIntensity;    // xyz = normalized dir to sun, w = sun radiance
     public float4 zenithColorAndScale;   // rgb = zenith tint, w = sky intensity scale
     public float4 horizonColorAndGround; // rgb = horizon tint, w = ground albedo
     public float4 planetCenterAndRadius; // xyz = cam-rel planet center (m), w = planet radius (m)
     public float4 atmosphereParams;      // x = atm thickness, y = rayleighH, z = mieH, w = mieG
+    public uint iblEnvSampledIndex;      // equirectangular HDR environment (0xFFFFFFFF = procedural sky)
+    public uint iblIrradianceSampledIndex;
+    public uint iblSpecularSampledIndex;
+    public uint iblSamplerIndex;
+    public float4 iblParams; // x = intensity, y = maxSpecularMip, z = rotationRad, w = pad
 };
+
+float2 skyDirToEquirectUv(float3 dir, float rotRad) {
+    float3 d = normalize(dir);
+    float c = cos(rotRad);
+    float s = sin(rotRad);
+    float3 dr = float3(d.x * c - d.z * s, d.y, d.x * s + d.z * c);
+    float u = atan2(dr.z, dr.x) / (2.0 * kPi) + 0.5;
+    float v = acos(clamp(dr.y, -1.0, 1.0)) / kPi;
+    return float2(u, v);
+}
 
 float2 intersectSphere(float3 ro, float3 rd, float3 center, float radius) {
     float3 oc = ro - center;
@@ -23,18 +39,126 @@ float2 intersectSphere(float3 ro, float3 rd, float3 center, float radius) {
     return float2(-b - h, -b + h);
 }
 
-float rayleighPhase(float cosTheta) {
+public float rayleighPhase(float cosTheta) {
     return (3.0 / (16.0 * kPi)) * (1.0 + cosTheta * cosTheta);
 }
 
-float henyeyGreensteinPhase(float cosTheta, float g) {
+public float henyeyGreensteinPhase(float cosTheta, float g) {
     float g2 = g * g;
     float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
     return (1.0 - g2) / (4.0 * kPi * pow(denom, 1.5));
 }
 
+float hash31(float3 p) {
+    p = frac(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return frac((p.x + p.y) * p.z);
+}
+
+float valueNoise3D(float3 p) {
+    float3 i = floor(p);
+    float3 f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31(i + float3(0, 0, 0));
+    float n100 = hash31(i + float3(1, 0, 0));
+    float n010 = hash31(i + float3(0, 1, 0));
+    float n110 = hash31(i + float3(1, 1, 0));
+    float n001 = hash31(i + float3(0, 0, 1));
+    float n101 = hash31(i + float3(1, 0, 1));
+    float n011 = hash31(i + float3(0, 1, 1));
+    float n111 = hash31(i + float3(1, 1, 1));
+    float nx00 = lerp(n000, n100, f.x);
+    float nx10 = lerp(n010, n110, f.x);
+    float nx01 = lerp(n001, n101, f.x);
+    float nx11 = lerp(n011, n111, f.x);
+    float nxy0 = lerp(nx00, nx10, f.y);
+    float nxy1 = lerp(nx01, nx11, f.y);
+    return lerp(nxy0, nxy1, f.z);
+}
+
+public float fbm3D(float3 p) {
+    float sum = 0.0;
+    float amp = 0.5;
+    for (int i = 0; i < 4; ++i) {
+        sum += amp * valueNoise3D(p);
+        p = p * 2.03 + float3(13.1, 7.7, 5.3);
+        amp *= 0.5;
+    }
+    return sum;
+}
+
+// Physically-based volumetric clouds layer (1.5 km - 3.8 km) coupled to GpuSkyParams
+// Returns float4(inscatteredRadiance.rgb, transmittance)
+public float4 evaluateVolumetricClouds(float3 rayDir, GpuSkyParams sky, float coverage) {
+    float3 dir = normalize(rayDir);
+    if (dir.y <= 0.025 || coverage <= 0.01) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    float3 sunDir = normalize(sky.sunDirAndIntensity.xyz);
+    float sunCos = dot(dir, sunDir);
+    float phase = lerp(henyeyGreensteinPhase(sunCos, -0.25),
+                       henyeyGreensteinPhase(sunCos, 0.72), 0.72);
+
+    const float cloudBottomKm = 1.5;
+    const float cloudTopKm = 3.8;
+    float tStart = cloudBottomKm / dir.y;
+    float tEnd = min(cloudTopKm / dir.y, 45.0);
+    if (tEnd <= tStart) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    const int kSteps = 12;
+    float dt = (tEnd - tStart) / float(kSteps);
+    float transmittance = 1.0;
+    float3 accumLight = float3(0.0);
+    float3 sunColor = float3(1.0, 0.96, 0.88) * max(sky.sunDirAndIntensity.w, 0.5) * 1.6;
+    float3 ambientSky = lerp(sky.horizonColorAndGround.rgb, sky.zenithColorAndScale.rgb, 0.5) *
+                        sky.zenithColorAndScale.w * 0.45;
+
+    for (int i = 0; i < kSteps; ++i) {
+        float t = tStart + (float(i) + 0.5) * dt;
+        float3 pKm = dir * t;
+        float hNorm = saturate((pKm.y - cloudBottomKm) / (cloudTopKm - cloudBottomKm));
+        float heightProfile = smoothstep(0.0, 0.22, hNorm) * (1.0 - smoothstep(0.68, 1.0, hNorm));
+        float n = fbm3D(pKm * 0.35 + float3(0.7, 0.0, 1.3));
+        float density = saturate((n - (1.0 - clamp(coverage, 0.0, 0.95))) * 3.2) * heightProfile;
+        if (density > 1e-4) {
+            // Coarse shadow step toward sun for self-shadowing & Beer-Powder silver lining
+            float3 sunSampleP = pKm + sunDir * 0.75;
+            float sunN = fbm3D(sunSampleP * 0.35 + float3(0.7, 0.0, 1.3));
+            float sunDens = saturate((sunN - (1.0 - clamp(coverage, 0.0, 0.95))) * 3.2);
+            float opticalSun = sunDens * 2.2;
+            float beerPowder = exp(-opticalSun) * (1.0 - 0.65 * exp(-opticalSun * 2.0));
+
+            float sigmaT = density * 1.45;
+            float stepTrans = exp(-sigmaT * dt);
+            float3 scatter = sunColor * (beerPowder * phase * 2.5 + 0.12) +
+                             ambientSky * (0.4 + 0.6 * hNorm);
+            accumLight += transmittance * scatter * (1.0 - stepTrans);
+            transmittance *= stepTrans;
+            if (transmittance < 0.02) {
+                transmittance = 0.0;
+                break;
+            }
+        }
+    }
+
+    // Smooth horizon aerial fade
+    float horizonFade = smoothstep(0.025, 0.14, dir.y);
+    return float4(accumLight * horizonFade, lerp(1.0, transmittance, horizonFade));
+}
+
 // Physical sky-atmosphere + multi-scale planetary/space evaluation (Hillaire-inspired single scatter)
+// includeSunDisk = false removes the decorative sun disk: path tracers that sample the sun as the
+// directional NEE light must not add it again to BSDF-sampled rays (double counting).
 public float3 evaluatePhysicalSky(float3 rayDir, GpuSkyParams sky, bool multiScaleSpace) {
+    return evaluatePhysicalSkyEx(rayDir, sky, multiScaleSpace, true);
+}
+
+public float3 evaluatePhysicalSkyEx(float3 rayDir, GpuSkyParams sky, bool multiScaleSpace,
+                                    bool includeSunDisk) {
+    float sunDiskScale = includeSunDisk ? 1.0 : 0.0;
     float3 dir = normalize(rayDir);
     float3 sunDir = normalize(sky.sunDirAndIntensity.xyz);
     float sunCos = dot(dir, sunDir);
@@ -50,7 +174,7 @@ public float3 evaluatePhysicalSky(float3 rayDir, GpuSkyParams sky, bool multiSca
                           float3(sky.horizonColorAndGround.w), g);
         }
         float mie = henyeyGreensteinPhase(sunCos, clamp(sky.atmosphereParams.w, 0.0, 0.92));
-        float sunDisk = smoothstep(0.9992, 0.9998, sunCos) * 20.0;
+        float sunDisk = smoothstep(0.9992, 0.9998, sunCos) * 20.0 * sunDiskScale;
         float3 sunContrib = float3(1.0, 0.95, 0.86) * (mie * 0.6 + sunDisk) *
                             max(sky.sunDirAndIntensity.w, 0.0) * 0.25;
         return max(float3(0.0), skyCol * sky.zenithColorAndScale.w + sunContrib);
@@ -71,7 +195,8 @@ public float3 evaluatePhysicalSky(float3 rayDir, GpuSkyParams sky, bool multiSca
     float starHash = frac(sin(dot(starCell, float3(12.9898, 78.233, 37.719))) * 43758.5453);
     float starBright = smoothstep(0.996, 1.0, starHash) * 0.85;
     float3 spaceRadiance = float3(0.002, 0.003, 0.006) + float3(starBright);
-    float sunDisk = smoothstep(0.9994, 0.9999, sunCos) * 25.0 * max(sky.sunDirAndIntensity.w, 0.0);
+    float sunDisk = smoothstep(0.9994, 0.9999, sunCos) * 25.0 * max(sky.sunDirAndIntensity.w, 0.0) *
+                    sunDiskScale;
     spaceRadiance += float3(1.0, 0.96, 0.90) * sunDisk;
 
     if (atmHitKm.y <= 0.0) {
@@ -144,8 +269,41 @@ public float3 evaluatePhysicalSky(float3 rayDir, GpuSkyParams sky, bool multiSca
     return inscatter + surfaceCol * transmittance;
 }
 
-// Fast diffuse + specular hemispherical sky ambient approximation for Pure Raster IBL
+// Physical sky + optional coupled volumetric clouds layer (or HDRI environment when bound)
+public float3 evaluatePhysicalSkyWithClouds(float3 rayDir, GpuSkyParams sky, bool multiScaleSpace,
+                                            float cloudCoverage) {
+    return evaluatePhysicalSkyWithCloudsEx(rayDir, sky, multiScaleSpace, cloudCoverage, true);
+}
+
+public float3 evaluatePhysicalSkyWithCloudsEx(float3 rayDir, GpuSkyParams sky, bool multiScaleSpace,
+                                              float cloudCoverage, bool includeSunDisk) {
+    if (!multiScaleSpace && sky.iblEnvSampledIndex != 0xFFFFFFFFu &&
+        sky.iblSamplerIndex != 0xFFFFFFFFu) {
+        float2 uv = skyDirToEquirectUv(rayDir, sky.iblParams.z);
+        float3 envCol = gSampledTextures[NonUniformResourceIndex(sky.iblEnvSampledIndex)]
+                            .SampleLevel(gSamplers[NonUniformResourceIndex(sky.iblSamplerIndex)],
+                                         uv, 0.0)
+                            .rgb;
+        return max(float3(0.0), envCol * max(sky.iblParams.x, 0.0));
+    }
+    float3 baseSky = evaluatePhysicalSkyEx(rayDir, sky, multiScaleSpace, includeSunDisk);
+    if (cloudCoverage > 0.01 && !multiScaleSpace) {
+        float4 clouds = evaluateVolumetricClouds(rayDir, sky, cloudCoverage);
+        return baseSky * clouds.a + clouds.rgb;
+    }
+    return baseSky;
+}
+
+// Diffuse irradiance IBL (samples prefiltered HDRI irradiance map when bound, else sky approximation)
 public float3 evaluateSkyAmbientIrradiance(float3 N, GpuSkyParams sky) {
+    if (sky.iblIrradianceSampledIndex != 0xFFFFFFFFu && sky.iblSamplerIndex != 0xFFFFFFFFu) {
+        float2 uv = skyDirToEquirectUv(N, sky.iblParams.z);
+        float3 irr = gSampledTextures[NonUniformResourceIndex(sky.iblIrradianceSampledIndex)]
+                         .SampleLevel(gSamplers[NonUniformResourceIndex(sky.iblSamplerIndex)], uv,
+                                      0.0)
+                         .rgb;
+        return max(float3(0.0), irr * max(sky.iblParams.x, 0.0));
+    }
     float up = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
     float3 skyTop = sky.zenithColorAndScale.rgb * sky.zenithColorAndScale.w;
     float3 skyHor = sky.horizonColorAndGround.rgb * sky.zenithColorAndScale.w;
@@ -153,4 +311,22 @@ public float3 evaluateSkyAmbientIrradiance(float3 N, GpuSkyParams sky) {
     float3 lower = lerp(ground, skyHor * 0.7, clamp(up * 2.0, 0.0, 1.0));
     float3 upper = lerp(skyHor * 0.7, skyTop, clamp((up - 0.5) * 2.0, 0.0, 1.0));
     return (up < 0.5) ? lower : upper;
+}
+
+// Prefiltered GGX Specular IBL (uses mip-chain prefiltered HDRI when bound, else sky+clouds fallback)
+public float3 evaluateIblSpecular(float3 R, float roughness, GpuSkyParams sky, bool multiScaleSpace,
+                                  float cloudCoverage) {
+    if (!multiScaleSpace && sky.iblSpecularSampledIndex != 0xFFFFFFFFu &&
+        sky.iblSamplerIndex != 0xFFFFFFFFu) {
+        float2 uv = skyDirToEquirectUv(R, sky.iblParams.z);
+        float mip = clamp(roughness, 0.0, 1.0) * max(sky.iblParams.y, 0.0);
+        float3 spec = gSampledTextures[NonUniformResourceIndex(sky.iblSpecularSampledIndex)]
+                          .SampleLevel(gSamplers[NonUniformResourceIndex(sky.iblSamplerIndex)], uv,
+                                       mip)
+                          .rgb;
+        return max(float3(0.0), spec * max(sky.iblParams.x, 0.0));
+    }
+    float3 reflSky = evaluatePhysicalSkyWithClouds(R, sky, multiScaleSpace, cloudCoverage);
+    float3 irr = evaluateSkyAmbientIrradiance(R, sky);
+    return lerp(reflSky, irr, roughness * roughness);
 }

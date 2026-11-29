@@ -1,12 +1,20 @@
 #include "cyveyl/scene/GpuScene.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 
 namespace cyveyl::scene {
 
 namespace {
+
+// Globally unique (across every GpuScene instance) so RtScene can never confuse two meshes that
+// happen to share an index in two different scenes.
+u64 nextGlobalGeometryVersion() noexcept {
+    static std::atomic<u64> sCounter{1ull};
+    return sCounter.fetch_add(1ull, std::memory_order_relaxed);
+}
 
 cyprisme::Mat4 invertRigidScaleMat4(const cyprisme::Vec3& t, const cyprisme::Quat& qIn,
                                     const cyprisme::Vec3& s) noexcept {
@@ -24,6 +32,128 @@ cyprisme::Mat4 invertRigidScaleMat4(const cyprisme::Vec3& t, const cyprisme::Qua
     return cyprisme::multiply(cyprisme::multiply(scaleInv, rotInv), transInv);
 }
 
+u16 floatToHalfBits(f32 value) noexcept {
+    u32 f = 0u;
+    std::memcpy(&f, &value, sizeof(f));
+    const u32 sign = (f >> 16u) & 0x8000u;
+    const i32 exp = static_cast<i32>((f >> 23u) & 0xFFu) - 127 + 15;
+    const u32 mant = f & 0x7FFFFFu;
+    if (exp <= 0) {
+        return static_cast<u16>(sign);
+    }
+    if (exp >= 31) {
+        return static_cast<u16>(sign | 0x7C00u);
+    }
+    return static_cast<u16>(sign | (static_cast<u32>(exp) << 10u) | (mant >> 13u));
+}
+
+u32 packHalf2x16(f32 x, f32 y) noexcept {
+    return static_cast<u32>(floatToHalfBits(x)) | (static_cast<u32>(floatToHalfBits(y)) << 16u);
+}
+
+// CPU flattening of all resident Cyprisme pages into contiguous GPU streams (shared by the sync
+// and async upload paths). Page order == asset.pages order; vertices of page k start right after
+// the vertices of pages 0..k-1 (RtScene / SkeletalRefitPipeline rely on this exact ordering).
+struct FlattenedMesh {
+    std::vector<cyprisme::gpu::GpuMeshlet> meshlets;
+    std::vector<u32> meshletLodLevels;
+    std::unordered_map<u32, u32> pageMeshletBase;
+    std::vector<u32> meshletVertices;
+    std::vector<u8> meshletTriangles;
+    std::vector<cyprisme::gpu::GpuPositionFloat4> posF32;
+    std::vector<cyprisme::gpu::GpuPositionQuantized> posQ16;
+    std::vector<cyprisme::gpu::GpuPositionQuantized21> posQ21;
+    std::vector<cyprisme::gpu::GpuVertexAttribQuantized> attribs;
+    u32 minResidentLod = 0u;
+
+    const void* posPtr = nullptr;
+    u64 posBytes = 0ull;
+    u32 vertexCount = 0u;
+};
+
+Status flattenAsset(const cyprisme::CyprismeAsset& asset, FlattenedMesh& out) {
+    if (asset.pages.empty()) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "CyprismeAsset has no resident meshlet pages");
+    }
+    const auto posMode = asset.quantization.positionMode;
+    u32 minResidentLod = 0xFFFFFFFFu;
+
+    for (const auto& page : asset.pages) {
+        out.pageMeshletBase[page.pageIndex] = static_cast<u32>(out.meshlets.size());
+        const u32 baseVertex =
+            (posMode == cyprisme::PositionQuantizationMode::Float32)
+                ? static_cast<u32>(out.posF32.size())
+                : (posMode == cyprisme::PositionQuantizationMode::Unorm21
+                       ? static_cast<u32>(out.posQ21.size())
+                       : static_cast<u32>(out.posQ16.size()));
+        const u32 baseMeshletVertex = static_cast<u32>(out.meshletVertices.size());
+        const u32 baseMeshletTriangle = static_cast<u32>(out.meshletTriangles.size());
+
+        for (const u32 v : page.meshletVertices) {
+            out.meshletVertices.push_back(v + baseVertex);
+        }
+        out.meshletTriangles.insert(out.meshletTriangles.end(), page.meshletTriangles.begin(),
+                                    page.meshletTriangles.end());
+
+        if (posMode == cyprisme::PositionQuantizationMode::Float32) {
+            out.posF32.insert(out.posF32.end(), page.positionsFloat.begin(),
+                              page.positionsFloat.end());
+        } else if (posMode == cyprisme::PositionQuantizationMode::Unorm21) {
+            out.posQ21.insert(out.posQ21.end(), page.positionsQ21.begin(), page.positionsQ21.end());
+        } else {
+            out.posQ16.insert(out.posQ16.end(), page.positionsQ16.begin(), page.positionsQ16.end());
+        }
+
+        if (!page.attributes.empty()) {
+            out.attribs.insert(out.attribs.end(), page.attributes.begin(), page.attributes.end());
+        } else {
+            const auto enc = cyprisme::encodeOctahedralNormal({0.0f, 1.0f, 0.0f});
+            cyprisme::gpu::GpuVertexAttribQuantized def{};
+            def.normalOctPacked = static_cast<u32>(static_cast<u16>(enc.x)) |
+                                  (static_cast<u32>(static_cast<u16>(enc.y)) << 16u);
+            def.colorAndFlags = 0xFFFFFFFFu;
+            out.attribs.resize(out.attribs.size() + page.vertexCount, def);
+        }
+
+        for (auto m : page.meshlets) {
+            m.vertexOffset += baseMeshletVertex;
+            m.triangleOffset += baseMeshletTriangle;
+            u32 lod = page.lodMin;
+            if (m.groupIndex < asset.dagGroups.size()) {
+                lod = asset.dagGroups[m.groupIndex].lodLevel;
+            }
+            minResidentLod = std::min(minResidentLod, lod);
+            out.meshlets.push_back(m);
+            out.meshletLodLevels.push_back(lod);
+        }
+    }
+
+    if (out.meshlets.empty()) {
+        return Status::error(StatusCode::InvalidArgument, "CyprismeAsset contains zero meshlets");
+    }
+    out.minResidentLod = (minResidentLod == 0xFFFFFFFFu) ? 0u : minResidentLod;
+
+    while ((out.meshletTriangles.size() % 4u) != 0u) {
+        out.meshletTriangles.push_back(0u);
+    }
+
+    if (posMode == cyprisme::PositionQuantizationMode::Float32) {
+        out.posPtr = out.posF32.data();
+        out.posBytes = out.posF32.size() * sizeof(cyprisme::gpu::GpuPositionFloat4);
+        out.vertexCount = static_cast<u32>(out.posF32.size());
+    } else if (posMode == cyprisme::PositionQuantizationMode::Unorm21) {
+        out.posPtr = out.posQ21.data();
+        out.posBytes = out.posQ21.size() * sizeof(cyprisme::gpu::GpuPositionQuantized21);
+        out.vertexCount = static_cast<u32>(out.posQ21.size());
+    } else {
+        out.posPtr = out.posQ16.data();
+        out.posBytes = out.posQ16.size() * sizeof(cyprisme::gpu::GpuPositionQuantized);
+        out.vertexCount = static_cast<u32>(out.posQ16.size());
+    }
+    return Status::ok();
+}
+
 } // namespace
 
 GpuScene::GpuScene(rhi::Device& device) : device_(device) {}
@@ -33,35 +163,51 @@ GpuScene::~GpuScene() {
 }
 
 void GpuScene::clear() {
+    // GPU-safe teardown: frames may still be in flight, every buffer is retired (never destroyed
+    // directly) so the device frees it once all previously submitted work completed.
+    for (auto& pending : pendingAsyncUploads_) {
+        retireUploadedMesh(pending.stagedMesh);
+    }
+    pendingAsyncUploads_.clear();
     for (auto& m : meshes_) {
-        device_.destroyBuffer(m.meshletsBuf);
-        device_.destroyBuffer(m.meshletVerticesBuf);
-        device_.destroyBuffer(m.meshletTrianglesBuf);
-        device_.destroyBuffer(m.positionsBuf);
-        device_.destroyBuffer(m.attributesBuf);
-        device_.destroyBuffer(m.dagNodesBuf);
+        retireUploadedMesh(m);
     }
     meshes_.clear();
     instances_.clear();
-    device_.destroyBuffer(cameraBuffer_);
-    device_.destroyBuffer(meshesBuffer_);
-    device_.destroyBuffer(instancesBuffer_);
-    device_.destroyBuffer(clusterTasksBuffer_);
-    device_.destroyBuffer(materialsBuffer_);
-    device_.destroyBuffer(lightsBuffer_);
-    device_.destroyBuffer(skyBuffer_);
-    cameraBuffer_ = {};
-    meshesBuffer_ = {};
-    instancesBuffer_ = {};
-    clusterTasksBuffer_ = {};
-    materialsBuffer_ = {};
-    lightsBuffer_ = {};
-    skyBuffer_ = {};
+    clearMassiveInstanceBatches();
+    auto retire = [this](rhi::BufferHandle& h) {
+        if (h.valid()) {
+            device_.retireBuffer(h);
+        }
+        h = {};
+    };
+    for (u32 s = 0u; s < kMaxFrameSlots; ++s) {
+        retire(cameraBuffer_[s]);
+        retire(meshesBuffer_[s]);
+        retire(instancesBuffer_[s]);
+        retire(clusterTasksBuffer_[s]);
+        retire(materialsBuffer_[s]);
+        retire(lightsBuffer_[s]);
+        retire(skyBuffer_[s]);
+        retire(decalsBuffer_[s]);
+        retire(massiveBatchesBuffer_[s]);
+        meshesSlotVersion_[s] = 0ull;
+        materialsSlotVersion_[s] = 0ull;
+        clusterTasksSlotVersion_[s] = 0ull;
+    }
     materials_.clear();
     lights_.clear();
+    decals_.clear();
+    clusterTasksCpu_.clear();
+    activeFrameSlot_ = 0u;
     totalClusterTasks_ = 0u;
-    meshesDirty_ = true;
-    materialsDirty_ = true;
+    massiveTotalInstances_ = 0u;
+    massiveBaseInstanceOffset_ = 0u;
+    ++meshesVersion_;
+    ++materialsVersion_;
+    ++clusterTasksVersion_;
+    clusterTasksDirty_ = true;
+    ++contentVersion_;
 }
 
 void GpuScene::destroyUploadedMesh(UploadedMesh& um) {
@@ -79,87 +225,22 @@ void GpuScene::destroyUploadedMesh(UploadedMesh& um) {
     um.dagNodesBuf = {};
 }
 
+void GpuScene::retireUploadedMesh(UploadedMesh& um) {
+    for (rhi::BufferHandle* h : {&um.meshletsBuf, &um.meshletVerticesBuf, &um.meshletTrianglesBuf,
+                                 &um.positionsBuf, &um.attributesBuf, &um.dagNodesBuf}) {
+        if (h->valid()) {
+            device_.retireBuffer(*h);
+        }
+        *h = {};
+    }
+}
+
 Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMesh(const cyprisme::CyprismeAsset& asset,
                                                            std::string_view debugName) {
-    if (asset.pages.empty()) {
-        return Result<UploadedMesh>::error(StatusCode::InvalidArgument,
-                                           "CyprismeAsset has no resident meshlet pages");
-    }
-
-    // Flatten all resident pages into contiguous GPU streams while preserving exact Cyprisme POD structs.
-    std::vector<cyprisme::gpu::GpuMeshlet> allMeshlets;
-    std::vector<u32> allMeshletLodLevels;
-    std::unordered_map<u32, u32> pageMeshletBase;
-    std::vector<u32> allMeshletVertices;
-    std::vector<u8> allMeshletTriangles;
-    std::vector<cyprisme::gpu::GpuPositionFloat4> allPosF32;
-    std::vector<cyprisme::gpu::GpuPositionQuantized> allPosQ16;
-    std::vector<cyprisme::gpu::GpuPositionQuantized21> allPosQ21;
-    std::vector<cyprisme::gpu::GpuVertexAttribQuantized> allAttribs;
-
-    const auto posMode = asset.quantization.positionMode;
-    u32 minResidentLod = 0xFFFFFFFFu;
-
-    for (const auto& page : asset.pages) {
-        pageMeshletBase[page.pageIndex] = static_cast<u32>(allMeshlets.size());
-        const u32 baseVertex =
-            (posMode == cyprisme::PositionQuantizationMode::Float32)
-                ? static_cast<u32>(allPosF32.size())
-                : (posMode == cyprisme::PositionQuantizationMode::Unorm21
-                       ? static_cast<u32>(allPosQ21.size())
-                       : static_cast<u32>(allPosQ16.size()));
-        const u32 baseMeshletVertex = static_cast<u32>(allMeshletVertices.size());
-        const u32 baseMeshletTriangle = static_cast<u32>(allMeshletTriangles.size());
-
-        for (const u32 v : page.meshletVertices) {
-            allMeshletVertices.push_back(v + baseVertex);
-        }
-        allMeshletTriangles.insert(allMeshletTriangles.end(), page.meshletTriangles.begin(),
-                                   page.meshletTriangles.end());
-
-        if (posMode == cyprisme::PositionQuantizationMode::Float32) {
-            allPosF32.insert(allPosF32.end(), page.positionsFloat.begin(),
-                             page.positionsFloat.end());
-        } else if (posMode == cyprisme::PositionQuantizationMode::Unorm21) {
-            allPosQ21.insert(allPosQ21.end(), page.positionsQ21.begin(), page.positionsQ21.end());
-        } else {
-            allPosQ16.insert(allPosQ16.end(), page.positionsQ16.begin(), page.positionsQ16.end());
-        }
-
-        if (!page.attributes.empty()) {
-            allAttribs.insert(allAttribs.end(), page.attributes.begin(), page.attributes.end());
-        } else {
-            const auto enc = cyprisme::encodeOctahedralNormal({0.0f, 1.0f, 0.0f});
-            cyprisme::gpu::GpuVertexAttribQuantized def{};
-            def.normalOctPacked = static_cast<u32>(static_cast<u16>(enc.x)) |
-                                  (static_cast<u32>(static_cast<u16>(enc.y)) << 16u);
-            def.colorAndFlags = 0xFFFFFFFFu;
-            allAttribs.resize(allAttribs.size() + page.vertexCount, def);
-        }
-
-        for (auto m : page.meshlets) {
-            m.vertexOffset += baseMeshletVertex;
-            m.triangleOffset += baseMeshletTriangle;
-            u32 lod = page.lodMin;
-            if (m.groupIndex < asset.dagGroups.size()) {
-                lod = asset.dagGroups[m.groupIndex].lodLevel;
-            }
-            minResidentLod = std::min(minResidentLod, lod);
-            allMeshlets.push_back(m);
-            allMeshletLodLevels.push_back(lod);
-        }
-    }
-
-    if (allMeshlets.empty()) {
-        return Result<UploadedMesh>::error(StatusCode::InvalidArgument,
-                                           "CyprismeAsset contains zero meshlets");
-    }
-    if (minResidentLod == 0xFFFFFFFFu) {
-        minResidentLod = 0u;
-    }
-
-    while ((allMeshletTriangles.size() % 4u) != 0u) {
-        allMeshletTriangles.push_back(0u);
+    FlattenedMesh flat{};
+    Status flatSt = flattenAsset(asset, flat);
+    if (!flatSt.isOk()) {
+        return flatSt;
     }
 
     auto uploadGpuBuf = [&](const void* src, u64 bytes,
@@ -168,7 +249,7 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMesh(const cyprisme::Cypri
         rhi::BufferDesc bd{};
         bd.size = allocBytes;
         bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
-                   rhi::BufferUsage::TransferDst;
+                   rhi::BufferUsage::TransferDst | rhi::BufferUsage::TransferSrc;
         bd.memory = rhi::MemoryUsage::GpuOnly;
         bd.debugName = std::string(debugName) + "." + suffix;
         auto hRes = device_.createBuffer(bd);
@@ -187,61 +268,44 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMesh(const cyprisme::Cypri
 
     UploadedMesh um{};
     um.localSphere = asset.boundingSphere;
-    um.meshletLodLevels = std::move(allMeshletLodLevels);
-    um.pageMeshletBase = std::move(pageMeshletBase);
-    um.minResidentLod = minResidentLod;
+    um.meshletLodLevels = std::move(flat.meshletLodLevels);
+    um.pageMeshletBase = std::move(flat.pageMeshletBase);
+    um.minResidentLod = flat.minResidentLod;
     um.assetCopy = asset;
 
     auto cleanup = [&]() { destroyUploadedMesh(um); };
 
     auto bMeshlets = uploadGpuBuf(
-        allMeshlets.data(), allMeshlets.size() * sizeof(cyprisme::gpu::GpuMeshlet), "Meshlets");
+        flat.meshlets.data(), flat.meshlets.size() * sizeof(cyprisme::gpu::GpuMeshlet), "Meshlets");
     if (!bMeshlets) return bMeshlets.status();
     um.meshletsBuf = bMeshlets.value();
 
-    auto bMVerts = uploadGpuBuf(allMeshletVertices.data(), allMeshletVertices.size() * sizeof(u32),
-                                "MeshletVertices");
+    auto bMVerts = uploadGpuBuf(flat.meshletVertices.data(),
+                                flat.meshletVertices.size() * sizeof(u32), "MeshletVertices");
     if (!bMVerts) {
         cleanup();
         return bMVerts.status();
     }
     um.meshletVerticesBuf = bMVerts.value();
 
-    auto bMTris =
-        uploadGpuBuf(allMeshletTriangles.data(), allMeshletTriangles.size(), "MeshletTriangles");
+    auto bMTris = uploadGpuBuf(flat.meshletTriangles.data(), flat.meshletTriangles.size(),
+                               "MeshletTriangles");
     if (!bMTris) {
         cleanup();
         return bMTris.status();
     }
     um.meshletTrianglesBuf = bMTris.value();
 
-    const void* posPtr = nullptr;
-    u64 posBytes = 0ull;
-    u32 vertexCount = 0u;
-    if (posMode == cyprisme::PositionQuantizationMode::Float32) {
-        posPtr = allPosF32.data();
-        posBytes = allPosF32.size() * sizeof(cyprisme::gpu::GpuPositionFloat4);
-        vertexCount = static_cast<u32>(allPosF32.size());
-    } else if (posMode == cyprisme::PositionQuantizationMode::Unorm21) {
-        posPtr = allPosQ21.data();
-        posBytes = allPosQ21.size() * sizeof(cyprisme::gpu::GpuPositionQuantized21);
-        vertexCount = static_cast<u32>(allPosQ21.size());
-    } else {
-        posPtr = allPosQ16.data();
-        posBytes = allPosQ16.size() * sizeof(cyprisme::gpu::GpuPositionQuantized);
-        vertexCount = static_cast<u32>(allPosQ16.size());
-    }
-
-    auto bPos = uploadGpuBuf(posPtr, posBytes, "Positions");
+    auto bPos = uploadGpuBuf(flat.posPtr, flat.posBytes, "Positions");
     if (!bPos) {
         cleanup();
         return bPos.status();
     }
     um.positionsBuf = bPos.value();
 
-    auto bAttr = uploadGpuBuf(
-        allAttribs.data(), allAttribs.size() * sizeof(cyprisme::gpu::GpuVertexAttribQuantized),
-        "Attributes");
+    auto bAttr = uploadGpuBuf(flat.attribs.data(),
+                              flat.attribs.size() * sizeof(cyprisme::gpu::GpuVertexAttribQuantized),
+                              "Attributes");
     if (!bAttr) {
         cleanup();
         return bAttr.status();
@@ -256,6 +320,7 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMesh(const cyprisme::Cypri
     }
     um.dagNodesBuf = bDag.value();
 
+    const auto posMode = asset.quantization.positionMode;
     um.header.meshletsAddr = device_.getBufferDeviceAddress(um.meshletsBuf);
     um.header.meshletVerticesAddr = device_.getBufferDeviceAddress(um.meshletVerticesBuf);
     um.header.meshletTrianglesAddr = device_.getBufferDeviceAddress(um.meshletTrianglesBuf);
@@ -266,11 +331,127 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMesh(const cyprisme::Cypri
                                 asset.quantization.origin.z, static_cast<f32>(posMode)};
     um.header.quantScalePad = {asset.quantization.scale.x, asset.quantization.scale.y,
                                asset.quantization.scale.z, asset.boundingSphere.radius};
-    um.header.meshletCount = static_cast<u32>(allMeshlets.size());
-    um.header.vertexCount = vertexCount;
+    um.header.meshletCount = static_cast<u32>(flat.meshlets.size());
+    um.header.vertexCount = flat.vertexCount;
     um.header.dagNodeCount = static_cast<u32>(asset.dagNodes.size());
     um.header.maxLodLevel = asset.maxLodLevel;
     um.bindPoseHeader = um.header;
+    um.geometryVersion = nextGlobalGeometryVersion();
+    return um;
+}
+
+Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMeshAsync(
+    const cyprisme::CyprismeAsset& asset, std::string_view debugName, u64& outTransferTimeline) {
+    outTransferTimeline = 0ull;
+    // The flattened CPU streams must stay alive until enqueueAsyncBufferUploads() copied them into
+    // the staging ring (it copies synchronously before returning).
+    FlattenedMesh flat{};
+    Status flatSt = flattenAsset(asset, flat);
+    if (!flatSt.isOk()) {
+        return flatSt;
+    }
+
+    std::vector<rhi::AsyncBufferUpload> batchUploads;
+    batchUploads.reserve(6u);
+
+    auto allocGpuBuf = [&](const void* src, u64 bytes,
+                           std::string suffix) -> Result<rhi::BufferHandle> {
+        const u64 allocBytes = std::max<u64>(16ull, bytes);
+        rhi::BufferDesc bd{};
+        bd.size = allocBytes;
+        bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
+                   rhi::BufferUsage::TransferDst | rhi::BufferUsage::TransferSrc;
+        bd.memory = rhi::MemoryUsage::GpuOnly;
+        bd.debugName = std::string(debugName) + "." + suffix;
+        auto hRes = device_.createBuffer(bd);
+        if (!hRes) {
+            return hRes.status();
+        }
+        if (bytes > 0ull && src != nullptr) {
+            batchUploads.push_back({hRes.value(), 0ull, src, bytes});
+        }
+        return hRes.value();
+    };
+
+    UploadedMesh um{};
+    um.localSphere = asset.boundingSphere;
+    um.meshletLodLevels = std::move(flat.meshletLodLevels);
+    um.pageMeshletBase = std::move(flat.pageMeshletBase);
+    um.minResidentLod = flat.minResidentLod;
+    um.assetCopy = asset;
+
+    auto cleanup = [&]() { destroyUploadedMesh(um); };
+
+    auto bMeshlets = allocGpuBuf(
+        flat.meshlets.data(), flat.meshlets.size() * sizeof(cyprisme::gpu::GpuMeshlet), "Meshlets");
+    if (!bMeshlets) return bMeshlets.status();
+    um.meshletsBuf = bMeshlets.value();
+
+    auto bMVerts = allocGpuBuf(flat.meshletVertices.data(),
+                               flat.meshletVertices.size() * sizeof(u32), "MeshletVertices");
+    if (!bMVerts) {
+        cleanup();
+        return bMVerts.status();
+    }
+    um.meshletVerticesBuf = bMVerts.value();
+
+    auto bMTris = allocGpuBuf(flat.meshletTriangles.data(), flat.meshletTriangles.size(),
+                              "MeshletTriangles");
+    if (!bMTris) {
+        cleanup();
+        return bMTris.status();
+    }
+    um.meshletTrianglesBuf = bMTris.value();
+
+    auto bPos = allocGpuBuf(flat.posPtr, flat.posBytes, "Positions");
+    if (!bPos) {
+        cleanup();
+        return bPos.status();
+    }
+    um.positionsBuf = bPos.value();
+
+    auto bAttr = allocGpuBuf(flat.attribs.data(),
+                             flat.attribs.size() * sizeof(cyprisme::gpu::GpuVertexAttribQuantized),
+                             "Attributes");
+    if (!bAttr) {
+        cleanup();
+        return bAttr.status();
+    }
+    um.attributesBuf = bAttr.value();
+
+    auto bDag = allocGpuBuf(asset.dagNodes.empty() ? nullptr : asset.dagNodes.data(),
+                            asset.dagNodes.size() * sizeof(cyprisme::gpu::GpuDagNode), "DagNodes");
+    if (!bDag) {
+        cleanup();
+        return bDag.status();
+    }
+    um.dagNodesBuf = bDag.value();
+
+    // Enqueue ALL 6 buffers in ONE zero-waitIdle Transfer queue staging ring-buffer submission!
+    auto tlRes = device_.enqueueAsyncBufferUploads(batchUploads);
+    if (!tlRes) {
+        cleanup();
+        return tlRes.status();
+    }
+    outTransferTimeline = tlRes.value();
+
+    const auto posMode = asset.quantization.positionMode;
+    um.header.meshletsAddr = device_.getBufferDeviceAddress(um.meshletsBuf);
+    um.header.meshletVerticesAddr = device_.getBufferDeviceAddress(um.meshletVerticesBuf);
+    um.header.meshletTrianglesAddr = device_.getBufferDeviceAddress(um.meshletTrianglesBuf);
+    um.header.positionsAddr = device_.getBufferDeviceAddress(um.positionsBuf);
+    um.header.attributesAddr = device_.getBufferDeviceAddress(um.attributesBuf);
+    um.header.dagNodesAddr = device_.getBufferDeviceAddress(um.dagNodesBuf);
+    um.header.quantOriginPad = {asset.quantization.origin.x, asset.quantization.origin.y,
+                                asset.quantization.origin.z, static_cast<f32>(posMode)};
+    um.header.quantScalePad = {asset.quantization.scale.x, asset.quantization.scale.y,
+                               asset.quantization.scale.z, asset.boundingSphere.radius};
+    um.header.meshletCount = static_cast<u32>(flat.meshlets.size());
+    um.header.vertexCount = flat.vertexCount;
+    um.header.dagNodeCount = static_cast<u32>(asset.dagNodes.size());
+    um.header.maxLodLevel = asset.maxLodLevel;
+    um.bindPoseHeader = um.header;
+    um.geometryVersion = nextGlobalGeometryVersion();
     return um;
 }
 
@@ -282,7 +463,8 @@ Result<MeshHandle> GpuScene::uploadAsset(const cyprisme::CyprismeAsset& asset,
     }
     const u32 idx = static_cast<u32>(meshes_.size());
     meshes_.push_back(res.takeValue());
-    meshesDirty_ = true;
+    ++meshesVersion_;
+    ++contentVersion_;
     return MeshHandle{idx, 1u};
 }
 
@@ -291,15 +473,113 @@ Status GpuScene::updateStreamedMesh(MeshHandle handle, const cyprisme::CyprismeA
     if (!handle.valid() || handle.index >= meshes_.size()) {
         return Status::error(StatusCode::NotFound, "Invalid MeshHandle for updateStreamedMesh");
     }
-    auto res = buildUploadedMesh(asset, debugName);
+    // No CPU wait on the Transfer timeline: the swap is performed by pollAsyncMeshUploads().
+    auto res = beginAsyncStreamedMeshUpload(handle, asset, debugName);
     if (!res) {
         return res.status();
     }
-    (void)device_.waitIdle();
-    destroyUploadedMesh(meshes_[handle.index]);
-    meshes_[handle.index] = res.takeValue();
-    meshesDirty_ = true;
+    (void)pollAsyncMeshUploads();
     return Status::ok();
+}
+
+Result<u64> GpuScene::beginAsyncStreamedMeshUpload(MeshHandle handle,
+                                                   const cyprisme::CyprismeAsset& asset,
+                                                   std::string_view debugName) {
+    if (!handle.valid() || handle.index >= meshes_.size()) {
+        return Result<u64>::error(StatusCode::NotFound,
+                                  "Invalid MeshHandle for beginAsyncStreamedMeshUpload");
+    }
+    u64 transferTimeline = 0ull;
+    auto res = buildUploadedMeshAsync(asset, debugName, transferTimeline);
+    if (!res) {
+        return res.status();
+    }
+    pendingAsyncUploads_.push_back(
+        PendingAsyncMeshUpload{handle, res.takeValue(), transferTimeline});
+    return transferTimeline;
+}
+
+bool GpuScene::resolveCut(const UploadedMesh& mesh,
+                          std::span<const cyprisme::SelectedClusterRef> refs,
+                          std::vector<u32>& outFlat) {
+    outFlat.clear();
+    outFlat.reserve(refs.size());
+    bool all = true;
+    for (const auto& c : refs) {
+        const auto it = mesh.pageMeshletBase.find(c.pageIndex);
+        if (it == mesh.pageMeshletBase.end()) {
+            all = false;
+            continue;
+        }
+        const u32 flatIdx = it->second + c.localMeshletIndex;
+        const auto* page = mesh.assetCopy.findResidentPage(c.pageIndex);
+        if (flatIdx >= mesh.header.meshletCount ||
+            (page != nullptr && c.localMeshletIndex >= page->meshlets.size())) {
+            all = false;
+            continue;
+        }
+        outFlat.push_back(flatIdx);
+    }
+    return all;
+}
+
+void GpuScene::reresolveCutAfterSwap(UploadedMesh& mesh) {
+    std::vector<u32> flat;
+    if (!mesh.requestedCutRefs.empty() && resolveCut(mesh, mesh.requestedCutRefs, flat)) {
+        mesh.activeCutMeshlets = std::move(flat);
+        mesh.resolvedCutRefs = mesh.requestedCutRefs;
+        return;
+    }
+    if (!mesh.resolvedCutRefs.empty() && resolveCut(mesh, mesh.resolvedCutRefs, flat)) {
+        mesh.activeCutMeshlets = std::move(flat);
+        return;
+    }
+    // Neither the requested nor the previous cut is fully resident in the new streams: fall back to
+    // the finest resident LOD (no holes) until the streaming manager selects a new cut.
+    mesh.activeCutMeshlets.clear();
+    mesh.resolvedCutRefs.clear();
+}
+
+void GpuScene::swapInMesh(u32 meshIndex, UploadedMesh&& newMesh) {
+    UploadedMesh& old = meshes_[meshIndex];
+    newMesh.requestedCutRefs = std::move(old.requestedCutRefs);
+    newMesh.resolvedCutRefs = std::move(old.resolvedCutRefs);
+    retireUploadedMesh(old);
+    old = std::move(newMesh);
+    reresolveCutAfterSwap(old);
+    ++meshesVersion_;
+    clusterTasksDirty_ = true;
+    ++contentVersion_;
+}
+
+u32 GpuScene::pollAsyncMeshUploads() {
+    u32 swappedCount = 0u;
+    for (usize i = 0u; i < pendingAsyncUploads_.size();) {
+        auto& pending = pendingAsyncUploads_[i];
+        if (!device_.isTimelineComplete(rhi::QueueType::Transfer, pending.transferTimelineValue)) {
+            ++i;
+            continue;
+        }
+        bool supersededByCompletedLater = false;
+        for (usize j = i + 1u; j < pendingAsyncUploads_.size(); ++j) {
+            if (pendingAsyncUploads_[j].mesh == pending.mesh &&
+                device_.isTimelineComplete(rhi::QueueType::Transfer,
+                                           pendingAsyncUploads_[j].transferTimelineValue)) {
+                supersededByCompletedLater = true;
+                break;
+            }
+        }
+        if (!supersededByCompletedLater && pending.mesh.valid() &&
+            pending.mesh.index < meshes_.size()) {
+            swapInMesh(pending.mesh.index, std::move(pending.stagedMesh));
+            ++swappedCount;
+        } else {
+            retireUploadedMesh(pending.stagedMesh);
+        }
+        pendingAsyncUploads_.erase(pendingAsyncUploads_.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+    device_.collectGarbage();
+    return swappedCount;
 }
 
 void GpuScene::setMeshActiveCut(MeshHandle handle,
@@ -308,29 +588,44 @@ void GpuScene::setMeshActiveCut(MeshHandle handle,
         return;
     }
     auto& mesh = meshes_[handle.index];
-    mesh.activeCutMeshlets.clear();
-    mesh.activeCutMeshlets.reserve(cut.size());
-    for (const auto& c : cut) {
-        const auto it = mesh.pageMeshletBase.find(c.pageIndex);
-        if (it == mesh.pageMeshletBase.end()) {
-            continue;
-        }
-        const u32 flatIdx = it->second + c.localMeshletIndex;
-        if (flatIdx < mesh.header.meshletCount) {
-            mesh.activeCutMeshlets.push_back(flatIdx);
-        }
+    mesh.requestedCutRefs.assign(cut.begin(), cut.end());
+
+    std::vector<u32> flat;
+    const bool all = resolveCut(mesh, cut, flat);
+    std::vector<u32> newActive;
+    if (cut.empty()) {
+        mesh.resolvedCutRefs.clear();
+    } else if (all) {
+        newActive = std::move(flat);
+        mesh.resolvedCutRefs = mesh.requestedCutRefs;
+    } else if (!mesh.resolvedCutRefs.empty()) {
+        // Some referenced pages are not on the GPU yet (upload in flight): keep rendering the
+        // previous crack-free cut, the requested one is applied when the upload is swapped in.
+        return;
+    } else {
+        newActive = std::move(flat); // best effort (no previous cut available)
+    }
+    if (newActive != mesh.activeCutMeshlets) {
+        mesh.activeCutMeshlets = std::move(newActive);
+        clusterTasksDirty_ = true;
+        ++contentVersion_;
     }
 }
 
 void GpuScene::bindDeformedPositions(MeshHandle handle,
-                                     rhi::BufferHandle deformedPositionsFloat4Buf) {
+                                     rhi::BufferHandle deformedPositionsFloat4Buf,
+                                     rhi::BufferHandle deformedMeshletsBuf) {
     if (!handle.valid() || handle.index >= meshes_.size() || !deformedPositionsFloat4Buf.valid()) {
         return;
     }
     auto& mesh = meshes_[handle.index];
     mesh.header.positionsAddr = device_.getBufferDeviceAddress(deformedPositionsFloat4Buf);
     mesh.header.quantOriginPad.w = 0.0f; // Float32 (GpuPositionFloat4)
-    meshesDirty_ = true;
+    mesh.header.meshletsAddr = deformedMeshletsBuf.valid()
+                                   ? device_.getBufferDeviceAddress(deformedMeshletsBuf)
+                                   : mesh.bindPoseHeader.meshletsAddr;
+    ++meshesVersion_;
+    ++contentVersion_; // new skin deformation
 }
 
 Result<InstanceHandle> GpuScene::addInstance(const InstanceDesc& desc) {
@@ -345,6 +640,8 @@ Result<InstanceHandle> GpuScene::addInstance(const InstanceDesc& desc) {
     inst.prevScale = desc.scale;
     inst.hasPrev = false;
     instances_.push_back(inst);
+    clusterTasksDirty_ = true;
+    ++contentVersion_;
     return InstanceHandle{idx, 1u};
 }
 
@@ -354,11 +651,15 @@ void GpuScene::updateInstanceTransform(InstanceHandle handle, const cyprisme::Wo
     if (!handle.valid() || handle.index >= instances_.size()) {
         return;
     }
+    // The previous-frame transform is refreshed by syncToGpu() (once per frame), not here.
     auto& inst = instances_[handle.index];
-    inst.prevWorldPos = inst.desc.worldPos;
-    inst.prevRotation = inst.desc.rotation;
-    inst.prevScale = inst.desc.scale;
-    inst.hasPrev = true;
+    const bool same = inst.desc.worldPos.x == worldPos.x && inst.desc.worldPos.y == worldPos.y &&
+                      inst.desc.worldPos.z == worldPos.z &&
+                      std::memcmp(&inst.desc.rotation, &rotation, sizeof(rotation)) == 0 &&
+                      std::memcmp(&inst.desc.scale, &scale, sizeof(scale)) == 0;
+    if (!same) {
+        ++contentVersion_;
+    }
     inst.desc.worldPos = worldPos;
     inst.desc.rotation = rotation;
     inst.desc.scale = scale;
@@ -368,31 +669,135 @@ void GpuScene::setInstanceMaterial(InstanceHandle handle, u32 materialIndex) {
     if (!handle.valid() || handle.index >= instances_.size()) {
         return;
     }
+    if (instances_[handle.index].desc.materialIndex != materialIndex) {
+        ++contentVersion_;
+    }
     instances_[handle.index].desc.materialIndex = materialIndex;
+}
+
+Result<u32> GpuScene::addMassiveInstanceBatch(const MassiveInstanceBatchDesc& desc,
+                                              std::span<const CompactInstanceData> instances) {
+    if (!desc.mesh.valid() || desc.mesh.index >= meshes_.size()) {
+        return Result<u32>::error(StatusCode::InvalidArgument,
+                                  "Invalid MeshHandle for addMassiveInstanceBatch");
+    }
+    if (instances.empty()) {
+        return Result<u32>::error(StatusCode::InvalidArgument,
+                                  "addMassiveInstanceBatch requires at least 1 instance");
+    }
+
+    rhi::BufferDesc bd{};
+    bd.size = alignUp(static_cast<u64>(instances.size()) * sizeof(CompactInstanceData), 256ull);
+    bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
+               rhi::BufferUsage::TransferDst;
+    bd.memory = rhi::MemoryUsage::GpuOnly;
+    bd.debugName = desc.debugName + ".CompactInstances";
+
+    auto bufRes = device_.createBuffer(bd);
+    if (!bufRes) {
+        return bufRes.status();
+    }
+    Status upSt = device_.uploadBuffer(
+        bufRes.value(), instances.data(),
+        static_cast<u64>(instances.size()) * sizeof(CompactInstanceData));
+    if (!upSt.isOk()) {
+        device_.destroyBuffer(bufRes.value());
+        return upSt;
+    }
+
+    // Identify contiguous LOD0 and LOD1 meshlet spans inside the uploaded Cyprisme mesh
+    const auto& mesh = meshes_[desc.mesh.index];
+    u32 lod0First = 0u;
+    u32 lod0Count = 0u;
+    u32 lod1First = 0u;
+    u32 lod1Count = 0u;
+    const u32 minLod = mesh.minResidentLod;
+    for (u32 mi = 0u; mi < mesh.header.meshletCount; ++mi) {
+        const u32 lod = (mi < mesh.meshletLodLevels.size()) ? mesh.meshletLodLevels[mi] : minLod;
+        if (lod == minLod) {
+            if (lod0Count == 0u) {
+                lod0First = mi;
+            }
+            ++lod0Count;
+        } else if (lod == minLod + 1u) {
+            if (lod1Count == 0u) {
+                lod1First = mi;
+            }
+            ++lod1Count;
+        }
+    }
+    if (lod0Count == 0u) {
+        lod0First = 0u;
+        lod0Count = mesh.header.meshletCount;
+    }
+
+    MassiveBatch batch{};
+    batch.desc = desc;
+    batch.compactInstancesBuf = bufRes.value();
+    batch.instanceCount = static_cast<u32>(instances.size());
+    batch.lod0FirstMeshlet = lod0First;
+    batch.lod0MeshletCount = lod0Count;
+    batch.lod1FirstMeshlet = lod1First;
+    batch.lod1MeshletCount = lod1Count;
+
+    const u32 batchIdx = static_cast<u32>(massiveBatches_.size());
+    massiveBatches_.push_back(std::move(batch));
+    massiveTotalInstances_ += static_cast<u32>(instances.size());
+    ++contentVersion_;
+    return batchIdx;
+}
+
+void GpuScene::clearMassiveInstanceBatches() {
+    // In-flight frames may still cull/draw these compact instances: retire, never destroy.
+    for (auto& b : massiveBatches_) {
+        if (b.compactInstancesBuf.valid()) {
+            device_.retireBuffer(b.compactInstancesBuf);
+        }
+        b.compactInstancesBuf = {};
+    }
+    massiveBatches_.clear();
+    massiveTotalInstances_ = 0u;
+    ++contentVersion_;
 }
 
 u32 GpuScene::addMaterial(const GpuMaterial& mat) {
     const u32 idx = static_cast<u32>(materials_.size());
     materials_.push_back(mat);
-    materialsDirty_ = true;
+    ++materialsVersion_;
+    ++contentVersion_;
     return idx;
 }
 
 void GpuScene::updateMaterial(u32 materialIndex, const GpuMaterial& mat) {
     if (materialIndex < materials_.size()) {
         materials_[materialIndex] = mat;
-        materialsDirty_ = true;
+        ++materialsVersion_;
+        ++contentVersion_;
     }
 }
 
 u32 GpuScene::addLight(const LightDesc& light) {
     const u32 idx = static_cast<u32>(lights_.size());
     lights_.push_back(light);
+    ++contentVersion_;
     return idx;
 }
 
 void GpuScene::clearLights() {
     lights_.clear();
+    ++contentVersion_;
+}
+
+u32 GpuScene::addDecal(const DecalDesc& decal) {
+    const u32 idx = static_cast<u32>(decals_.size());
+    decals_.push_back(decal);
+    ++contentVersion_;
+    return idx;
+}
+
+void GpuScene::clearDecals() {
+    decals_.clear();
+    ++contentVersion_;
 }
 
 Status GpuScene::ensureDynamicBuffer(rhi::BufferHandle& handle, u64 requiredBytes,
@@ -403,13 +808,14 @@ Status GpuScene::ensureDynamicBuffer(rhi::BufferHandle& handle, u64 requiredByte
         if (infoRes && infoRes.value().size >= minBytes) {
             return Status::ok();
         }
-        (void)device_.waitIdle();
-        device_.destroyBuffer(handle);
+        // Grown: the previous buffer may still be read by in-flight frames on any queue.
+        device_.retireBuffer(handle);
         handle = {};
     }
 
     rhi::BufferDesc bd{};
-    bd.size = alignUp(minBytes, 256ull);
+    // Grow geometrically so steadily increasing scenes do not reallocate every frame.
+    bd.size = alignUp(std::max<u64>(minBytes, minBytes + minBytes / 2ull), 256ull);
     bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
                rhi::BufferUsage::TransferDst;
     bd.memory = rhi::MemoryUsage::CpuToGpu;
@@ -423,20 +829,62 @@ Status GpuScene::ensureDynamicBuffer(rhi::BufferHandle& handle, u64 requiredByte
     return Status::ok();
 }
 
-Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount) {
-    // 1. Camera UBO/BDA
+void GpuScene::rebuildClusterTasks() {
+    clusterTasksCpu_.clear();
+    for (u32 i = 0u; i < static_cast<u32>(instances_.size()); ++i) {
+        auto& inst = instances_[i];
+        const auto& mesh = meshes_[inst.desc.mesh.index];
+        const u32 firstTask = static_cast<u32>(clusterTasksCpu_.size());
+        if (inst.desc.forcedLodLevel == kInvalidIndex && !mesh.activeCutMeshlets.empty()) {
+            for (const u32 mi : mesh.activeCutMeshlets) {
+                if (mi < mesh.header.meshletCount) {
+                    const u32 lod =
+                        (mi < mesh.meshletLodLevels.size()) ? mesh.meshletLodLevels[mi] : 0u;
+                    clusterTasksCpu_.push_back(GpuClusterTask{i, inst.desc.mesh.index, mi, lod});
+                }
+            }
+        } else {
+            const u32 targetLod = (inst.desc.forcedLodLevel != kInvalidIndex)
+                                      ? inst.desc.forcedLodLevel
+                                      : mesh.minResidentLod;
+            for (u32 mi = 0u; mi < mesh.header.meshletCount; ++mi) {
+                const u32 lod =
+                    (mi < mesh.meshletLodLevels.size()) ? mesh.meshletLodLevels[mi] : 0u;
+                if (lod != targetLod) {
+                    continue;
+                }
+                clusterTasksCpu_.push_back(GpuClusterTask{i, inst.desc.mesh.index, mi, lod});
+            }
+        }
+        inst.firstClusterTask = firstTask;
+        inst.clusterTaskCount = static_cast<u32>(clusterTasksCpu_.size()) - firstTask;
+    }
+    totalClusterTasks_ = static_cast<u32>(clusterTasksCpu_.size());
+    clusterTasksDirty_ = false;
+    ++clusterTasksVersion_;
+}
+
+Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot) {
+    const u32 slot = frameSlot % kMaxFrameSlots;
+    activeFrameSlot_ = slot;
+
+    // 0. Non-blocking poll: atomically swap any completed Transfer-queue streamed meshes
+    //    (the DAG cut is re-resolved against each new page layout inside the swap).
+    (void)pollAsyncMeshUploads();
+
+    // 1. Camera UBO/BDA (per frame-slot for lock-free Frames-in-Flight pipelining)
     const GpuCameraData camData = camera.buildGpuData(hizMipCount);
-    Status st = ensureDynamicBuffer(cameraBuffer_, sizeof(GpuCameraData), "Cyveyl.CameraData");
+    Status st = ensureDynamicBuffer(cameraBuffer_[slot], sizeof(GpuCameraData), "Cyveyl.CameraData");
     if (!st.isOk()) {
         return st;
     }
-    st = device_.uploadBuffer(cameraBuffer_, &camData, sizeof(GpuCameraData));
+    st = device_.uploadBuffer(cameraBuffer_[slot], &camData, sizeof(GpuCameraData));
     if (!st.isOk()) {
         return st;
     }
 
-    // 2. Mesh headers
-    if (meshesDirty_ || !meshesBuffer_.valid()) {
+    // 2. Mesh headers (per frame slot, re-uploaded only when this slot's copy is stale)
+    if (meshesSlotVersion_[slot] != meshesVersion_ || !meshesBuffer_[slot].valid()) {
         std::vector<GpuMeshHeader> headers;
         headers.reserve(std::max<usize>(1u, meshes_.size()));
         for (const auto& m : meshes_) {
@@ -445,26 +893,30 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount) {
         if (headers.empty()) {
             headers.push_back(GpuMeshHeader{});
         }
-        st = ensureDynamicBuffer(meshesBuffer_, headers.size() * sizeof(GpuMeshHeader),
+        st = ensureDynamicBuffer(meshesBuffer_[slot], headers.size() * sizeof(GpuMeshHeader),
                                  "Cyveyl.MeshHeaders");
         if (!st.isOk()) {
             return st;
         }
-        st = device_.uploadBuffer(meshesBuffer_, headers.data(),
+        st = device_.uploadBuffer(meshesBuffer_[slot], headers.data(),
                                   headers.size() * sizeof(GpuMeshHeader));
         if (!st.isOk()) {
             return st;
         }
-        meshesDirty_ = false;
+        meshesSlotVersion_[slot] = meshesVersion_;
     }
 
-    // 3. Camera-relative instance transforms (double -> float via cyprisme::toCameraRelative)
+    // 3. Cluster tasks: rebuilt on the CPU only when instances / residency / DAG cuts changed.
+    if (clusterTasksDirty_) {
+        rebuildClusterTasks();
+    }
+
+    // 3a. Camera-relative instance transforms (double -> float via cyprisme::toCameraRelative)
     std::vector<GpuInstanceData> gpuInstances;
-    std::vector<GpuClusterTask> clusterTasks;
     gpuInstances.reserve(std::max<usize>(1u, instances_.size()));
 
     for (u32 i = 0u; i < static_cast<u32>(instances_.size()); ++i) {
-        auto& inst = instances_[i];
+        const auto& inst = instances_[i];
         const auto& mesh = meshes_[inst.desc.mesh.index];
 
         const cyprisme::Vec3 relPos =
@@ -487,30 +939,6 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount) {
             std::max({std::abs(inst.desc.scale.x), std::abs(inst.desc.scale.y),
                       std::abs(inst.desc.scale.z)});
 
-        const u32 firstTask = static_cast<u32>(clusterTasks.size());
-        if (inst.desc.forcedLodLevel == kInvalidIndex && !mesh.activeCutMeshlets.empty()) {
-            for (const u32 mi : mesh.activeCutMeshlets) {
-                if (mi < mesh.header.meshletCount) {
-                    const u32 lod =
-                        (mi < mesh.meshletLodLevels.size()) ? mesh.meshletLodLevels[mi] : 0u;
-                    clusterTasks.push_back(GpuClusterTask{i, inst.desc.mesh.index, mi, lod});
-                }
-            }
-        } else {
-            const u32 targetLod = (inst.desc.forcedLodLevel != kInvalidIndex)
-                                      ? inst.desc.forcedLodLevel
-                                      : mesh.minResidentLod;
-            for (u32 mi = 0u; mi < mesh.header.meshletCount; ++mi) {
-                const u32 lod =
-                    (mi < mesh.meshletLodLevels.size()) ? mesh.meshletLodLevels[mi] : 0u;
-                if (lod != targetLod) {
-                    continue;
-                }
-                clusterTasks.push_back(GpuClusterTask{i, inst.desc.mesh.index, mi, lod});
-            }
-        }
-        const u32 taskCount = static_cast<u32>(clusterTasks.size()) - firstTask;
-
         GpuInstanceData gi{};
         gi.modelMatrix = model;
         gi.prevModelMatrix = prevModel;
@@ -520,61 +948,108 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount) {
         gi.meshIndex = inst.desc.mesh.index;
         gi.materialIndex = inst.desc.materialIndex;
         gi.flags = inst.desc.flags;
-        gi.firstClusterTask = firstTask;
-        gi.clusterTaskCount = taskCount;
+        gi.firstClusterTask = inst.firstClusterTask;
+        gi.clusterTaskCount = inst.clusterTaskCount;
         gpuInstances.push_back(gi);
     }
 
     if (gpuInstances.empty()) {
         gpuInstances.push_back(GpuInstanceData{});
     }
-    st = ensureDynamicBuffer(instancesBuffer_, gpuInstances.size() * sizeof(GpuInstanceData),
-                             "Cyveyl.Instances");
+    massiveBaseInstanceOffset_ = static_cast<u32>(gpuInstances.size());
+    const usize totalInstanceCapacity =
+        gpuInstances.size() + (massiveBatches_.empty() ? 0u : kMaxVisibleMassiveInstances);
+    st = ensureDynamicBuffer(instancesBuffer_[slot],
+                             totalInstanceCapacity * sizeof(GpuInstanceData), "Cyveyl.Instances");
     if (!st.isOk()) {
         return st;
     }
-    st = device_.uploadBuffer(instancesBuffer_, gpuInstances.data(),
+    st = device_.uploadBuffer(instancesBuffer_[slot], gpuInstances.data(),
                               gpuInstances.size() * sizeof(GpuInstanceData));
     if (!st.isOk()) {
         return st;
     }
 
-    totalClusterTasks_ = static_cast<u32>(clusterTasks.size());
-    if (clusterTasks.empty()) {
-        clusterTasks.push_back(GpuClusterTask{});
-    }
-    st = ensureDynamicBuffer(clusterTasksBuffer_, clusterTasks.size() * sizeof(GpuClusterTask),
-                             "Cyveyl.ClusterTasks");
-    if (!st.isOk()) {
-        return st;
-    }
-    st = device_.uploadBuffer(clusterTasksBuffer_, clusterTasks.data(),
-                              clusterTasks.size() * sizeof(GpuClusterTask));
-    if (!st.isOk()) {
-        return st;
-    }
-
-    // 4. OpenPBR Materials buffer
-    if (materialsDirty_ || !materialsBuffer_.valid()) {
-        std::vector<GpuMaterial> mats = materials_;
-        if (mats.empty()) {
-            mats.push_back(GpuMaterial{});
+    // 3b. Massive GPU Indirect Instance Batch Headers (O(batchCount) CPU work, zero per-instance loop!)
+    if (!massiveBatches_.empty()) {
+        std::vector<GpuMassiveBatchHeader> batchHeaders;
+        batchHeaders.reserve(massiveBatches_.size());
+        for (const auto& mb : massiveBatches_) {
+            const auto& mesh = meshes_[mb.desc.mesh.index];
+            const cyprisme::Vec3 originCamRel =
+                cyprisme::toCameraRelative(mb.desc.batchOrigin, camera.worldPosition());
+            const cyprisme::Vec3 prevOriginCamRel =
+                cyprisme::toCameraRelative(mb.desc.batchOrigin, camera.prevWorldPosition());
+            GpuMassiveBatchHeader hdr{};
+            hdr.instancesAddr = device_.getBufferDeviceAddress(mb.compactInstancesBuf);
+            hdr.instanceCount = mb.instanceCount;
+            hdr.meshIndex = mb.desc.mesh.index;
+            hdr.batchOriginCamRelAndRadius = {originCamRel.x, originCamRel.y, originCamRel.z,
+                                              mesh.localSphere.radius};
+            hdr.prevBatchOriginCamRelAndLod1 = {prevOriginCamRel.x, prevOriginCamRel.y,
+                                                prevOriginCamRel.z, mb.desc.lod1Distance};
+            hdr.windAndDist = {mb.desc.maxDrawDistance, mb.desc.windStrength,
+                               mb.desc.windFrequency, animationTimeSec_};
+            hdr.defaultMaterialIndex = mb.desc.materialIndex;
+            hdr.lod0FirstMeshlet = mb.lod0FirstMeshlet;
+            hdr.lod0MeshletCount = mb.lod0MeshletCount;
+            hdr.lod1FirstMeshlet = mb.lod1FirstMeshlet;
+            hdr.lod1MeshletCount = mb.lod1MeshletCount;
+            batchHeaders.push_back(hdr);
         }
-        st = ensureDynamicBuffer(materialsBuffer_, mats.size() * sizeof(GpuMaterial),
-                                 "Cyveyl.Materials");
+        st = ensureDynamicBuffer(massiveBatchesBuffer_[slot],
+                                 batchHeaders.size() * sizeof(GpuMassiveBatchHeader),
+                                 "Cyveyl.MassiveBatchHeaders");
         if (!st.isOk()) {
             return st;
         }
-        st = device_.uploadBuffer(materialsBuffer_, mats.data(), mats.size() * sizeof(GpuMaterial));
+        st = device_.uploadBuffer(massiveBatchesBuffer_[slot], batchHeaders.data(),
+                                  batchHeaders.size() * sizeof(GpuMassiveBatchHeader));
         if (!st.isOk()) {
             return st;
         }
-        materialsDirty_ = false;
     }
 
-    // 5. Camera-relative Lights buffer
+    // 3c. Cluster tasks upload into this slot only when its copy is older than the CPU list.
+    if (clusterTasksSlotVersion_[slot] != clusterTasksVersion_ || !clusterTasksBuffer_[slot].valid()) {
+        const GpuClusterTask dummyTask{};
+        const void* taskData = clusterTasksCpu_.empty()
+                                   ? static_cast<const void*>(&dummyTask)
+                                   : static_cast<const void*>(clusterTasksCpu_.data());
+        const u64 taskBytes =
+            std::max<usize>(1u, clusterTasksCpu_.size()) * sizeof(GpuClusterTask);
+        st = ensureDynamicBuffer(clusterTasksBuffer_[slot], taskBytes, "Cyveyl.ClusterTasks");
+        if (!st.isOk()) {
+            return st;
+        }
+        st = device_.uploadBuffer(clusterTasksBuffer_[slot], taskData, taskBytes);
+        if (!st.isOk()) {
+            return st;
+        }
+        clusterTasksSlotVersion_[slot] = clusterTasksVersion_;
+    }
+
+    // 4. OpenPBR Materials buffer (per frame slot, versioned)
+    if (materialsSlotVersion_[slot] != materialsVersion_ || !materialsBuffer_[slot].valid()) {
+        const GpuMaterial dummyMat{};
+        const void* matData = materials_.empty() ? static_cast<const void*>(&dummyMat)
+                                                 : static_cast<const void*>(materials_.data());
+        const u64 matBytes = std::max<usize>(1u, materials_.size()) * sizeof(GpuMaterial);
+        st = ensureDynamicBuffer(materialsBuffer_[slot], matBytes, "Cyveyl.Materials");
+        if (!st.isOk()) {
+            return st;
+        }
+        st = device_.uploadBuffer(materialsBuffer_[slot], matData, matBytes);
+        if (!st.isOk()) {
+            return st;
+        }
+        materialsSlotVersion_[slot] = materialsVersion_;
+    }
+
+    // 5. Camera-relative Lights buffer (including Spot cone & Local Shadow Atlas slot assignment)
     std::vector<GpuLight> gpuLights;
     gpuLights.reserve(std::max<usize>(1u, lights_.size()));
+    u32 nextLocalShadowSlot = 0u;
     for (const auto& l : lights_) {
         GpuLight gl{};
         if (l.type == LightType::Directional) {
@@ -585,22 +1060,72 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount) {
             gl.posOrDirAndType = {rel.x, rel.y, rel.z, static_cast<f32>(l.type)};
         }
         gl.colorAndIntensity = {l.color.x, l.color.y, l.color.z, l.intensity};
-        gl.radiusAndRange = {l.radius, l.range, 0.0f, 0.0f};
+        if (l.type == LightType::AreaRect) {
+            gl.radiusAndRange = {std::max(0.05f, l.rectHalfWidth), std::max(0.5f, l.range),
+                                 std::max(0.05f, l.rectHalfHeight), l.rectRollRad};
+        } else {
+            // Clamp the inner cone first so the outer clamp bounds are always ordered
+            // (std::clamp with lo > hi is UB): inner <= 1.55 -> inner + 0.01 <= 1.56.
+            const f32 innerRad = std::clamp(l.spotInnerConeRad, 0.01f, 1.55f);
+            const f32 outerRad = std::clamp(l.spotOuterConeRad, innerRad + 0.01f, 1.56f);
+            gl.radiusAndRange = {l.radius, l.range, std::cos(innerRad), std::cos(outerRad)};
+        }
+        gl.flags = l.castShadows ? 1u : 0u;
+        if (l.castShadows && l.type != LightType::Directional && l.type != LightType::AreaRect &&
+            nextLocalShadowSlot < 4u) {
+            gl.shadowSlot = nextLocalShadowSlot++;
+        } else {
+            gl.shadowSlot = 0xFFFFFFFFu;
+        }
+        const cyprisme::Vec3 sd = cyprisme::normalizeSafe(l.direction, {0.0f, -1.0f, 0.0f});
+        gl.spotDirXY = packHalf2x16(sd.x, sd.y);
+        gl.spotDirZ = packHalf2x16(sd.z, 0.0f);
         gpuLights.push_back(gl);
     }
     if (gpuLights.empty()) {
         gpuLights.push_back(GpuLight{});
     }
-    st = ensureDynamicBuffer(lightsBuffer_, gpuLights.size() * sizeof(GpuLight), "Cyveyl.Lights");
+    st = ensureDynamicBuffer(lightsBuffer_[slot], gpuLights.size() * sizeof(GpuLight),
+                             "Cyveyl.Lights");
     if (!st.isOk()) {
         return st;
     }
-    st = device_.uploadBuffer(lightsBuffer_, gpuLights.data(), gpuLights.size() * sizeof(GpuLight));
+    st = device_.uploadBuffer(lightsBuffer_[slot], gpuLights.data(),
+                              gpuLights.size() * sizeof(GpuLight));
     if (!st.isOk()) {
         return st;
     }
 
-    // 6. Sky / Multi-Scale LWC Planetary Atmosphere parameters (double-precision planet offset)
+    // 6. Camera-relative Projected Decals buffer
+    std::vector<GpuDecal> gpuDecals;
+    gpuDecals.reserve(std::max<usize>(1u, decals_.size()));
+    for (const auto& d : decals_) {
+        GpuDecal gd{};
+        const cyprisme::Vec3 relPos =
+            cyprisme::toCameraRelative(d.worldPos, camera.worldPosition());
+        gd.invModelMatrix = invertRigidScaleMat4(relPos, d.rotation, d.size);
+        gd.baseColorAndOpacity = d.baseColorAndOpacity;
+        gd.albedoTexIndex = d.albedoTexIndex;
+        gd.samplerIndex = d.samplerIndex;
+        gd.roughnessOverride = d.roughnessOverride;
+        gd.metallicOverride = d.metallicOverride;
+        gpuDecals.push_back(gd);
+    }
+    if (gpuDecals.empty()) {
+        gpuDecals.push_back(GpuDecal{});
+    }
+    st = ensureDynamicBuffer(decalsBuffer_[slot], gpuDecals.size() * sizeof(GpuDecal),
+                             "Cyveyl.Decals");
+    if (!st.isOk()) {
+        return st;
+    }
+    st = device_.uploadBuffer(decalsBuffer_[slot], gpuDecals.data(),
+                              gpuDecals.size() * sizeof(GpuDecal));
+    if (!st.isOk()) {
+        return st;
+    }
+
+    // 7. Sky / HDRI IBL / Multi-Scale LWC Planetary Atmosphere parameters
     GpuSkyParams effectiveSky = skyParams_;
     if (planetaryBody_.enabled) {
         const cyprisme::Vec3 pRel =
@@ -614,29 +1139,97 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount) {
             planetaryBody_.mieG,
         };
     }
-    st = ensureDynamicBuffer(skyBuffer_, sizeof(GpuSkyParams), "Cyveyl.SkyParams");
+    st = ensureDynamicBuffer(skyBuffer_[slot], sizeof(GpuSkyParams), "Cyveyl.SkyParams");
     if (!st.isOk()) {
         return st;
     }
-    st = device_.uploadBuffer(skyBuffer_, &effectiveSky, sizeof(GpuSkyParams));
-    return st;
+    st = device_.uploadBuffer(skyBuffer_[slot], &effectiveSky, sizeof(GpuSkyParams));
+    if (!st.isOk()) {
+        return st;
+    }
+
+    // 8. Everything for this frame is uploaded: the current transforms become the previous-frame
+    //    transforms of the next frame (stopped objects -> zero motion; several updates within one
+    //    frame keep the true previous-frame transform).
+    for (auto& inst : instances_) {
+        inst.prevWorldPos = inst.desc.worldPos;
+        inst.prevRotation = inst.desc.rotation;
+        inst.prevScale = inst.desc.scale;
+        inst.hasPrev = true;
+    }
+    return Status::ok();
 }
 
 GpuSceneBuffers GpuScene::gpuBuffers() const noexcept {
+    const u32 slot = activeFrameSlot_;
     GpuSceneBuffers out{};
-    out.cameraAddr = device_.getBufferDeviceAddress(cameraBuffer_);
-    out.meshesAddr = device_.getBufferDeviceAddress(meshesBuffer_);
-    out.instancesAddr = device_.getBufferDeviceAddress(instancesBuffer_);
-    out.clusterTasksAddr = device_.getBufferDeviceAddress(clusterTasksBuffer_);
-    out.materialsAddr = device_.getBufferDeviceAddress(materialsBuffer_);
-    out.lightsAddr = device_.getBufferDeviceAddress(lightsBuffer_);
-    out.skyAddr = device_.getBufferDeviceAddress(skyBuffer_);
+    out.cameraAddr = device_.getBufferDeviceAddress(cameraBuffer_[slot]);
+    out.meshesAddr = device_.getBufferDeviceAddress(meshesBuffer_[slot]);
+    out.instancesAddr = device_.getBufferDeviceAddress(instancesBuffer_[slot]);
+    out.clusterTasksAddr = device_.getBufferDeviceAddress(clusterTasksBuffer_[slot]);
+    out.materialsAddr = device_.getBufferDeviceAddress(materialsBuffer_[slot]);
+    out.lightsAddr = device_.getBufferDeviceAddress(lightsBuffer_[slot]);
+    out.skyAddr = device_.getBufferDeviceAddress(skyBuffer_[slot]);
+    out.decalsAddr = device_.getBufferDeviceAddress(decalsBuffer_[slot]);
     out.meshCount = static_cast<u32>(meshes_.size());
     out.instanceCount = static_cast<u32>(instances_.size());
     out.totalClusterTasks = totalClusterTasks_;
     out.materialCount = static_cast<u32>(materials_.size());
     out.lightCount = static_cast<u32>(lights_.size());
+    out.decalCount = static_cast<u32>(decals_.size());
+    out.massiveBatchesAddr =
+        (!massiveBatches_.empty() && massiveBatchesBuffer_[slot].valid())
+            ? device_.getBufferDeviceAddress(massiveBatchesBuffer_[slot])
+            : 0ull;
+    out.massiveBatchCount = static_cast<u32>(massiveBatches_.size());
+    out.massiveTotalInstances = massiveTotalInstances_;
+    out.massiveBaseInstanceOffset = massiveBaseInstanceOffset_;
+    out.maxMassiveVisibleInstances = massiveBatches_.empty() ? 0u : kMaxVisibleMassiveInstances;
     return out;
+}
+
+u64 GpuScene::meshGeometryVersion(MeshHandle handle) const noexcept {
+    if (!handle.valid() || handle.index >= meshes_.size()) {
+        return 0ull;
+    }
+    return meshes_[handle.index].geometryVersion;
+}
+
+GpuSceneCheckpoint GpuScene::checkpoint() const noexcept {
+    GpuSceneCheckpoint cp{};
+    cp.meshCount = static_cast<u32>(meshes_.size());
+    cp.instanceCount = static_cast<u32>(instances_.size());
+    cp.materialCount = static_cast<u32>(materials_.size());
+    return cp;
+}
+
+void GpuScene::rollbackTo(const GpuSceneCheckpoint& cp) {
+    ++contentVersion_;
+    if (cp.instanceCount < instances_.size()) {
+        instances_.resize(cp.instanceCount);
+        clusterTasksDirty_ = true;
+    }
+    if (cp.meshCount < meshes_.size()) {
+        for (usize i = 0u; i < pendingAsyncUploads_.size();) {
+            if (pendingAsyncUploads_[i].mesh.index >= cp.meshCount) {
+                retireUploadedMesh(pendingAsyncUploads_[i].stagedMesh);
+                pendingAsyncUploads_.erase(pendingAsyncUploads_.begin() +
+                                           static_cast<std::ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+        for (usize i = cp.meshCount; i < meshes_.size(); ++i) {
+            retireUploadedMesh(meshes_[i]);
+        }
+        meshes_.resize(cp.meshCount);
+        ++meshesVersion_;
+        clusterTasksDirty_ = true;
+    }
+    if (cp.materialCount < materials_.size()) {
+        materials_.resize(cp.materialCount);
+        ++materialsVersion_;
+    }
 }
 
 const cyprisme::CyprismeAsset* GpuScene::meshAssetSnapshot(MeshHandle handle) const noexcept {

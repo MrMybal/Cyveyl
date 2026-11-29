@@ -69,7 +69,12 @@ void csDagCutSelect(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    // Check if children want to be expanded but are not yet resident -> keep this node as fallback
+    // Check if children want to be expanded but are not yet resident -> keep this node as fallback.
+    // KNOWN LIMITATION (audit 2026-11-29, verified): the RESIDENT children of such a fallback
+    // parent also pass their own test (their parent is too coarse) and are selected too, so the
+    // cut overlaps (parent + some children) while a page streams in. Fixing it needs the parent
+    // index (or the sibling range) per node, which GpuDagNode does not expose; the CPU cut is the
+    // one used for rendering, this kernel only feeds statistics / page requests.
     bool childrenNeedFallback = false;
     if (!selfFineEnough && node.childCount > 0u) {
         for (uint c = 0u; c < node.childCount; ++c) {

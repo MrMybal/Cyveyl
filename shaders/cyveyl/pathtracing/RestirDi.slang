@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Lights;
 import cyveyl.material.SlabInterface;
 import cyveyl.material.OpenPbrBsdf;
 import cyveyl.pathtracing.RayQueryCommon;
@@ -10,7 +11,7 @@ struct RestirDiParams {
     GpuCameraData* camera;
     GpuPrimarySurface* surfaces;
     GpuMaterial* materials;
-    GpuRtLight* lights;
+    GpuLight* lights;
     GpuRtMeshData* rtMeshes;
     GpuRtInstanceData* rtInstances;
     GpuReservoirDi* prevReservoirs;
@@ -36,12 +37,17 @@ struct RestirDiPush {
 [[vk::push_constant]]
 ConstantBuffer<RestirDiPush> pc;
 
-float3 evalLightContribution(GpuPrimarySurface surf, GpuMaterial mat, GpuRtLight l,
+// Unshadowed contribution f * |cos| * LiG of a stored light sample (point on the light, or the
+// direction for directional lights) seen from the primary surface. Shared light model
+// (common/Lights.slang): area lights are sampled on their surface (area measure), so the
+// target is re-evaluated consistently from any pixel (spatial/temporal reuse).
+float3 evalLightContribution(GpuPrimarySurface surf, GpuMaterial mat, GpuLight l, float3 samplePos,
                              out float3 lightDir, out float maxDist) {
     // Use texture-resolved albedo/roughness/metallic/emission baked into GpuPrimarySurface
     mat.baseColorWeight = float4(surf.albedoAndRough.rgb, 1.0);
-    mat.baseParams.y = surf.albedoAndRough.w;
+    mat.baseParams.y = primarySurfaceRoughness(surf);
     mat.baseParams.x = surf.emissionAndMeta.w;
+    mat.baseParams.w = 0.0;
     mat.emissionAndFuzzRough.rgb = surf.emissionAndMeta.rgb;
 
     OpenPbrSlab bsdf;
@@ -52,27 +58,25 @@ float3 evalLightContribution(GpuPrimarySurface surf, GpuMaterial mat, GpuRtLight
     float3 T, B;
     buildOrthonormalBasis(N, T, B);
 
-    uint lType = uint(l.posOrDirAndType.w + 0.5);
-    float3 lightRad = l.colorAndIntensity.rgb * l.colorAndIntensity.w;
-    if (lType == 0u) {
-        lightDir = normalize(l.posOrDirAndType.xyz);
-        maxDist = 1e5;
-    } else {
-        float3 toL = l.posOrDirAndType.xyz - surf.posAndDepth.xyz;
-        float distSq = max(dot(toL, toL), 1e-4);
-        float dist = sqrt(distSq);
-        lightDir = toL / dist;
-        maxDist = max(dist - 4e-3, 1e-3);
-        float rf = saturate(1.0 - pow(dist / max(l.radiusAndRange.y, 0.1), 4.0));
-        lightRad *= (rf * rf) / (distSq + 0.01);
-    }
-
-    float NdotL = max(dot(N, lightDir), 0.0);
-    if (NdotL <= 1e-4) {
+    float dist;
+    float3 LiG;
+    maxDist = 0.0;
+    if (!evaluateLightAtSamplePoint(l, surf.posAndDepth.xyz, samplePos, lightDir, dist, LiG)) {
         return float3(0.0);
     }
-    BsdfEval e = bsdf.eval(V, lightDir, N, T, B);
-    return e.f * lightRad * NdotL;
+    maxDist = (dist >= kLightInfiniteDistance) ? kLightInfiniteDistance : dist * (1.0 - 1e-3);
+    float NdotL = dot(N, lightDir);
+    if (abs(NdotL) <= 1e-5) {
+        return float3(0.0);
+    }
+    BsdfEval e = bsdf.evalWithSide(V, lightDir, N, T, B, primarySurfaceFrontFace(surf));
+    return e.f * LiG * abs(NdotL);
+}
+
+float3 shadowOrigin(GpuPrimarySurface surf, float3 L) {
+    float3 N = surf.normalAndMatId.xyz;
+    float side = (dot(L, N) >= 0.0) ? 1.0 : -1.0;
+    return surf.posAndDepth.xyz + N * (side * (1e-3 + 1e-5 * surf.posAndDepth.w));
 }
 
 // Pass 1: Initial RIS Candidate Sampling (scales to thousands of lights in O(M) = 8 candidates)
@@ -104,28 +108,40 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
         uint li = (p.lightCount <= candidateCount)
                       ? c
                       : min(uint(rng.nextFloat() * float(p.lightCount)), p.lightCount - 1u);
-        GpuRtLight l = p.lights[li];
+        float selectPdf = (p.lightCount <= candidateCount) ? 1.0 : sourcePdf;
+        GpuLight l = p.lights[li];
+        LightSample ls = sampleLight(l, surf.posAndDepth.xyz, rng.nextFloat2());
+        float u = rng.nextFloat();
+        if (!ls.valid) {
+            res.M += 1u;
+            continue;
+        }
         float3 L;
         float maxDist;
-        float3 contrib = evalLightContribution(surf, mat, l, L, maxDist);
+        float3 contrib = evalLightContribution(surf, mat, l, ls.position, L, maxDist);
         float pHat = luminanceRec709(contrib);
-        float w = pHat / max(sourcePdf, 1e-7);
-        updateReservoirDi(res, li, l.posOrDirAndType.xyz, pHat, w, rng.nextFloat());
+        // Source density in the light's own measure (area for area lights, counting otherwise)
+        float w = pHat / max(selectPdf * ls.pdfArea, 1e-12);
+        updateReservoirDi(res, li, ls.position, pHat, w, u);
+    }
+    // Enumerating every light (lightCount <= candidateCount) is a stratified estimator: each
+    // candidate covers its own light, so the reservoir behaves as M = 1 over the light union.
+    if (p.lightCount <= candidateCount && res.M > 0u) {
+        res.M = 1u;
     }
 
-    if (res.lightIndex != 0xFFFFFFFFu && res.samplePosAndPdf.w > 1e-6 && res.M > 0u) {
+    if (res.lightIndex != 0xFFFFFFFFu && res.samplePosAndPdf.w > 0.0 && res.M > 0u) {
         // Visibility test on selected initial candidate (eliminates occluded samples before reuse)
-        GpuRtLight selL = p.lights[res.lightIndex];
+        GpuLight selL = p.lights[res.lightIndex];
         float3 L;
         float maxDist;
-        (void)evalLightContribution(surf, mat, selL, L, maxDist);
-        float3 origin = surf.posAndDepth.xyz + surf.normalAndMatId.xyz * 3e-3;
-        if (traceShadowRay(p.tlasIndex, origin, L, 1e-3, maxDist, p.rtMeshes, p.rtInstances,
-                           p.materials)) {
+        (void)evalLightContribution(surf, mat, selL, res.samplePosAndPdf.xyz, L, maxDist);
+        if (traceShadowRay(p.tlasIndex, shadowOrigin(surf, L), L, 1e-4, maxDist, p.rtMeshes,
+                           p.rtInstances, p.materials)) {
             res.W = 0.0;
             res.weightSum = 0.0;
         } else {
-            res.W = res.weightSum / max(float(res.M) * res.samplePosAndPdf.w, 1e-6);
+            res.W = res.weightSum / max(float(res.M) * res.samplePosAndPdf.w, 1e-12);
         }
     }
 
@@ -192,8 +208,14 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
                         uint clampedM = min(prevR.M, 20u * max(cur.M, 1u));
                         float3 L;
                         float maxDist;
+                        // Previous-frame camera-relative light points -> current camera space
+                        GpuLight prevL = p.lights[prevR.lightIndex];
+                        float3 prevSamplePos = (lightType(prevL) == kLightDirectional)
+                                                   ? prevR.samplePosAndPdf.xyz
+                                                   : prevR.samplePosAndPdf.xyz + cam.cameraDeltaAndNear.xyz;
+                        prevR.samplePosAndPdf.xyz = prevSamplePos;
                         float pHat = luminanceRec709(
-                            evalLightContribution(surf, mat, p.lights[prevR.lightIndex], L, maxDist));
+                            evalLightContribution(surf, mat, prevL, prevSamplePos, L, maxDist));
                         float w = pHat * prevR.W * float(clampedM);
                         combined.M += clampedM - 1u; // updateReservoirDi adds +1
                         updateReservoirDi(combined, prevR.lightIndex, prevR.samplePosAndPdf.xyz,
@@ -226,8 +248,8 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
                 uint nbM = min(nbR.M, 8u);
                 float3 L;
                 float maxDist;
-                float pHat = luminanceRec709(
-                    evalLightContribution(surf, mat, p.lights[nbR.lightIndex], L, maxDist));
+                float pHat = luminanceRec709(evalLightContribution(
+                    surf, mat, p.lights[nbR.lightIndex], nbR.samplePosAndPdf.xyz, L, maxDist));
                 float w = pHat * nbR.W * float(nbM);
                 combined.M += nbM - 1u;
                 updateReservoirDi(combined, nbR.lightIndex, nbR.samplePosAndPdf.xyz, pHat, w,
@@ -237,23 +259,27 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
     }
 
     float3 directRad = float3(0.0);
-    if (combined.lightIndex < p.lightCount && combined.samplePosAndPdf.w > 1e-6 && combined.M > 0u) {
-        combined.W = combined.weightSum / max(float(combined.M) * combined.samplePosAndPdf.w, 1e-6);
-        combined.M = min(combined.M, 32u);
-
-        GpuRtLight selL = p.lights[combined.lightIndex];
+    if (combined.lightIndex < p.lightCount && combined.samplePosAndPdf.w > 0.0 && combined.M > 0u) {
+        GpuLight selL = p.lights[combined.lightIndex];
         float3 L;
         float maxDist;
-        float3 contrib = evalLightContribution(surf, mat, selL, L, maxDist);
-        float3 origin = surf.posAndDepth.xyz + surf.normalAndMatId.xyz * 3e-3;
-        if (!traceShadowRay(p.tlasIndex, origin, L, 1e-3, maxDist, p.rtMeshes, p.rtInstances,
-                            p.materials)) {
-            directRad = contrib * min(combined.W, 64.0);
+        float3 contrib = evalLightContribution(surf, mat, selL, combined.samplePosAndPdf.xyz, L, maxDist);
+        float pHat = luminanceRec709(contrib);
+        combined.samplePosAndPdf.w = pHat;
+        combined.W = (pHat > 0.0) ? combined.weightSum / (float(combined.M) * pHat) : 0.0;
+        combined.M = min(combined.M, 32u);
+        if (combined.W > 0.0 &&
+            !traceShadowRay(p.tlasIndex, shadowOrigin(surf, L), L, 1e-4, maxDist, p.rtMeshes,
+                            p.rtInstances, p.materials)) {
+            directRad = contrib * combined.W;
         } else {
             combined.W = 0.0;
         }
     }
 
     p.outReservoirs[pixelIdx] = combined;
-    outDirect[tid.xy] = float4(min(max(directRad, float3(0.0)), float3(64.0)), 1.0);
+    if (any(isnan(directRad)) || any(isinf(directRad))) {
+        directRad = float3(0.0);
+    }
+    outDirect[tid.xy] = float4(max(directRad, float3(0.0)), 1.0);
 }

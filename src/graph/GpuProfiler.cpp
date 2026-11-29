@@ -1,5 +1,7 @@
 #include "cyveyl/graph/GpuProfiler.h"
 
+#include <iomanip>
+#include <locale>
 #include <sstream>
 
 namespace cyveyl::graph {
@@ -38,11 +40,49 @@ void GpuProfiler::shutdown() {
 }
 
 void GpuProfiler::beginFrame(rhi::CommandList& cmd) {
+    beginFrameDeferredReset();
+    recordReset(cmd);
+}
+
+void GpuProfiler::beginFrameDeferredReset() {
     scopes_.clear();
     nextQuery_ = 0u;
+}
+
+void GpuProfiler::recordReset(rhi::CommandList& cmd) {
     if (queryPool_.valid() && maxQueries_ > 0u) {
         cmd.resetQueryPool(queryPool_, 0u, maxQueries_);
     }
+}
+
+u32 GpuProfiler::reserveScope(std::string_view passName, rhi::QueueType queue) {
+    if (!queryPool_.valid() || nextQuery_ + 2u > maxQueries_) {
+        return kInvalidIndex;
+    }
+    RecordedScope scope{};
+    scope.name = std::string(passName);
+    scope.queue = queue;
+    scope.startQuery = nextQuery_++;
+    scope.endQuery = nextQuery_++;
+    scope.closed = false;
+    const u32 idx = static_cast<u32>(scopes_.size());
+    scopes_.push_back(std::move(scope));
+    return idx;
+}
+
+void GpuProfiler::beginReservedScope(rhi::CommandList& cmd, u32 scope, std::string_view passName) {
+    cmd.beginDebugLabel(passName);
+    if (scope < scopes_.size() && queryPool_.valid()) {
+        cmd.writeTimestamp(queryPool_, rhi::PipelineStage::TopOfPipe, scopes_[scope].startQuery);
+    }
+}
+
+void GpuProfiler::endReservedScope(rhi::CommandList& cmd, u32 scope) {
+    if (scope < scopes_.size() && queryPool_.valid()) {
+        cmd.writeTimestamp(queryPool_, rhi::PipelineStage::BottomOfPipe, scopes_[scope].endQuery);
+        scopes_[scope].closed = true;
+    }
+    cmd.endDebugLabel();
 }
 
 void GpuProfiler::beginPass(rhi::CommandList& cmd, std::string_view passName,
@@ -117,8 +157,36 @@ Result<std::vector<GpuPassTiming>> GpuProfiler::resolve() {
     return lastTimings_;
 }
 
+namespace {
+
+void appendJsonEscaped(std::ostringstream& oss, std::string_view text) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (const char ch : text) {
+        const auto uc = static_cast<unsigned char>(ch);
+        if (ch == '"') {
+            oss << "\\\"";
+        } else if (ch == '\\') {
+            oss << "\\\\";
+        } else if (ch == '\n') {
+            oss << "\\n";
+        } else if (ch == '\r') {
+            oss << "\\r";
+        } else if (ch == '\t') {
+            oss << "\\t";
+        } else if (uc < 0x20u) {
+            oss << "\\u00" << kHex[(uc >> 4u) & 0xFu] << kHex[uc & 0xFu];
+        } else {
+            oss << ch; // UTF-8 bytes >= 0x80 are valid JSON string content as-is
+        }
+    }
+}
+
+} // namespace
+
 std::string GpuProfiler::exportChromeTraceJson() const {
     std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss << std::fixed << std::setprecision(3);
     oss << "{\"traceEvents\":[";
     for (usize i = 0; i < lastTimings_.size(); ++i) {
         const auto& t = lastTimings_[i];
@@ -127,7 +195,9 @@ std::string GpuProfiler::exportChromeTraceJson() const {
         }
         const f64 tsUs = t.startNs * 1e-3;
         const f64 durUs = t.durationMs * 1e3;
-        oss << "{\"name\":\"" << t.name << "\",\"cat\":\"gpu\",\"ph\":\"X\",\"pid\":1,\"tid\":"
+        oss << "{\"name\":\"";
+        appendJsonEscaped(oss, t.name);
+        oss << "\",\"cat\":\"gpu\",\"ph\":\"X\",\"pid\":1,\"tid\":"
             << static_cast<u32>(t.queue) << ",\"ts\":" << tsUs << ",\"dur\":" << durUs << "}";
     }
     oss << "]}";

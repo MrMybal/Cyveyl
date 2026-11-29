@@ -1,4 +1,7 @@
 # Cyveyl Slang shader compilation toolchain (offline .slang -> .spv + optional libslang discovery)
+#
+# This file is used both by the Cyveyl build tree and by consumers (installed next to
+# CyveylConfig.cmake). It must therefore never bake an absolute build-machine path.
 
 set(CYVEYL_SLANG_DIR "" CACHE PATH "Optional path to Slang SDK root directory (containing bin/slangc, include/, lib/)")
 
@@ -35,6 +38,33 @@ else()
     message(STATUS "Cyveyl: slangc not found (offline .slang compilation disabled; set CYVEYL_SLANG_DIR or SLANG_DIR to enable)")
 endif()
 
+# ---------------------------------------------------------------------------
+# Reference slangc flag list (THE single source of truth for offline SPIR-V).
+# ShaderSystem.cpp (runtime hot-reload through the slangc CLI) must mirror exactly this list
+# (in this order) so a hot-reloaded module produces the same SPIR-V as the precompiled one:
+#   -target spirv -profile spirv_1_6 -emit-spirv-directly -Wno-41012 -Wno-39001
+#   -entry <entry> -stage <stage> -fvk-use-entrypoint-name -fvk-use-scalar-layout
+#   [-capability <cap>]... [-I <dir>]... [-D <define>]... [-depfile <out>.d] -o <out>
+# -Wno-41012 (profile implicitly upgraded) is global on purpose: capabilities are declared per
+# entry point. -Wno-39001 (explicit binding overlap) silences the INTENDED descriptor aliasing of
+# shaders/cyveyl/common/Bindless.slang (one binding viewed as several resource types). A local
+# `#pragma warning(disable: 39001)` is present in Bindless.slang, but Slang 2026.19 only honours it
+# when Bindless is the sole imported module: with several imported modules the diagnostic is
+# raised during global parameter binding of the entry-point program and ignores the pragma,
+# so the flag has to stay global (no other module declares explicit bindings).
+# ---------------------------------------------------------------------------
+set(CYVEYL_SLANGC_COMMON_FLAGS
+    -target spirv
+    -profile spirv_1_6
+    -emit-spirv-directly
+    -Wno-41012
+    -Wno-39001
+)
+set(CYVEYL_SLANGC_LAYOUT_FLAGS
+    -fvk-use-entrypoint-name
+    -fvk-use-scalar-layout
+)
+
 # Optional libslang runtime discovery (never required to build Cyveyl core)
 set(CYVEYL_HAS_SLANG_RUNTIME FALSE)
 if(CYVEYL_ENABLE_SLANG_RUNTIME)
@@ -63,11 +93,21 @@ if(CYVEYL_ENABLE_SLANG_RUNTIME)
     endif()
 endif()
 
+# cyveyl_compile_slang_shader(
+#     SOURCE <file.slang> ENTRY <entryPoint> STAGE <stage> OUTPUT <file.spv>
+#     [INCLUDE_DIRS <dir>...] [DEFINES <NAME[=VALUE]>...] [DEPENDS <file>...]
+#     [CAPABILITIES <cap>...])
+#
+# STAGE is passed verbatim to slangc -stage: compute, vertex, fragment, mesh, amplification,
+# raygeneration, closesthit, anyhit, miss, intersection, callable.
+# DEFINES become slangc -D <NAME[=VALUE]> (e.g. CYVEYL_HW_SER=1 for the SER ray-gen variant).
+# A depfile is emitted for every generator (CMake >= 3.21 supports DEPFILE with Ninja, Makefiles,
+# Visual Studio and Xcode), so editing an imported module correctly rebuilds dependent SPIR-V.
 function(cyveyl_compile_slang_shader)
     cmake_parse_arguments(ARG
         ""
         "SOURCE;ENTRY;STAGE;OUTPUT"
-        "INCLUDE_DIRS;DEFINES;DEPENDS"
+        "INCLUDE_DIRS;DEFINES;DEPENDS;CAPABILITIES"
         ${ARGN}
     )
 
@@ -80,19 +120,24 @@ function(cyveyl_compile_slang_shader)
         message(FATAL_ERROR "cyveyl_compile_slang_shader requires SOURCE, ENTRY, STAGE, and OUTPUT")
     endif()
 
+    set(_known_stages compute vertex fragment pixel geometry hull domain mesh amplification task
+        raygeneration closesthit anyhit miss intersection callable)
+    if(NOT ARG_STAGE IN_LIST _known_stages)
+        message(FATAL_ERROR "cyveyl_compile_slang_shader: unknown STAGE '${ARG_STAGE}' for ${ARG_SOURCE}")
+    endif()
+
     get_filename_component(_out_dir "${ARG_OUTPUT}" DIRECTORY)
     set(_slang_args
         "${ARG_SOURCE}"
-        -target spirv
-        -profile spirv_1_6
-        -emit-spirv-directly
-        -Wno-41012
-        -Wno-39001
+        ${CYVEYL_SLANGC_COMMON_FLAGS}
         -entry "${ARG_ENTRY}"
         -stage "${ARG_STAGE}"
-        -fvk-use-entrypoint-name
-        -fvk-use-scalar-layout
+        ${CYVEYL_SLANGC_LAYOUT_FLAGS}
     )
+
+    foreach(_cap IN LISTS ARG_CAPABILITIES)
+        list(APPEND _slang_args -capability "${_cap}")
+    endforeach()
 
     foreach(_inc IN LISTS ARG_INCLUDE_DIRS)
         list(APPEND _slang_args -I "${_inc}")
@@ -101,13 +146,8 @@ function(cyveyl_compile_slang_shader)
         list(APPEND _slang_args -D "${_def}")
     endforeach()
 
-    set(_depfile_args)
-    if(CMAKE_GENERATOR MATCHES "Ninja|Makefiles")
-        set(_depfile_path "${ARG_OUTPUT}.d")
-        list(APPEND _slang_args -depfile "${_depfile_path}")
-        set(_depfile_args DEPFILE "${_depfile_path}")
-    endif()
-
+    set(_depfile_path "${ARG_OUTPUT}.d")
+    list(APPEND _slang_args -depfile "${_depfile_path}")
     list(APPEND _slang_args -o "${ARG_OUTPUT}")
 
     add_custom_command(
@@ -115,7 +155,7 @@ function(cyveyl_compile_slang_shader)
         COMMAND ${CMAKE_COMMAND} -E make_directory "${_out_dir}"
         COMMAND "${CYVEYL_SLANGC_EXECUTABLE}" ${_slang_args}
         DEPENDS "${ARG_SOURCE}" ${ARG_DEPENDS}
-        ${_depfile_args}
+        DEPFILE "${_depfile_path}"
         COMMENT "Compiling Slang shader ${ARG_SOURCE} [${ARG_ENTRY}:${ARG_STAGE}] -> ${ARG_OUTPUT}"
         VERBATIM
     )

@@ -52,13 +52,23 @@ struct DeviceCapabilities {
     bool hasMeshShaders = false;
     bool hasClusterAccelerationStructure = false;
     bool hasShaderExecutionReordering = false;
+    bool hasHardwareSerReordering = false;
+    bool hasOpacityMicromap = false;
     bool hasDescriptorBuffer = false;
+    bool descriptorBufferEnabled = false;
+    bool hasMultiview = false;
+    u32 maxMultiviewViewCount = 1u;
+    bool hasFragmentShadingRate = false;
+    bool hasDiagnosticCheckpoints = false;
     bool hasTextureCompressionBc = false;
     bool hasTextureCompressionAstc = false;
+    u32 maxOpacity2StateSubdivisionLevel = 0u;
+    u32 maxClusterGeometryIndex = 0u;
 
     // Queue capabilities
     bool hasDedicatedComputeQueue = false;
     bool hasDedicatedTransferQueue = false;
+    bool computeQueueSupportsTimestamps = false;
 
     // Key hardware limits
     f32 timestampPeriodNs = 0.0f;
@@ -72,6 +82,18 @@ struct DeviceCapabilities {
     u64 minStorageBufferOffsetAlignment = 16ull;
 };
 
+struct DeviceLostInfo {
+    std::string context;
+    u64 lastGraphicsTimeline = 0ull;
+    u64 lastComputeTimeline = 0ull;
+    u64 lastTransferTimeline = 0ull;
+    u32 lastCompletedBreadcrumb = 0u;
+    std::string lastCompletedPassName;
+    std::vector<std::string> activeCheckpoints;
+};
+
+using DeviceLostCallback = std::function<void(const DeviceLostInfo& info)>;
+
 struct DeviceDesc {
     std::string applicationName = "Cyveyl";
     bool enableValidation = true;
@@ -82,6 +104,26 @@ struct DeviceDesc {
     i32 preferredDeviceIndex = -1; // -1 = automatic selection
     BindlessHeapConfig bindlessConfig{};
     ValidationCallback validationCallback{};
+    DeviceLostCallback deviceLostCallback{};
+    // Optional on-disk VkPipelineCache path (loaded on init, saved automatically on shutdown).
+    std::string pipelineCachePath;
+    // Persistent host-visible staging ring-buffer size for async Transfer queue uploads (default 32 MiB).
+    u64 stagingRingSizeBytes = 32ull * 1024ull * 1024ull;
+};
+
+struct AsyncBufferUpload {
+    BufferHandle dstBuffer{};
+    u64 dstOffset = 0ull;
+    const void* data = nullptr;
+    u64 sizeBytes = 0ull;
+};
+
+struct StagingRingStats {
+    u64 capacityBytes = 0ull;
+    u64 inFlightBytes = 0ull;
+    u64 totalUploadedBytes = 0ull;
+    u64 uploadSubmissions = 0ull;
+    u64 deferredDestroysPending = 0ull;
 };
 
 struct TextureMipUpload {
@@ -153,6 +195,8 @@ public:
     createComputePipeline(const ComputePipelineDesc& desc) = 0;
     [[nodiscard]] virtual Result<PipelineHandle>
     createGraphicsPipeline(const GraphicsPipelineDesc& desc) = 0;
+    [[nodiscard]] virtual Result<PipelineHandle>
+    createRayTracingPipeline(const RayTracingPipelineDesc& desc) = 0;
     virtual void destroyPipeline(PipelineHandle handle) = 0;
 
     // GPU timestamp query pools
@@ -161,8 +205,10 @@ public:
     [[nodiscard]] virtual Result<std::vector<u64>>
     resolveTimestampQueries(QueryPoolHandle handle, u32 firstQuery, u32 queryCount) = 0;
 
-    // Ray Tracing Acceleration Structures (VK_KHR_acceleration_structure / VK_KHR_ray_query)
+    // Ray Tracing Acceleration Structures (VK_KHR_acceleration_structure / VK_KHR_ray_query / CLAS / OMM)
     [[nodiscard]] virtual Result<AccelerationStructureHandle> createBlas(const BlasDesc& desc) = 0;
+    [[nodiscard]] virtual Result<AccelerationStructureHandle>
+    createClasBlas(const ClasBlasDesc& desc) = 0;
     [[nodiscard]] virtual Status refitBlas(AccelerationStructureHandle blas,
                                            const BlasDesc& desc) = 0;
     [[nodiscard]] virtual Result<AccelerationStructureHandle> createTlas(const TlasDesc& desc) = 0;
@@ -179,9 +225,57 @@ public:
                                              const SubmitInfo& submitInfo = {}) = 0;
     [[nodiscard]] virtual Status submitAndWait(std::unique_ptr<CommandList> cmd) = 0;
     [[nodiscard]] virtual u64 queueTimelineValue(QueueType queue) const noexcept = 0;
+    [[nodiscard]] virtual bool isTimelineComplete(QueueType queue, u64 value) const noexcept = 0;
     [[nodiscard]] virtual Status waitTimeline(QueueType queue, u64 value,
                                               u64 timeoutNs = ~0ull) = 0;
     [[nodiscard]] virtual Status waitIdle() = 0;
+
+    // Async Transfer queue ring-buffer uploads & deferred garbage collection (zero waitIdle())
+    [[nodiscard]] virtual Result<u64>
+    enqueueAsyncBufferUploads(std::span<const AsyncBufferUpload> uploads) = 0;
+    virtual void deferDestroyBuffer(BufferHandle handle, QueueType queue, u64 timelineValue) = 0;
+    virtual void collectGarbage() = 0;
+
+    // GPU-safe retirement: the object (and its bindless slot) is destroyed only once every
+    // submission issued on any queue before this call has completed. Safe to call while
+    // frames are in flight; never blocks. Bindless slots are rewritten to a fallback descriptor
+    // before being recycled. The handle is invalid as soon as the call returns. Retired objects are
+    // reclaimed by collectGarbage(), waitIdle() and opportunistically by later retire/destroy calls.
+    // The immediate destroy*() functions also defer the recycling of their bindless slots.
+    virtual void retireBuffer(BufferHandle handle) = 0;
+    virtual void retireTexture(TextureHandle handle) = 0;
+    virtual void retireSampler(SamplerHandle handle) = 0;
+    virtual void retireAccelerationStructure(AccelerationStructureHandle handle) = 0;
+
+    // Stable sampled-texture bindless slots: the slot index stays valid while the texture bound
+    // behind it is swapped (e.g. texture streaming promotions/evictions). The texture written
+    // into a slot must stay alive until it is replaced and the previous frames using it retired.
+    // releaseSampledTextureSlot() is GPU-safe (deferred like retireTexture()).
+    [[nodiscard]] virtual Result<u32> reserveSampledTextureSlot() = 0;
+    [[nodiscard]] virtual Status writeSampledTextureSlot(u32 slot, TextureHandle texture) = 0;
+    virtual void releaseSampledTextureSlot(u32 slot) = 0;
+    [[nodiscard]] virtual StagingRingStats stagingRingStats() const noexcept = 0;
+
+    // Disk-backed pipeline cache serialization (instant startup across runs)
+    [[nodiscard]] virtual Status savePipelineCache(std::string_view filePath) const = 0;
+    [[nodiscard]] virtual Result<std::vector<u8>> serializePipelineCache() const = 0;
+    [[nodiscard]] virtual u64 pipelineCacheSizeBytes() const noexcept = 0;
+    [[nodiscard]] virtual bool pipelineCacheLoadedFromDisk() const noexcept = 0;
+
+    // Device-Lost robustness & GPU crash breadcrumbs / diagnostic checkpoints
+    [[nodiscard]] virtual bool isDeviceLost() const noexcept = 0;
+    // Returned by value: the info is written by whichever thread detects the loss.
+    [[nodiscard]] virtual DeviceLostInfo lastDeviceLostInfo() const = 0;
+    virtual void setDeviceLostCallback(DeviceLostCallback callback) = 0;
+    virtual void simulateDeviceLostForTesting(std::string_view reason) = 0;
+    // Last breadcrumb marker reached on the Graphics queue (see readLastGpuBreadcrumb(QueueType)).
+    [[nodiscard]] virtual u32 readLastGpuBreadcrumb() const noexcept = 0;
+    // Last breadcrumb marker reached on the given queue. With VK_AMD_buffer_marker the value is the
+    // last pass whose commands fully completed; otherwise it is the last pass whose start was
+    // reached, and the last pass of a command list once that command list completed.
+    [[nodiscard]] virtual u32 readLastGpuBreadcrumb(QueueType queue) const noexcept = 0;
+    virtual void registerBreadcrumbLabel(u32 markerId, std::string_view label) = 0;
+    [[nodiscard]] virtual std::string breadcrumbLabel(u32 markerId) const = 0;
 
     // Optional Swapchain (not required in headless/offscreen mode)
     [[nodiscard]] virtual Result<std::unique_ptr<Swapchain>>

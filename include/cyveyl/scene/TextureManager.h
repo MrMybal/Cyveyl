@@ -26,6 +26,19 @@ struct Ktx2ImageData {
     std::vector<std::vector<u8>> mips;
 };
 
+struct HdrImageData {
+    u32 width = 0u;
+    u32 height = 0u;
+    std::vector<f32> rgba32f; // width * height * 4 floats (linear HDR radiance)
+};
+
+enum class ColorGradingPreset : u8 {
+    Neutral = 0,
+    WarmFilmic,
+    CoolTealOrange,
+    HighContrast,
+};
+
 struct MipStreamingConfig {
     // Maximum VRAM budget for streamable textures (coarse tail mips remain permanently pinned).
     u64 budgetBytes = 128ull * 1024ull * 1024ull;
@@ -83,15 +96,50 @@ public:
     [[nodiscard]] static Result<Ktx2ImageData> parseKtx2(std::span<const u8> bytes);
     [[nodiscard]] static Result<std::vector<u8>> writeKtx2ToMemory(const Ktx2ImageData& img);
 
+    // Radiance `.hdr` (RGBE) environment map loader/writer & GPU RGBA16F equirectangular upload (v0.5)
+    [[nodiscard]] static Result<HdrImageData> parseRadianceHdr(std::span<const u8> bytes);
+    [[nodiscard]] static Result<std::vector<u8>> writeRadianceHdrToMemory(const HdrImageData& img);
+    [[nodiscard]] Result<TextureAssetHandle> loadHdrEnvironmentFromMemory(
+        std::span<const u8> hdrBytes, std::string_view debugName = "HdrEnvironment");
+    [[nodiscard]] Result<TextureAssetHandle> loadHdrEnvironmentFromFile(
+        const std::filesystem::path& path);
+    [[nodiscard]] Result<TextureAssetHandle> createProceduralHdrEnvironment(
+        u32 width = 256u, u32 height = 128u, std::array<f32, 3> sunDir = {0.4f, 0.72f, 0.4f},
+        std::array<f32, 3> sunColor = {12.0f, 10.5f, 8.5f},
+        std::array<f32, 3> skyColor = {0.35f, 0.65f, 1.35f},
+        std::array<f32, 3> groundColor = {0.18f, 0.14f, 0.11f});
+
+    // 3D Color Grading LUT (stored as (N*N) x N RGBA8_UNORM 2D strip for universal bindless sampling)
+    [[nodiscard]] Result<TextureAssetHandle> createColorGradingLut(
+        u32 lutSize = 16u, ColorGradingPreset preset = ColorGradingPreset::WarmFilmic);
+    [[nodiscard]] Result<TextureAssetHandle> loadCubeLutFromMemory(
+        std::span<const u8> cubeTextBytes, u32& outLutSize,
+        std::string_view debugName = "ColorGradingLut");
+
     // Requests a desired top mip level (0 = full resolution, larger = coarser) for a streamable texture.
     void requestTargetTopMip(TextureAssetHandle handle, u32 targetTopMip, u64 frameIndex);
+
+    // Consumes GPU Mip-Feedback buffer (indexed by bindless sampled texture slot, 0xFFFFFFFF = unseen)
+    // and updates streaming requests for all matching streamable textures. Returns count of textures updated.
+    // The slot index is the stable bindlessIndex() of the texture asset (it never changes across
+    // streaming promotions/evictions), so feedback written by any in-flight frame stays valid.
+    [[nodiscard]] u32 applyGpuMipFeedback(std::span<const u32> minMipPerBindlessSlot,
+                                          u64 frameIndex);
+
+    // Single per-frame entry point for the renderer: applies the GPU mip-feedback readback (may be
+    // empty when no readback is available this frame) then runs updateMipStreaming(frameIndex).
+    // Returns the number of GPU residency updates performed. Never blocks on the GPU: replaced
+    // textures are retired (GPU-safe deferred destruction) behind the stable bindless slot.
+    [[nodiscard]] Result<u32> processMipFeedbackFrame(std::span<const u32> minMipPerBindlessSlot,
+                                                      u64 frameIndex);
 
     // Enforces strict VRAM budget via LRU eviction of high-res mips and promotes requested mips.
     // Returns number of GPU texture residency updates performed this frame.
     [[nodiscard]] Result<u32> updateMipStreaming(u64 frameIndex);
 
-    // Query current bindless sampled texture index (always valid while handle is alive;
-    // updates seamlessly when mip streaming promotes or evicts top mips).
+    // Query the bindless sampled texture index. The index is STABLE for the lifetime of the
+    // texture asset: mip streaming promotions/evictions swap the texture bound behind the same
+    // bindless slot, so materials may cache it once.
     [[nodiscard]] u32 bindlessIndex(TextureAssetHandle handle) const noexcept;
     [[nodiscard]] u32 currentTopMip(TextureAssetHandle handle) const noexcept;
     [[nodiscard]] u32 totalMipCount(TextureAssetHandle handle) const noexcept;
@@ -114,7 +162,9 @@ private:
     struct ManagedTexture {
         Ktx2ImageData source;
         rhi::TextureHandle gpuTexture{};
+        // Stable bindless sampled slot (reserved via Device::reserveSampledTextureSlot()).
         u32 bindlessSampledIndex = kInvalidBindlessIndex;
+        bool ownsReservedSlot = false;
         u32 currentTopMip = 0u;
         u32 requestedTopMip = 0u;
         u32 pinnedTailTopMip = 0u;
@@ -125,6 +175,7 @@ private:
     };
 
     [[nodiscard]] Status rebuildTextureAtTopMip(ManagedTexture& tex, u32 newTopMip);
+    void releaseManagedTexture(ManagedTexture& tex);
     [[nodiscard]] u64 computeBytesFromTopMip(const Ktx2ImageData& src, u32 topMip) const noexcept;
     [[nodiscard]] u32 computePinnedTailTopMip(const Ktx2ImageData& src) const noexcept;
 
@@ -135,6 +186,8 @@ private:
     std::vector<ManagedTexture> textures_;
     u32 totalPromotions_ = 0u;
     u32 totalEvictions_ = 0u;
+    // Set when the device cannot reserve / write stable sampled slots (fallback path).
+    bool stableSlotsUnsupported_ = false;
 };
 
 } // namespace cyveyl::scene

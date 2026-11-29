@@ -10,16 +10,28 @@
 #include <cyprisme/math/Vectors.h>
 #include <cyprisme/runtime/Asset.h>
 
+#include <array>
 #include <filesystem>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace cyveyl::scene {
 
 // GPU Compute Linear-Blend Skinning -> GPU Meshlet Bounds Refit -> Fast Dynamic BLAS Refit.
 // Consumes cyprisme::gpu::GpuSkinWeights directly with zero format duplication.
+//
+// Frame pipelining: every evaluateAndRefit() writes a distinct set of output buffers (deformed
+// positions / normals, refitted meshlets, bounds and the host-written parameters), cycling through
+// kDeformSlots sets, so frames still in flight keep reading the outputs bound when they were
+// recorded. No CPU wait is performed in the common case (only when the caller runs more than
+// kDeformSlots evaluations ahead of the GPU, or when an RT BLAS refit is requested since
+// Device::refitBlas consumes the deformed positions from a separate synchronous submission).
 class SkeletalRefitPipeline {
 public:
+    // GpuScene::kMaxFrameSlots frames in flight + the one being recorded.
+    static constexpr u32 kDeformSlots = GpuScene::kMaxFrameSlots + 1u;
+
     SkeletalRefitPipeline() = default;
     ~SkeletalRefitPipeline();
 
@@ -34,19 +46,38 @@ public:
     // Allocates GPU skinning & deformed vertex/bounds buffers for a skinned Cyprisme mesh.
     [[nodiscard]] Status registerSkinnedMesh(const GpuScene& scene, MeshHandle mesh);
 
-    // Executes GPU skinning + meshlet bounds refit in RenderGraph, binds deformed positions
-    // into `scene`, and optionally executes fast VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
-    // BLAS refit on `rtScene` (when non-null and ready).
+    // Executes GPU skinning + meshlet bounds refit in RenderGraph (Graphics queue, ordered before
+    // the next rendered frame), binds the deformed positions / refitted meshlets into `scene`, and
+    // optionally executes a fast BLAS refit on `rtScene` (when non-null and the mesh BLAS was built
+    // with allowUpdate).
     [[nodiscard]] Status evaluateAndRefit(GpuScene& scene, RtScene* rtScene, MeshHandle mesh,
                                           std::span<const cyprisme::Mat4> boneSkinMatrices);
 
     // Readback helpers for validation tests (verify GPU skinning vs CPU evaluatePageSkinning).
+    // Both wait for the latest evaluation of `mesh` to complete on the GPU.
     [[nodiscard]] Result<std::vector<cyprisme::Vec4>> readbackDeformedPositions(
         MeshHandle mesh) const;
     [[nodiscard]] Result<std::vector<cyprisme::gpu::GpuMeshletBounds>> readbackRefittedBounds(
         MeshHandle mesh) const;
 
 private:
+    struct DeformSlot {
+        rhi::BufferHandle boneMatricesBuf{};
+        rhi::BufferHandle deformedPositionsBuf{};
+        rhi::BufferHandle deformedNormalsBuf{};
+        rhi::BufferHandle meshletsBuf{}; // private copy of the mesh meshlets (refitted bounds)
+        rhi::BufferHandle refittedBoundsBuf{};
+        rhi::BufferHandle skinParamsBuf{};
+        rhi::BufferHandle refitParamsBuf{};
+        // Timeline values of the GPU work that wrote this slot.
+        u64 writeGraphicsTimeline = 0ull;
+        u64 writeComputeTimeline = 0ull;
+        // Last submitted timeline values when this slot stopped being the bound one: every frame
+        // that read it was submitted at or before these values.
+        u64 lastUseGraphicsTimeline = 0ull;
+        u64 lastUseComputeTimeline = 0ull;
+    };
+
     struct SkinnedEntry {
         MeshHandle mesh{};
         u32 vertexCount = 0u;
@@ -54,21 +85,21 @@ private:
         u32 maxBones = 0u;
         rhi::BufferHandle bindMeshHeaderBuf{};
         rhi::BufferHandle skinWeightsBuf{};
-        rhi::BufferHandle boneMatricesBuf{};
-        rhi::BufferHandle deformedPositionsBuf{};
-        rhi::BufferHandle deformedNormalsBuf{};
-        rhi::BufferHandle refittedBoundsBuf{};
-        rhi::BufferHandle skinParamsBuf{};
-        rhi::BufferHandle refitParamsBuf{};
+        std::array<DeformSlot, kDeformSlots> slots{};
+        u32 nextSlot = 0u;
+        u32 latestSlot = kInvalidIndex;
     };
 
     SkinnedEntry* findEntry(MeshHandle mesh) noexcept;
     const SkinnedEntry* findEntry(MeshHandle mesh) const noexcept;
+    void retireEntryBuffers(SkinnedEntry& e);
+    [[nodiscard]] Status waitSlotWrites(const DeformSlot& slot) const;
 
     rhi::Device* device_ = nullptr;
     rhi::PipelineHandle skinPipeline_{};
     rhi::PipelineHandle refitBoundsPipeline_{};
     std::vector<SkinnedEntry> entries_;
+    std::unordered_map<u32, usize> entryByMesh_; // MeshHandle::index -> entries_ index
 };
 
 } // namespace cyveyl::scene

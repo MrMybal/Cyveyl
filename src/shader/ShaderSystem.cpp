@@ -1,10 +1,14 @@
 #include "cyveyl/shader/ShaderSystem.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <sstream>
+#include <unordered_set>
 
 #if defined(CYVEYL_HAS_SLANG_RUNTIME) && CYVEYL_HAS_SLANG_RUNTIME
 #    include <slang-com-ptr.h>
@@ -47,6 +51,12 @@ rhi::ShaderStage executionModelToStage(u32 model) noexcept {
     }
 }
 
+// Keep in sync with CYVEYL_SLANGC_COMMON_FLAGS / CYVEYL_SLANGC_LAYOUT_FLAGS (cmake/SlangShaders.cmake)
+// so runtime / hot-reload compiles produce the same SPIR-V as the build-time precompilation.
+constexpr const char* kSlangcCommonFlags[] = {"-target", "spirv", "-profile", "spirv_1_6",
+                                              "-emit-spirv-directly", "-Wno-41012", "-Wno-39001"};
+constexpr const char* kSlangcLayoutFlags[] = {"-fvk-use-entrypoint-name", "-fvk-use-scalar-layout"};
+
 std::string quoteArg(const std::string& arg) {
     std::string out = "\"";
     for (char c : arg) {
@@ -86,7 +96,104 @@ std::string readTextFile(const std::filesystem::path& path) {
     return oss.str();
 }
 
+std::string trimCopy(const std::string& in) {
+    usize b = 0u;
+    usize e = in.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(in[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(in[e - 1u]))) --e;
+    return in.substr(b, e - b);
+}
+
+// Extracts the module / file references of one Slang source line:
+//   import a.b.c;   import "x/y.slang";   __include a.b;   #include "x/y.slang"
+void parseDependencyLine(const std::string& rawLine, std::vector<std::string>& outModules,
+                         std::vector<std::string>& outFiles) {
+    std::string line = trimCopy(rawLine);
+    if (line.rfind("//", 0) == 0) {
+        return;
+    }
+    auto takeQuoted = [&](const std::string& rest) {
+        const usize q0 = rest.find('"');
+        const usize q1 = (q0 == std::string::npos) ? q0 : rest.find('"', q0 + 1u);
+        if (q0 != std::string::npos && q1 != std::string::npos) {
+            outFiles.push_back(rest.substr(q0 + 1u, q1 - q0 - 1u));
+            return true;
+        }
+        return false;
+    };
+    std::string rest;
+    if (line.rfind("#include", 0) == 0) {
+        (void)takeQuoted(line.substr(8u));
+        return;
+    }
+    if (line.rfind("import ", 0) == 0 || line.rfind("import\t", 0) == 0) {
+        rest = line.substr(7u);
+    } else if (line.rfind("__include ", 0) == 0) {
+        rest = line.substr(10u);
+    } else if (line.rfind("__exported import ", 0) == 0) {
+        rest = line.substr(18u);
+    } else {
+        return;
+    }
+    if (takeQuoted(rest)) {
+        return;
+    }
+    const usize semi = rest.find(';');
+    std::string mod = trimCopy(rest.substr(0u, semi));
+    if (!mod.empty()) {
+        outModules.push_back(mod);
+    }
+}
+
+// Parses a Makefile-style depfile ("target: dep1 dep2 \\\n dep3", spaces escaped as "\ ").
+std::vector<std::filesystem::path> parseDepfile(const std::filesystem::path& depfile) {
+    std::vector<std::filesystem::path> out;
+    const std::string text = readTextFile(depfile);
+    if (text.empty()) {
+        return out;
+    }
+    usize pos = text.find(": ");
+    if (pos == std::string::npos) {
+        pos = text.find(":\n");
+    }
+    if (pos == std::string::npos) {
+        return out;
+    }
+    std::string cur;
+    for (usize i = pos + 1u; i < text.size(); ++i) {
+        const char c = text[i];
+        if (c == '\\' && i + 1u < text.size() && text[i + 1u] == ' ') {
+            cur.push_back(' ');
+            ++i;
+        } else if (c == '\\' && i + 1u < text.size() &&
+                   (text[i + 1u] == '\n' || text[i + 1u] == '\r')) {
+            // line continuation
+        } else if (std::isspace(static_cast<unsigned char>(c))) {
+            if (!cur.empty()) {
+                out.emplace_back(cur);
+                cur.clear();
+            }
+        } else {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) {
+        out.emplace_back(cur);
+    }
+    return out;
+}
+
 } // namespace
+
+#if defined(CYVEYL_HAS_SLANG_RUNTIME) && CYVEYL_HAS_SLANG_RUNTIME
+struct ShaderSystem::InProcessSlang {
+    std::mutex mutex;
+    Slang::ComPtr<slang::IGlobalSession> globalSession;
+    bool creationFailed = false;
+};
+#else
+struct ShaderSystem::InProcessSlang {};
+#endif
 
 const char* slangStageName(rhi::ShaderStage stage) noexcept {
     switch (stage) {
@@ -123,39 +230,81 @@ ShaderSystem::~ShaderSystem() {
 }
 
 void ShaderSystem::discoverDefaultCompiler() {
+    // Lookup order (an explicit setSlangCompilerPath() always overrides the result):
+    //   1. CYVEYL_SLANGC   env var: full path to the slangc executable
+    //   2. CYVEYL_SLANG_DIR env var: Slang SDK root (bin/slangc)
+    //   3. CYVEYL_DEFAULT_SLANGC_PATH (only when CMake CYVEYL_EMBED_SLANGC_PATH=ON)
+    //   4. SLANG_DIR / VULKAN_SDK env vars (bin/slangc)
+    //   5. PATH
     const std::string exeName =
 #if defined(_WIN32)
         "slangc.exe";
 #else
         "slangc";
 #endif
+    namespace fs = std::filesystem;
+    auto exists = [](const fs::path& p) {
+        std::error_code ec;
+        return !p.empty() && fs::is_regular_file(p, ec);
+    };
+    auto fromRoot = [&](const std::string& rootStr) -> fs::path {
+        if (rootStr.empty()) {
+            return {};
+        }
+        const fs::path root(rootStr);
+        for (const auto& sub : {root / "bin" / exeName, root / "Bin" / exeName, root / exeName}) {
+            if (exists(sub)) {
+                return sub;
+            }
+        }
+        return {};
+    };
 
+    if (const std::string direct = readEnvVar("CYVEYL_SLANGC"); exists(fs::path(direct))) {
+        slangcPath_ = fs::path(direct);
+        return;
+    }
+    if (auto p = fromRoot(readEnvVar("CYVEYL_SLANG_DIR")); !p.empty()) {
+        slangcPath_ = p;
+        return;
+    }
 #if defined(CYVEYL_DEFAULT_SLANGC_PATH)
     {
-        const std::filesystem::path configured(CYVEYL_DEFAULT_SLANGC_PATH);
-        if (!configured.empty() && std::filesystem::exists(configured)) {
+        const fs::path configured(CYVEYL_DEFAULT_SLANGC_PATH);
+        if (exists(configured)) {
             slangcPath_ = configured;
             return;
         }
     }
 #endif
-
-    const std::vector<std::string> envRoots = {
-        readEnvVar("CYVEYL_SLANG_DIR"),
-        readEnvVar("SLANG_DIR"),
-        readEnvVar("VULKAN_SDK"),
-    };
-    for (const auto& rootStr : envRoots) {
-        if (rootStr.empty()) {
-            continue;
+    for (const char* var : {"SLANG_DIR", "VULKAN_SDK"}) {
+        if (auto p = fromRoot(readEnvVar(var)); !p.empty()) {
+            slangcPath_ = p;
+            return;
         }
-        const std::filesystem::path root(rootStr);
-        for (const auto& sub : {root / "bin" / exeName, root / "Bin" / exeName, root / exeName}) {
-            if (std::filesystem::exists(sub)) {
-                slangcPath_ = sub;
-                return;
-            }
+    }
+    const std::string pathVar = readEnvVar("PATH");
+#if defined(_WIN32)
+    constexpr char kSep = ';';
+#else
+    constexpr char kSep = ':';
+#endif
+    usize start = 0u;
+    while (start <= pathVar.size()) {
+        const usize end = pathVar.find(kSep, start);
+        std::string dir = pathVar.substr(start, end == std::string::npos ? std::string::npos
+                                                                         : end - start);
+        if (dir.size() >= 2u && dir.front() == '"' && dir.back() == '"') {
+            dir = dir.substr(1u, dir.size() - 2u);
         }
+        if (!dir.empty() && exists(fs::path(dir) / exeName)) {
+            slangcPath_ = fs::path(dir) / exeName;
+            return;
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1u;
     }
 }
 
@@ -283,12 +432,21 @@ Result<CompiledShader> ShaderSystem::compileViaSlangc(const ShaderCompileRequest
     // cmd.exe strips outer quotes when the first token is quoted; wrap the whole command line.
     cmd << "\"";
 #endif
-    cmd << quoteArg(slangcPath_.string()) << " " << quoteArg(request.sourcePath.string())
-        << " -target spirv -profile spirv_1_6 -emit-spirv-directly -Wno-41012 -Wno-39001"
-        << " -entry " << quoteArg(request.entryPoint)
-        << " -stage " << slangStageName(request.stage)
-        << " -fvk-use-entrypoint-name -fvk-use-scalar-layout";
+    // Mirrors cmake/SlangShaders.cmake exactly: CYVEYL_SLANGC_COMMON_FLAGS, -entry, -stage,
+    // CYVEYL_SLANGC_LAYOUT_FLAGS, then capabilities / include dirs / defines.
+    cmd << quoteArg(slangcPath_.string()) << " " << quoteArg(request.sourcePath.string());
+    for (const char* flag : kSlangcCommonFlags) {
+        cmd << " " << flag;
+    }
+    cmd << " -entry " << quoteArg(request.entryPoint) << " -stage "
+        << slangStageName(request.stage);
+    for (const char* flag : kSlangcLayoutFlags) {
+        cmd << " " << flag;
+    }
 
+    for (const auto& cap : request.capabilities) {
+        cmd << " -capability " << quoteArg(cap);
+    }
     for (const auto& inc : defaultIncludeDirs_) {
         cmd << " -I " << quoteArg(inc.string());
     }
@@ -327,13 +485,35 @@ Result<CompiledShader> ShaderSystem::compileViaSlangc(const ShaderCompileRequest
 
 Result<CompiledShader> ShaderSystem::compileSlangFile(const ShaderCompileRequest& request) const {
 #if defined(CYVEYL_HAS_SLANG_RUNTIME) && CYVEYL_HAS_SLANG_RUNTIME
-    // In-process libslang path (fast runtime compilation & hot-reload)
-    Slang::ComPtr<slang::IGlobalSession> globalSession;
-    if (SLANG_SUCCEEDED(slang::createGlobalSession(globalSession.writeRef()))) {
+    // In-process libslang path (fast runtime compilation & hot-reload). It mirrors the slangc
+    // command line of compileViaSlangc(): spirv_1_6, direct SPIR-V, entry-point names, SCALAR
+    // layout (-fvk-use-scalar-layout), defines (-D) and capabilities (-capability).
+    if (!inProcess_) {
+        inProcess_ = std::make_shared<InProcessSlang>();
+    }
+    InProcessSlang& rt = *inProcess_;
+    std::lock_guard<std::mutex> lock(rt.mutex);
+    if (!rt.globalSession && !rt.creationFailed) {
+        // createGlobalSession is expensive (loads the core module): do it once per ShaderSystem.
+        if (SLANG_FAILED(slang::createGlobalSession(rt.globalSession.writeRef()))) {
+            rt.creationFailed = true;
+        }
+    }
+    if (rt.globalSession) {
+        slang::IGlobalSession* globalSession = rt.globalSession.get();
         slang::TargetDesc targetDesc{};
         targetDesc.format = SLANG_SPIRV;
         targetDesc.profile = globalSession->findProfile("spirv_1_6");
         targetDesc.flags = SLANG_TARGET_FLAG_GENERATE_SPIRV_DIRECTLY;
+        // Layout options are TARGET options in Slang: -fvk-use-scalar-layout == scalar layout
+        // forced on the SPIR-V target (session-level entries are ignored for layout).
+        targetDesc.forceGLSLScalarBufferLayout = true;
+        slang::CompilerOptionEntry targetScalarLayout{};
+        targetScalarLayout.name = slang::CompilerOptionName::GLSLForceScalarLayout;
+        targetScalarLayout.value.kind = slang::CompilerOptionValueKind::Int;
+        targetScalarLayout.value.intValue0 = 1;
+        targetDesc.compilerOptionEntries = &targetScalarLayout;
+        targetDesc.compilerOptionEntryCount = 1u;
 
         std::vector<std::string> searchPathStrings;
         for (const auto& inc : defaultIncludeDirs_) {
@@ -350,22 +530,62 @@ Result<CompiledShader> ShaderSystem::compileSlangFile(const ShaderCompileRequest
             searchPathPtrs.push_back(s.c_str());
         }
 
-        slang::CompilerOptionEntry optionEntries[2]{};
-        optionEntries[0].name = slang::CompilerOptionName::VulkanUseEntryPointName;
-        optionEntries[0].value.kind = slang::CompilerOptionValueKind::Int;
-        optionEntries[0].value.intValue0 = 1;
-        optionEntries[1].name = slang::CompilerOptionName::ForceCLayout;
-        optionEntries[1].value.kind = slang::CompilerOptionValueKind::Int;
-        optionEntries[1].value.intValue0 = 1;
+        // Preprocessor macros: "NAME" or "NAME=VALUE" (same syntax as slangc -D).
+        std::vector<std::string> macroNames;
+        std::vector<std::string> macroValues;
+        macroNames.reserve(request.defines.size());
+        macroValues.reserve(request.defines.size());
+        for (const auto& def : request.defines) {
+            const usize eq = def.find('=');
+            macroNames.push_back(eq == std::string::npos ? def : def.substr(0u, eq));
+            macroValues.push_back(eq == std::string::npos ? std::string("1") : def.substr(eq + 1u));
+        }
+        std::vector<slang::PreprocessorMacroDesc> macros(request.defines.size());
+        for (usize i = 0u; i < macros.size(); ++i) {
+            macros[i].name = macroNames[i].c_str();
+            macros[i].value = macroValues[i].c_str();
+        }
+
+        std::vector<slang::CompilerOptionEntry> optionEntries;
+        {
+            slang::CompilerOptionEntry e{};
+            e.name = slang::CompilerOptionName::VulkanUseEntryPointName;
+            e.value.kind = slang::CompilerOptionValueKind::Int;
+            e.value.intValue0 = 1;
+            optionEntries.push_back(e);
+        }
+        {
+            // Equivalent of slangc -fvk-use-scalar-layout (NOT ForceCLayout).
+            slang::CompilerOptionEntry e{};
+            e.name = slang::CompilerOptionName::GLSLForceScalarLayout;
+            e.value.kind = slang::CompilerOptionValueKind::Int;
+            e.value.intValue0 = 1;
+            optionEntries.push_back(e);
+        }
+        for (const auto& cap : request.capabilities) {
+            const SlangCapabilityID capId = globalSession->findCapability(cap.c_str());
+            if (capId == SLANG_CAPABILITY_UNKNOWN) {
+                return Result<CompiledShader>::error(StatusCode::ShaderCompileFailed,
+                                                     "libslang: unknown capability '" + cap + "'");
+            }
+            slang::CompilerOptionEntry e{};
+            e.name = slang::CompilerOptionName::Capability;
+            e.value.kind = slang::CompilerOptionValueKind::Int;
+            e.value.intValue0 = static_cast<int32_t>(capId);
+            optionEntries.push_back(e);
+        }
 
         slang::SessionDesc sessionDesc{};
         sessionDesc.targets = &targetDesc;
         sessionDesc.targetCount = 1;
         sessionDesc.searchPaths = searchPathPtrs.data();
         sessionDesc.searchPathCount = static_cast<SlangInt>(searchPathPtrs.size());
-        sessionDesc.compilerOptionEntries = optionEntries;
-        sessionDesc.compilerOptionEntryCount = 2;
+        sessionDesc.preprocessorMacros = macros.empty() ? nullptr : macros.data();
+        sessionDesc.preprocessorMacroCount = static_cast<SlangInt>(macros.size());
+        sessionDesc.compilerOptionEntries = optionEntries.data();
+        sessionDesc.compilerOptionEntryCount = static_cast<uint32_t>(optionEntries.size());
 
+        // A fresh session per compile (cheap) so edited modules are re-read on hot-reload.
         Slang::ComPtr<slang::ISession> session;
         if (SLANG_SUCCEEDED(globalSession->createSession(sessionDesc, session.writeRef()))) {
             Slang::ComPtr<slang::IBlob> diagBlob;
@@ -417,6 +637,120 @@ Result<CompiledShader> ShaderSystem::compileSlangFile(const ShaderCompileRequest
     return compileViaSlangc(request);
 }
 
+std::vector<std::filesystem::path>
+ShaderSystem::collectSourceDependencies(const ShaderCompileRequest& request) const {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> result;
+    if (request.sourcePath.empty()) {
+        return result;
+    }
+    std::vector<fs::path> searchDirs = request.includeDirs;
+    searchDirs.insert(searchDirs.end(), defaultIncludeDirs_.begin(), defaultIncludeDirs_.end());
+
+    std::unordered_set<std::string> visited;
+    std::vector<fs::path> stack{request.sourcePath};
+    constexpr usize kMaxFiles = 512u;
+    auto tryResolve = [&](const fs::path& rel, const fs::path& fromDir, fs::path& out) {
+        std::error_code ec;
+        if (rel.is_absolute()) {
+            if (fs::exists(rel, ec)) {
+                out = rel;
+                return true;
+            }
+            return false;
+        }
+        std::vector<fs::path> dirs{fromDir};
+        dirs.insert(dirs.end(), searchDirs.begin(), searchDirs.end());
+        for (const auto& d : dirs) {
+            const fs::path cand = d / rel;
+            if (fs::exists(cand, ec)) {
+                out = cand;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    while (!stack.empty() && result.size() < kMaxFiles) {
+        fs::path file = stack.back();
+        stack.pop_back();
+        std::error_code ec;
+        const fs::path canon = fs::weakly_canonical(file, ec);
+        const std::string key = (ec ? file : canon).generic_string();
+        if (!visited.insert(key).second) {
+            continue;
+        }
+        result.push_back(file);
+
+        std::ifstream ifs(file, std::ios::binary);
+        if (!ifs) {
+            continue;
+        }
+        std::vector<std::string> modules;
+        std::vector<std::string> files;
+        std::string line;
+        while (std::getline(ifs, line)) {
+            parseDependencyLine(line, modules, files);
+        }
+        const fs::path fromDir = file.parent_path();
+        for (const auto& f : files) {
+            fs::path resolved;
+            if (tryResolve(fs::path(f), fromDir, resolved)) {
+                stack.push_back(resolved);
+            }
+        }
+        for (const auto& m : modules) {
+            // a.b.c -> a/b/c.slang (Slang also accepts '_' for '-' in file names)
+            std::string relStr = m;
+            std::replace(relStr.begin(), relStr.end(), '.', '/');
+            fs::path resolved;
+            if (tryResolve(fs::path(relStr + ".slang"), fromDir, resolved)) {
+                stack.push_back(resolved);
+                continue;
+            }
+            std::string dashed = relStr;
+            std::replace(dashed.begin(), dashed.end(), '_', '-');
+            if (dashed != relStr && tryResolve(fs::path(dashed + ".slang"), fromDir, resolved)) {
+                stack.push_back(resolved);
+            }
+        }
+    }
+
+    // slangc -depfile output next to the precompiled SPIR-V (exact dependency list when present).
+    if (!request.precompiledSpirvPath.empty()) {
+        fs::path dep = request.precompiledSpirvPath;
+        dep += ".d";
+        std::error_code ec;
+        if (fs::exists(dep, ec)) {
+            for (auto& d : parseDepfile(dep)) {
+                std::error_code ec2;
+                const fs::path canon = fs::weakly_canonical(d, ec2);
+                if (visited.insert((ec2 ? d : canon).generic_string()).second) {
+                    result.push_back(d);
+                }
+            }
+        }
+    }
+    return result;
+}
+
+bool ShaderSystem::newestWriteTime(std::span<const std::filesystem::path> files,
+                                   std::filesystem::file_time_type& outTime) {
+    bool any = false;
+    for (const auto& dep : files) {
+        std::error_code ec;
+        const auto t = std::filesystem::last_write_time(dep, ec);
+        if (ec) {
+            continue;
+        }
+        if (!any || t > outTime) {
+            outTime = t;
+        }
+        any = true;
+    }
+    return any;
+}
+
 Result<rhi::ShaderHandle> ShaderSystem::registerShader(std::string key,
                                                        const ShaderCompileRequest& request,
                                                        ShaderReloadCallback onReload) {
@@ -434,13 +768,20 @@ Result<rhi::ShaderHandle> ShaderSystem::registerShader(std::string key,
     const bool hasSource =
         !request.sourcePath.empty() && std::filesystem::exists(request.sourcePath);
 
-    // Prefer precompiled SPIR-V when present and not older than the .slang source
+    // Prefer this request's precompiled SPIR-V when present and not older than the .slang source
+    // or ANY of its transitive imports / includes.
+    std::vector<std::filesystem::path> dependencies;
+    if (hasSource) {
+        dependencies = collectSourceDependencies(request);
+    }
+    std::filesystem::file_time_type newestSrcTime{};
+    const bool hasSrcTime = hasSource && newestWriteTime(dependencies, newestSrcTime);
     bool usePrecompiled = hasPrecompiled;
-    if (hasPrecompiled && hasSource) {
-        std::error_code ec1, ec2;
+    if (hasPrecompiled && hasSrcTime) {
+        std::error_code ec1;
         const auto spvTime = std::filesystem::last_write_time(request.precompiledSpirvPath, ec1);
-        const auto srcTime = std::filesystem::last_write_time(request.sourcePath, ec2);
-        if (!ec1 && !ec2 && srcTime > spvTime && (hasInProcessSlangRuntime() || hasSlangCompiler())) {
+        if (!ec1 && newestSrcTime > spvTime &&
+            (hasInProcessSlangRuntime() || hasSlangCompiler())) {
             usePrecompiled = false;
         }
     }
@@ -478,10 +819,10 @@ Result<rhi::ShaderHandle> ShaderSystem::registerShader(std::string key,
     entry.request = request;
     entry.handle = handleRes.value();
     entry.onReload = std::move(onReload);
-    if (hasSource) {
-        std::error_code ec;
-        entry.lastWriteTime = std::filesystem::last_write_time(request.sourcePath, ec);
-        entry.hasTimestamp = !ec;
+    entry.dependencies = std::move(dependencies);
+    if (hasSrcTime) {
+        entry.lastWriteTime = newestSrcTime;
+        entry.hasTimestamp = true;
     }
 
     shaders_.emplace(key, std::move(entry));
@@ -516,30 +857,41 @@ void ShaderSystem::clear() {
 }
 
 Result<u32> ShaderSystem::pollHotReload() {
+    lastHotReloadErrors_.clear();
     if (device_ == nullptr) {
         return 0u;
     }
     u32 reloadedCount = 0u;
+    u32 attempted = 0u;
+    Status firstError = Status::ok();
     for (auto& [key, entry] : shaders_) {
         if (entry.request.sourcePath.empty() || !std::filesystem::exists(entry.request.sourcePath)) {
             continue;
         }
-        std::error_code ec;
-        const auto currentWrite = std::filesystem::last_write_time(entry.request.sourcePath, ec);
-        if (ec) {
+        if (entry.dependencies.empty()) {
+            entry.dependencies = collectSourceDependencies(entry.request);
+        }
+        std::filesystem::file_time_type currentWrite{};
+        if (!newestWriteTime(entry.dependencies, currentWrite)) {
             continue;
         }
         if (entry.hasTimestamp && currentWrite <= entry.lastWriteTime) {
             continue;
         }
+        // Something changed: re-collect (an edit may have added / removed imports).
+        entry.dependencies = collectSourceDependencies(entry.request);
+        (void)newestWriteTime(entry.dependencies, currentWrite);
+        ++attempted;
+        // Update the timestamp first so a broken edit is not recompiled every frame; the previous
+        // valid ShaderHandle stays alive until the next successful reload.
+        entry.lastWriteTime = currentWrite;
+        entry.hasTimestamp = true;
 
         auto compiled = compileSlangFile(entry.request);
         if (!compiled) {
-            // Update timestamp so we don't spam recompiles every frame until next edit,
-            // while keeping the previous valid ShaderHandle alive.
-            entry.lastWriteTime = currentWrite;
-            entry.hasTimestamp = true;
-            return compiled.status();
+            lastHotReloadErrors_.push_back(key + ": " + compiled.status().message);
+            if (firstError.isOk()) firstError = compiled.status();
+            continue;
         }
 
         rhi::ShaderDesc desc{};
@@ -550,19 +902,22 @@ Result<u32> ShaderSystem::pollHotReload() {
 
         auto newHandleRes = device_->createShader(desc);
         if (!newHandleRes) {
-            return newHandleRes.status();
+            lastHotReloadErrors_.push_back(key + ": " + newHandleRes.status().message);
+            if (firstError.isOk()) firstError = newHandleRes.status();
+            continue;
         }
 
         (void)device_->waitIdle();
         device_->destroyShader(entry.handle);
         entry.handle = newHandleRes.value();
-        entry.lastWriteTime = currentWrite;
-        entry.hasTimestamp = true;
 
         if (entry.onReload) {
             entry.onReload(key, entry.handle);
         }
         ++reloadedCount;
+    }
+    if (reloadedCount == 0u && attempted > 0u && !firstError.isOk()) {
+        return firstError;
     }
     return reloadedCount;
 }

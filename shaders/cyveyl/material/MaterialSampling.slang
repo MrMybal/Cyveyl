@@ -2,7 +2,29 @@ module MaterialSampling;
 
 import cyveyl.common.Bindless;
 import cyveyl.common.Sampling;
+import cyveyl.common.SurfaceFrame;
 import cyveyl.material.OpenPbrBsdf;
+
+// cyprisme::SurfaceFlags::AlphaMasked (GpuMaterial::surfaceFlags / GpuRtInstanceData::surfaceFlags)
+public static const uint kMaterialFlagAlphaMasked = (1u << 1u);
+
+// THE alpha-test function shared by raster (visibility buffer), RayQuery traversal (any candidate
+// of a non-opaque triangle) and hardware RT any-hit shaders, so every mode cuts the same holes.
+//  * not alpha-masked             -> kept
+//  * alpha-masked, no albedo tex  -> kept (untextured masked surfaces are opaque)
+//  * otherwise                    -> kept when albedo.a >= alphaCutoff (sampled at mip mipLod)
+public bool materialAlphaTestPasses(GpuMaterial mat, float2 uv, float mipLod) {
+    if ((mat.surfaceFlags & kMaterialFlagAlphaMasked) == 0u) {
+        return true;
+    }
+    if (mat.albedoTexIndex == 0xFFFFFFFFu || mat.samplerIndex == 0xFFFFFFFFu) {
+        return true;
+    }
+    float alpha = gSampledTextures[NonUniformResourceIndex(mat.albedoTexIndex)]
+                      .SampleLevel(gSamplers[NonUniformResourceIndex(mat.samplerIndex)], uv, mipLod)
+                      .a;
+    return alpha >= mat.alphaCutoff;
+}
 
 public struct ResolvedSurfaceMaterial {
     public GpuMaterial mat;
@@ -64,7 +86,13 @@ public ResolvedSurfaceMaterial resolveMaterialTextures(GpuMaterial mat, float2 u
         float3 perturbed = normalize(T * nxy.x + B * nxy.y + N * nz);
         if (dot(perturbed, N) > 0.05) {
             res.normal = perturbed;
-            buildOrthonormalBasis(res.normal, res.tangent, res.bitangent);
+            // Keep the UV-aligned tangent (anisotropy direction) and the frame handedness:
+            // Gram-Schmidt T against the perturbed normal instead of an arbitrary Duff basis.
+            float3 t = T;
+            float3 b = B;
+            reorthonormalizeFrame(res.normal, t, b);
+            res.tangent = t;
+            res.bitangent = b;
         }
     }
 

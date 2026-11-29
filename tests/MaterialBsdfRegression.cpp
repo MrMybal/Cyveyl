@@ -1,7 +1,9 @@
 #include "cyveyl/Cyveyl.h"
+#include "TestSupport.h"
 
 #include <cyprisme/cook/Cooker.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -99,7 +101,11 @@ int main() {
     devDesc.applicationName = "CyveylMaterialBsdfRegression";
     devDesc.enableValidation = true;
     devDesc.headless = true;
+    cyveyl::test::applyValidationPolicy(devDesc);
     auto devRes = rhi::createVulkanDevice(devDesc);
+    if (cyveyl::test::isMissingMandatoryValidation(devRes)) {
+        return cyveyl::test::kSkipExitCode;
+    }
     CYVEYL_CHECK(devRes.hasValue());
     if (!devRes) {
         return 1;
@@ -129,15 +135,25 @@ int main() {
 
     std::vector<FurnaceTestCase> cases;
     std::vector<const char*> caseNames;
-    auto addCase = [&](const char* name, scene::GpuMaterial m, f32 ndotv,
-                       bool verticalLayer = false) {
+    // Every case declares the white-furnace albedo it must reach and a tolerance; ALL THREE
+    // channels are checked (a lobe-selection / pdf / EON / transmission bug changes the result).
+    std::vector<f32> caseMin;
+    std::vector<f32> caseMax;
+    auto addCaseRange = [&](const char* name, scene::GpuMaterial m, f32 ndotv, f32 lo, f32 hi,
+                            bool verticalLayer = false) {
         FurnaceTestCase tc{};
         tc.material = m;
         tc.NdotV = ndotv;
-        tc.sampleCount = 32768u;
+        tc.sampleCount = 65536u;
         tc.useVerticalLayer = verticalLayer ? 1u : 0u;
         cases.push_back(tc);
         caseNames.push_back(name);
+        caseMin.push_back(lo);
+        caseMax.push_back(hi);
+    };
+    auto addCase = [&](const char* name, scene::GpuMaterial m, f32 ndotv,
+                       bool verticalLayer = false) {
+        addCaseRange(name, m, ndotv, 0.99f, 1.01f, verticalLayer);
     };
 
     // Pure white Dielectrics (EON diffuse + multi-scatter GGX specular) across roughnesses
@@ -174,9 +190,61 @@ int main() {
                 .coat(1.0f, 0.15f)
                 .build(),
             0.7f);
-    addCase("WhiteVerticalLayerCoat",
-            scene::MaterialBuilder{}.baseColor(1, 1, 1).metallic(0.0f).roughness(0.5f).build(),
-            0.7f, true);
+    // Energy-conserving albedo-scaling coupling: a white base under a coat must stay at 1
+    addCaseRange("WhiteVerticalLayerCoat",
+                 scene::MaterialBuilder{}.baseColor(1, 1, 1).metallic(0.0f).roughness(0.5f).build(),
+                 0.7f, 0.98f, 1.01f, true);
+    // specular weight != 1: the diffuse base must pick up the energy the weaker specular
+    // leaves (eval/pdf/sample share one lobe selection, so the estimator stays exact)
+    for (const f32 sw : {0.0f, 0.5f}) {
+        addCase("WhiteDielectricSpecW",
+                scene::MaterialBuilder{}
+                    .baseColor(1, 1, 1)
+                    .specularTint(1.0f, 1.0f, 1.0f, sw)
+                    .metallic(0.0f)
+                    .roughness(0.45f)
+                    .build(),
+                0.6f);
+    }
+    // EON rough diffuse: energy preserving for every view angle (polynomial in 1 - mu)
+    for (const f32 nv : {0.15f, 0.5f, 0.95f}) {
+        addCase("WhiteEonRough1",
+                scene::MaterialBuilder{}
+                    .baseColor(1, 1, 1)
+                    .metallic(0.0f)
+                    .roughness(0.6f)
+                    .diffuseRoughness(1.0f)
+                    .build(),
+                nv);
+    }
+    // Smooth glass (Dirac refraction): R + T = 1
+    addCase("WhiteSmoothGlass",
+            scene::MaterialBuilder{}
+                .baseColor(1, 1, 1)
+                .metallic(0.0f)
+                .roughness(0.0f)
+                .transmission(1.0f)
+                .build(),
+            0.7f);
+    // Partial transmission: the diffuse/specular base must NOT disappear (former "any
+    // transmission = perfect glass" bug), total stays at 1 for the smooth interface
+    addCase("WhiteHalfTransmission",
+            scene::MaterialBuilder{}
+                .baseColor(1, 1, 1)
+                .metallic(0.0f)
+                .roughness(0.0f)
+                .transmission(0.5f)
+                .build(),
+            0.7f);
+    // Rough dielectric BTDF (Walter): single-scattering only -> bounded loss, never > 1
+    addCaseRange("WhiteRoughGlass",
+                 scene::MaterialBuilder{}
+                     .baseColor(1, 1, 1)
+                     .metallic(0.0f)
+                     .roughness(0.45f)
+                     .transmission(1.0f)
+                     .build(),
+                 0.7f, 0.88f, 1.01f);
 
     rhi::BufferDesc caseBufDesc{};
     caseBufDesc.size = cases.size() * sizeof(FurnaceTestCase);
@@ -210,21 +278,24 @@ int main() {
         static_cast<const cyprisme::Vec4*>(device->bufferInfo(outBuf).value().mappedData);
     f32 maxFurnaceErr = 0.0f;
     for (usize i = 0; i < cases.size(); ++i) {
-        const f32 val = furnaceResults[i].x;
-        const f32 err = std::abs(val - 1.0f);
+        const f32 rgb[3] = {furnaceResults[i].x, furnaceResults[i].y, furnaceResults[i].z};
+        f32 err = 0.0f;
+        for (const f32 c : rgb) {
+            err = std::max(err, std::abs(c - 1.0f));
+        }
         if (err > maxFurnaceErr) {
             maxFurnaceErr = err;
         }
-        std::printf("[INFO] Furnace %-24s (r=%.2f m=%.0f NdotV=%.2f) => %.4f (err=%.3f%%)\n",
+        std::printf("[INFO] Furnace %-24s (r=%.2f m=%.0f t=%.2f sw=%.2f NdotV=%.2f) => "
+                    "(%.4f, %.4f, %.4f) expected [%.2f, %.2f]\n",
                     caseNames[i], cases[i].material.baseParams.y, cases[i].material.baseParams.x,
-                    cases[i].NdotV, val, err * 100.0f);
-        // Energy conservation: must be within < 1% of 1.0 (0.99..1.01) for white furnace!
-        // Note: VerticalLayer uses conservative max(E_o, E_i) attenuation which guarantees <= 1.01
-        if (cases[i].useVerticalLayer != 0u) {
-            CYVEYL_CHECK(val >= 0.90f && val <= 1.01f);
-        } else {
-            CYVEYL_CHECK(err < 0.01f);
+                    cases[i].material.diffuseAndSubsurface.y, cases[i].material.specularColorWeight.w,
+                    cases[i].NdotV, rgb[0], rgb[1], rgb[2], caseMin[i], caseMax[i]);
+        for (const f32 c : rgb) {
+            CYVEYL_CHECK(c >= caseMin[i] && c <= caseMax[i]);
         }
+        // White furnace must be grey: channels may only differ by Monte Carlo noise
+        CYVEYL_CHECK(std::abs(rgb[0] - rgb[1]) < 0.005f && std::abs(rgb[1] - rgb[2]) < 0.005f);
     }
     std::printf("[INFO] Max White Furnace error: %.3f%%\n", maxFurnaceErr * 100.0f);
 

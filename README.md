@@ -9,7 +9,7 @@
     <td width="400" align="center" valign="middle"><strong>Cyveyl</strong></td>
     <td width="300" align="right" valign="top">
       <p><sub>Library license</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.1.0</strong></a><br><strong>Source distribution</strong></p>
+      <p><sub>Version</sub><br><a href="VERSION.md"><strong>1.0.0</strong></a><br><strong>Source distribution</strong></p>
       <p><sub>C++20 · Vulkan 1.3+</sub></p>
     </td>
   </tr>
@@ -19,7 +19,7 @@
 
 A modular C++20 rendering engine for developers who need a Vulkan viewport, offscreen rendering or an engine rendering layer. Cyveyl combines a declarative render graph, Cyprisme virtualized geometry and a shared OpenPBR material model across four rendering modes.
 
-> **0.1.0 · Source distribution**
+> **1.0.0 · Source distribution**
 >
 > Build the libraries and optional sandbox from source. Read the [version notes and current limitations](VERSION.md), and report problems in the [issue tracker](https://github.com/MrMybal/Cyveyl/issues).
 
@@ -31,13 +31,14 @@ Open [Documentation/Documentation.html](Documentation/Documentation.html#/en/ove
 
 ## Features
 
-- **Public RHI:** backend-neutral headers, isolated Vulkan backend, capability detection, bindless resources, swapchain and headless rendering.
-- **Render graph:** resource dependencies, dead-pass culling, synchronization2 barriers, transient texture memory aliasing and GPU timestamps with Chrome Trace JSON export.
-- **Cyprisme geometry:** clustered visibility, mesh-shader or compute/indirect rendering, DAG streaming, GPU skinning and acceleration-structure refit.
-- **Shared OpenPBR shading:** Slang slab composition, coat, thin-film and fuzz parameters, with texture management.
-- **Four modes:** `RasterPure`, `Hybrid`, `PathTraceRealtime` and `PathTraceOffline`; wavefront compute, ReSTIR DI/GI and SVGF for the real-time path.
-- **Large worlds:** double-precision positions, camera-relative GPU data, reversed-Z and planetary atmosphere composition.
-- **Extension interfaces:** application-supplied denoiser/upscaler hooks. Vendor SDKs and adapters are separate integrations.
+- **Public RHI:** backend-neutral headers (`0` Vulkan includes in `include/`), isolated Vulkan 1.3/1.4 backend, capability detection, bindless resources with GPU-safe deferred retirement and stable texture slots, per-attachment independent blending, `VK_KHR_multiview` + `VK_KHR_fragment_shading_rate` (VR stereo + VRS), GPU crash breadcrumbs & `VK_NV_device_diagnostic_checkpoints`, `VkPipelineCache` persistence, non-blocking semaphore-based present, swapchain resize & `VK_ERROR_DEVICE_LOST` handling.
+- **Render graph:** resource dependencies, dead-pass culling, automatic synchronization2 barriers, transient VRAM aliasing with cross-frame pooling, multi-queue AsyncCompute overlap, multi-threaded batch CommandList recording, and GPU timestamps with Chrome Trace JSON export.
+- **Cyprisme geometry:** clustered Visibility Buffer (`VK_EXT_mesh_shader` + indirect fallback), exact intra-frame Two-Pass Hi-Z occlusion culling, 100k+ GPU Indirect Instancing, async DAG page I/O and uploads over a dedicated Transfer staging ring (cut selection on CPU), GPU skinning and dynamic BLAS refit.
+- **Shared OpenPBR shading & Transparency:** Slang `ISlab` composition (EON diffuse, F82 conductor, multi-scatter GGX, thin-film, coat, fuzz, SSS, Beer-Lambert glass), GPU Mip-Feedback KTX2/BC/ASTC texture streaming (`Renderer::setTextureManager`), Screen-Space Refraction, and McGuire & Bavoil **WBOIT** order-independent transparency.
+- **Four scalable modes & AAA lighting:** `RasterPure`, `Hybrid`, `PathTraceRealtime` (Wavefront + ReSTIR DI/GI + SVGF) and `PathTraceOffline` (`VK_KHR_ray_tracing_pipeline` + optional Hardware SER `VK_NV_ray_tracing_invocation_reorder` with a portable non-SER variant + CLAS + OMM); Paged Virtual Shadow Maps (VSM) & 4-cascade CSM, 3D Clustered Lights + 2×2 Spot Shadows, Analytical Heitz LTC `AreaRect` Lights, DDGI ray-traced probes, Hi-Z SSR, OBB Decals, Froxel Volumetric Fog & Clouds.
+- **Cinematic post-process & capture:** 256-bin trimmed histogram Auto-Exposure, Volumetric Light Shafts, DoF, Motion Blur, Bloom, TAA / `SpatialTemporalUpscalerHook`, FXAA 3.11 + Chromatic Aberration + Vignette + Film Grain, 3D `.cube` LUT + AgX/ACES, and built-in `.bmp`/`.ppm`/`.hdr` frame capture.
+- **Large worlds & Stereo VR:** `double`-precision LWC coordinates, camera-relative GPU transforms, infinite Reversed-Z, planetary atmosphere multi-scale composition, and single-pass stereo VR `renderStereoFrame(...)`.
+- **External extension architecture:** `IRenderExtension` (7 ordered `RenderStage` injection points) + `FrameBlackboard` + exported `Cyveyl_SHADERS_DIR` / `Cyveyl_SLANG_INCLUDE_DIRS` so external VFX, Terrain, HUD, Debug Draw, and `CyFold` modules share Cyveyl's single Vulkan device and Bindless heap (demonstrated in `examples/ExternalExtensionPlugin`).
 
 ---
 

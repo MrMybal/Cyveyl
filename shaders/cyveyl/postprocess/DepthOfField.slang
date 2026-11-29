@@ -1,0 +1,95 @@
+import cyveyl.common.Bindless;
+import cyveyl.common.Camera;
+import cyveyl.common.Sampling;
+
+struct DepthOfFieldParams {
+    GpuCameraData* camera;
+    uint hdrInSampledIndex;
+    uint depthSampledIndex;
+    uint linearSamplerIndex;
+    uint hdrOutStorageIndex;
+    uint width;
+    uint height;
+    float focusDistance;
+    float apertureFStop;
+    float focalLengthMm;
+    float maxBlurPixels;
+    uint pad0;
+    uint pad1;
+};
+
+struct DepthOfFieldPush {
+    DepthOfFieldParams* params;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<DepthOfFieldPush> pc;
+
+float computeCoCPixels(float linearDepth, float focusDist, float fStop, float focalMm,
+                       float maxBlurPx, float viewportHeight) {
+    // Physical thin-lens Circle of Confusion mapped onto a 24mm full-frame vertical sensor
+    float f = max(focalMm * 0.001, 0.005);
+    float focus = max(focusDist, f + 0.05);
+    float depth = max(linearDepth, 0.05);
+    float apertureDiam = f / max(fStop, 0.7);
+    float cocMeters = abs(depth - focus) * (f * apertureDiam) / max(depth * (focus - f), 1e-4);
+    float cocPixels = (cocMeters / 0.024) * viewportHeight;
+    return clamp(cocPixels, 0.0, maxBlurPx);
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csDepthOfField(uint3 tid : SV_DispatchThreadID) {
+    DepthOfFieldParams p = pc.params[0];
+    if (tid.x >= p.width || tid.y >= p.height) {
+        return;
+    }
+
+    Texture2D<float4> hdrTex = gSampledTextures[NonUniformResourceIndex(p.hdrInSampledIndex)];
+    Texture2D<float4> depthTex = gSampledTextures[NonUniformResourceIndex(p.depthSampledIndex)];
+    SamplerState samp = gSamplers[NonUniformResourceIndex(p.linearSamplerIndex)];
+    RWTexture2D<float4> outTex = gStorageTextures[NonUniformResourceIndex(p.hdrOutStorageIndex)];
+
+    GpuCameraData cam = p.camera[0];
+    float2 invRes = 1.0 / float2(float(p.width), float(p.height));
+    float2 uv = (float2(tid.xy) + 0.5) * invRes;
+
+    float3 centerCol = hdrTex.Load(int3(int(tid.x), int(tid.y), 0)).rgb;
+    float revZ = depthTex.Load(int3(int(tid.x), int(tid.y), 0)).x;
+    float nearPlane = max(cam.cameraDeltaAndNear.w, 0.01);
+    float centerDepth = (revZ > 1e-5) ? (nearPlane / max(revZ, 1e-5)) : 1000.0;
+    float centerCoc = computeCoCPixels(centerDepth, p.focusDistance, p.apertureFStop,
+                                       p.focalLengthMm, p.maxBlurPixels, float(p.height));
+
+    if (centerCoc < 0.35) {
+        outTex[tid.xy] = float4(centerCol, 1.0);
+        return;
+    }
+
+    // 16-tap Golden-Angle Vogel disk bokeh gather
+    const uint kSamples = 16u;
+    const float kGoldenAngle = 2.39996323;
+    float3 accum = centerCol;
+    float weightSum = 1.0;
+
+    for (uint i = 0u; i < kSamples; ++i) {
+        float r = sqrt((float(i) + 0.5) / float(kSamples)) * centerCoc;
+        float theta = float(i) * kGoldenAngle;
+        float2 offsetUv = float2(cos(theta), sin(theta)) * r * invRes;
+        float2 sampleUv = clamp(uv + offsetUv, float2(0.001), float2(0.999));
+
+        float sRevZ = depthTex.SampleLevel(samp, sampleUv, 0.0).x;
+        float sDepth = (sRevZ > 1e-5) ? (nearPlane / max(sRevZ, 1e-5)) : 1000.0;
+        float sCoc = computeCoCPixels(sDepth, p.focusDistance, p.apertureFStop, p.focalLengthMm,
+                                      p.maxBlurPixels, float(p.height));
+
+        // Prevent sharp foreground from bleeding weakly into blurred background while allowing
+        // out-of-focus foreground bokeh to bleed over background naturally.
+        float w = (sDepth < centerDepth) ? saturate(sCoc / max(centerCoc, 0.5) + 0.15)
+                                         : saturate(sCoc / max(centerCoc, 0.5) + 0.35);
+        accum += hdrTex.SampleLevel(samp, sampleUv, 0.0).rgb * w;
+        weightSum += w;
+    }
+
+    outTex[tid.xy] = float4(max(float3(0.0), accum / weightSum), 1.0);
+}

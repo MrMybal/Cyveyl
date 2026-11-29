@@ -151,6 +151,9 @@ enum class BufferUsage : u32 {
     ShaderDeviceAddress = 1u << 7,
     AccelerationStructureBuildInput = 1u << 8,
     AccelerationStructureStorage = 1u << 9,
+    MicromapBuildInput = 1u << 10,
+    MicromapStorage = 1u << 11,
+    ShaderBindingTable = 1u << 12,
 };
 
 enum class TextureDimension : u8 {
@@ -293,6 +296,7 @@ enum class BlendMode : u8 {
     Opaque = 0,
     AlphaBlend,
     Additive,
+    WboitRevealage, // Multiplicative revealage: dst * (1 - src) for McGuire & Bavoil WBOIT
 };
 
 } // namespace cyveyl::rhi
@@ -401,6 +405,22 @@ struct GraphicsPipelineDesc {
     bool depthWriteEnable = false;
     CompareOp depthCompareOp = CompareOp::GreaterOrEqual; // Reversed-Z default
     BlendMode blendMode = BlendMode::Opaque;
+    std::vector<BlendMode> attachmentBlendModes; // Optional per-attachment blend override (requires independentBlend)
+    u32 viewMask = 0u;                           // Non-zero enables VK_KHR_multiview (e.g. 0x3u for stereo 2 eyes)
+    bool enableFragmentShadingRate = false;      // Enables dynamic VRS (VK_KHR_fragment_shading_rate) when supported
+    std::string debugName;
+};
+
+struct RayTracingHitGroupDesc {
+    ShaderHandle closestHitShader{};
+    ShaderHandle anyHitShader{};
+};
+
+struct RayTracingPipelineDesc {
+    ShaderHandle rayGenShader{};
+    std::vector<ShaderHandle> missShaders;
+    std::vector<RayTracingHitGroupDesc> hitGroups;
+    u32 maxRecursionDepth = 2u;
     std::string debugName;
 };
 
@@ -426,6 +446,20 @@ struct ClearDepthStencilValue {
     u32 stencil = 0u;
 };
 
+struct OmmEntryInput {
+    u32 dataOffset = 0u;
+    u16 subdivisionLevel = 0u;
+    u16 format = 1u; // 1 = 2-state, 2 = 4-state
+};
+
+struct OmmInputDesc {
+    bool enabled = false;
+    u32 stateMode = 2u; // 2 or 4
+    std::vector<u8> micromapArrayData;
+    std::vector<OmmEntryInput> entries;
+    std::vector<i32> triangleOmmIndices;
+};
+
 struct BlasGeometryInput {
     BufferHandle vertexBuffer{};
     u64 vertexOffset = 0ull;
@@ -435,11 +469,31 @@ struct BlasGeometryInput {
     u64 indexOffset = 0ull;
     u32 triangleCount = 0u;
     bool opaque = true;
+    OmmInputDesc omm{};
 };
 
 struct BlasDesc {
     std::vector<BlasGeometryInput> geometries;
     bool allowUpdate = false;
+    bool preferFastTrace = true;
+    std::string debugName;
+};
+
+struct ClasClusterInput {
+    u32 clusterId = 0u;
+    u32 vertexOffset = 0u;   // vertex index offset into vertexBuffer
+    u32 vertexCount = 0u;    // vertices in this cluster
+    u32 triangleOffset = 0u; // index element offset into indexBuffer (triangleOffset * 3 or byte offset)
+    u32 triangleCount = 0u;  // triangles in this cluster
+    bool opaque = true;
+};
+
+struct ClasBlasDesc {
+    BufferHandle vertexBuffer{};
+    u32 vertexStride = 16u;
+    BufferHandle indexBuffer{};
+    u32 indexStrideBytes = 1u; // 1 = 8-bit, 2 = 16-bit, 4 = 32-bit
+    std::vector<ClasClusterInput> clusters;
     bool preferFastTrace = true;
     std::string debugName;
 };

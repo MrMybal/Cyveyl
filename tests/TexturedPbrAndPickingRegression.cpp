@@ -1,4 +1,5 @@
 #include "cyveyl/Cyveyl.h"
+#include "TestSupport.h"
 #if defined(CYVEYL_HAS_GLTF) && CYVEYL_HAS_GLTF
 #include "cyveyl/scene/GltfSceneLoader.h"
 #endif
@@ -257,7 +258,11 @@ int main() {
     devDesc.applicationName = "CyveylTexturedPbrPickingRegression";
     devDesc.enableValidation = true;
     devDesc.headless = true;
+    cyveyl::test::applyValidationPolicy(devDesc);
     auto devRes = rhi::createVulkanDevice(devDesc);
+    if (cyveyl::test::isMissingMandatoryValidation(devRes)) {
+        return cyveyl::test::kSkipExitCode;
+    }
     CYVEYL_CHECK(devRes.hasValue());
     if (!devRes) return 1;
     auto device = devRes.takeValue();
@@ -324,7 +329,9 @@ int main() {
                 bcImg.height = 64u;
                 bcImg.mipLevels = 5u; // 64, 32, 16, 8, 4
                 for (u32 m = 0u; m < bcImg.mipLevels; ++m) {
-                    const u64 sz = rhi::computeTextureMipBytes(fmt, bcImg.width, bcImg.height, m);
+                    // Per-mip extent (the 4th parameter is the DEPTH, not the mip index)
+                    const u64 sz = rhi::computeTextureMipBytes(fmt, std::max(1u, bcImg.width >> m),
+                                                               std::max(1u, bcImg.height >> m));
                     std::vector<u8> blocks(static_cast<usize>(sz), static_cast<u8>(0x55u + m));
                     bcImg.mips.push_back(std::move(blocks));
                 }

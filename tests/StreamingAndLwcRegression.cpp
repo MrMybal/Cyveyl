@@ -1,4 +1,5 @@
 #include "cyveyl/Cyveyl.h"
+#include "TestSupport.h"
 
 #include <cyprisme/cook/Cooker.h>
 #include <cyprisme/cook/Writer.h>
@@ -146,7 +147,11 @@ int main() {
     devDesc.applicationName = "CyveylStreamingAndLwcRegression";
     devDesc.enableValidation = true;
     devDesc.headless = true;
+    cyveyl::test::applyValidationPolicy(devDesc);
     auto devRes = rhi::createVulkanDevice(devDesc);
+    if (cyveyl::test::isMissingMandatoryValidation(devRes)) {
+        return cyveyl::test::kSkipExitCode;
+    }
     CYVEYL_CHECK(devRes.hasValue());
     if (!devRes) return 1;
     auto device = devRes.takeValue();

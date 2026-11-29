@@ -21,6 +21,7 @@ struct UpscalerInputs {
     f32 jitterNdcY = 0.0f;
     u32 frameIndex = 0u;
     bool resetHistory = false;
+    bool depthIsReversedZAttachment = true;
 };
 
 // Extensible upscaler / temporal reconstruction interface.
@@ -30,9 +31,16 @@ public:
 
     [[nodiscard]] virtual std::string_view name() const noexcept = 0;
 
-    // Appends the upscaling / temporal reconstruction pass(es) to `rg`.
+    // Appends the upscaling / temporal reconstruction pass(es) to `rg`. Temporal state must
+    // NOT be committed here: the graph has not executed yet.
     [[nodiscard]] virtual Status addUpscalePasses(graph::RenderGraph& rg,
                                                   const UpscalerInputs& inputs) = 0;
+
+    // Called by the Renderer after the frame graph that contains this hook's passes executed
+    // successfully: commit pending temporal state here.
+    virtual void onFrameCommitted() noexcept {}
+    // Called when that frame graph failed to compile/execute: drop pending temporal state.
+    virtual void onFrameDiscarded() noexcept {}
 };
 
 } // namespace cyveyl::renderer

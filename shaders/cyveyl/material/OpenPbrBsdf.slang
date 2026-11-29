@@ -178,35 +178,67 @@ public float3 evalThinFilmIridescence(float cosTheta, float thicknessNm, float f
     return 0.5 + 0.5 * cos(phase);
 }
 
-// OpenPBR EON (Energy-Preserving Oren-Nayar, Portsmouth et al. 2025) diffuse BRDF
+// Exact-TIR aware dielectric Fresnel (Schlick form, consistent with the E/E5 tables).
+// cosV = cos(angle between the view direction and the microfacet normal) on the V side.
+// frontFace: V is in the outside medium (eta_V = 1, eta_other = ior); otherwise V is inside.
+// Inside the denser medium Schlick is evaluated with the transmitted cosine (the cosine on the
+// less dense side), which also yields F = 1 under total internal reflection.
+public float fresnelDielectricSided(float cosV, float ior, bool frontFace) {
+    float r0 = (ior - 1.0) / max(ior + 1.0, 1e-4);
+    float f0 = r0 * r0;
+    float c = clamp(cosV, 0.0, 1.0);
+    if (!frontFace) {
+        float sin2T = ior * ior * (1.0 - c * c);
+        if (sin2T >= 1.0) {
+            return 1.0;
+        }
+        c = sqrt(1.0 - sin2T);
+    }
+    float om = 1.0 - c;
+    float om5 = om * om * om * om * om;
+    return f0 + (1.0 - f0) * om5;
+}
+
+// OpenPBR EON (Energy-Preserving Oren-Nayar, Portsmouth et al. 2025) diffuse BRDF.
+// Reference: OpenPBR specification / EON paper reference implementation (f_EON, E_FON_approx):
+//   A_F = 1 / (1 + c1 r),  c1 = 1/2 - 2/(3 pi)
+//   E_F(mu) ~= A_F (1 + r G(1 - mu)/pi), G/pi polynomial evaluated in mucomp = 1 - mu
+//   avg(E_F) = A_F (1 + c2 r),  c2 = 2/3 - 28/(15 pi) ~= 0.0724881
+//   f = rho/pi A_F (1 + r s/t) + rho_ms/pi (1 - E_F(mu_o))(1 - E_F(mu_i)) / (1 - avg(E_F))
+static const float kEonC1 = 0.5 - 2.0 / (3.0 * kPi);
+static const float kEonC2 = 2.0 / 3.0 - 28.0 / (15.0 * kPi);
+
+public float eonDirectionalAlbedoApprox(float mu, float r) {
+    float mucomp = 1.0 - clamp(mu, 0.0, 1.0);
+    const float g1 = 0.0571085289;
+    const float g2 = 0.491881867;
+    const float g3 = -0.332181442;
+    const float g4 = 0.0714429953;
+    float gOverPi = mucomp * (g1 + mucomp * (g2 + mucomp * (g3 + mucomp * g4)));
+    return (1.0 + r * gOverPi) / (1.0 + kEonC1 * r);
+}
+
 public float3 evalEonDiffuse(float3 rho, float diffuseRoughness, float3 V, float3 L) {
     float NdotV = max(V.z, 1e-4);
     float NdotL = max(L.z, 1e-4);
-    float sigma = clamp(diffuseRoughness, 0.0, 1.0);
-    if (sigma < 1e-4) {
+    float r = clamp(diffuseRoughness, 0.0, 1.0);
+    if (r < 1e-4) {
         return rho * kInvPi;
     }
 
-    float c1 = 1.0 / (1.0 + (0.5 - 2.0 / (3.0 * kPi)) * sigma);
+    float AF = 1.0 / (1.0 + kEonC1 * r);
     float s = dot(V, L) - NdotL * NdotV;
-    float t = (s > 0.0) ? max(NdotL, NdotV) : 1.0;
-    float fSingle = c1 * (1.0 + sigma * (s / max(t, 1e-4))) * kInvPi;
+    float sOverT = (s > 0.0) ? (s / max(NdotL, NdotV)) : s;
+    float3 fSingle = rho * kInvPi * AF * (1.0 + r * sOverT);
 
-    // Exact polynomial directional albedo G_F(mu) of Oren-Nayar single scattering
-    float gV = 0.0571085289 * NdotV + 0.491881867 * NdotV * NdotV -
-               0.332181442 * NdotV * NdotV * NdotV +
-               0.0714429953 * NdotV * NdotV * NdotV * NdotV;
-    float gL = 0.0571085289 * NdotL + 0.491881867 * NdotL * NdotL -
-               0.332181442 * NdotL * NdotL * NdotL +
-               0.0714429953 * NdotL * NdotL * NdotL * NdotL;
-    const float gAvg = 0.17497942; // exact 2 * integral_0^1 mu * G_F(mu) dmu
-    float E_v = clamp(c1 * (1.0 + sigma * gV), 0.0, 1.0);
-    float E_l = clamp(c1 * (1.0 + sigma * gL), 0.0, 1.0);
-    float E_avg = clamp(c1 * (1.0 + sigma * gAvg), 0.0, 0.9999);
+    float E_o = eonDirectionalAlbedoApprox(NdotV, r);
+    float E_i = eonDirectionalAlbedoApprox(NdotL, r);
+    float E_avg = AF * (1.0 + kEonC2 * r);
 
     float3 rhoMs = (rho * rho * E_avg) / max(float3(1.0) - rho * (1.0 - E_avg), float3(1e-4));
-    float fMs = max(0.0, (1.0 - E_v) * (1.0 - E_l)) / max(kPi * max(1.0 - E_avg, 1e-4), 1e-4);
-    return rho * fSingle + rhoMs * fMs;
+    const float eps = 1e-7;
+    float fMs = max(eps, 1.0 - E_o) * max(eps, 1.0 - E_i) / max(eps, 1.0 - E_avg) * kInvPi;
+    return fSingle + rhoMs * fMs;
 }
 
 // Charlie / Ashikhmin Sheen NDF for Fuzz layer
@@ -217,9 +249,45 @@ public float charlieD(float roughness, float NdotH) {
     return (2.0 + invR) * pow(sin2h, invR * 0.5) / kTwoPi;
 }
 
+// Beer-Lambert volumetric absorption coefficient sigma_a from transmission color & reference distance
+public float3 computeBeerLambertSigmaA(GpuMaterial mat) {
+    float3 col = clamp(mat.absorptionAndThinFilm.rgb, float3(0.01), float3(0.999));
+    float distRef = max(mat.diffuseAndSubsurface.w, 0.25);
+    return -log(col) / distRef;
+}
+
+// Energy-conserving Christensen-Burley inspired Subsurface Scattering diffuse approximation
+public float3 evalSubsurfaceDiffuse(float3 baseCol, float3 sssTint, float sssRadius, float NdotL,
+                                    float NdotV) {
+    float wrap = clamp(sssRadius * 0.35, 0.15, 0.65);
+    float wrappedNdotL = saturate((NdotL + wrap) / (1.0 + wrap));
+    float normFactor = 1.0 / (kPi * (1.0 + wrap * 0.5));
+    float scatterTintWeight = saturate(1.0 - max(NdotL, 0.0)) * saturate(1.0 - NdotV * 0.5);
+    float3 scatterCol = lerp(baseCol, baseCol * sssTint, 0.65 + 0.35 * scatterTintWeight);
+    return scatterCol * (wrappedNdotL * normFactor / max(NdotL, 0.15));
+}
+
+public float luminanceBsdf(float3 c) {
+    return max(0.0, dot(c, float3(0.2126, 0.7152, 0.0722)));
+}
+
 // ---------------------------------------------------------------------------
 // OpenPBR Complete Slab Implementation (ISlab)
 // ---------------------------------------------------------------------------
+
+// Transmission below this (clamped) base roughness is treated as a smooth dielectric: a Dirac
+// refraction lobe (sample() returns isDelta, eval()/pdf() exclude it). The SAME threshold is
+// used by eval, pdf and sample.
+public static const float kDeltaTransmissionRoughness = 0.06;
+
+// Discrete lobe selection probabilities shared by eval() (pdf), pdf() and sample().
+public struct OpenPbrLobeProbabilities {
+    public float spec;  // base GGX reflection (dielectric specular + metal)
+    public float coat;  // coat GGX reflection
+    public float diff;  // cosine hemisphere (EON diffuse, SSS, fuzz)
+    public float trans; // dielectric transmission (rough GGX BTDF or Dirac when transDelta)
+    public bool transDelta;
+};
 
 public struct OpenPbrSlab : ISlab {
     public GpuMaterial mat;
@@ -238,26 +306,222 @@ public struct OpenPbrSlab : ISlab {
         }
     }
 
-    public BsdfEval eval(float3 woWorld, float3 wiWorld, float3 N, float3 T, float3 B) {
+    float3 baseColor() {
+        return clamp(mat.baseColorWeight.rgb * mat.baseColorWeight.w, float3(0.0), float3(1.0));
+    }
+    float metallicW() {
+        return clamp(mat.baseParams.x, 0.0, 1.0);
+    }
+    float iorV() {
+        return max(mat.baseParams.z, 1.01);
+    }
+    float specWeight() {
+        return clamp(mat.specularColorWeight.w, 0.0, 1.0);
+    }
+    float transmissionW() {
+        return clamp(mat.diffuseAndSubsurface.y, 0.0, 1.0);
+    }
+    float coatW() {
+        return clamp(mat.thinFilmParams.z, 0.0, 1.0);
+    }
+    float coatRough() {
+        return clamp(mat.thinFilmParams.w, 0.04, 1.0);
+    }
+    float coatIor() {
+        return max(mat.coatColorIor.w, 1.01);
+    }
+    float fuzzW() {
+        return clamp(mat.fuzzColorWeight.w, 0.0, 1.0);
+    }
+
+    // Total directional albedo of the dielectric specular lobe (single + multiple scattering)
+    float dielectricSpecAlbedo(float mu, float rough) {
+        float F0_d = fresnelDielectric(1.0, iorV());
+        float specW = specWeight();
+        float F_avg_d = ((20.0 * F0_d + 1.0) / 21.0) * specW;
+        float E = ggxDirectionalAlbedoSingle(mu, rough);
+        float E5 = ggxDirectionalAlbedoE5(mu, rough);
+        return clamp((F0_d * E + (1.0 - F0_d) * E5) * specW + F_avg_d * (1.0 - E), 0.0, 0.999);
+    }
+
+    float dielectricSpecAlbedoAvg(float rough) {
+        float F0_d = fresnelDielectric(1.0, iorV());
+        float specW = specWeight();
+        float F_avg_d = ((20.0 * F0_d + 1.0) / 21.0) * specW;
+        float E_avg = ggxAverageAlbedoSingle(rough);
+        float E5_avg = ggxAverageAlbedoE5(rough);
+        return clamp((F0_d * E_avg + (1.0 - F0_d) * E5_avg) * specW + F_avg_d * (1.0 - E_avg), 0.0,
+                     0.999);
+    }
+
+    float coatAlbedo(float mu) {
+        float cw = coatW();
+        if (cw <= 1e-4) {
+            return 0.0;
+        }
+        float cr = coatRough();
+        float F0c = fresnelDielectric(1.0, coatIor());
+        float Fc_avg = ((20.0 * F0c + 1.0) / 21.0) * cw;
+        float E = ggxDirectionalAlbedoSingle(mu, cr);
+        float E5 = ggxDirectionalAlbedoE5(mu, cr);
+        return clamp((F0c * E + (1.0 - F0c) * E5) * cw + Fc_avg * (1.0 - E), 0.0, 0.999);
+    }
+
+    float coatAlbedoAvg() {
+        float cw = coatW();
+        if (cw <= 1e-4) {
+            return 0.0;
+        }
+        float cr = coatRough();
+        float F0c = fresnelDielectric(1.0, coatIor());
+        float Fc_avg = ((20.0 * F0c + 1.0) / 21.0) * cw;
+        float E_avg = ggxAverageAlbedoSingle(cr);
+        float E5_avg = ggxAverageAlbedoE5(cr);
+        return clamp((F0c * E_avg + (1.0 - F0c) * E5_avg) * cw + Fc_avg * (1.0 - E_avg), 0.0,
+                     0.999);
+    }
+
+    float3 metalAlbedo(float mu, float rough) {
+        float3 F0 = baseColor();
+        float E = ggxDirectionalAlbedoSingle(mu, rough);
+        float E5 = ggxDirectionalAlbedoE5(mu, rough);
+        float E_avg = ggxAverageAlbedoSingle(rough);
+        float3 F_avg = (20.0 * F0 + 1.0) / 21.0;
+        float3 msTint = (F_avg * F_avg * E_avg) / max(float3(1.0) - F_avg * (1.0 - E_avg), float3(1e-4));
+        // integral of the Kulla-Conty fMs term times cos over the hemisphere is (1 - E(mu))
+        return clamp(F0 * E + (1.0 - F0) * E5 + msTint * (1.0 - E), float3(0.0), float3(1.0));
+    }
+
+    // Single shared lobe selection (eval/pdf/sample MUST use this exact function).
+    // frontFace: V outside the object. Inside a dense dielectric the interface Fresnel (incl. TIR)
+    // drives the reflection/transmission split so TIR paths are not starved of samples.
+    public OpenPbrLobeProbabilities computeLobeProbabilities(float NdotV, bool frontFace) {
+        float ax, ay, rough;
+        getAnisoAlpha(ax, ay, rough);
+        float mu = clamp(NdotV, 1e-4, 1.0);
+        float m = metallicW();
+        float transW = transmissionW();
+        float E_spec = dielectricSpecAlbedo(mu, rough);
+        if (!frontFace) {
+            E_spec = clamp(max(E_spec, fresnelDielectricSided(mu, iorV(), false) * specWeight()), 0.0, 0.999);
+        }
+        float E_coat = coatAlbedo(mu);
+        float coatAtten = (1.0 - E_coat) * max(luminanceBsdf(clamp(mat.coatColorIor.rgb, float3(0.0), float3(1.0))), 0.05);
+
+        float wSpec = ((1.0 - m) * E_spec + m * luminanceBsdf(metalAlbedo(mu, rough))) * coatAtten;
+        float wTrans = (1.0 - m) * transW * (1.0 - E_spec) * coatAtten;
+        float diffShare = (1.0 - m) * (1.0 - transW) * (1.0 - E_spec);
+        float wDiff = diffShare * max(luminanceBsdf(baseColor()), 0.05) * coatAtten + fuzzW() * 0.25;
+        float wCoat = E_coat;
+
+        // Keep every ACTIVE lobe sampleable (finite variance) with a small floor.
+        wSpec = max(wSpec, 0.02);
+        wTrans = ((1.0 - m) * transW > 1e-4) ? max(wTrans, 0.02) : 0.0;
+        wDiff = (diffShare > 1e-4 || fuzzW() > 1e-4) ? max(wDiff, 0.02) : 0.0;
+        wCoat = (coatW() > 1e-4) ? max(wCoat, 0.02) : 0.0;
+
+        float total = wSpec + wTrans + wDiff + wCoat;
+        OpenPbrLobeProbabilities p;
+        p.spec = wSpec / total;
+        p.trans = wTrans / total;
+        p.diff = wDiff / total;
+        p.coat = wCoat / total;
+        p.transDelta = (rough < kDeltaTransmissionRoughness);
+        return p;
+    }
+
+    // Base-layer attenuation applied to everything below the coat and the fuzz (reciprocal).
+    float3 upperLayerAttenuation(float muV, float muL) {
+        float3 atten = float3(1.0);
+        if (coatW() > 1e-4) {
+            float E_o = coatAlbedo(muV);
+            float E_i = coatAlbedo(muL);
+            float E_avg = coatAlbedoAvg();
+            float coatTrans = (1.0 - E_o) * (1.0 - E_i) / max(1.0 - E_avg, 1e-4);
+            atten *= clamp(coatTrans, 0.0, 1.0) * clamp(mat.coatColorIor.rgb, float3(0.0), float3(1.0));
+        }
+        float fw = fuzzW();
+        if (fw > 1e-4) {
+            float E_fuzz = clamp(fw * 0.25 * (1.0 - muV * 0.7), 0.0, 0.5);
+            atten *= (1.0 - E_fuzz);
+        }
+        return atten;
+    }
+
+    // Rough dielectric BTDF (Walter et al. 2007) in local space (radiance scaling omitted, see f).
+    // V.z > 0, L.z < 0. eta = eta_L / eta_V. Returns f and the transmission-lobe pdf.
+    float evalRoughTransmission(float3 V, float3 L, float ax, float ay, float ior, bool frontFace,
+                                out float pdfLobe) {
+        pdfLobe = 0.0;
+        float eta = frontFace ? ior : (1.0 / ior);
+        float3 H = V + L * eta;
+        if (dot(H, H) < 1e-12) {
+            return 0.0;
+        }
+        H = normalize(H);
+        if (H.z < 0.0) {
+            H = -H;
+        }
+        float VdotH = dot(V, H);
+        float LdotH = dot(L, H);
+        if (VdotH <= 1e-6 || LdotH >= -1e-6) {
+            return 0.0; // not a refraction configuration for this microfacet
+        }
+        float denom = VdotH + eta * LdotH;
+        float denom2 = max(denom * denom, 1e-12);
+        float F = fresnelDielectricSided(VdotH, ior, frontFace) * specWeight();
+        float D = ggxD(H, ax, ay);
+        float G2 = ggxG2(V, L, ax, ay);
+        float G1V = ggxG1(V, ax, ay);
+        // Walter BTDF times eta^2: the radiance (1/eta^2) compression on entering and its inverse on
+        // leaving cancel for closed objects, so it is omitted (same convention as the Dirac lobe
+        // in sampleWithSide): the BSDF weight is (1 - F) G2 / G1 and a white furnace stays <= 1.
+        float f = (1.0 - F) * D * G2 * abs(LdotH) * VdotH * (eta * eta) /
+                  (max(V.z, 1e-6) * max(abs(L.z), 1e-6) * denom2);
+        // pdf = D_V(H) |dH/dL|, D_V = G1(V) (V.H) D / V.z, |dH/dL| = eta^2 |L.H| / (V.H + eta L.H)^2
+        pdfLobe = (G1V * VdotH * D / max(V.z, 1e-6)) * (eta * eta * abs(LdotH) / denom2);
+        return max(f, 0.0);
+    }
+
+    // Full evaluation (all non-delta lobes) + mixture pdf. frontFace selects the IOR side for
+    // transmission (V outside the object when true).
+    public BsdfEval evalWithSide(float3 woWorld, float3 wiWorld, float3 N, float3 T, float3 B,
+                                 bool frontFace) {
         BsdfEval outEval;
         outEval.f = float3(0.0);
         outEval.pdf = 0.0;
 
         float3 V = float3(dot(woWorld, T), dot(woWorld, B), dot(woWorld, N));
         float3 L = float3(dot(wiWorld, T), dot(wiWorld, B), dot(wiWorld, N));
-        if (V.z <= 1e-5 || L.z <= 1e-5) {
+        if (V.z <= 1e-5 || abs(L.z) <= 1e-5) {
             return outEval;
         }
 
         float ax, ay, rough;
         getAnisoAlpha(ax, ay, rough);
+        float3 baseCol = baseColor();
+        float metallic = metallicW();
+        float ior = iorV();
+        float specW = specWeight();
+        float transW = transmissionW();
+        OpenPbrLobeProbabilities lp = computeLobeProbabilities(V.z, frontFace);
+
+        if (L.z < 0.0) {
+            // ---- Transmission hemisphere: rough dielectric BTDF only (delta lobe excluded) ----
+            if (lp.trans <= 0.0 || lp.transDelta) {
+                return outEval;
+            }
+            float pdfT;
+            float ft = evalRoughTransmission(V, L, ax, ay, ior, frontFace, pdfT);
+            // (transmission colour is a volume effect: Beer-Lambert in the integrators)
+            float3 atten = upperLayerAttenuation(V.z, abs(L.z));
+            outEval.f = ft * (1.0 - metallic) * transW * atten;
+            outEval.pdf = lp.trans * pdfT;
+            return outEval;
+        }
+
         float3 H = normalize(V + L);
         float VdotH = max(dot(V, H), 1e-5);
-
-        float3 baseCol = clamp(mat.baseColorWeight.rgb * mat.baseColorWeight.w, float3(0.0), float3(1.0));
-        float metallic = clamp(mat.baseParams.x, 0.0, 1.0);
-        float ior = max(mat.baseParams.z, 1.01);
-        float specW = clamp(mat.specularColorWeight.w, 0.0, 1.0);
 
         float D = ggxD(H, ax, ay);
         float G1_V = ggxG1(V, ax, ay);
@@ -278,8 +542,7 @@ public struct OpenPbrSlab : ISlab {
         float3 fMetal = F_metal * specBase + f_ms_metal_tint * fMsTerm;
 
         // 2. Dielectric (Specular + EON Diffuse + optional Thin-Film)
-        // Energy-conserving dielectric reflectance: exact Schlick directional Fresnel + GGX E(mu,r)
-        float F_diel_scalar = fresnelDielectric(VdotH, ior) * specW;
+        float F_diel_scalar = fresnelDielectricSided(VdotH, ior, frontFace) * specW;
         float3 F_diel = float3(F_diel_scalar);
         if (mat.absorptionAndThinFilm.w > 1e-4) {
             float3 irid = evalThinFilmIridescence(VdotH, mat.thinFilmParams.x, mat.thinFilmParams.y);
@@ -288,84 +551,85 @@ public struct OpenPbrSlab : ISlab {
         }
         float F0_d = fresnelDielectric(1.0, ior);
         float F_avg_d = ((20.0 * F0_d + 1.0) / 21.0) * specW;
-        float E5_o = ggxDirectionalAlbedoE5(V.z, rough);
-        float E5_i = ggxDirectionalAlbedoE5(L.z, rough);
-        float E5_avg = ggxAverageAlbedoE5(rough);
-        // Exact total directional albedo of dielectric specular (single-scatter + multi-scatter)
-        float E_diel_o = clamp((F0_d * E_o + (1.0 - F0_d) * E5_o) * specW + F_avg_d * (1.0 - E_o),
-                               0.0, 0.999);
-        float E_diel_i = clamp((F0_d * E_i + (1.0 - F0_d) * E5_i) * specW + F_avg_d * (1.0 - E_i),
-                               0.0, 0.999);
-        float E_diel_avg =
-            clamp((F0_d * E_avg + (1.0 - F0_d) * E5_avg) * specW + F_avg_d * (1.0 - E_avg), 0.0,
-                  0.999);
+        float E_diel_o = dielectricSpecAlbedo(V.z, rough);
+        float E_diel_i = dielectricSpecAlbedo(L.z, rough);
+        float E_diel_avg = dielectricSpecAlbedoAvg(rough);
 
         float3 fSpecDiel = F_diel * specBase + float3(F_avg_d) * fMsTerm;
         float3 fDiff = evalEonDiffuse(baseCol, mat.diffuseAndSubsurface.x, V, L);
-        // Exact reciprocal energy-conserving coupling: integral(fSpecDiel + fDiff * couple) = 1.000!
+        float sssW = clamp(mat.diffuseAndSubsurface.z, 0.0, 1.0);
+        if (sssW > 1e-4) {
+            float3 fSss = evalSubsurfaceDiffuse(baseCol, mat.absorptionAndThinFilm.rgb,
+                                                max(mat.diffuseAndSubsurface.w, 0.1), L.z, V.z);
+            fDiff = lerp(fDiff, fSss, sssW);
+        }
+        // Reciprocal energy-conserving coupling: integral(fSpecDiel + fDiff * couple) = 1
         float diffCouple = (1.0 - E_diel_o) * (1.0 - E_diel_i) / max(1.0 - E_diel_avg, 1e-4);
-        float3 fDielectric = fSpecDiel + fDiff * clamp(diffCouple, 0.0, 1.0);
+        // Transmission takes its share of the light not reflected by the specular interface;
+        // the remaining (1 - transW) feeds the diffuse base (consistent with sample()).
+        float3 fDielectric = fSpecDiel + fDiff * clamp(diffCouple, 0.0, 1.0) * (1.0 - transW);
 
         float3 fBase = lerp(fDielectric, fMetal, metallic);
 
-        // 3. Optional Coat layer (exact energy-conserving vertical attenuation over base)
-        float coatW = clamp(mat.thinFilmParams.z, 0.0, 1.0);
-        if (coatW > 1e-4) {
-            float coatR = clamp(mat.thinFilmParams.w, 0.04, 1.0);
+        // 3. Optional Coat layer (energy-conserving albedo-scaling over the base)
+        float cw = coatW();
+        float pdfCoat = 0.0;
+        float3 fCoatTotal = float3(0.0);
+        if (cw > 1e-4) {
+            float coatR = coatRough();
             float coatA = coatR * coatR;
             float Dc = ggxD(H, coatA, coatA);
             float G2c = ggxG2(V, L, coatA, coatA);
-            float Fc = fresnelDielectric(VdotH, max(mat.coatColorIor.w, 1.01)) * coatW;
+            float G1c = ggxG1(V, coatA, coatA);
+            float Fc = fresnelDielectric(VdotH, coatIor()) * cw;
             float E_co = ggxDirectionalAlbedoSingle(V.z, coatR);
             float E_ci = ggxDirectionalAlbedoSingle(L.z, coatR);
             float E_cavg = ggxAverageAlbedoSingle(coatR);
-            float E5_co = ggxDirectionalAlbedoE5(V.z, coatR);
-            float E5_ci = ggxDirectionalAlbedoE5(L.z, coatR);
-            float E5_cavg = ggxAverageAlbedoE5(coatR);
-            float F0c = fresnelDielectric(1.0, max(mat.coatColorIor.w, 1.01));
-            float Fc_avg = ((20.0 * F0c + 1.0) / 21.0) * coatW;
-            float E_coat_o =
-                clamp((F0c * E_co + (1.0 - F0c) * E5_co) * coatW + Fc_avg * (1.0 - E_co), 0.0,
-                      0.999);
-            float E_coat_i =
-                clamp((F0c * E_ci + (1.0 - F0c) * E5_ci) * coatW + Fc_avg * (1.0 - E_ci), 0.0,
-                      0.999);
-            float E_coat_avg =
-                clamp((F0c * E_cavg + (1.0 - F0c) * E5_cavg) * coatW + Fc_avg * (1.0 - E_cavg),
-                      0.0, 0.999);
+            float F0c = fresnelDielectric(1.0, coatIor());
+            float Fc_avg = ((20.0 * F0c + 1.0) / 21.0) * cw;
             float fCoat = Fc * (Dc * G2c) / max(4.0 * V.z * L.z, 1e-7) +
                           Fc_avg * max(0.0, (1.0 - E_co) * (1.0 - E_ci)) /
                               max(kPi * max(1.0 - E_cavg, 1e-4), 1e-4);
-            float coatTrans = (1.0 - E_coat_o) * (1.0 - E_coat_i) / max(1.0 - E_coat_avg, 1e-4);
-            fBase = float3(fCoat) + fBase * clamp(coatTrans, 0.0, 1.0) * mat.coatColorIor.rgb;
+            fCoatTotal = float3(fCoat);
+            pdfCoat = (Dc * G1c) / max(4.0 * V.z, 1e-7);
         }
 
         // 4. Optional Fuzz / Sheen layer (energy-conserving grazing velvet)
-        float fuzzW = clamp(mat.fuzzColorWeight.w, 0.0, 1.0);
-        if (fuzzW > 1e-4) {
+        float fw = fuzzW();
+        float3 fFuzzTotal = float3(0.0);
+        if (fw > 1e-4) {
             float fuzzR = clamp(mat.emissionAndFuzzRough.w, 0.08, 1.0);
             float Df = charlieD(fuzzR, max(H.z, 0.0));
-            float fFuzz = fuzzW * Df / max(4.0 * (V.z + L.z - V.z * L.z), 1e-4);
-            float E_fuzz = clamp(fuzzW * 0.25 * (1.0 - V.z * 0.7), 0.0, 0.5);
-            fBase = mat.fuzzColorWeight.rgb * fFuzz + fBase * (1.0 - E_fuzz);
+            float fFuzz = fw * Df / max(4.0 * (V.z + L.z - V.z * L.z), 1e-4);
+            fFuzzTotal = mat.fuzzColorWeight.rgb * fFuzz;
         }
 
-        // Combined VNDF + Cosine PDF
+        outEval.f = fFuzzTotal + fCoatTotal + fBase * upperLayerAttenuation(V.z, L.z);
+
+        // Mixture pdf with the SAME discrete probabilities used by sample()
         float pdfSpec = (D * G1_V) / max(4.0 * V.z, 1e-7);
         float pdfDiff = L.z * kInvPi;
-        float pSpec = lerp(clamp(F0_d + 0.15, 0.15, 0.85), 0.90, metallic);
-
-        outEval.f = fBase;
-        outEval.pdf = lerp(pdfDiff, pdfSpec, pSpec);
+        outEval.pdf = lp.spec * pdfSpec + lp.coat * pdfCoat + lp.diff * pdfDiff;
         return outEval;
     }
 
-    public BsdfSample sample(float3 woWorld, float3 N, float3 T, float3 B, float2 u, float uLobe) {
-        BsdfSample s;
-        s.wi = N;
-        s.weight = float3(0.0);
-        s.pdf = 0.0;
-        s.isTransmission = false;
+    public BsdfEval eval(float3 woWorld, float3 wiWorld, float3 N, float3 T, float3 B) {
+        return evalWithSide(woWorld, wiWorld, N, T, B, true);
+    }
+
+    // Mixture density of a direction (solid angle, non-delta lobes) — for MIS
+    public float pdfWithSide(float3 woWorld, float3 wiWorld, float3 N, float3 T, float3 B,
+                             bool frontFace) {
+        return evalWithSide(woWorld, wiWorld, N, T, B, frontFace).pdf;
+    }
+
+    // Stochastic lobe selection (spec / coat / diffuse / transmission) with the shared
+    // probabilities; the returned weight is f * |cos| / pdf_mixture for every non-delta lobe
+    // (so sample() is exactly consistent with eval()), and throughput / p_trans for the Dirac
+    // refraction of a smooth dielectric (isDelta = true).
+    public BsdfSample sampleWithSide(float3 woWorld, float3 N, float3 T, float3 B, float2 u,
+                                     float uLobe, bool frontFace) {
+        BsdfSample s = makeInvalidBsdfSample(N);
 
         float3 V = float3(dot(woWorld, T), dot(woWorld, B), dot(woWorld, N));
         if (V.z <= 1e-5) {
@@ -374,35 +638,88 @@ public struct OpenPbrSlab : ISlab {
 
         float ax, ay, rough;
         getAnisoAlpha(ax, ay, rough);
-        float metallic = clamp(mat.baseParams.x, 0.0, 1.0);
-        float ior = max(mat.baseParams.z, 1.01);
-        float F0_d = fresnelDielectric(1.0, ior) * clamp(mat.specularColorWeight.w, 0.0, 1.0);
-        float pSpec = lerp(clamp(F0_d + 0.15, 0.15, 0.85), 0.90, metallic);
+        float ior = iorV();
+        OpenPbrLobeProbabilities lp = computeLobeProbabilities(V.z, frontFace);
 
         float3 L;
-        if (uLobe < pSpec) {
+        float cSpec = lp.spec;
+        float cCoat = cSpec + lp.coat;
+        float cDiff = cCoat + lp.diff;
+        if (uLobe < cSpec) {
             float3 H = sampleGgxVndf(V, ax, ay, u);
             L = reflect(-V, H);
-        } else {
+        } else if (uLobe < cCoat) {
+            float coatA = coatRough() * coatRough();
+            float3 H = sampleGgxVndf(V, coatA, coatA, u);
+            L = reflect(-V, H);
+        } else if (uLobe < cDiff) {
             float dummyPdf;
             L = sampleCosineHemisphere(u, dummyPdf);
+        } else {
+            // Transmission lobe
+            float etaRefract = frontFace ? (1.0 / ior) : ior; // eta_V / eta_L
+            if (lp.transDelta) {
+                float3 Lt = refract(-V, float3(0.0, 0.0, 1.0), etaRefract);
+                if (dot(Lt, Lt) < 1e-8 || Lt.z >= -1e-5) {
+                    return s; // total internal reflection: carried by the specular lobe
+                }
+                Lt = normalize(Lt);
+                float F = fresnelDielectricSided(V.z, ior, frontFace) * specWeight();
+                float3 throughput = (1.0 - F) * (1.0 - metallicW()) * transmissionW() *
+                                    upperLayerAttenuation(V.z, abs(Lt.z));
+                s.wi = normalize(T * Lt.x + B * Lt.y + N * Lt.z);
+                s.isTransmission = true;
+                s.isDelta = true;
+                s.pdf = lp.trans;
+                s.weight = throughput / max(lp.trans, 1e-6);
+                return s;
+            }
+            float3 H = sampleGgxVndf(V, ax, ay, u);
+            float3 Lt = refract(-V, H, etaRefract);
+            if (dot(Lt, Lt) < 1e-8) {
+                return s; // microfacet TIR: that energy is carried by the reflection lobes
+            }
+            L = normalize(Lt);
+            if (L.z >= -1e-5) {
+                return s; // transmission lobe only generates lower-hemisphere directions
+            }
         }
 
-        if (L.z <= 1e-5) {
+        // Reflection lobes only generate upper-hemisphere directions (rejected otherwise), so the
+        // mixture density used below is exact on each hemisphere.
+        if (uLobe < cDiff && L.z <= 1e-5) {
             return s;
         }
-
         s.wi = normalize(T * L.x + B * L.y + N * L.z);
-        BsdfEval e = eval(woWorld, s.wi, N, T, B);
+        s.isTransmission = (L.z < 0.0);
+        BsdfEval e = evalWithSide(woWorld, s.wi, N, T, B, frontFace);
         s.pdf = e.pdf;
-        s.weight = (e.pdf > 1e-7) ? (e.f * L.z / e.pdf) : float3(0.0);
+        s.weight = (e.pdf > 1e-7) ? (e.f * abs(L.z) / e.pdf) : float3(0.0);
         return s;
     }
 
+    public BsdfSample sample(float3 woWorld, float3 N, float3 T, float3 B, float2 u, float uLobe) {
+        return sampleWithSide(woWorld, N, T, B, u, uLobe, true);
+    }
+
+    // Approximate total directional albedo (reflection + transmission) for layering/denoisers:
+    // metal = F82-free conductor albedo, dielectric = specular + (1 - specular) * (transmission
+    // + diffuse base albedo); coat/fuzz attenuate the base.
     public float3 directionalAlbedo(float NdotV) {
-        float3 baseCol = clamp(mat.baseColorWeight.rgb * mat.baseColorWeight.w, float3(0.0), float3(1.0));
-        float metallic = clamp(mat.baseParams.x, 0.0, 1.0);
-        return lerp(baseCol, baseCol, metallic);
+        float ax, ay, rough;
+        getAnisoAlpha(ax, ay, rough);
+        float mu = clamp(NdotV, 1e-4, 1.0);
+        float3 baseCol = baseColor();
+        float metallic = metallicW();
+        float transW = transmissionW();
+        float E_spec = dielectricSpecAlbedo(mu, rough);
+        float3 dielectric = float3(E_spec) + (1.0 - E_spec) * (transW + (1.0 - transW) * baseCol);
+        float3 metal = metalAlbedo(mu, rough);
+        float3 base = lerp(dielectric, metal, metallic);
+        float E_coat = coatAlbedo(mu);
+        float3 coatTint = clamp(mat.coatColorIor.rgb, float3(0.0), float3(1.0));
+        return clamp(float3(E_coat) + base * (1.0 - E_coat) * ((coatW() > 1e-4) ? coatTint : float3(1.0)),
+                     float3(0.0), float3(1.0));
     }
 
     public float3 emission() {
@@ -439,11 +756,7 @@ public struct CoatSlab : ISlab {
     }
 
     public BsdfSample sample(float3 woWorld, float3 N, float3 T, float3 B, float2 u, float uLobe) {
-        BsdfSample s;
-        s.wi = N;
-        s.weight = float3(0.0);
-        s.pdf = 0.0;
-        s.isTransmission = false;
+        BsdfSample s = makeInvalidBsdfSample(N);
         float3 V = float3(dot(woWorld, T), dot(woWorld, B), dot(woWorld, N));
         if (V.z <= 1e-5) {
             return s;

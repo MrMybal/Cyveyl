@@ -5,11 +5,29 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <set>
+#include <shared_mutex>
+#include <utility>
 
 namespace cyveyl::rhi::vk {
 
 namespace {
+
+constexpr u32 kPipelineCacheFileMagic = 0x43505643u; // "CVPC"
+constexpr u32 kPipelineCacheFileVersion = 1u;
+
+struct PipelineCacheDiskHeader {
+    u32 magic = kPipelineCacheFileMagic;
+    u32 version = kPipelineCacheFileVersion;
+    u32 vendorId = 0u;
+    u32 deviceId = 0u;
+    u32 driverVersion = 0u;
+    u32 reserved = 0u;
+    u8 pipelineCacheUuid[VK_UUID_SIZE]{};
+    u64 payloadSize = 0ull;
+};
 
 bool hasLayer(const std::vector<VkLayerProperties>& layers, const char* name) {
     for (const auto& l : layers) {
@@ -39,7 +57,8 @@ std::vector<VkExtensionProperties> enumerateDeviceExtensions(VkPhysicalDevice pd
     return exts;
 }
 
-VkImageCreateInfo makeVkImageCreateInfo(const TextureDesc& desc, bool aliased) {
+VkImageCreateInfo makeVkImageCreateInfo(const TextureDesc& desc, bool aliased,
+                                        const std::vector<u32>& concurrentFamilies) {
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     if (aliased) {
         info.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
@@ -60,7 +79,13 @@ VkImageCreateInfo makeVkImageCreateInfo(const TextureDesc& desc, bool aliased) {
     info.samples = VK_SAMPLE_COUNT_1_BIT;
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
     info.usage = toVkImageUsage(desc.usage);
-    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (concurrentFamilies.size() > 1u) {
+        info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        info.queueFamilyIndexCount = static_cast<u32>(concurrentFamilies.size());
+        info.pQueueFamilyIndices = concurrentFamilies.data();
+    } else {
+        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     return info;
 }
@@ -77,7 +102,59 @@ VkImageViewType toVkImageViewType(TextureDimension dim, u32 arrayLayers) {
     return VK_IMAGE_VIEW_TYPE_2D;
 }
 
+// Runs a callable on scope exit unless dismissed (error-path cleanup).
+template <typename Fn>
+class ScopeExit {
+public:
+    explicit ScopeExit(Fn fn) : fn_(std::move(fn)) {}
+    ~ScopeExit() {
+        if (active_) {
+            fn_();
+        }
+    }
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+    void dismiss() noexcept {
+        active_ = false;
+    }
+
+private:
+    Fn fn_;
+    bool active_ = true;
+};
+
+// Deferred device-lost publication (see VulkanDevice::DeviceLostNotifyScope).
+thread_local u32 tlsDeviceLostDeferDepth = 0u;
+thread_local void* tlsDeviceLostPendingDevice = nullptr;
+thread_local std::string tlsDeviceLostPendingContext;
+
+constexpr u64 kBreadcrumbSlotStrideBytes = 16ull;
+constexpr u64 kMaxPersistentUploadStagingBytes = 64ull * 1024ull * 1024ull;
+
 } // namespace
+
+// While alive, notifyDeviceLost() only flags the device as lost; DeviceLostInfo collection and the
+// user callback run when the outermost scope is destroyed. Declare it BEFORE any internal lock so
+// that it is destroyed after those locks are released.
+class VulkanDevice::DeviceLostNotifyScope {
+public:
+    explicit DeviceLostNotifyScope(VulkanDevice& device) : device_(device) {
+        ++tlsDeviceLostDeferDepth;
+    }
+    ~DeviceLostNotifyScope() {
+        if (--tlsDeviceLostDeferDepth == 0u && tlsDeviceLostPendingDevice == &device_) {
+            tlsDeviceLostPendingDevice = nullptr;
+            const std::string ctx = std::move(tlsDeviceLostPendingContext);
+            tlsDeviceLostPendingContext.clear();
+            device_.publishDeviceLost(ctx);
+        }
+    }
+    DeviceLostNotifyScope(const DeviceLostNotifyScope&) = delete;
+    DeviceLostNotifyScope& operator=(const DeviceLostNotifyScope&) = delete;
+
+private:
+    VulkanDevice& device_;
+};
 
 VKAPI_ATTR VkBool32 VKAPI_CALL VulkanDevice::debugMessengerCallback(
     VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT type,
@@ -122,6 +199,11 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     shutdown();
     headless_ = desc.headless;
     validationCallback_ = desc.validationCallback;
+    deviceLostCallback_ = desc.deviceLostCallback;
+    deviceLost_.store(false, std::memory_order_release);
+    deviceLostInfo_ = {};
+    pipelineCachePath_ = desc.pipelineCachePath;
+    pipelineCacheLoadedFromDisk_ = false;
 
     const VkResult volkRes = volkInitialize();
     if (volkRes != VK_SUCCESS) {
@@ -215,14 +297,19 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
 
     VkValidationFeaturesEXT validationFeatures{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
     VkValidationFeatureEnableEXT gpuAssisted = VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT;
-    if (hasDebugUtils && (validationEnabled_ || desc.enableValidation)) {
+    // Instance chain: instanceInfo -> [validationFeatures] -> messengerInfo. The messenger create
+    // info itself keeps pNext == nullptr so it can be reused for vkCreateDebugUtilsMessengerEXT.
+    const bool wantMessenger = hasDebugUtils && (validationEnabled_ || desc.enableValidation);
+    if (wantMessenger) {
         instanceInfo.pNext = &messengerInfo;
-        if (validationEnabled_ && desc.enableGpuAssistedValidation &&
-            hasExtension(availableExts, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME)) {
-            validationFeatures.enabledValidationFeatureCount = 1u;
-            validationFeatures.pEnabledValidationFeatures = &gpuAssisted;
-            messengerInfo.pNext = &validationFeatures;
-        }
+    }
+    if (validationEnabled_ && desc.enableGpuAssistedValidation &&
+        hasExtension(availableExts, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME)) {
+        // VK_EXT_validation_features is provided by the validation layer.
+        validationFeatures.enabledValidationFeatureCount = 1u;
+        validationFeatures.pEnabledValidationFeatures = &gpuAssisted;
+        validationFeatures.pNext = instanceInfo.pNext;
+        instanceInfo.pNext = &validationFeatures;
     }
 
     VkResult res = vkCreateInstance(&instanceInfo, nullptr, &instance_);
@@ -231,9 +318,21 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     }
     volkLoadInstance(instance_);
 
-    if (hasDebugUtils && vkCreateDebugUtilsMessengerEXT != nullptr &&
-        (validationEnabled_ || desc.enableValidation)) {
-        vkCreateDebugUtilsMessengerEXT(instance_, &messengerInfo, nullptr, &debugMessenger_);
+    if (wantMessenger && vkCreateDebugUtilsMessengerEXT != nullptr) {
+        messengerInfo.pNext = nullptr;
+        const VkResult msgRes =
+            vkCreateDebugUtilsMessengerEXT(instance_, &messengerInfo, nullptr, &debugMessenger_);
+        if (msgRes != VK_SUCCESS) {
+            debugMessenger_ = VK_NULL_HANDLE;
+            if (desc.requireValidationLayers) {
+                shutdown();
+                return vkErrorStatus(StatusCode::DeviceCreationFailed, msgRes,
+                                     "vkCreateDebugUtilsMessengerEXT");
+            }
+            std::fprintf(stderr, "[Cyveyl] vkCreateDebugUtilsMessengerEXT failed (%s); "
+                                 "validation messages will not be reported\n",
+                         vkResultName(msgRes));
+        }
     }
 
     // Physical device selection
@@ -270,7 +369,14 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
 
     if (desc.preferredDeviceIndex >= 0 &&
         static_cast<u32>(desc.preferredDeviceIndex) < pdCount) {
-        physicalDevice_ = physicalDevices[static_cast<usize>(desc.preferredDeviceIndex)];
+        VkPhysicalDevice preferred = physicalDevices[static_cast<usize>(desc.preferredDeviceIndex)];
+        if (scorePhysicalDevice(preferred) < 0) {
+            shutdown();
+            return Status::error(StatusCode::UnsupportedFeature,
+                                 "DeviceDesc::preferredDeviceIndex selects a physical device that "
+                                 "does not support Vulkan 1.3");
+        }
+        physicalDevice_ = preferred;
     } else {
         i32 bestScore = -1;
         for (VkPhysicalDevice pd : physicalDevices) {
@@ -305,12 +411,61 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     const bool extMeshShader = hasExtension(devExts, VK_EXT_MESH_SHADER_EXTENSION_NAME);
     const bool extClas =
         extRayQuery && hasExtension(devExts, VK_NV_CLUSTER_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+    // VK_NV_ray_tracing_invocation_reorder depends on VK_KHR_ray_tracing_pipeline.
     const bool extSer =
-        extRayQuery &&
+        extRtPipeline &&
         hasExtension(devExts, VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME);
+    const bool extBufferMarker = hasExtension(devExts, VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+    const bool extOmm =
+        extRayQuery && hasExtension(devExts, VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
     const bool extDescBuffer = hasExtension(devExts, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+    const bool extFsr = hasExtension(devExts, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+    const bool extCheckpoints =
+        hasExtension(devExts, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     const bool extSwapchain =
         !headless_ && hasExtension(devExts, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+
+    // Query optional RT/OMM/CLAS/SER/Multiview properties
+    VkPhysicalDeviceMultiviewProperties propsMultiview{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES};
+    VkPhysicalDeviceRayTracingPipelinePropertiesKHR propsRtPipeline{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
+    VkPhysicalDeviceOpacityMicromapPropertiesEXT propsOmm{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_PROPERTIES_EXT};
+    VkPhysicalDeviceClusterAccelerationStructurePropertiesNV propsClas{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CLUSTER_ACCELERATION_STRUCTURE_PROPERTIES_NV};
+    VkPhysicalDeviceRayTracingInvocationReorderPropertiesNV propsSer{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_NV};
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR propsAccel{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+    {
+        VkPhysicalDeviceProperties2 extProps2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        void** pTail = &extProps2.pNext;
+        auto appendProp = [&](void* s, void*& nextField) {
+            *pTail = s;
+            nextField = nullptr;
+            pTail = &nextField;
+        };
+        appendProp(&propsMultiview, propsMultiview.pNext);
+        if (extRayQuery) {
+            appendProp(&propsAccel, propsAccel.pNext);
+        }
+        if (extRtPipeline) {
+            appendProp(&propsRtPipeline, propsRtPipeline.pNext);
+        }
+        if (extOmm) {
+            appendProp(&propsOmm, propsOmm.pNext);
+        }
+        if (extClas) {
+            appendProp(&propsClas, propsClas.pNext);
+        }
+        if (extSer) {
+            appendProp(&propsSer, propsSer.pNext);
+        }
+        if (extProps2.pNext != nullptr) {
+            vkGetPhysicalDeviceProperties2(physicalDevice_, &extProps2);
+        }
+    }
 
     VkPhysicalDeviceVulkan11Features query11{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
@@ -342,8 +497,12 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CLUSTER_ACCELERATION_STRUCTURE_FEATURES_NV};
     VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV querySer{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV};
+    VkPhysicalDeviceOpacityMicromapFeaturesEXT queryOmm{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT};
     VkPhysicalDeviceDescriptorBufferFeaturesEXT queryDescBuffer{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT};
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR queryFsr{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
 
     if (extRayQuery) {
         appendQuery(&queryRayQuery, queryRayQuery.pNext);
@@ -361,8 +520,14 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     if (extSer) {
         appendQuery(&querySer, querySer.pNext);
     }
+    if (extOmm) {
+        appendQuery(&queryOmm, queryOmm.pNext);
+    }
     if (extDescBuffer) {
         appendQuery(&queryDescBuffer, queryDescBuffer.pNext);
+    }
+    if (extFsr) {
+        appendQuery(&queryFsr, queryFsr.pNext);
     }
 
     vkGetPhysicalDeviceFeatures2(physicalDevice_, &query2);
@@ -374,6 +539,7 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     capabilities_.vendorId = props2.properties.vendorID;
     capabilities_.deviceId = props2.properties.deviceID;
     capabilities_.driverVersion = props2.properties.driverVersion;
+    std::memcpy(pipelineCacheUuid_, props2.properties.pipelineCacheUUID, VK_UUID_SIZE);
     capabilities_.deviceName = props2.properties.deviceName;
     capabilities_.isDiscreteGpu =
         props2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
@@ -395,16 +561,45 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     capabilities_.hasRayTracingPipeline =
         extRtPipeline && capabilities_.hasRayQuery &&
         queryRtPipeline.rayTracingPipeline == VK_TRUE;
+    if (capabilities_.hasRayTracingPipeline) {
+        rtShaderGroupHandleSize_ = std::max(1u, propsRtPipeline.shaderGroupHandleSize);
+        rtShaderGroupHandleAlignment_ = std::max(1u, propsRtPipeline.shaderGroupHandleAlignment);
+        rtShaderGroupBaseAlignment_ = std::max(1u, propsRtPipeline.shaderGroupBaseAlignment);
+        rtMaxRayRecursionDepth_ = std::max(1u, propsRtPipeline.maxRayRecursionDepth);
+    }
     capabilities_.hasMeshShaders =
         extMeshShader && queryMesh.meshShader == VK_TRUE && queryMesh.taskShader == VK_TRUE;
     capabilities_.hasClusterAccelerationStructure =
         extClas && capabilities_.hasRayQuery &&
         queryClas.clusterAccelerationStructure == VK_TRUE;
     capabilities_.hasShaderExecutionReordering =
-        extSer && capabilities_.hasRayQuery &&
+        extSer && capabilities_.hasRayTracingPipeline &&
         querySer.rayTracingInvocationReorder == VK_TRUE;
+    capabilities_.hasHardwareSerReordering =
+        capabilities_.hasShaderExecutionReordering &&
+        (propsSer.rayTracingInvocationReorderReorderingHint ==
+         VK_RAY_TRACING_INVOCATION_REORDER_MODE_REORDER_NV);
+    capabilities_.hasOpacityMicromap =
+        extOmm && capabilities_.hasRayQuery && queryOmm.micromap == VK_TRUE;
+    capabilities_.maxOpacity2StateSubdivisionLevel =
+        capabilities_.hasOpacityMicromap ? propsOmm.maxOpacity2StateSubdivisionLevel : 0u;
+    if (capabilities_.hasClusterAccelerationStructure) {
+        capabilities_.maxClusterGeometryIndex = propsClas.maxClusterGeometryIndex;
+        clasClusterByteAlignment_ = std::max<u64>(256ull, propsClas.clusterByteAlignment);
+        clasBottomLevelByteAlignment_ =
+            std::max<u64>(256ull, propsClas.clusterBottomLevelByteAlignment);
+        clasScratchByteAlignment_ = std::max<u64>(256ull, propsClas.clusterScratchByteAlignment);
+        clasMaxVerticesPerCluster_ = std::max<u32>(64u, propsClas.maxVerticesPerCluster);
+        clasMaxTrianglesPerCluster_ = std::max<u32>(124u, propsClas.maxTrianglesPerCluster);
+    }
     capabilities_.hasDescriptorBuffer =
         extDescBuffer && queryDescBuffer.descriptorBuffer == VK_TRUE;
+    capabilities_.hasMultiview = (query11.multiview == VK_TRUE);
+    capabilities_.maxMultiviewViewCount =
+        capabilities_.hasMultiview ? std::max(1u, propsMultiview.maxMultiviewViewCount) : 1u;
+    capabilities_.hasFragmentShadingRate =
+        extFsr && queryFsr.pipelineFragmentShadingRate == VK_TRUE;
+    capabilities_.hasDiagnosticCheckpoints = extCheckpoints;
     capabilities_.hasTextureCompressionBc = (query2.features.textureCompressionBC == VK_TRUE);
     capabilities_.hasTextureCompressionAstc =
         (query2.features.textureCompressionASTC_LDR == VK_TRUE);
@@ -483,8 +678,12 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     if (transferFamily == kInvalidIndex) {
         transferFamily = graphicsFamily;
     }
+    capabilities_.computeQueueSupportsTimestamps = (qfProps[computeFamily].timestampValidBits > 0u);
 
     std::set<u32> uniqueFamilies = {graphicsFamily, computeFamily, transferFamily};
+    uniqueAllQueueFamilies_.assign(uniqueFamilies.begin(), uniqueFamilies.end());
+    std::set<u32> uniqueRender = {graphicsFamily, computeFamily};
+    uniqueRenderQueueFamilies_.assign(uniqueRender.begin(), uniqueRender.end());
     std::vector<VkDeviceQueueCreateInfo> queueCreateInfos;
     const f32 queuePriority = 1.0f;
     for (const u32 fam : uniqueFamilies) {
@@ -503,12 +702,17 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
 
     VkPhysicalDeviceFeatures2 enable2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     enable2.features.geometryShader = query2.features.geometryShader;
+    enable2.features.independentBlend = query2.features.independentBlend;
     enable2.features.shaderInt64 = query2.features.shaderInt64;
     enable2.features.shaderInt16 = query2.features.shaderInt16;
     enable2.features.fragmentStoresAndAtomics = query2.features.fragmentStoresAndAtomics;
     enable2.features.shaderStorageImageWriteWithoutFormat =
         query2.features.shaderStorageImageWriteWithoutFormat;
     enable2.features.samplerAnisotropy = query2.features.samplerAnisotropy;
+    samplerAnisotropyEnabled_ = (query2.features.samplerAnisotropy == VK_TRUE);
+    maxSamplerAnisotropy_ =
+        samplerAnisotropyEnabled_ ? std::max(1.0f, props2.properties.limits.maxSamplerAnisotropy)
+                                  : 1.0f;
     enable2.features.multiDrawIndirect = query2.features.multiDrawIndirect;
     enable2.features.drawIndirectFirstInstance = query2.features.drawIndirectFirstInstance;
     enable2.features.textureCompressionBC = query2.features.textureCompressionBC;
@@ -518,6 +722,7 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     enable11.storageBuffer16BitAccess = query11.storageBuffer16BitAccess;
     enable11.shaderDrawParameters = query11.shaderDrawParameters;
+    enable11.multiview = query11.multiview;
 
     VkPhysicalDeviceVulkan12Features enable12{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
@@ -537,6 +742,8 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
         query12.descriptorBindingStorageImageUpdateAfterBind;
     enable12.descriptorBindingStorageBufferUpdateAfterBind =
         query12.descriptorBindingStorageBufferUpdateAfterBind;
+    enable12.descriptorBindingUpdateUnusedWhilePending =
+        query12.descriptorBindingUpdateUnusedWhilePending;
     enable12.descriptorBindingPartiallyBound = VK_TRUE;
     enable12.runtimeDescriptorArray = VK_TRUE;
     enable12.scalarBlockLayout = VK_TRUE;
@@ -549,6 +756,7 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     enable13.synchronization2 = VK_TRUE;
     enable13.dynamicRendering = VK_TRUE;
     enable13.maintenance4 = query13.maintenance4;
+    enable13.shaderDemoteToHelperInvocation = query13.shaderDemoteToHelperInvocation;
 
     enable2.pNext = &enable11;
     enable11.pNext = &enable12;
@@ -573,6 +781,10 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CLUSTER_ACCELERATION_STRUCTURE_FEATURES_NV};
     VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV enableSer{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV};
+    VkPhysicalDeviceOpacityMicromapFeaturesEXT enableOmm{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT};
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR enableFsr{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
 
     if (capabilities_.hasRayQuery) {
         enabledDeviceExts.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
@@ -606,6 +818,26 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
         enableSer.rayTracingInvocationReorder = VK_TRUE;
         appendEnable(&enableSer, enableSer.pNext);
     }
+    if (capabilities_.hasOpacityMicromap) {
+        enabledDeviceExts.push_back(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
+        enableOmm.micromap = VK_TRUE;
+        appendEnable(&enableOmm, enableOmm.pNext);
+    }
+    // VK_EXT_descriptor_buffer is only probed (hasDescriptorBuffer): the bindless heap is built on
+    // classic descriptor sets, so the extension is not enabled.
+    capabilities_.descriptorBufferEnabled = false;
+    hasBufferMarker_ = extBufferMarker;
+    if (hasBufferMarker_) {
+        enabledDeviceExts.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+    }
+    if (capabilities_.hasFragmentShadingRate) {
+        enabledDeviceExts.push_back(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+        enableFsr.pipelineFragmentShadingRate = VK_TRUE;
+        appendEnable(&enableFsr, enableFsr.pNext);
+    }
+    if (capabilities_.hasDiagnosticCheckpoints) {
+        enabledDeviceExts.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+    }
 
     VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     deviceInfo.pNext = &enable2;
@@ -627,6 +859,14 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     for (usize i = 0; i < 3; ++i) {
         queues_[i].familyIndex = families[i];
         vkGetDeviceQueue(device_, families[i], 0u, &queues_[i].queue);
+        // Queue types that alias the same VkQueue share one external-synchronization mutex.
+        queues_[i].submitMutex = &vkQueueMutexes_[i];
+        for (usize j = 0; j < i; ++j) {
+            if (queues_[j].queue == queues_[i].queue) {
+                queues_[i].submitMutex = queues_[j].submitMutex;
+                break;
+            }
+        }
 
         VkSemaphoreTypeCreateInfo typeInfo{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
         typeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
@@ -661,23 +901,190 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res, "vmaCreateAllocator");
     }
 
-    // Initialize global BindlessHeap
-    const bool enableBindlessTlas =
-        capabilities_.hasRayQuery &&
-        (queryAccel.descriptorBindingAccelerationStructureUpdateAfterBind == VK_TRUE);
-    Status bindlessStatus = bindlessHeap_.initialize(
-        device_, desc.bindlessConfig, props12, enableBindlessTlas, false);
-    if (!bindlessStatus.isOk()) {
+    // Initialize global BindlessHeap. UPDATE_AFTER_BIND is requested per binding type only when the
+    // corresponding optional feature is enabled; capacities are clamped to the matching limits.
+    {
+        BindlessHeapFeatures heapFeatures{};
+        heapFeatures.storageBufferUpdateAfterBind =
+            (enable12.descriptorBindingStorageBufferUpdateAfterBind == VK_TRUE);
+        heapFeatures.sampledImageUpdateAfterBind =
+            (enable12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE);
+        heapFeatures.storageImageUpdateAfterBind =
+            (enable12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE);
+        heapFeatures.accelerationStructureUpdateAfterBind =
+            capabilities_.hasRayQuery &&
+            (enableAccel.descriptorBindingAccelerationStructureUpdateAfterBind == VK_TRUE);
+        heapFeatures.updateUnusedWhilePending =
+            (enable12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE);
+        heapFeatures.hasAccelerationStructures = capabilities_.hasRayQuery;
+
+        const bool anyUab = heapFeatures.storageBufferUpdateAfterBind ||
+                            heapFeatures.sampledImageUpdateAfterBind ||
+                            heapFeatures.storageImageUpdateAfterBind ||
+                            heapFeatures.accelerationStructureUpdateAfterBind;
+        const VkPhysicalDeviceLimits& lim = props2.properties.limits;
+        BindlessHeapLimits heapLimits{};
+        if (anyUab) {
+            heapLimits.maxSetStorageBuffers = props12.maxDescriptorSetUpdateAfterBindStorageBuffers;
+            heapLimits.maxStageStorageBuffers =
+                props12.maxPerStageDescriptorUpdateAfterBindStorageBuffers;
+            heapLimits.maxSetSampledImages = props12.maxDescriptorSetUpdateAfterBindSampledImages;
+            heapLimits.maxStageSampledImages =
+                props12.maxPerStageDescriptorUpdateAfterBindSampledImages;
+            heapLimits.maxSetStorageImages = props12.maxDescriptorSetUpdateAfterBindStorageImages;
+            heapLimits.maxStageStorageImages =
+                props12.maxPerStageDescriptorUpdateAfterBindStorageImages;
+            heapLimits.maxSetSamplers = props12.maxDescriptorSetUpdateAfterBindSamplers;
+            heapLimits.maxStageSamplers = props12.maxPerStageDescriptorUpdateAfterBindSamplers;
+            heapLimits.maxSetAccelerationStructures =
+                propsAccel.maxDescriptorSetUpdateAfterBindAccelerationStructures;
+            heapLimits.maxStageAccelerationStructures =
+                propsAccel.maxPerStageDescriptorUpdateAfterBindAccelerationStructures;
+            heapLimits.maxPerStageResources = props12.maxPerStageUpdateAfterBindResources;
+        } else {
+            heapLimits.maxSetStorageBuffers = lim.maxDescriptorSetStorageBuffers;
+            heapLimits.maxStageStorageBuffers = lim.maxPerStageDescriptorStorageBuffers;
+            heapLimits.maxSetSampledImages = lim.maxDescriptorSetSampledImages;
+            heapLimits.maxStageSampledImages = lim.maxPerStageDescriptorSampledImages;
+            heapLimits.maxSetStorageImages = lim.maxDescriptorSetStorageImages;
+            heapLimits.maxStageStorageImages = lim.maxPerStageDescriptorStorageImages;
+            heapLimits.maxSetSamplers = lim.maxDescriptorSetSamplers;
+            heapLimits.maxStageSamplers = lim.maxPerStageDescriptorSamplers;
+            heapLimits.maxSetAccelerationStructures =
+                propsAccel.maxDescriptorSetAccelerationStructures;
+            heapLimits.maxStageAccelerationStructures =
+                propsAccel.maxPerStageDescriptorAccelerationStructures;
+            heapLimits.maxPerStageResources = lim.maxPerStageResources;
+        }
+        if (!capabilities_.hasRayQuery) {
+            heapLimits.maxSetAccelerationStructures = 0u;
+            heapLimits.maxStageAccelerationStructures = 0u;
+        }
+        Status bindlessStatus =
+            bindlessHeap_.initialize(device_, desc.bindlessConfig, heapLimits, heapFeatures);
+        if (!bindlessStatus.isOk()) {
+            shutdown();
+            return bindlessStatus;
+        }
+    }
+    asScratchAlignment_ =
+        std::max<u64>(256ull, propsAccel.minAccelerationStructureScratchOffsetAlignment);
+
+    // Initialize disk-backed VkPipelineCache
+    Status cacheStatus = initializePipelineCache(desc.pipelineCachePath);
+    if (!cacheStatus.isOk()) {
         shutdown();
-        return bindlessStatus;
+        return cacheStatus;
+    }
+
+    // Initialize persistent Transfer queue staging ring-buffer (zero waitIdle uploads)
+    Status ringStatus = initializeStagingRing(desc.stagingRingSizeBytes);
+    if (!ringStatus.isOk()) {
+        shutdown();
+        return ringStatus;
+    }
+
+    // Initialize portable host-visible GPU Crash Breadcrumb buffer (16B slot per queue)
+    {
+        BufferDesc bcDesc{};
+        bcDesc.size = 64ull;
+        bcDesc.usage = BufferUsage::TransferDst | BufferUsage::Storage;
+        bcDesc.memory = MemoryUsage::GpuToCpu;
+        bcDesc.registerBindless = false;
+        bcDesc.debugName = "Cyveyl.GpuBreadcrumbs";
+        if (auto bcRes = createBuffer(bcDesc)) {
+            breadcrumbBuffer_ = bcRes.value();
+            if (const VulkanBuffer* bc = getBuffer(breadcrumbBuffer_)) {
+                breadcrumbVkBuffer_ = bc->buffer;
+                breadcrumbAllocation_ = bc->allocation;
+                breadcrumbMapped_ = static_cast<const u32*>(bc->info.mappedData);
+            }
+            const u32 zeros[16]{};
+            (void)uploadBuffer(breadcrumbBuffer_, zeros, sizeof(zeros));
+        }
+    }
+
+    // Null-safe fallback descriptors used to overwrite released bindless slots
+    Status fallbackStatus = createFallbackResources();
+    if (!fallbackStatus.isOk()) {
+        shutdown();
+        return fallbackStatus;
     }
 
     return Status::ok();
 }
 
 void VulkanDevice::shutdown() {
+    // Always drain the GPU before destroying anything: after simulateDeviceLostForTesting() the
+    // device is still alive and may be executing; on a really lost device vkDeviceWaitIdle returns
+    // VK_ERROR_DEVICE_LOST promptly.
     if (device_ != VK_NULL_HANDLE) {
-        vkDeviceWaitIdle(device_);
+        (void)waitIdleAllQueues("vkDeviceWaitIdle(shutdown)");
+    }
+
+    // Save pipeline cache to disk if configured and device is healthy
+    if (pipelineCache_ != VK_NULL_HANDLE && !pipelineCachePath_.empty() &&
+        !deviceLost_.load(std::memory_order_acquire)) {
+        (void)savePipelineCache(pipelineCachePath_);
+    }
+
+    // Retired objects and pending bindless slots: the GPU is idle (or lost), release everything.
+    // Fallback descriptors are cleared first so releaseSlot() does not reference them.
+    bindlessHeap_.setFallbackDescriptors(VK_NULL_HANDLE, 0ull, VK_NULL_HANDLE,
+                                         VK_IMAGE_LAYOUT_GENERAL, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                         VK_NULL_HANDLE);
+    if (device_ != VK_NULL_HANDLE) {
+        reclaimRetired(true);
+        destroyFallbackResources();
+        reclaimRetired(true);
+    }
+    {
+        std::lock_guard<std::mutex> lock(retireMutex_);
+        retiredObjects_.clear();
+        pendingSlotReleases_.clear();
+        stableSampledSlots_.clear();
+    }
+
+    // Drain any deferred buffer destructions & staging ring buffer before sweeping pools
+    {
+        std::lock_guard<std::mutex> lock(stagingMutex_);
+        stagingRingInFlight_.clear();
+        stagingRingPending_.clear();
+        stagingRingMapped_ = nullptr;
+        stagingRingCapacity_ = 0ull;
+        stagingRingHead_ = 0ull;
+        stagingRingTail_ = 0ull;
+        stagingRingUsed_ = 0ull;
+        deferredDestroyBuffers_.clear();
+    }
+    if (stagingRingBuffer_.valid()) {
+        destroyBuffer(stagingRingBuffer_);
+        stagingRingBuffer_ = {};
+    }
+    if (breadcrumbBuffer_.valid()) {
+        destroyBuffer(breadcrumbBuffer_);
+        breadcrumbBuffer_ = {};
+    }
+    breadcrumbVkBuffer_ = VK_NULL_HANDLE;
+    breadcrumbAllocation_ = VK_NULL_HANDLE;
+    breadcrumbMapped_ = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(uploadStagingMutex_);
+        if (uploadStagingBuffer_.valid()) {
+            destroyBuffer(uploadStagingBuffer_);
+        }
+        uploadStagingBuffer_ = {};
+        uploadStagingAllocation_ = VK_NULL_HANDLE;
+        uploadStagingMapped_ = nullptr;
+        uploadStagingCapacity_ = 0ull;
+    }
+    {
+        std::lock_guard<std::mutex> lock(asBuildMutex_);
+        if (asScratchBuffer_.valid()) {
+            destroyBuffer(asScratchBuffer_);
+        }
+        asScratchBuffer_ = {};
+        asScratchCapacity_ = 0ull;
     }
 
     // Destroy all remaining tracked resources cleanly
@@ -687,6 +1094,11 @@ void VulkanDevice::shutdown() {
         }
     });
     pipelines_.clear();
+
+    if (pipelineCache_ != VK_NULL_HANDLE) {
+        vkDestroyPipelineCache(device_, pipelineCache_, nullptr);
+        pipelineCache_ = VK_NULL_HANDLE;
+    }
 
     shaders_.forEachAlive([&](ShaderHandle, VulkanShader& s) {
         if (s.module != VK_NULL_HANDLE) {
@@ -705,6 +1117,10 @@ void VulkanDevice::shutdown() {
     accelStructs_.forEachAlive([&](AccelerationStructureHandle, VulkanAccelerationStructure& as) {
         if (as.handle != VK_NULL_HANDLE && vkDestroyAccelerationStructureKHR != nullptr) {
             vkDestroyAccelerationStructureKHR(device_, as.handle, nullptr);
+        }
+        // Micromaps must be destroyed before their storage buffers (swept with buffers_ below).
+        if (as.micromap != VK_NULL_HANDLE && vkDestroyMicromapEXT != nullptr) {
+            vkDestroyMicromapEXT(device_, as.micromap, nullptr);
         }
     });
     accelStructs_.clear();
@@ -752,6 +1168,7 @@ void VulkanDevice::shutdown() {
     bindlessHeap_.shutdown();
 
     for (auto& q : queues_) {
+        std::lock_guard<std::mutex> poolLock(q.poolMutex);
         for (auto& b : q.freeBatches) {
             if (b.pool != VK_NULL_HANDLE) {
                 vkDestroyCommandPool(device_, b.pool, nullptr);
@@ -770,7 +1187,8 @@ void VulkanDevice::shutdown() {
         }
         q.queue = VK_NULL_HANDLE;
         q.familyIndex = kInvalidIndex;
-        q.lastSubmittedValue = 0ull;
+        q.lastSubmittedValue.store(0ull, std::memory_order_release);
+        q.submitMutex = nullptr;
     }
 
     if (allocator_ != VK_NULL_HANDLE) {
@@ -791,6 +1209,10 @@ void VulkanDevice::shutdown() {
     }
     physicalDevice_ = VK_NULL_HANDLE;
     validationEnabled_ = false;
+    pipelineCacheLoadedFromDisk_ = false;
+    uniqueAllQueueFamilies_.clear();
+    uniqueRenderQueueFamilies_.clear();
+    deviceLost_.store(false, std::memory_order_release);
 }
 
 VulkanDevice::QueueState& VulkanDevice::queueState(QueueType type) noexcept {
@@ -810,22 +1232,22 @@ VkQueue VulkanDevice::vkQueue(QueueType queue) const noexcept {
 }
 
 const VulkanBuffer* VulkanDevice::getBuffer(BufferHandle handle) const noexcept {
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceReadLock lock(resourceMutex_);
     return buffers_.get(handle);
 }
 
 const VulkanTexture* VulkanDevice::getTexture(TextureHandle handle) const noexcept {
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceReadLock lock(resourceMutex_);
     return textures_.get(handle);
 }
 
 const VulkanPipeline* VulkanDevice::getPipeline(PipelineHandle handle) const noexcept {
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceReadLock lock(resourceMutex_);
     return pipelines_.get(handle);
 }
 
 const VulkanQueryPool* VulkanDevice::getQueryPool(QueryPoolHandle handle) const noexcept {
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceReadLock lock(resourceMutex_);
     return queryPools_.get(handle);
 }
 
@@ -841,7 +1263,13 @@ Result<BufferHandle> VulkanDevice::createBuffer(const BufferDesc& desc) {
     if (hasAnyFlag(desc.usage, BufferUsage::Storage)) {
         bufInfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     }
-    bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (uniqueAllQueueFamilies_.size() > 1u) {
+        bufInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bufInfo.queueFamilyIndexCount = static_cast<u32>(uniqueAllQueueFamilies_.size());
+        bufInfo.pQueueFamilyIndices = uniqueAllQueueFamilies_.data();
+    } else {
+        bufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
 
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.usage = VMA_MEMORY_USAGE_AUTO;
@@ -881,28 +1309,38 @@ Result<BufferHandle> VulkanDevice::createBuffer(const BufferDesc& desc) {
             bindlessHeap_.registerStorageBuffer(vkBuf.buffer, 0ull, desc.size);
     }
 
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceWriteLock lock(resourceMutex_);
     return buffers_.insert(vkBuf);
 }
 
 void VulkanDevice::destroyBuffer(BufferHandle handle) {
     VulkanBuffer removed{};
     {
-        std::lock_guard<std::mutex> lock(resourceMutex_);
+        ResourceWriteLock lock(resourceMutex_);
         if (!buffers_.remove(handle, &removed)) {
             return;
         }
     }
+    // The native buffer is destroyed now (caller contract), but its bindless slot is only recycled
+    // once every submission issued so far completed: in-flight frames may still index it.
     if (removed.info.bindlessIndex != kInvalidBindlessIndex) {
-        bindlessHeap_.unregisterStorageBuffer(removed.info.bindlessIndex);
+        std::lock_guard<std::mutex> lock(retireMutex_);
+        deferSlotReleaseLocked(BindlessSlotKind::StorageBuffer, removed.info.bindlessIndex,
+                               currentTicketLocked());
     }
-    if (removed.buffer != VK_NULL_HANDLE) {
-        vmaDestroyBuffer(allocator_, removed.buffer, removed.allocation);
+    destroyBufferNative(removed);
+}
+
+void VulkanDevice::destroyBufferNative(VulkanBuffer& buf) {
+    if (buf.buffer != VK_NULL_HANDLE) {
+        vmaDestroyBuffer(allocator_, buf.buffer, buf.allocation);
+        buf.buffer = VK_NULL_HANDLE;
+        buf.allocation = VK_NULL_HANDLE;
     }
 }
 
 Result<BufferInfo> VulkanDevice::bufferInfo(BufferHandle handle) const {
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceReadLock lock(resourceMutex_);
     const VulkanBuffer* b = buffers_.get(handle);
     if (b == nullptr) {
         return Result<BufferInfo>::error(StatusCode::NotFound, "Invalid BufferHandle");
@@ -911,7 +1349,7 @@ Result<BufferInfo> VulkanDevice::bufferInfo(BufferHandle handle) const {
 }
 
 u64 VulkanDevice::getBufferDeviceAddress(BufferHandle handle) const noexcept {
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceReadLock lock(resourceMutex_);
     const VulkanBuffer* b = buffers_.get(handle);
     return (b != nullptr) ? b->info.deviceAddress : kInvalidDeviceAddress;
 }
@@ -919,7 +1357,7 @@ u64 VulkanDevice::getBufferDeviceAddress(BufferHandle handle) const noexcept {
 Result<void*> VulkanDevice::mapBuffer(BufferHandle handle) {
     VulkanBuffer buf{};
     {
-        std::lock_guard<std::mutex> lock(resourceMutex_);
+        ResourceReadLock lock(resourceMutex_);
         const VulkanBuffer* b = buffers_.get(handle);
         if (b == nullptr) {
             return Result<void*>::error(StatusCode::NotFound, "Invalid BufferHandle");
@@ -940,7 +1378,7 @@ Result<void*> VulkanDevice::mapBuffer(BufferHandle handle) {
 void VulkanDevice::unmapBuffer(BufferHandle handle) {
     VulkanBuffer buf{};
     {
-        std::lock_guard<std::mutex> lock(resourceMutex_);
+        ResourceReadLock lock(resourceMutex_);
         const VulkanBuffer* b = buffers_.get(handle);
         if (b == nullptr) {
             return;
@@ -958,7 +1396,7 @@ Status VulkanDevice::readBuffer(BufferHandle handle, void* data, u64 sizeBytes, 
     }
     VulkanBuffer src{};
     {
-        std::lock_guard<std::mutex> lock(resourceMutex_);
+        ResourceReadLock lock(resourceMutex_);
         const VulkanBuffer* b = buffers_.get(handle);
         if (b == nullptr) {
             return Status::error(StatusCode::NotFound, "Invalid BufferHandle");
@@ -991,14 +1429,15 @@ Status VulkanDevice::uploadBuffer(BufferHandle handle, const void* data, u64 siz
     }
     VulkanBuffer dst{};
     {
-        std::lock_guard<std::mutex> lock(resourceMutex_);
+        ResourceReadLock lock(resourceMutex_);
         const VulkanBuffer* b = buffers_.get(handle);
         if (b == nullptr) {
             return Status::error(StatusCode::NotFound, "Invalid BufferHandle");
         }
         dst = *b;
     }
-    if (dstOffset + sizeBytes > dst.info.size) {
+    // Overflow-safe bounds check (dstOffset + sizeBytes may wrap in u64)
+    if (dstOffset > dst.info.size || sizeBytes > dst.info.size - dstOffset) {
         return Status::error(StatusCode::OutOfBounds, "Buffer upload exceeds buffer size");
     }
 
@@ -1006,36 +1445,110 @@ Status VulkanDevice::uploadBuffer(BufferHandle handle, const void* data, u64 siz
     if (dst.info.mappedData != nullptr) {
         std::memcpy(static_cast<u8*>(dst.info.mappedData) + dstOffset, data,
                     static_cast<usize>(sizeBytes));
-        vmaFlushAllocation(allocator_, dst.allocation, dstOffset, sizeBytes);
+        const VkResult flushRes =
+            vmaFlushAllocation(allocator_, dst.allocation, dstOffset, sizeBytes);
+        if (flushRes != VK_SUCCESS) {
+            return vkErrorStatus(StatusCode::InternalError, flushRes, "vmaFlushAllocation");
+        }
         return Status::ok();
     }
 
-    // Staging path for GPU-only buffers
-    BufferDesc stagingDesc{};
-    stagingDesc.size = sizeBytes;
-    stagingDesc.usage = BufferUsage::TransferSrc;
-    stagingDesc.memory = MemoryUsage::CpuToGpu;
-    stagingDesc.registerBindless = false;
-    stagingDesc.debugName = "Cyveyl.UploadStaging";
-
-    auto stagingRes = createBuffer(stagingDesc);
-    if (!stagingRes) {
-        return stagingRes.status();
+    // Staging path for GPU-only buffers: persistent staging buffer (grown on demand), or a
+    // dedicated temporary one for very large uploads.
+    DeviceLostNotifyScope lostScope(*this);
+    std::unique_lock<std::mutex> stagingLock(uploadStagingMutex_, std::defer_lock);
+    BufferHandle staging{};
+    VmaAllocation stagingAlloc = VK_NULL_HANDLE;
+    u8* stagingPtr = nullptr;
+    bool temporary = false;
+    if (sizeBytes <= kMaxPersistentUploadStagingBytes) {
+        stagingLock.lock();
+        Status ensureSt = ensureUploadStagingLocked(sizeBytes);
+        if (!ensureSt.isOk()) {
+            return ensureSt;
+        }
+        staging = uploadStagingBuffer_;
+        stagingAlloc = uploadStagingAllocation_;
+        stagingPtr = uploadStagingMapped_;
+    } else {
+        BufferDesc stagingDesc{};
+        stagingDesc.size = sizeBytes;
+        stagingDesc.usage = BufferUsage::TransferSrc;
+        stagingDesc.memory = MemoryUsage::CpuToGpu;
+        stagingDesc.registerBindless = false;
+        stagingDesc.debugName = "Cyveyl.UploadStaging";
+        auto stagingRes = createBuffer(stagingDesc);
+        if (!stagingRes) {
+            return stagingRes.status();
+        }
+        staging = stagingRes.value();
+        temporary = true;
+        if (const VulkanBuffer* sb = getBuffer(staging)) {
+            stagingAlloc = sb->allocation;
+            stagingPtr = static_cast<u8*>(sb->info.mappedData);
+        }
     }
-    const BufferHandle staging = stagingRes.value();
+    ScopeExit releaseTemp([&]() {
+        if (temporary) {
+            destroyBuffer(staging);
+        }
+    });
+    if (stagingPtr == nullptr) {
+        return Status::error(StatusCode::InternalError, "Upload staging buffer is not host-mapped");
+    }
 
-    auto stagingInfo = bufferInfo(staging);
-    std::memcpy(stagingInfo.value().mappedData, data, static_cast<usize>(sizeBytes));
+    std::memcpy(stagingPtr, data, static_cast<usize>(sizeBytes));
+    const VkResult flushRes = vmaFlushAllocation(allocator_, stagingAlloc, 0ull, sizeBytes);
+    if (flushRes != VK_SUCCESS) {
+        return vkErrorStatus(StatusCode::InternalError, flushRes, "vmaFlushAllocation(Staging)");
+    }
 
     auto cmdRes = beginCommandList(QueueType::Graphics);
     if (!cmdRes) {
-        destroyBuffer(staging);
         return cmdRes.status();
     }
     cmdRes.value()->copyBuffer(staging, handle, sizeBytes, 0ull, dstOffset);
-    Status submitSt = submitAndWait(cmdRes.takeValue());
-    destroyBuffer(staging);
-    return submitSt;
+    return submitAndWait(cmdRes.takeValue());
+}
+
+Status VulkanDevice::ensureUploadStagingLocked(u64 sizeBytes) {
+    if (uploadStagingBuffer_.valid() && uploadStagingCapacity_ >= sizeBytes) {
+        return Status::ok();
+    }
+    // The previous staging buffer is idle: every synchronous upload waits for its submission
+    // while holding uploadStagingMutex_.
+    if (uploadStagingBuffer_.valid()) {
+        destroyBuffer(uploadStagingBuffer_);
+        uploadStagingBuffer_ = {};
+        uploadStagingAllocation_ = VK_NULL_HANDLE;
+        uploadStagingMapped_ = nullptr;
+        uploadStagingCapacity_ = 0ull;
+    }
+    u64 capacity = 256ull * 1024ull;
+    while (capacity < sizeBytes) {
+        capacity *= 2ull;
+    }
+    BufferDesc desc{};
+    desc.size = capacity;
+    desc.usage = BufferUsage::TransferSrc;
+    desc.memory = MemoryUsage::CpuToGpu;
+    desc.registerBindless = false;
+    desc.debugName = "Cyveyl.PersistentUploadStaging";
+    auto res = createBuffer(desc);
+    if (!res) {
+        return res.status();
+    }
+    const VulkanBuffer* b = getBuffer(res.value());
+    if (b == nullptr || b->info.mappedData == nullptr) {
+        destroyBuffer(res.value());
+        return Status::error(StatusCode::AllocationFailed,
+                             "Persistent upload staging buffer is not host-mapped");
+    }
+    uploadStagingBuffer_ = res.value();
+    uploadStagingAllocation_ = b->allocation;
+    uploadStagingMapped_ = static_cast<u8*>(b->info.mappedData);
+    uploadStagingCapacity_ = capacity;
+    return Status::ok();
 }
 
 Result<TextureHandle> VulkanDevice::finalizeTextureCreation(VkImage image,
@@ -1102,20 +1615,35 @@ Result<TextureHandle> VulkanDevice::finalizeTextureCreation(VkImage image,
                     mvInfo.subresourceRange.baseMipLevel = mip;
                     mvInfo.subresourceRange.levelCount = 1u;
                     VkImageView mv = VK_NULL_HANDLE;
-                    if (vkCreateImageView(device_, &mvInfo, nullptr, &mv) == VK_SUCCESS) {
-                        tex.mipViews.push_back(mv);
-                        const u32 slot = bindlessHeap_.registerStorageTexture(mv);
-                        tex.info.bindlessMipStorageIndices.push_back(slot);
-                        if (mip == 0u) {
-                            tex.info.bindlessStorageIndex = slot;
+                    const VkResult mvRes = vkCreateImageView(device_, &mvInfo, nullptr, &mv);
+                    if (mvRes != VK_SUCCESS) {
+                        // Never handed to the GPU: slots can be released immediately.
+                        if (tex.info.bindlessSampledIndex != kInvalidBindlessIndex) {
+                            bindlessHeap_.releaseSlot(BindlessSlotKind::SampledTexture,
+                                                      tex.info.bindlessSampledIndex);
                         }
+                        for (const u32 slot : tex.info.bindlessMipStorageIndices) {
+                            bindlessHeap_.releaseSlot(BindlessSlotKind::StorageTexture, slot);
+                        }
+                        tex.info.bindlessSampledIndex = kInvalidBindlessIndex;
+                        tex.info.bindlessStorageIndex = kInvalidBindlessIndex;
+                        tex.info.bindlessMipStorageIndices.clear();
+                        destroyTextureNative(tex);
+                        return vkErrorStatus(StatusCode::AllocationFailed, mvRes,
+                                             "vkCreateImageView(MipStorageView)");
+                    }
+                    tex.mipViews.push_back(mv);
+                    const u32 slot = bindlessHeap_.registerStorageTexture(mv);
+                    tex.info.bindlessMipStorageIndices.push_back(slot);
+                    if (mip == 0u) {
+                        tex.info.bindlessStorageIndex = slot;
                     }
                 }
             }
         }
     }
 
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceWriteLock lock(resourceMutex_);
     return textures_.insert(tex);
 }
 
@@ -1125,7 +1653,7 @@ Result<TextureHandle> VulkanDevice::createTexture(const TextureDesc& desc) {
                                             "Invalid texture format or zero extent");
     }
 
-    const VkImageCreateInfo imgInfo = makeVkImageCreateInfo(desc, false);
+    const VkImageCreateInfo imgInfo = makeVkImageCreateInfo(desc, false, uniqueRenderQueueFamilies_);
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 
@@ -1147,7 +1675,7 @@ Result<MemoryRequirements> VulkanDevice::queryTextureMemoryRequirements(
                                                  "Invalid texture desc for memory query");
     }
 
-    const VkImageCreateInfo imgInfo = makeVkImageCreateInfo(desc, true);
+    const VkImageCreateInfo imgInfo = makeVkImageCreateInfo(desc, true, uniqueRenderQueueFamilies_);
     VkDeviceImageMemoryRequirements devReq{
         VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS};
     devReq.pCreateInfo = &imgInfo;
@@ -1192,14 +1720,14 @@ Result<MemoryBlockHandle> VulkanDevice::allocateTransientMemoryBlock(
     block.alignment = req.alignment;
     block.memoryTypeBits = req.memoryTypeBits;
 
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceWriteLock lock(resourceMutex_);
     return memoryBlocks_.insert(block);
 }
 
 void VulkanDevice::freeTransientMemoryBlock(MemoryBlockHandle block) {
     VulkanMemoryBlock removed{};
     {
-        std::lock_guard<std::mutex> lock(resourceMutex_);
+        ResourceWriteLock lock(resourceMutex_);
         if (!memoryBlocks_.remove(block, &removed)) {
             return;
         }
@@ -1213,7 +1741,7 @@ Result<TextureHandle> VulkanDevice::createAliasedTexture(const TextureDesc& desc
                                                          MemoryBlockHandle block, u64 offsetBytes) {
     VulkanMemoryBlock mb{};
     {
-        std::lock_guard<std::mutex> lock(resourceMutex_);
+        ResourceReadLock lock(resourceMutex_);
         const VulkanMemoryBlock* found = memoryBlocks_.get(block);
         if (found == nullptr) {
             return Result<TextureHandle>::error(StatusCode::NotFound,
@@ -1222,7 +1750,7 @@ Result<TextureHandle> VulkanDevice::createAliasedTexture(const TextureDesc& desc
         mb = *found;
     }
 
-    const VkImageCreateInfo imgInfo = makeVkImageCreateInfo(desc, true);
+    const VkImageCreateInfo imgInfo = makeVkImageCreateInfo(desc, true, uniqueRenderQueueFamilies_);
     VkImage image = VK_NULL_HANDLE;
     VkResult res = vkCreateImage(device_, &imgInfo, nullptr, &image);
     if (res != VK_SUCCESS) {
@@ -1260,49 +1788,64 @@ TextureHandle VulkanDevice::registerExternalTexture(VkImage image, VkImageView v
     tex.info.dimension = TextureDimension::Tex2D;
     tex.info.usage = usage;
 
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceWriteLock lock(resourceMutex_);
     return textures_.insert(tex);
 }
 
 void VulkanDevice::destroyTexture(TextureHandle handle) {
     VulkanTexture removed{};
     {
-        std::lock_guard<std::mutex> lock(resourceMutex_);
+        ResourceWriteLock lock(resourceMutex_);
         if (!textures_.remove(handle, &removed)) {
             return;
         }
     }
-    if (removed.info.bindlessSampledIndex != kInvalidBindlessIndex) {
-        bindlessHeap_.unregisterSampledTexture(removed.info.bindlessSampledIndex);
+    {
+        std::lock_guard<std::mutex> lock(retireMutex_);
+        deferTextureSlotsLocked(removed, currentTicketLocked());
     }
-    if (!removed.info.bindlessMipStorageIndices.empty()) {
-        for (const u32 slot : removed.info.bindlessMipStorageIndices) {
-            if (slot != kInvalidBindlessIndex) {
-                bindlessHeap_.unregisterStorageTexture(slot);
-            }
+    destroyTextureNative(removed);
+}
+
+void VulkanDevice::deferTextureSlotsLocked(const VulkanTexture& tex, const GpuTicket& ticket) {
+    if (tex.info.bindlessSampledIndex != kInvalidBindlessIndex) {
+        deferSlotReleaseLocked(BindlessSlotKind::SampledTexture, tex.info.bindlessSampledIndex,
+                               ticket);
+    }
+    if (!tex.info.bindlessMipStorageIndices.empty()) {
+        for (const u32 slot : tex.info.bindlessMipStorageIndices) {
+            deferSlotReleaseLocked(BindlessSlotKind::StorageTexture, slot, ticket);
         }
-    } else if (removed.info.bindlessStorageIndex != kInvalidBindlessIndex) {
-        bindlessHeap_.unregisterStorageTexture(removed.info.bindlessStorageIndex);
+    } else if (tex.info.bindlessStorageIndex != kInvalidBindlessIndex) {
+        deferSlotReleaseLocked(BindlessSlotKind::StorageTexture, tex.info.bindlessStorageIndex,
+                               ticket);
     }
-    for (VkImageView mv : removed.mipViews) {
+}
+
+void VulkanDevice::destroyTextureNative(VulkanTexture& tex) {
+    for (VkImageView mv : tex.mipViews) {
         if (mv != VK_NULL_HANDLE) {
             vkDestroyImageView(device_, mv, nullptr);
         }
     }
-    if (removed.view != VK_NULL_HANDLE) {
-        vkDestroyImageView(device_, removed.view, nullptr);
+    tex.mipViews.clear();
+    if (tex.view != VK_NULL_HANDLE) {
+        vkDestroyImageView(device_, tex.view, nullptr);
+        tex.view = VK_NULL_HANDLE;
     }
-    if (removed.ownsImage && removed.image != VK_NULL_HANDLE) {
-        if (removed.aliased) {
-            vkDestroyImage(device_, removed.image, nullptr);
+    if (tex.ownsImage && tex.image != VK_NULL_HANDLE) {
+        if (tex.aliased) {
+            vkDestroyImage(device_, tex.image, nullptr);
         } else {
-            vmaDestroyImage(allocator_, removed.image, removed.allocation);
+            vmaDestroyImage(allocator_, tex.image, tex.allocation);
         }
     }
+    tex.image = VK_NULL_HANDLE;
+    tex.allocation = VK_NULL_HANDLE;
 }
 
 Result<TextureInfo> VulkanDevice::textureInfo(TextureHandle handle) const {
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceReadLock lock(resourceMutex_);
     const VulkanTexture* t = textures_.get(handle);
     if (t == nullptr) {
         return Result<TextureInfo>::error(StatusCode::NotFound, "Invalid TextureHandle");
@@ -1320,8 +1863,12 @@ Status VulkanDevice::uploadTextureMips(TextureHandle handle, std::span<const Tex
         return infoRes.status();
     }
     const TextureInfo info = infoRes.value();
+    if (isDepthFormat(info.format) || info.format == Format::Undefined) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "uploadTextureMips does not support depth/undefined formats");
+    }
 
-    // Calculate total aligned staging buffer size across all mip uploads
+    // Validate every upload against the real subresource byte size and compute the staging layout
     std::vector<u64> offsets(mips.size(), 0ull);
     u64 totalBytes = 0ull;
     for (usize i = 0; i < mips.size(); ++i) {
@@ -1329,41 +1876,76 @@ Status VulkanDevice::uploadTextureMips(TextureHandle handle, std::span<const Tex
             return Status::error(StatusCode::OutOfBounds,
                                  "uploadTextureMips mipLevel or arrayLayer out of range");
         }
+        const u32 mip = mips[i].mipLevel;
+        const u64 expected = computeTextureMipBytes(
+            info.format, std::max(1u, info.extent.width >> mip),
+            std::max(1u, info.extent.height >> mip), std::max(1u, info.extent.depth >> mip));
+        if (expected == 0ull || static_cast<u64>(mips[i].data.size()) != expected) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 "uploadTextureMips: data size of mip " + std::to_string(mip) +
+                                     " layer " + std::to_string(mips[i].arrayLayer) + " is " +
+                                     std::to_string(mips[i].data.size()) + " bytes, expected " +
+                                     std::to_string(expected));
+        }
         totalBytes = alignUp(totalBytes, 16ull);
         offsets[i] = totalBytes;
-        totalBytes += mips[i].data.size();
+        totalBytes += expected;
     }
-    if (totalBytes == 0ull) {
-        return Status::ok();
-    }
+    totalBytes = alignUp(totalBytes, 16ull);
 
-    BufferDesc stgDesc{};
-    stgDesc.size = alignUp(totalBytes, 16ull);
-    stgDesc.usage = BufferUsage::TransferSrc;
-    stgDesc.memory = MemoryUsage::CpuToGpu;
-    stgDesc.registerBindless = false;
-    stgDesc.debugName = "Cyveyl.TextureUploadStaging";
-    auto stgRes = createBuffer(stgDesc);
-    if (!stgRes) {
-        return stgRes.status();
+    // Staging: persistent upload buffer (or a temporary one for very large uploads)
+    DeviceLostNotifyScope lostScope(*this);
+    std::unique_lock<std::mutex> stagingLock(uploadStagingMutex_, std::defer_lock);
+    BufferHandle staging{};
+    VmaAllocation stagingAlloc = VK_NULL_HANDLE;
+    u8* dstPtr = nullptr;
+    bool temporary = false;
+    if (totalBytes <= kMaxPersistentUploadStagingBytes) {
+        stagingLock.lock();
+        Status ensureSt = ensureUploadStagingLocked(totalBytes);
+        if (!ensureSt.isOk()) {
+            return ensureSt;
+        }
+        staging = uploadStagingBuffer_;
+        stagingAlloc = uploadStagingAllocation_;
+        dstPtr = uploadStagingMapped_;
+    } else {
+        BufferDesc stgDesc{};
+        stgDesc.size = totalBytes;
+        stgDesc.usage = BufferUsage::TransferSrc;
+        stgDesc.memory = MemoryUsage::CpuToGpu;
+        stgDesc.registerBindless = false;
+        stgDesc.debugName = "Cyveyl.TextureUploadStaging";
+        auto stgRes = createBuffer(stgDesc);
+        if (!stgRes) {
+            return stgRes.status();
+        }
+        staging = stgRes.value();
+        temporary = true;
+        if (const VulkanBuffer* sb = getBuffer(staging)) {
+            stagingAlloc = sb->allocation;
+            dstPtr = static_cast<u8*>(sb->info.mappedData);
+        }
     }
-    const BufferHandle staging = stgRes.value();
-
-    auto stgInfo = bufferInfo(staging);
-    if (!stgInfo || stgInfo.value().mappedData == nullptr) {
-        destroyBuffer(staging);
+    ScopeExit releaseTemp([&]() {
+        if (temporary) {
+            destroyBuffer(staging);
+        }
+    });
+    if (dstPtr == nullptr) {
         return Status::error(StatusCode::InternalError, "Staging buffer not host-mapped");
     }
-    u8* dstPtr = static_cast<u8*>(stgInfo.value().mappedData);
     for (usize i = 0; i < mips.size(); ++i) {
-        if (!mips[i].data.empty()) {
-            std::memcpy(dstPtr + offsets[i], mips[i].data.data(), mips[i].data.size());
-        }
+        std::memcpy(dstPtr + offsets[i], mips[i].data.data(), mips[i].data.size());
+    }
+    const VkResult flushRes = vmaFlushAllocation(allocator_, stagingAlloc, 0ull, totalBytes);
+    if (flushRes != VK_SUCCESS) {
+        return vkErrorStatus(StatusCode::InternalError, flushRes,
+                             "vmaFlushAllocation(TextureStaging)");
     }
 
     auto cmdRes = beginCommandList(QueueType::Graphics);
     if (!cmdRes) {
-        destroyBuffer(staging);
         return cmdRes.status();
     }
     auto cmd = cmdRes.takeValue();
@@ -1416,9 +1998,7 @@ Status VulkanDevice::uploadTextureMips(TextureHandle handle, std::span<const Tex
     toFinal.textureBarriers.push_back(tb1);
     cmd->pipelineBarrier(toFinal);
 
-    Status st = submitAndWait(std::move(cmd));
-    destroyBuffer(staging);
-    return st;
+    return submitAndWait(std::move(cmd));
 }
 
 Result<SamplerHandle> VulkanDevice::createSampler(const SamplerDesc& desc) {
@@ -1429,8 +2009,10 @@ Result<SamplerHandle> VulkanDevice::createSampler(const SamplerDesc& desc) {
     info.addressModeU = toVkAddressMode(desc.addressU);
     info.addressModeV = toVkAddressMode(desc.addressV);
     info.addressModeW = toVkAddressMode(desc.addressW);
-    info.anisotropyEnable = (desc.maxAnisotropy > 1.0f) ? VK_TRUE : VK_FALSE;
-    info.maxAnisotropy = desc.maxAnisotropy;
+    // Anisotropy requires the samplerAnisotropy feature and is clamped to maxSamplerAnisotropy.
+    const bool wantAniso = desc.maxAnisotropy > 1.0f && samplerAnisotropyEnabled_;
+    info.anisotropyEnable = wantAniso ? VK_TRUE : VK_FALSE;
+    info.maxAnisotropy = wantAniso ? std::min(desc.maxAnisotropy, maxSamplerAnisotropy_) : 1.0f;
     info.minLod = desc.minLod;
     info.maxLod = desc.maxLod;
     info.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
@@ -1444,20 +2026,22 @@ Result<SamplerHandle> VulkanDevice::createSampler(const SamplerDesc& desc) {
                     desc.debugName);
     s.bindlessIndex = bindlessHeap_.registerSampler(s.sampler);
 
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceWriteLock lock(resourceMutex_);
     return samplers_.insert(s);
 }
 
 void VulkanDevice::destroySampler(SamplerHandle handle) {
     VulkanSampler removed{};
     {
-        std::lock_guard<std::mutex> lock(resourceMutex_);
+        ResourceWriteLock lock(resourceMutex_);
         if (!samplers_.remove(handle, &removed)) {
             return;
         }
     }
     if (removed.bindlessIndex != kInvalidBindlessIndex) {
-        bindlessHeap_.unregisterSampler(removed.bindlessIndex);
+        std::lock_guard<std::mutex> lock(retireMutex_);
+        deferSlotReleaseLocked(BindlessSlotKind::Sampler, removed.bindlessIndex,
+                               currentTicketLocked());
     }
     if (removed.sampler != VK_NULL_HANDLE) {
         vkDestroySampler(device_, removed.sampler, nullptr);
@@ -1465,7 +2049,7 @@ void VulkanDevice::destroySampler(SamplerHandle handle) {
 }
 
 u32 VulkanDevice::getSamplerBindlessIndex(SamplerHandle handle) const noexcept {
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceReadLock lock(resourceMutex_);
     const VulkanSampler* s = samplers_.get(handle);
     return (s != nullptr) ? s->bindlessIndex : kInvalidBindlessIndex;
 }
@@ -1490,14 +2074,14 @@ Result<ShaderHandle> VulkanDevice::createShader(const ShaderDesc& desc) {
     setVkObjectName(device_, VK_OBJECT_TYPE_SHADER_MODULE, reinterpret_cast<u64>(s.module),
                     desc.debugName);
 
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceWriteLock lock(resourceMutex_);
     return shaders_.insert(std::move(s));
 }
 
 void VulkanDevice::destroyShader(ShaderHandle handle) {
     VulkanShader removed{};
     {
-        std::lock_guard<std::mutex> lock(resourceMutex_);
+        ResourceWriteLock lock(resourceMutex_);
         if (!shaders_.remove(handle, &removed)) {
             return;
         }
@@ -1510,7 +2094,7 @@ void VulkanDevice::destroyShader(ShaderHandle handle) {
 Result<PipelineHandle> VulkanDevice::createComputePipeline(const ComputePipelineDesc& desc) {
     VulkanShader shader{};
     {
-        std::lock_guard<std::mutex> lock(resourceMutex_);
+        ResourceReadLock lock(resourceMutex_);
         const VulkanShader* s = shaders_.get(desc.computeShader);
         if (s == nullptr) {
             return Result<PipelineHandle>::error(StatusCode::NotFound,
@@ -1531,14 +2115,14 @@ Result<PipelineHandle> VulkanDevice::createComputePipeline(const ComputePipeline
     VulkanPipeline p{};
     p.bindPoint = VK_PIPELINE_BIND_POINT_COMPUTE;
     const VkResult res =
-        vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1u, &pipeInfo, nullptr, &p.pipeline);
+        vkCreateComputePipelines(device_, pipelineCache_, 1u, &pipeInfo, nullptr, &p.pipeline);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::PipelineCreationFailed, res, "vkCreateComputePipelines");
     }
     setVkObjectName(device_, VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<u64>(p.pipeline),
                     desc.debugName);
 
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceWriteLock lock(resourceMutex_);
     return pipelines_.insert(p);
 }
 
@@ -1551,7 +2135,7 @@ Result<PipelineHandle> VulkanDevice::createGraphicsPipeline(const GraphicsPipeli
     bool hasTs = false;
     bool hasFs = false;
     {
-        std::lock_guard<std::mutex> lock(resourceMutex_);
+        ResourceReadLock lock(resourceMutex_);
         if (isMeshPipeline) {
             if (!capabilities_.hasMeshShaders) {
                 return Result<PipelineHandle>::error(
@@ -1674,10 +2258,15 @@ Result<PipelineHandle> VulkanDevice::createGraphicsPipeline(const GraphicsPipeli
     depthStencil.depthCompareOp = toVkCompareOp(desc.depthCompareOp);
 
     std::vector<VkPipelineColorBlendAttachmentState> blendAttachments(desc.colorFormats.size());
-    for (auto& ba : blendAttachments) {
+    for (usize attIdx = 0u; attIdx < blendAttachments.size(); ++attIdx) {
+        auto& ba = blendAttachments[attIdx];
+        const BlendMode mode =
+            desc.attachmentBlendModes.empty()
+                ? desc.blendMode
+                : desc.attachmentBlendModes[std::min(attIdx, desc.attachmentBlendModes.size() - 1u)];
         ba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                             VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-        if (desc.blendMode == BlendMode::AlphaBlend) {
+        if (mode == BlendMode::AlphaBlend) {
             ba.blendEnable = VK_TRUE;
             ba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
             ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
@@ -1685,13 +2274,21 @@ Result<PipelineHandle> VulkanDevice::createGraphicsPipeline(const GraphicsPipeli
             ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
             ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
             ba.alphaBlendOp = VK_BLEND_OP_ADD;
-        } else if (desc.blendMode == BlendMode::Additive) {
+        } else if (mode == BlendMode::Additive) {
             ba.blendEnable = VK_TRUE;
             ba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
             ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
             ba.colorBlendOp = VK_BLEND_OP_ADD;
             ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
             ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            ba.alphaBlendOp = VK_BLEND_OP_ADD;
+        } else if (mode == BlendMode::WboitRevealage) {
+            ba.blendEnable = VK_TRUE;
+            ba.srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+            ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+            ba.colorBlendOp = VK_BLEND_OP_ADD;
+            ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+            ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
             ba.alphaBlendOp = VK_BLEND_OP_ADD;
         }
     }
@@ -1701,10 +2298,13 @@ Result<PipelineHandle> VulkanDevice::createGraphicsPipeline(const GraphicsPipeli
     colorBlend.attachmentCount = static_cast<u32>(blendAttachments.size());
     colorBlend.pAttachments = blendAttachments.empty() ? nullptr : blendAttachments.data();
 
-    const std::array<VkDynamicState, 2> dynamicStates = {
+    std::vector<VkDynamicState> dynamicStates = {
         VK_DYNAMIC_STATE_VIEWPORT,
         VK_DYNAMIC_STATE_SCISSOR,
     };
+    if (desc.enableFragmentShadingRate && capabilities_.hasFragmentShadingRate) {
+        dynamicStates.push_back(VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
+    }
     VkPipelineDynamicStateCreateInfo dynamicInfo{
         VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dynamicInfo.dynamicStateCount = static_cast<u32>(dynamicStates.size());
@@ -1717,6 +2317,7 @@ Result<PipelineHandle> VulkanDevice::createGraphicsPipeline(const GraphicsPipeli
     }
 
     VkPipelineRenderingCreateInfo renderingInfo{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    renderingInfo.viewMask = desc.viewMask;
     renderingInfo.colorAttachmentCount = static_cast<u32>(vkColorFormats.size());
     renderingInfo.pColorAttachmentFormats =
         vkColorFormats.empty() ? nullptr : vkColorFormats.data();
@@ -1743,24 +2344,242 @@ Result<PipelineHandle> VulkanDevice::createGraphicsPipeline(const GraphicsPipeli
     VulkanPipeline p{};
     p.bindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     const VkResult res =
-        vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1u, &pipeInfo, nullptr, &p.pipeline);
+        vkCreateGraphicsPipelines(device_, pipelineCache_, 1u, &pipeInfo, nullptr, &p.pipeline);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::PipelineCreationFailed, res, "vkCreateGraphicsPipelines");
     }
     setVkObjectName(device_, VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<u64>(p.pipeline),
                     desc.debugName);
 
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceWriteLock lock(resourceMutex_);
+    return pipelines_.insert(p);
+}
+
+Result<PipelineHandle> VulkanDevice::createRayTracingPipeline(const RayTracingPipelineDesc& desc) {
+    if (!capabilities_.hasRayTracingPipeline || vkCreateRayTracingPipelinesKHR == nullptr ||
+        vkGetRayTracingShaderGroupHandlesKHR == nullptr) {
+        return Result<PipelineHandle>::error(
+            StatusCode::UnsupportedFeature,
+            "VK_KHR_ray_tracing_pipeline is not supported on this GPU");
+    }
+    if (!desc.rayGenShader.valid()) {
+        return Result<PipelineHandle>::error(StatusCode::InvalidArgument,
+                                             "RayTracingPipelineDesc requires a valid rayGenShader");
+    }
+
+    std::vector<VulkanShader> resolvedShaders;
+    auto fetchShader = [&](ShaderHandle h) -> Result<u32> {
+        const VulkanShader* s = shaders_.get(h);
+        if (s == nullptr) {
+            return Result<u32>::error(StatusCode::NotFound, "Invalid ray tracing ShaderHandle");
+        }
+        const u32 idx = static_cast<u32>(resolvedShaders.size());
+        resolvedShaders.push_back(*s);
+        return idx;
+    };
+
+    std::vector<VkRayTracingShaderGroupCreateInfoKHR> groups;
+    u32 missCount = 0u;
+    u32 hitCount = 0u;
+    {
+        ResourceReadLock lock(resourceMutex_);
+        auto rgRes = fetchShader(desc.rayGenShader);
+        if (!rgRes) {
+            return rgRes.status();
+        }
+        VkRayTracingShaderGroupCreateInfoKHR rgGrp{
+            VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR};
+        rgGrp.type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+        rgGrp.generalShader = rgRes.value();
+        rgGrp.closestHitShader = VK_SHADER_UNUSED_KHR;
+        rgGrp.anyHitShader = VK_SHADER_UNUSED_KHR;
+        rgGrp.intersectionShader = VK_SHADER_UNUSED_KHR;
+        groups.push_back(rgGrp);
+
+        for (const ShaderHandle mh : desc.missShaders) {
+            auto mRes = fetchShader(mh);
+            if (!mRes) {
+                return mRes.status();
+            }
+            VkRayTracingShaderGroupCreateInfoKHR mGrp{
+                VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR};
+            mGrp.type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+            mGrp.generalShader = mRes.value();
+            mGrp.closestHitShader = VK_SHADER_UNUSED_KHR;
+            mGrp.anyHitShader = VK_SHADER_UNUSED_KHR;
+            mGrp.intersectionShader = VK_SHADER_UNUSED_KHR;
+            groups.push_back(mGrp);
+            ++missCount;
+        }
+
+        for (const auto& hg : desc.hitGroups) {
+            VkRayTracingShaderGroupCreateInfoKHR hGrp{
+                VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR};
+            hGrp.type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+            hGrp.generalShader = VK_SHADER_UNUSED_KHR;
+            hGrp.closestHitShader = VK_SHADER_UNUSED_KHR;
+            hGrp.anyHitShader = VK_SHADER_UNUSED_KHR;
+            hGrp.intersectionShader = VK_SHADER_UNUSED_KHR;
+            if (hg.closestHitShader.valid()) {
+                auto chRes = fetchShader(hg.closestHitShader);
+                if (!chRes) {
+                    return chRes.status();
+                }
+                hGrp.closestHitShader = chRes.value();
+            }
+            if (hg.anyHitShader.valid()) {
+                auto ahRes = fetchShader(hg.anyHitShader);
+                if (!ahRes) {
+                    return ahRes.status();
+                }
+                hGrp.anyHitShader = ahRes.value();
+            }
+            groups.push_back(hGrp);
+            ++hitCount;
+        }
+    }
+
+    auto toVkRtStage = [](ShaderStage s) -> VkShaderStageFlagBits {
+        switch (s) {
+        case ShaderStage::RayGen:
+            return VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+        case ShaderStage::AnyHit:
+            return VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
+        case ShaderStage::ClosestHit:
+            return VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+        case ShaderStage::Miss:
+            return VK_SHADER_STAGE_MISS_BIT_KHR;
+        default:
+            return VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+        }
+    };
+
+    std::vector<VkPipelineShaderStageCreateInfo> stages(resolvedShaders.size());
+    for (usize i = 0; i < resolvedShaders.size(); ++i) {
+        stages[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        stages[i].stage = toVkRtStage(resolvedShaders[i].stage);
+        stages[i].module = resolvedShaders[i].module;
+        stages[i].pName = resolvedShaders[i].entryPoint.c_str();
+    }
+
+    VkRayTracingPipelineClusterAccelerationStructureCreateInfoNV clasPipeInfo{
+        VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CLUSTER_ACCELERATION_STRUCTURE_CREATE_INFO_NV};
+    clasPipeInfo.allowClusterAccelerationStructure = VK_TRUE;
+
+    VkRayTracingPipelineCreateInfoKHR pipeInfo{
+        VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
+    if (capabilities_.hasClusterAccelerationStructure) {
+        pipeInfo.pNext = &clasPipeInfo;
+    }
+    if (capabilities_.hasOpacityMicromap) {
+        pipeInfo.flags |= VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT;
+    }
+    pipeInfo.stageCount = static_cast<u32>(stages.size());
+    pipeInfo.pStages = stages.data();
+    pipeInfo.groupCount = static_cast<u32>(groups.size());
+    pipeInfo.pGroups = groups.data();
+    pipeInfo.maxPipelineRayRecursionDepth =
+        std::min(std::max(1u, desc.maxRecursionDepth), rtMaxRayRecursionDepth_);
+    pipeInfo.layout = bindlessHeap_.pipelineLayout();
+
+    VulkanPipeline p{};
+    p.bindPoint = VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR;
+    VkResult res = vkCreateRayTracingPipelinesKHR(device_, VK_NULL_HANDLE, pipelineCache_, 1u,
+                                                  &pipeInfo, nullptr, &p.pipeline);
+    if (res != VK_SUCCESS) {
+        return vkErrorStatus(StatusCode::PipelineCreationFailed, res,
+                             "vkCreateRayTracingPipelinesKHR");
+    }
+    setVkObjectName(device_, VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<u64>(p.pipeline),
+                    desc.debugName);
+
+    // Fetch raw shader group handles and pack an aligned Shader Binding Table (SBT)
+    const u32 groupCount = static_cast<u32>(groups.size());
+    const u64 handleSize = rtShaderGroupHandleSize_;
+    const u64 handleStride = alignUp(handleSize, rtShaderGroupHandleAlignment_);
+    const u64 baseAlign = std::max<u64>(rtShaderGroupBaseAlignment_, 64ull);
+
+    std::vector<u8> rawHandles(static_cast<usize>(groupCount) * static_cast<usize>(handleSize));
+    res = vkGetRayTracingShaderGroupHandlesKHR(device_, p.pipeline, 0u, groupCount,
+                                               rawHandles.size(), rawHandles.data());
+    if (res != VK_SUCCESS) {
+        vkDestroyPipeline(device_, p.pipeline, nullptr);
+        return vkErrorStatus(StatusCode::PipelineCreationFailed, res,
+                             "vkGetRayTracingShaderGroupHandlesKHR");
+    }
+
+    const u64 raygenSize = alignUp(handleStride, baseAlign);
+    const u64 missOffset = raygenSize;
+    const u64 missSize = (missCount > 0u) ? alignUp(missCount * handleStride, baseAlign) : 0ull;
+    const u64 hitOffset = missOffset + missSize;
+    const u64 hitSize = (hitCount > 0u) ? alignUp(hitCount * handleStride, baseAlign) : 0ull;
+    const u64 sbtPayloadBytes = hitOffset + hitSize;
+
+    BufferDesc sbtDesc{};
+    sbtDesc.size = sbtPayloadBytes + baseAlign;
+    sbtDesc.usage = BufferUsage::ShaderBindingTable | BufferUsage::ShaderDeviceAddress |
+                    BufferUsage::TransferDst;
+    sbtDesc.memory = MemoryUsage::CpuToGpu;
+    sbtDesc.registerBindless = false;
+    sbtDesc.debugName = desc.debugName + ".SBT";
+
+    auto sbtRes = createBuffer(sbtDesc);
+    if (!sbtRes) {
+        vkDestroyPipeline(device_, p.pipeline, nullptr);
+        return sbtRes.status();
+    }
+    p.sbtBuffer = sbtRes.value();
+
+    const u64 rawAddr = getBufferDeviceAddress(p.sbtBuffer);
+    const u64 alignedAddr = alignUp(rawAddr, baseAlign);
+    const u64 startPad = alignedAddr - rawAddr;
+
+    std::vector<u8> sbtCpu(static_cast<usize>(sbtPayloadBytes), 0u);
+    // Group 0: RayGen
+    std::memcpy(sbtCpu.data(), rawHandles.data(), static_cast<usize>(handleSize));
+    // Miss groups
+    for (u32 i = 0u; i < missCount; ++i) {
+        std::memcpy(sbtCpu.data() + missOffset + static_cast<u64>(i) * handleStride,
+                    rawHandles.data() + static_cast<u64>(1u + i) * handleSize,
+                    static_cast<usize>(handleSize));
+    }
+    // Hit groups
+    for (u32 i = 0u; i < hitCount; ++i) {
+        std::memcpy(sbtCpu.data() + hitOffset + static_cast<u64>(i) * handleStride,
+                    rawHandles.data() + static_cast<u64>(1u + missCount + i) * handleSize,
+                    static_cast<usize>(handleSize));
+    }
+
+    Status upSt = uploadBuffer(p.sbtBuffer, sbtCpu.data(), sbtCpu.size(), startPad);
+    if (!upSt.isOk()) {
+        destroyBuffer(p.sbtBuffer);
+        vkDestroyPipeline(device_, p.pipeline, nullptr);
+        return upSt;
+    }
+
+    p.sbtRayGen = {alignedAddr, raygenSize, raygenSize};
+    if (missCount > 0u) {
+        p.sbtMiss = {alignedAddr + missOffset, handleStride, missSize};
+    }
+    if (hitCount > 0u) {
+        p.sbtHit = {alignedAddr + hitOffset, handleStride, hitSize};
+    }
+    p.sbtCallable = {0ull, 0ull, 0ull};
+
+    ResourceWriteLock lock(resourceMutex_);
     return pipelines_.insert(p);
 }
 
 void VulkanDevice::destroyPipeline(PipelineHandle handle) {
     VulkanPipeline removed{};
     {
-        std::lock_guard<std::mutex> lock(resourceMutex_);
+        ResourceWriteLock lock(resourceMutex_);
         if (!pipelines_.remove(handle, &removed)) {
             return;
         }
+    }
+    if (removed.sbtBuffer.valid()) {
+        destroyBuffer(removed.sbtBuffer);
     }
     if (removed.pipeline != VK_NULL_HANDLE) {
         vkDestroyPipeline(device_, removed.pipeline, nullptr);
@@ -1783,14 +2602,14 @@ Result<QueryPoolHandle> VulkanDevice::createTimestampQueryPool(u32 queryCount) {
         return vkErrorStatus(StatusCode::AllocationFailed, res, "vkCreateQueryPool");
     }
 
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceWriteLock lock(resourceMutex_);
     return queryPools_.insert(qp);
 }
 
 void VulkanDevice::destroyQueryPool(QueryPoolHandle handle) {
     VulkanQueryPool removed{};
     {
-        std::lock_guard<std::mutex> lock(resourceMutex_);
+        ResourceWriteLock lock(resourceMutex_);
         if (!queryPools_.remove(handle, &removed)) {
             return;
         }
@@ -1804,7 +2623,7 @@ Result<std::vector<u64>> VulkanDevice::resolveTimestampQueries(QueryPoolHandle h
                                                                u32 firstQuery, u32 queryCount) {
     VulkanQueryPool qp{};
     {
-        std::lock_guard<std::mutex> lock(resourceMutex_);
+        ResourceReadLock lock(resourceMutex_);
         const VulkanQueryPool* found = queryPools_.get(handle);
         if (found == nullptr) {
             return Result<std::vector<u64>>::error(StatusCode::NotFound,
@@ -1827,6 +2646,38 @@ Result<std::vector<u64>> VulkanDevice::resolveTimestampQueries(QueryPoolHandle h
     return timestamps;
 }
 
+Result<u64> VulkanDevice::ensureAsScratchLocked(u64 sizeBytes) {
+    const u64 needed = std::max<u64>(256ull, sizeBytes) + asScratchAlignment_;
+    if (!asScratchBuffer_.valid() || asScratchCapacity_ < needed) {
+        // Builds using the scratch buffer are synchronous and serialized by asBuildMutex_, so the
+        // previous buffer is idle here.
+        if (asScratchBuffer_.valid()) {
+            destroyBuffer(asScratchBuffer_);
+            asScratchBuffer_ = {};
+            asScratchCapacity_ = 0ull;
+        }
+        const u64 capacity = alignUp(std::max(needed, 1024ull * 1024ull), 64ull * 1024ull);
+        BufferDesc desc{};
+        desc.size = capacity;
+        desc.usage = BufferUsage::Storage | BufferUsage::ShaderDeviceAddress;
+        desc.memory = MemoryUsage::GpuOnly;
+        desc.registerBindless = false;
+        desc.debugName = "Cyveyl.PersistentAsScratch";
+        auto res = createBuffer(desc);
+        if (!res) {
+            return res.status();
+        }
+        asScratchBuffer_ = res.value();
+        asScratchCapacity_ = capacity;
+    }
+    const u64 addr = getBufferDeviceAddress(asScratchBuffer_);
+    if (addr == 0ull) {
+        return Result<u64>::error(StatusCode::InternalError,
+                                  "Persistent AS scratch buffer has no device address");
+    }
+    return alignUp(addr, asScratchAlignment_);
+}
+
 Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& desc) {
     if (!capabilities_.hasRayQuery || vkCreateAccelerationStructureKHR == nullptr) {
         return Result<AccelerationStructureHandle>::error(
@@ -1838,14 +2689,59 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
                                                           "BLAS requires at least one geometry");
     }
 
+    DeviceLostNotifyScope lostScope(*this);
+
+    const usize geomCount = desc.geometries.size();
     std::vector<VkAccelerationStructureGeometryKHR> vkGeoms;
     std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges;
     std::vector<u32> primCounts;
-    vkGeoms.reserve(desc.geometries.size());
-    ranges.reserve(desc.geometries.size());
-    primCounts.reserve(desc.geometries.size());
+    std::vector<VkAccelerationStructureTrianglesOpacityMicromapEXT> ommLinks(geomCount);
+    std::vector<std::vector<VkMicromapUsageEXT>> blasOmmUsageLists(geomCount);
+    std::vector<BlasGeometryBuildState> geomStates(geomCount);
+    std::vector<BufferHandle> tempBuffers;     // destroyed on every exit path
+    std::vector<BufferHandle> ommIndexBuffers; // kept alive with the BLAS (needed by refits)
+    VkMicromapEXT builtMicromap = VK_NULL_HANDLE;
+    BufferHandle micromapStorageBuf{};
+    VkAccelerationStructureKHR vkAs = VK_NULL_HANDLE;
+    BufferHandle storageBuf{};
+    std::vector<VkMicromapBuildInfoEXT> micromapBuilds;
+    std::vector<std::vector<VkMicromapUsageEXT>> micromapBuildUsageLists;
+    micromapBuildUsageLists.reserve(geomCount);
 
-    for (const auto& g : desc.geometries) {
+    vkGeoms.reserve(geomCount);
+    ranges.reserve(geomCount);
+    primCounts.reserve(geomCount);
+
+    bool succeeded = false;
+    // RAII cleanup: persistent objects are only released when the build fails; temporaries always.
+    ScopeExit cleanupOnFailure([&]() {
+        if (succeeded) {
+            return;
+        }
+        if (vkAs != VK_NULL_HANDLE) {
+            vkDestroyAccelerationStructureKHR(device_, vkAs, nullptr);
+        }
+        if (storageBuf.valid()) {
+            destroyBuffer(storageBuf);
+        }
+        if (builtMicromap != VK_NULL_HANDLE && vkDestroyMicromapEXT != nullptr) {
+            vkDestroyMicromapEXT(device_, builtMicromap, nullptr);
+        }
+        if (micromapStorageBuf.valid()) {
+            destroyBuffer(micromapStorageBuf);
+        }
+        for (const BufferHandle b : ommIndexBuffers) {
+            destroyBuffer(b);
+        }
+    });
+    ScopeExit cleanupTemps([&]() {
+        for (const BufferHandle b : tempBuffers) {
+            destroyBuffer(b);
+        }
+    });
+
+    for (usize gi = 0; gi < geomCount; ++gi) {
+        const auto& g = desc.geometries[gi];
         const u64 vAddr = getBufferDeviceAddress(g.vertexBuffer);
         const u64 iAddr = getBufferDeviceAddress(g.indexBuffer);
         if (vAddr == 0ull || iAddr == 0ull || g.vertexCount == 0u || g.triangleCount == 0u) {
@@ -1864,6 +2760,192 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
         vg.geometry.triangles.maxVertex = g.vertexCount - 1u;
         vg.geometry.triangles.indexType = VK_INDEX_TYPE_UINT32;
         vg.geometry.triangles.indexData.deviceAddress = iAddr + g.indexOffset;
+
+        // Optional VK_EXT_opacity_micromap attachment from Cyprisme OmmData
+        if (capabilities_.hasOpacityMicromap && g.omm.enabled &&
+            g.omm.triangleOmmIndices.size() >= g.triangleCount && vkCreateMicromapEXT != nullptr &&
+            vkGetMicromapBuildSizesEXT != nullptr && vkCmdBuildMicromapsEXT != nullptr &&
+            builtMicromap == VK_NULL_HANDLE) {
+            vg.flags = 0u; // Let OMM micro-triangle opacity states govern opaque/transparent hits
+
+            // Upload per-triangle i32 OMM index array (persistent: referenced again by refits)
+            BufferDesc idxBufDesc{};
+            idxBufDesc.size = alignUp(static_cast<u64>(g.triangleCount) * sizeof(i32), 16ull);
+            idxBufDesc.usage = BufferUsage::AccelerationStructureBuildInput |
+                               BufferUsage::ShaderDeviceAddress | BufferUsage::TransferDst;
+            idxBufDesc.memory = MemoryUsage::CpuToGpu;
+            idxBufDesc.registerBindless = false;
+            idxBufDesc.debugName = desc.debugName + ".OmmTriIndices";
+            auto ommIdxRes = createBuffer(idxBufDesc);
+            if (!ommIdxRes) {
+                return ommIdxRes.status();
+            }
+            ommIndexBuffers.push_back(ommIdxRes.value());
+            Status upSt = uploadBuffer(ommIdxRes.value(), g.omm.triangleOmmIndices.data(),
+                                       static_cast<u64>(g.triangleCount) * sizeof(i32));
+            if (!upSt.isOk()) {
+                return upSt;
+            }
+
+            // Tally BLAS OMM usage counts for non-special triangle references (>= 0)
+            auto addUsage = [](std::vector<VkMicromapUsageEXT>& list, u32 level, u32 fmt) {
+                for (auto& u : list) {
+                    if (u.subdivisionLevel == level && u.format == fmt) {
+                        ++u.count;
+                        return;
+                    }
+                }
+                list.push_back(VkMicromapUsageEXT{1u, level, fmt});
+            };
+
+            auto& blasUsages = blasOmmUsageLists[gi];
+            for (u32 t = 0u; t < g.triangleCount; ++t) {
+                const i32 ref = g.omm.triangleOmmIndices[t];
+                if (ref >= 0 && static_cast<usize>(ref) < g.omm.entries.size()) {
+                    const auto& ent = g.omm.entries[static_cast<usize>(ref)];
+                    addUsage(blasUsages, ent.subdivisionLevel, ent.format);
+                }
+            }
+
+            if (!g.omm.entries.empty() && !g.omm.micromapArrayData.empty()) {
+                std::vector<VkMicromapTriangleEXT> vkTris(g.omm.entries.size());
+                std::vector<VkMicromapUsageEXT> buildUsages;
+                for (usize ei = 0; ei < g.omm.entries.size(); ++ei) {
+                    vkTris[ei].dataOffset = g.omm.entries[ei].dataOffset;
+                    vkTris[ei].subdivisionLevel = g.omm.entries[ei].subdivisionLevel;
+                    vkTris[ei].format = g.omm.entries[ei].format;
+                    addUsage(buildUsages, vkTris[ei].subdivisionLevel, vkTris[ei].format);
+                }
+
+                BufferDesc dataBufDesc{};
+                dataBufDesc.size = alignUp(std::max<u64>(256ull, g.omm.micromapArrayData.size()),
+                                           256ull);
+                dataBufDesc.usage = BufferUsage::MicromapBuildInput |
+                                    BufferUsage::ShaderDeviceAddress | BufferUsage::TransferDst;
+                dataBufDesc.memory = MemoryUsage::CpuToGpu;
+                dataBufDesc.registerBindless = false;
+                dataBufDesc.debugName = desc.debugName + ".OmmRawData";
+                auto dataBufRes = createBuffer(dataBufDesc);
+                if (dataBufRes) {
+                    tempBuffers.push_back(dataBufRes.value());
+                }
+
+                BufferDesc triBufDesc{};
+                triBufDesc.size =
+                    alignUp(vkTris.size() * sizeof(VkMicromapTriangleEXT), 256ull);
+                triBufDesc.usage = BufferUsage::MicromapBuildInput |
+                                   BufferUsage::ShaderDeviceAddress | BufferUsage::TransferDst;
+                triBufDesc.memory = MemoryUsage::CpuToGpu;
+                triBufDesc.registerBindless = false;
+                triBufDesc.debugName = desc.debugName + ".OmmEntries";
+                auto triBufRes = createBuffer(triBufDesc);
+                if (triBufRes) {
+                    tempBuffers.push_back(triBufRes.value());
+                }
+
+                if (!dataBufRes || !triBufRes) {
+                    return Status::error(StatusCode::AllocationFailed,
+                                         "Failed to allocate OMM build input buffers");
+                }
+                Status dataUp = uploadBuffer(dataBufRes.value(), g.omm.micromapArrayData.data(),
+                                             g.omm.micromapArrayData.size());
+                if (!dataUp.isOk()) {
+                    return dataUp;
+                }
+                Status triUp = uploadBuffer(triBufRes.value(), vkTris.data(),
+                                            vkTris.size() * sizeof(VkMicromapTriangleEXT));
+                if (!triUp.isOk()) {
+                    return triUp;
+                }
+
+                micromapBuildUsageLists.push_back(std::move(buildUsages));
+                VkMicromapBuildInfoEXT mmBuild{VK_STRUCTURE_TYPE_MICROMAP_BUILD_INFO_EXT};
+                mmBuild.type = VK_MICROMAP_TYPE_OPACITY_MICROMAP_EXT;
+                mmBuild.flags = VK_BUILD_MICROMAP_PREFER_FAST_TRACE_BIT_EXT;
+                mmBuild.mode = VK_BUILD_MICROMAP_MODE_BUILD_EXT;
+                mmBuild.usageCountsCount = static_cast<u32>(micromapBuildUsageLists.back().size());
+                mmBuild.pUsageCounts = micromapBuildUsageLists.back().data();
+                mmBuild.data.deviceAddress = getBufferDeviceAddress(dataBufRes.value());
+                mmBuild.triangleArray.deviceAddress = getBufferDeviceAddress(triBufRes.value());
+                mmBuild.triangleArrayStride = sizeof(VkMicromapTriangleEXT);
+
+                VkMicromapBuildSizesInfoEXT mmSizes{
+                    VK_STRUCTURE_TYPE_MICROMAP_BUILD_SIZES_INFO_EXT};
+                vkGetMicromapBuildSizesEXT(device_, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                                           &mmBuild, &mmSizes);
+
+                BufferDesc mmStoreDesc{};
+                mmStoreDesc.size = alignUp(std::max<u64>(256ull, mmSizes.micromapSize), 256ull);
+                mmStoreDesc.usage =
+                    BufferUsage::MicromapStorage | BufferUsage::ShaderDeviceAddress;
+                mmStoreDesc.memory = MemoryUsage::GpuOnly;
+                mmStoreDesc.registerBindless = false;
+                mmStoreDesc.debugName = desc.debugName + ".OmmStorage";
+                auto mmStoreRes = createBuffer(mmStoreDesc);
+                if (!mmStoreRes) {
+                    return mmStoreRes.status();
+                }
+                micromapStorageBuf = mmStoreRes.value();
+
+                const VulkanBuffer* mmStoreVk = getBuffer(micromapStorageBuf);
+                if (mmStoreVk == nullptr) {
+                    return Status::error(StatusCode::InternalError, "OMM storage buffer lost");
+                }
+                VkMicromapCreateInfoEXT mmCreate{VK_STRUCTURE_TYPE_MICROMAP_CREATE_INFO_EXT};
+                mmCreate.buffer = mmStoreVk->buffer;
+                mmCreate.offset = 0ull;
+                mmCreate.size = mmSizes.micromapSize;
+                mmCreate.type = VK_MICROMAP_TYPE_OPACITY_MICROMAP_EXT;
+                const VkResult mmRes =
+                    vkCreateMicromapEXT(device_, &mmCreate, nullptr, &builtMicromap);
+                if (mmRes != VK_SUCCESS) {
+                    builtMicromap = VK_NULL_HANDLE;
+                    return vkErrorStatus(StatusCode::AllocationFailed, mmRes,
+                                         "vkCreateMicromapEXT");
+                }
+                setVkObjectName(device_, VK_OBJECT_TYPE_MICROMAP_EXT,
+                                reinterpret_cast<u64>(builtMicromap), desc.debugName + ".OMM");
+
+                BufferDesc mmScratchDesc{};
+                mmScratchDesc.size =
+                    alignUp(std::max<u64>(256ull, mmSizes.buildScratchSize) + 256ull, 256ull);
+                mmScratchDesc.usage = BufferUsage::Storage | BufferUsage::ShaderDeviceAddress;
+                mmScratchDesc.memory = MemoryUsage::GpuOnly;
+                mmScratchDesc.registerBindless = false;
+                mmScratchDesc.debugName = desc.debugName + ".OmmScratch";
+                auto mmScratchRes = createBuffer(mmScratchDesc);
+                if (!mmScratchRes) {
+                    return mmScratchRes.status();
+                }
+                tempBuffers.push_back(mmScratchRes.value());
+                mmBuild.dstMicromap = builtMicromap;
+                mmBuild.scratchData.deviceAddress =
+                    alignUp(getBufferDeviceAddress(mmScratchRes.value()), 256ull);
+                micromapBuilds.push_back(mmBuild);
+            }
+
+            auto& ommLink = ommLinks[gi];
+            ommLink.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_EXT;
+            ommLink.pNext = nullptr;
+            ommLink.indexType = VK_INDEX_TYPE_UINT32;
+            ommLink.indexBuffer.deviceAddress = getBufferDeviceAddress(ommIdxRes.value());
+            ommLink.indexStride = sizeof(i32);
+            ommLink.baseTriangle = 0u;
+            ommLink.usageCountsCount = static_cast<u32>(blasUsages.size());
+            ommLink.pUsageCounts = blasUsages.empty() ? nullptr : blasUsages.data();
+            ommLink.micromap = builtMicromap;
+            vg.geometry.triangles.pNext = &ommLink;
+
+            geomStates[gi].hasOmm = true;
+            geomStates[gi].ommIndexAddress = ommLink.indexBuffer.deviceAddress;
+            geomStates[gi].micromap = builtMicromap;
+            geomStates[gi].ommUsages = blasUsages;
+        }
+
+        geomStates[gi].flags = vg.flags;
+        geomStates[gi].primitiveCount = g.triangleCount;
+        geomStates[gi].maxVertex = g.vertexCount - 1u;
+
         vkGeoms.push_back(vg);
 
         VkAccelerationStructureBuildRangeInfoKHR r{};
@@ -1903,8 +2985,12 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
     if (!storageRes) {
         return storageRes.status();
     }
+    storageBuf = storageRes.value();
 
-    const VulkanBuffer* storageVk = getBuffer(storageRes.value());
+    const VulkanBuffer* storageVk = getBuffer(storageBuf);
+    if (storageVk == nullptr) {
+        return Status::error(StatusCode::InternalError, "BLAS storage buffer lost");
+    }
     VkAccelerationStructureCreateInfoKHR createInfo{
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
     createInfo.buffer = storageVk->buffer;
@@ -1912,50 +2998,49 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
     createInfo.size = sizeInfo.accelerationStructureSize;
     createInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 
-    VkAccelerationStructureKHR vkAs = VK_NULL_HANDLE;
     const VkResult res = vkCreateAccelerationStructureKHR(device_, &createInfo, nullptr, &vkAs);
     if (res != VK_SUCCESS) {
-        destroyBuffer(storageRes.value());
+        vkAs = VK_NULL_HANDLE;
         return vkErrorStatus(StatusCode::AllocationFailed, res,
                              "vkCreateAccelerationStructureKHR(BLAS)");
     }
     setVkObjectName(device_, VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR,
                     reinterpret_cast<u64>(vkAs), desc.debugName);
 
-    BufferDesc scratchDesc{};
-    scratchDesc.size = alignUp(std::max<u64>(256ull, sizeInfo.buildScratchSize) + 256ull, 256ull);
-    scratchDesc.usage = BufferUsage::Storage | BufferUsage::ShaderDeviceAddress;
-    scratchDesc.memory = MemoryUsage::GpuOnly;
-    scratchDesc.registerBindless = false;
-    scratchDesc.debugName = "Cyveyl.BlasScratch";
-    auto scratchRes = createBuffer(scratchDesc);
-    if (!scratchRes) {
-        vkDestroyAccelerationStructureKHR(device_, vkAs, nullptr);
-        destroyBuffer(storageRes.value());
-        return scratchRes.status();
-    }
+    {
+        std::lock_guard<std::mutex> scratchLock(asBuildMutex_);
+        auto scratchRes = ensureAsScratchLocked(sizeInfo.buildScratchSize);
+        if (!scratchRes) {
+            return scratchRes.status();
+        }
+        buildInfo.dstAccelerationStructure = vkAs;
+        buildInfo.scratchData.deviceAddress = scratchRes.value();
 
-    const u64 scratchAddr = alignUp(getBufferDeviceAddress(scratchRes.value()), 256ull);
-    buildInfo.dstAccelerationStructure = vkAs;
-    buildInfo.scratchData.deviceAddress = scratchAddr;
+        auto cmdRes = beginCommandList(QueueType::Graphics);
+        if (!cmdRes) {
+            return cmdRes.status();
+        }
+        auto* vkCmd = static_cast<VulkanCommandList*>(cmdRes.value().get());
+        if (!micromapBuilds.empty()) {
+            vkCmdBuildMicromapsEXT(vkCmd->vkCommandBuffer(),
+                                   static_cast<u32>(micromapBuilds.size()), micromapBuilds.data());
+            VkMemoryBarrier2 mmBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            mmBarrier.srcStageMask = VK_PIPELINE_STAGE_2_MICROMAP_BUILD_BIT_EXT;
+            mmBarrier.srcAccessMask = VK_ACCESS_2_MICROMAP_WRITE_BIT_EXT;
+            mmBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+            mmBarrier.dstAccessMask = VK_ACCESS_2_MICROMAP_READ_BIT_EXT;
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dep.memoryBarrierCount = 1u;
+            dep.pMemoryBarriers = &mmBarrier;
+            vkCmdPipelineBarrier2(vkCmd->vkCommandBuffer(), &dep);
+        }
+        const VkAccelerationStructureBuildRangeInfoKHR* pRange = ranges.data();
+        vkCmdBuildAccelerationStructuresKHR(vkCmd->vkCommandBuffer(), 1u, &buildInfo, &pRange);
 
-    auto cmdRes = beginCommandList(QueueType::Graphics);
-    if (!cmdRes) {
-        destroyBuffer(scratchRes.value());
-        vkDestroyAccelerationStructureKHR(device_, vkAs, nullptr);
-        destroyBuffer(storageRes.value());
-        return cmdRes.status();
-    }
-    auto* vkCmd = static_cast<VulkanCommandList*>(cmdRes.value().get());
-    const VkAccelerationStructureBuildRangeInfoKHR* pRange = ranges.data();
-    vkCmdBuildAccelerationStructuresKHR(vkCmd->vkCommandBuffer(), 1u, &buildInfo, &pRange);
-
-    Status st = submitAndWait(cmdRes.takeValue());
-    destroyBuffer(scratchRes.value());
-    if (!st.isOk()) {
-        vkDestroyAccelerationStructureKHR(device_, vkAs, nullptr);
-        destroyBuffer(storageRes.value());
-        return st;
+        Status st = submitAndWait(cmdRes.takeValue());
+        if (!st.isOk()) {
+            return st;
+        }
     }
 
     VkAccelerationStructureDeviceAddressInfoKHR addrInfo{
@@ -1965,12 +3050,334 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
 
     VulkanAccelerationStructure out{};
     out.handle = vkAs;
-    out.storageBuffer = storageRes.value();
+    out.storageBuffer = storageBuf;
+    out.micromap = builtMicromap;
+    out.micromapStorageBuffer = micromapStorageBuf;
     out.deviceAddress = asAddr;
     out.isTlas = false;
     out.allowUpdate = desc.allowUpdate;
+    out.buildFlags = flags;
+    out.geometries = std::move(geomStates);
+    out.ommIndexBuffers = ommIndexBuffers;
 
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    succeeded = true;
+    ResourceWriteLock lock(resourceMutex_);
+    return accelStructs_.insert(std::move(out));
+}
+
+Result<AccelerationStructureHandle> VulkanDevice::createClasBlas(const ClasBlasDesc& desc) {
+    if (!capabilities_.hasClusterAccelerationStructure ||
+        vkGetClusterAccelerationStructureBuildSizesNV == nullptr ||
+        vkCmdBuildClusterAccelerationStructureIndirectNV == nullptr) {
+        return Result<AccelerationStructureHandle>::error(
+            StatusCode::UnsupportedFeature,
+            "VK_NV_cluster_acceleration_structure not supported on this GPU");
+    }
+    if (desc.clusters.empty()) {
+        return Result<AccelerationStructureHandle>::error(StatusCode::InvalidArgument,
+                                                          "ClasBlasDesc requires >= 1 cluster");
+    }
+    const u64 vBaseAddr = getBufferDeviceAddress(desc.vertexBuffer);
+    const u64 iBaseAddr = getBufferDeviceAddress(desc.indexBuffer);
+    if (vBaseAddr == 0ull || iBaseAddr == 0ull) {
+        return Result<AccelerationStructureHandle>::error(
+            StatusCode::InvalidArgument, "Invalid vertex/index buffer in ClasBlasDesc");
+    }
+
+    const u32 clusterCount = static_cast<u32>(desc.clusters.size());
+    if (clusterCount - 1u > capabilities_.maxClusterGeometryIndex) {
+        return Result<AccelerationStructureHandle>::error(
+            StatusCode::UnsupportedFeature,
+            "Cluster count exceeds maxClusterGeometryIndex for hardware CLAS");
+    }
+
+    u32 maxVerts = 0u;
+    u32 maxTris = 0u;
+    u32 totalVerts = 0u;
+    u32 totalTris = 0u;
+    for (const auto& c : desc.clusters) {
+        if (c.vertexCount == 0u || c.triangleCount == 0u ||
+            c.vertexCount > clasMaxVerticesPerCluster_ ||
+            c.triangleCount > clasMaxTrianglesPerCluster_) {
+            return Result<AccelerationStructureHandle>::error(
+                StatusCode::InvalidArgument, "Cluster vertex/triangle count exceeds CLAS limits");
+        }
+        maxVerts = std::max(maxVerts, c.vertexCount);
+        maxTris = std::max(maxTris, c.triangleCount);
+        totalVerts += c.vertexCount;
+        totalTris += c.triangleCount;
+    }
+
+    const VkBuildAccelerationStructureFlagsKHR buildFlags =
+        desc.preferFastTrace ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
+                             : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+
+    // Step 1: Query sizes for Triangle Cluster build (OP_TYPE_BUILD_TRIANGLE_CLUSTER_NV)
+    VkClusterAccelerationStructureTriangleClusterInputNV triClusterInput{
+        VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_TRIANGLE_CLUSTER_INPUT_NV};
+    triClusterInput.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+    triClusterInput.maxGeometryIndexValue = clusterCount - 1u;
+    triClusterInput.maxClusterUniqueGeometryCount = 1u;
+    triClusterInput.maxClusterTriangleCount = maxTris;
+    triClusterInput.maxClusterVertexCount = maxVerts;
+    triClusterInput.maxTotalTriangleCount = totalTris;
+    triClusterInput.maxTotalVertexCount = totalVerts;
+    triClusterInput.minPositionTruncateBitCount = 0u;
+
+    VkClusterAccelerationStructureInputInfoNV clusterInputInfo{
+        VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV};
+    clusterInputInfo.maxAccelerationStructureCount = clusterCount;
+    clusterInputInfo.flags = buildFlags;
+    clusterInputInfo.opType =
+        VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_TRIANGLE_CLUSTER_NV;
+    clusterInputInfo.opMode =
+        VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_IMPLICIT_DESTINATIONS_NV;
+    clusterInputInfo.opInput.pTriangleClusters = &triClusterInput;
+
+    VkAccelerationStructureBuildSizesInfoKHR clusterSizeInfo{
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    vkGetClusterAccelerationStructureBuildSizesNV(device_, &clusterInputInfo, &clusterSizeInfo);
+
+    // Step 2: Query sizes for Cluster Bottom Level build (OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV)
+    VkClusterAccelerationStructureClustersBottomLevelInputNV blasClusterInput{
+        VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_CLUSTERS_BOTTOM_LEVEL_INPUT_NV};
+    blasClusterInput.maxTotalClusterCount = clusterCount;
+    blasClusterInput.maxClusterCountPerAccelerationStructure = clusterCount;
+
+    VkClusterAccelerationStructureInputInfoNV blasInputInfo{
+        VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_INPUT_INFO_NV};
+    blasInputInfo.maxAccelerationStructureCount = 1u;
+    blasInputInfo.flags = buildFlags;
+    blasInputInfo.opType =
+        VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV;
+    blasInputInfo.opMode =
+        VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_IMPLICIT_DESTINATIONS_NV;
+    blasInputInfo.opInput.pClustersBottomLevel = &blasClusterInput;
+
+    VkAccelerationStructureBuildSizesInfoKHR blasSizeInfo{
+        VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    vkGetClusterAccelerationStructureBuildSizesNV(device_, &blasInputInfo, &blasSizeInfo);
+
+    // Allocate persistent CLAS cluster storage + persistent CLAS BLAS storage
+    BufferDesc clusterStoreDesc{};
+    clusterStoreDesc.size = alignUp(
+        std::max<u64>(256ull, clusterSizeInfo.accelerationStructureSize) + clasClusterByteAlignment_,
+        clasClusterByteAlignment_);
+    clusterStoreDesc.usage =
+        BufferUsage::AccelerationStructureStorage | BufferUsage::ShaderDeviceAddress;
+    clusterStoreDesc.memory = MemoryUsage::GpuOnly;
+    clusterStoreDesc.registerBindless = false;
+    clusterStoreDesc.debugName = desc.debugName + ".ClasClusters";
+    auto clusterStoreRes = createBuffer(clusterStoreDesc);
+
+    BufferDesc blasStoreDesc{};
+    blasStoreDesc.size = alignUp(
+        std::max<u64>(256ull, blasSizeInfo.accelerationStructureSize) +
+            clasBottomLevelByteAlignment_,
+        clasBottomLevelByteAlignment_);
+    blasStoreDesc.usage =
+        BufferUsage::AccelerationStructureStorage | BufferUsage::ShaderDeviceAddress;
+    blasStoreDesc.memory = MemoryUsage::GpuOnly;
+    blasStoreDesc.registerBindless = false;
+    blasStoreDesc.debugName = desc.debugName + ".ClasBlas";
+    auto blasStoreRes = createBuffer(blasStoreDesc);
+
+    if (!clusterStoreRes || !blasStoreRes) {
+        if (clusterStoreRes) destroyBuffer(clusterStoreRes.value());
+        if (blasStoreRes) destroyBuffer(blasStoreRes.value());
+        return Status::error(StatusCode::AllocationFailed, "Failed to allocate CLAS storage");
+    }
+
+    std::vector<BufferHandle> temps;
+    auto makeTemp = [&](u64 sz, BufferUsage usage, MemoryUsage mem,
+                        const char* name) -> Result<BufferHandle> {
+        BufferDesc bd{};
+        bd.size = alignUp(std::max<u64>(256ull, sz), 256ull);
+        bd.usage = usage | BufferUsage::ShaderDeviceAddress;
+        bd.memory = mem;
+        bd.registerBindless = false;
+        bd.debugName = name;
+        auto r = createBuffer(bd);
+        if (r) {
+            temps.push_back(r.value());
+        }
+        return r;
+    };
+    auto cleanupAll = [&](bool destroyPersistent) {
+        for (const auto b : temps) {
+            destroyBuffer(b);
+        }
+        temps.clear();
+        if (destroyPersistent) {
+            destroyBuffer(clusterStoreRes.value());
+            destroyBuffer(blasStoreRes.value());
+        }
+    };
+
+    const u64 scratchBytes =
+        std::max(clusterSizeInfo.buildScratchSize, blasSizeInfo.buildScratchSize) +
+        clasScratchByteAlignment_;
+    auto scratchBuf =
+        makeTemp(scratchBytes, BufferUsage::Storage, MemoryUsage::GpuOnly, "Cyveyl.ClasScratch");
+    auto clusterAddrsBuf =
+        makeTemp(static_cast<u64>(clusterCount) * sizeof(u64),
+                 BufferUsage::Storage | BufferUsage::AccelerationStructureBuildInput,
+                 MemoryUsage::GpuOnly, "Cyveyl.ClasClusterAddrs");
+    auto clusterSizesBuf = makeTemp(static_cast<u64>(clusterCount) * sizeof(u32),
+                                    BufferUsage::Storage, MemoryUsage::GpuOnly,
+                                    "Cyveyl.ClasClusterSizes");
+    auto clusterInfosBuf =
+        makeTemp(static_cast<u64>(clusterCount) *
+                     sizeof(VkClusterAccelerationStructureBuildTriangleClusterInfoNV),
+                 BufferUsage::AccelerationStructureBuildInput | BufferUsage::TransferDst,
+                 MemoryUsage::CpuToGpu, "Cyveyl.ClasClusterInfos");
+    auto countsBuf = makeTemp(64ull,
+                              BufferUsage::AccelerationStructureBuildInput |
+                                  BufferUsage::TransferDst,
+                              MemoryUsage::CpuToGpu, "Cyveyl.ClasCounts");
+    auto blasInfoBuf =
+        makeTemp(sizeof(VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV),
+                 BufferUsage::AccelerationStructureBuildInput | BufferUsage::TransferDst,
+                 MemoryUsage::CpuToGpu, "Cyveyl.ClasBlasInfo");
+    auto blasAddrOutBuf = makeTemp(64ull, BufferUsage::Storage | BufferUsage::TransferSrc,
+                                   MemoryUsage::GpuToCpu, "Cyveyl.ClasBlasAddrOut");
+    auto blasSizeOutBuf = makeTemp(64ull, BufferUsage::Storage, MemoryUsage::GpuOnly,
+                                   "Cyveyl.ClasBlasSizeOut");
+
+    if (!scratchBuf || !clusterAddrsBuf || !clusterSizesBuf || !clusterInfosBuf || !countsBuf ||
+        !blasInfoBuf || !blasAddrOutBuf || !blasSizeOutBuf) {
+        cleanupAll(true);
+        return Status::error(StatusCode::AllocationFailed, "Failed to allocate CLAS build buffers");
+    }
+
+    const u32 idxTypeFlag = (desc.indexStrideBytes == 1u)
+                                ? VK_CLUSTER_ACCELERATION_STRUCTURE_INDEX_FORMAT_8BIT_NV
+                                : (desc.indexStrideBytes == 2u
+                                       ? VK_CLUSTER_ACCELERATION_STRUCTURE_INDEX_FORMAT_16BIT_NV
+                                       : VK_CLUSTER_ACCELERATION_STRUCTURE_INDEX_FORMAT_32BIT_NV);
+
+    std::vector<VkClusterAccelerationStructureBuildTriangleClusterInfoNV> vkClusterInfos(
+        clusterCount);
+    for (u32 c = 0u; c < clusterCount; ++c) {
+        const auto& cl = desc.clusters[c];
+        auto& dst = vkClusterInfos[c];
+        dst = {};
+        dst.clusterID = cl.clusterId;
+        dst.clusterFlags = 0u;
+        dst.triangleCount = cl.triangleCount;
+        dst.vertexCount = cl.vertexCount;
+        dst.positionTruncateBitCount = 0u;
+        dst.indexType = idxTypeFlag;
+        dst.opacityMicromapIndexType = 0u;
+        dst.baseGeometryIndexAndGeometryFlags.geometryIndex = c;
+        dst.baseGeometryIndexAndGeometryFlags.geometryFlags =
+            cl.opaque ? VK_CLUSTER_ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT_NV : 0u;
+        dst.indexBufferStride = static_cast<u16>(desc.indexStrideBytes);
+        dst.vertexBufferStride = static_cast<u16>(desc.vertexStride);
+        dst.indexBuffer = iBaseAddr + static_cast<u64>(cl.triangleOffset) * desc.indexStrideBytes;
+        dst.vertexBuffer = vBaseAddr + static_cast<u64>(cl.vertexOffset) * desc.vertexStride;
+    }
+    (void)uploadBuffer(clusterInfosBuf.value(), vkClusterInfos.data(),
+                       vkClusterInfos.size() *
+                           sizeof(VkClusterAccelerationStructureBuildTriangleClusterInfoNV));
+
+    const u32 countsData[2] = {clusterCount, 1u};
+    (void)uploadBuffer(countsBuf.value(), countsData, sizeof(countsData));
+
+    VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV blasInfo{};
+    blasInfo.clusterReferencesCount = clusterCount;
+    blasInfo.clusterReferencesStride = sizeof(u64);
+    blasInfo.clusterReferences = getBufferDeviceAddress(clusterAddrsBuf.value());
+    (void)uploadBuffer(blasInfoBuf.value(), &blasInfo, sizeof(blasInfo));
+
+    const u64 scratchAddr =
+        alignUp(getBufferDeviceAddress(scratchBuf.value()), clasScratchByteAlignment_);
+    const u64 clusterStoreAddr =
+        alignUp(getBufferDeviceAddress(clusterStoreRes.value()), clasClusterByteAlignment_);
+    const u64 blasStoreAddr =
+        alignUp(getBufferDeviceAddress(blasStoreRes.value()), clasBottomLevelByteAlignment_);
+    const u64 countsBaseAddr = getBufferDeviceAddress(countsBuf.value());
+
+    VkClusterAccelerationStructureCommandsInfoNV cmdCluster{
+        VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_COMMANDS_INFO_NV};
+    cmdCluster.input = clusterInputInfo;
+    cmdCluster.dstImplicitData = clusterStoreAddr;
+    cmdCluster.scratchData = scratchAddr;
+    cmdCluster.dstAddressesArray = {getBufferDeviceAddress(clusterAddrsBuf.value()), sizeof(u64),
+                                    static_cast<u64>(clusterCount) * sizeof(u64)};
+    cmdCluster.dstSizesArray = {getBufferDeviceAddress(clusterSizesBuf.value()), sizeof(u32),
+                                static_cast<u64>(clusterCount) * sizeof(u32)};
+    cmdCluster.srcInfosArray = {
+        getBufferDeviceAddress(clusterInfosBuf.value()),
+        sizeof(VkClusterAccelerationStructureBuildTriangleClusterInfoNV),
+        static_cast<u64>(clusterCount) *
+            sizeof(VkClusterAccelerationStructureBuildTriangleClusterInfoNV)};
+    cmdCluster.srcInfosCount = countsBaseAddr;
+    cmdCluster.addressResolutionFlags =
+        VK_CLUSTER_ACCELERATION_STRUCTURE_ADDRESS_RESOLUTION_NONE_NV;
+
+    VkClusterAccelerationStructureCommandsInfoNV cmdBlas{
+        VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_COMMANDS_INFO_NV};
+    cmdBlas.input = blasInputInfo;
+    cmdBlas.dstImplicitData = blasStoreAddr;
+    cmdBlas.scratchData = scratchAddr;
+    cmdBlas.dstAddressesArray = {getBufferDeviceAddress(blasAddrOutBuf.value()), sizeof(u64),
+                                 sizeof(u64)};
+    cmdBlas.dstSizesArray = {getBufferDeviceAddress(blasSizeOutBuf.value()), sizeof(u32),
+                             sizeof(u32)};
+    cmdBlas.srcInfosArray = {getBufferDeviceAddress(blasInfoBuf.value()),
+                             sizeof(VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV),
+                             sizeof(VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV)};
+    cmdBlas.srcInfosCount = countsBaseAddr + sizeof(u32);
+    cmdBlas.addressResolutionFlags = VK_CLUSTER_ACCELERATION_STRUCTURE_ADDRESS_RESOLUTION_NONE_NV;
+
+    auto cmdRes = beginCommandList(QueueType::Graphics);
+    if (!cmdRes) {
+        cleanupAll(true);
+        return cmdRes.status();
+    }
+    auto* vkCmd = static_cast<VulkanCommandList*>(cmdRes.value().get());
+    vkCmdBuildClusterAccelerationStructureIndirectNV(vkCmd->vkCommandBuffer(), &cmdCluster);
+
+    VkMemoryBarrier2 clasBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    clasBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+    clasBarrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    clasBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+    clasBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                                VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.memoryBarrierCount = 1u;
+    dep.pMemoryBarriers = &clasBarrier;
+    vkCmdPipelineBarrier2(vkCmd->vkCommandBuffer(), &dep);
+
+    vkCmdBuildClusterAccelerationStructureIndirectNV(vkCmd->vkCommandBuffer(), &cmdBlas);
+
+    Status st = submitAndWait(cmdRes.takeValue());
+    if (!st.isOk()) {
+        cleanupAll(true);
+        return st;
+    }
+
+    u64 clasBlasAddr = 0ull;
+    st = readBuffer(blasAddrOutBuf.value(), &clasBlasAddr, sizeof(clasBlasAddr));
+    cleanupAll(false);
+    if (!st.isOk() || clasBlasAddr == 0ull) {
+        destroyBuffer(clusterStoreRes.value());
+        destroyBuffer(blasStoreRes.value());
+        return Status::error(StatusCode::InternalError,
+                             "Hardware CLAS build produced null BLAS device address");
+    }
+
+    VulkanAccelerationStructure out{};
+    out.handle = VK_NULL_HANDLE;
+    out.storageBuffer = blasStoreRes.value();
+    out.clasClustersStorageBuffer = clusterStoreRes.value();
+    out.deviceAddress = clasBlasAddr;
+    out.isTlas = false;
+    out.isClas = true;
+    out.allowUpdate = false;
+
+    ResourceWriteLock lock(resourceMutex_);
     return accelStructs_.insert(out);
 }
 
@@ -1980,53 +3387,88 @@ Status VulkanDevice::refitBlas(AccelerationStructureHandle blas, const BlasDesc&
     }
     VulkanAccelerationStructure target{};
     {
-        std::lock_guard<std::mutex> lock(resourceMutex_);
+        ResourceReadLock lock(resourceMutex_);
         const auto* found = accelStructs_.get(blas);
         if (found == nullptr || found->isTlas) {
             return Status::error(StatusCode::NotFound, "Invalid BLAS handle");
         }
-        if (!found->allowUpdate) {
+        if (found->isClas || found->handle == VK_NULL_HANDLE) {
             return Status::error(StatusCode::InvalidArgument,
-                                 "BLAS was not created with allowUpdate=true");
+                                 "refitBlas is not supported on cluster (CLAS) BLAS");
+        }
+        if (!found->allowUpdate ||
+            (found->buildFlags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) == 0u) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 "refitBlas: BLAS was not built with allowUpdate=true");
         }
         target = *found;
     }
 
-    std::vector<VkAccelerationStructureGeometryKHR> vkGeoms;
-    std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges;
-    std::vector<u32> primCounts;
-    for (const auto& g : desc.geometries) {
-        VkAccelerationStructureGeometryKHR vg{
+    // An update must replay the original build exactly: same geometry count, primitive counts,
+    // maxVertex, geometry flags, build flags and opacity micromap attachments.
+    if (desc.geometries.size() != target.geometries.size()) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "refitBlas: geometry count differs from the original build (" +
+                                 std::to_string(desc.geometries.size()) + " vs " +
+                                 std::to_string(target.geometries.size()) + ")");
+    }
+
+    const usize geomCount = desc.geometries.size();
+    std::vector<VkAccelerationStructureGeometryKHR> vkGeoms(geomCount);
+    std::vector<VkAccelerationStructureTrianglesOpacityMicromapEXT> ommLinks(geomCount);
+    std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges(geomCount);
+    std::vector<u32> primCounts(geomCount);
+    for (usize gi = 0; gi < geomCount; ++gi) {
+        const auto& g = desc.geometries[gi];
+        const BlasGeometryBuildState& st = target.geometries[gi];
+        if (g.triangleCount != st.primitiveCount || g.vertexCount == 0u ||
+            g.vertexCount - 1u != st.maxVertex) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 "refitBlas: geometry " + std::to_string(gi) +
+                                     " triangle/vertex count differs from the original build");
+        }
+        const u64 vAddr = getBufferDeviceAddress(g.vertexBuffer);
+        const u64 iAddr = getBufferDeviceAddress(g.indexBuffer);
+        if (vAddr == 0ull || iAddr == 0ull) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 "refitBlas: invalid vertex/index buffer in geometry " +
+                                     std::to_string(gi));
+        }
+
+        VkAccelerationStructureGeometryKHR& vg = vkGeoms[gi];
+        vg = VkAccelerationStructureGeometryKHR{
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
         vg.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-        vg.flags = g.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0u;
+        vg.flags = st.flags;
         vg.geometry.triangles.sType =
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
         vg.geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-        vg.geometry.triangles.vertexData.deviceAddress =
-            getBufferDeviceAddress(g.vertexBuffer) + g.vertexOffset;
+        vg.geometry.triangles.vertexData.deviceAddress = vAddr + g.vertexOffset;
         vg.geometry.triangles.vertexStride = g.vertexStride;
-        vg.geometry.triangles.maxVertex = g.vertexCount - 1u;
+        vg.geometry.triangles.maxVertex = st.maxVertex;
         vg.geometry.triangles.indexType = VK_INDEX_TYPE_UINT32;
-        vg.geometry.triangles.indexData.deviceAddress =
-            getBufferDeviceAddress(g.indexBuffer) + g.indexOffset;
-        vkGeoms.push_back(vg);
-
-        VkAccelerationStructureBuildRangeInfoKHR r{};
-        r.primitiveCount = g.triangleCount;
-        ranges.push_back(r);
-        primCounts.push_back(g.triangleCount);
+        vg.geometry.triangles.indexData.deviceAddress = iAddr + g.indexOffset;
+        if (st.hasOmm) {
+            auto& link = ommLinks[gi];
+            link.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_EXT;
+            link.pNext = nullptr;
+            link.indexType = VK_INDEX_TYPE_UINT32;
+            link.indexBuffer.deviceAddress = st.ommIndexAddress;
+            link.indexStride = sizeof(i32);
+            link.baseTriangle = 0u;
+            link.usageCountsCount = static_cast<u32>(st.ommUsages.size());
+            link.pUsageCounts = st.ommUsages.empty() ? nullptr : st.ommUsages.data();
+            link.micromap = st.micromap;
+            vg.geometry.triangles.pNext = &link;
+        }
+        ranges[gi].primitiveCount = st.primitiveCount;
+        primCounts[gi] = st.primitiveCount;
     }
-
-    VkBuildAccelerationStructureFlagsKHR flags =
-        (desc.preferFastTrace ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
-                              : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR) |
-        VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
 
     VkAccelerationStructureBuildGeometryInfoKHR buildInfo{
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
     buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-    buildInfo.flags = flags;
+    buildInfo.flags = target.buildFlags;
     buildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
     buildInfo.srcAccelerationStructure = target.handle;
     buildInfo.dstAccelerationStructure = target.handle;
@@ -2038,31 +3480,22 @@ Status VulkanDevice::refitBlas(AccelerationStructureHandle blas, const BlasDesc&
     vkGetAccelerationStructureBuildSizesKHR(device_, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
                                             &buildInfo, primCounts.data(), &sizeInfo);
 
-    BufferDesc scratchDesc{};
-    scratchDesc.size = alignUp(std::max<u64>(256ull, sizeInfo.updateScratchSize) + 256ull, 256ull);
-    scratchDesc.usage = BufferUsage::Storage | BufferUsage::ShaderDeviceAddress;
-    scratchDesc.memory = MemoryUsage::GpuOnly;
-    scratchDesc.registerBindless = false;
-    scratchDesc.debugName = "Cyveyl.BlasRefitScratch";
-    auto scratchRes = createBuffer(scratchDesc);
+    DeviceLostNotifyScope lostScope(*this);
+    std::lock_guard<std::mutex> scratchLock(asBuildMutex_);
+    auto scratchRes = ensureAsScratchLocked(sizeInfo.updateScratchSize);
     if (!scratchRes) {
         return scratchRes.status();
     }
-
-    buildInfo.scratchData.deviceAddress =
-        alignUp(getBufferDeviceAddress(scratchRes.value()), 256ull);
+    buildInfo.scratchData.deviceAddress = scratchRes.value();
 
     auto cmdRes = beginCommandList(QueueType::Graphics);
     if (!cmdRes) {
-        destroyBuffer(scratchRes.value());
         return cmdRes.status();
     }
     auto* vkCmd = static_cast<VulkanCommandList*>(cmdRes.value().get());
     const VkAccelerationStructureBuildRangeInfoKHR* pRange = ranges.data();
     vkCmdBuildAccelerationStructuresKHR(vkCmd->vkCommandBuffer(), 1u, &buildInfo, &pRange);
-    Status st = submitAndWait(cmdRes.takeValue());
-    destroyBuffer(scratchRes.value());
-    return st;
+    return submitAndWait(cmdRes.takeValue());
 }
 
 Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& desc) {
@@ -2090,6 +3523,8 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
         vkInstances.push_back(vi);
     }
 
+    DeviceLostNotifyScope lostScope(*this);
+
     const u32 instCount = static_cast<u32>(desc.instances.size());
     BufferDesc instBufDesc{};
     instBufDesc.size = alignUp(
@@ -2104,9 +3539,14 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
     if (!instBufRes) {
         return instBufRes.status();
     }
+    const BufferHandle instBuf = instBufRes.value();
+    ScopeExit destroyInstances([&]() { destroyBuffer(instBuf); });
     if (!vkInstances.empty()) {
-        (void)uploadBuffer(instBufRes.value(), vkInstances.data(),
-                           vkInstances.size() * sizeof(VkAccelerationStructureInstanceKHR));
+        Status upSt = uploadBuffer(instBuf, vkInstances.data(),
+                                   vkInstances.size() * sizeof(VkAccelerationStructureInstanceKHR));
+        if (!upSt.isOk()) {
+            return upSt;
+        }
     }
 
     VkAccelerationStructureGeometryKHR geom{
@@ -2115,7 +3555,7 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
     geom.geometry.instances.sType =
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
     geom.geometry.instances.arrayOfPointers = VK_FALSE;
-    geom.geometry.instances.data.deviceAddress = getBufferDeviceAddress(instBufRes.value());
+    geom.geometry.instances.data.deviceAddress = getBufferDeviceAddress(instBuf);
 
     VkAccelerationStructureBuildGeometryInfoKHR buildInfo{
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
@@ -2140,11 +3580,25 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
     storageDesc.debugName = desc.debugName + ".Storage";
     auto storageRes = createBuffer(storageDesc);
     if (!storageRes) {
-        destroyBuffer(instBufRes.value());
         return storageRes.status();
     }
+    const BufferHandle storageBuf = storageRes.value();
+    VkAccelerationStructureKHR vkAs = VK_NULL_HANDLE;
+    bool succeeded = false;
+    ScopeExit cleanupOnFailure([&]() {
+        if (succeeded) {
+            return;
+        }
+        if (vkAs != VK_NULL_HANDLE) {
+            vkDestroyAccelerationStructureKHR(device_, vkAs, nullptr);
+        }
+        destroyBuffer(storageBuf);
+    });
 
-    const VulkanBuffer* storageVk = getBuffer(storageRes.value());
+    const VulkanBuffer* storageVk = getBuffer(storageBuf);
+    if (storageVk == nullptr) {
+        return Status::error(StatusCode::InternalError, "TLAS storage buffer lost");
+    }
     VkAccelerationStructureCreateInfoKHR createInfo{
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
     createInfo.buffer = storageVk->buffer;
@@ -2152,57 +3606,38 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
     createInfo.size = sizeInfo.accelerationStructureSize;
     createInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
 
-    VkAccelerationStructureKHR vkAs = VK_NULL_HANDLE;
     const VkResult res = vkCreateAccelerationStructureKHR(device_, &createInfo, nullptr, &vkAs);
     if (res != VK_SUCCESS) {
-        destroyBuffer(storageRes.value());
-        destroyBuffer(instBufRes.value());
+        vkAs = VK_NULL_HANDLE;
         return vkErrorStatus(StatusCode::AllocationFailed, res,
                              "vkCreateAccelerationStructureKHR(TLAS)");
     }
     setVkObjectName(device_, VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR,
                     reinterpret_cast<u64>(vkAs), desc.debugName);
 
-    BufferDesc scratchDesc{};
-    scratchDesc.size = alignUp(std::max<u64>(256ull, sizeInfo.buildScratchSize) + 256ull, 256ull);
-    scratchDesc.usage = BufferUsage::Storage | BufferUsage::ShaderDeviceAddress;
-    scratchDesc.memory = MemoryUsage::GpuOnly;
-    scratchDesc.registerBindless = false;
-    scratchDesc.debugName = "Cyveyl.TlasScratch";
-    auto scratchRes = createBuffer(scratchDesc);
-    if (!scratchRes) {
-        vkDestroyAccelerationStructureKHR(device_, vkAs, nullptr);
-        destroyBuffer(storageRes.value());
-        destroyBuffer(instBufRes.value());
-        return scratchRes.status();
-    }
-
-    buildInfo.dstAccelerationStructure = vkAs;
-    buildInfo.scratchData.deviceAddress =
-        alignUp(getBufferDeviceAddress(scratchRes.value()), 256ull);
-
     VkAccelerationStructureBuildRangeInfoKHR range{};
     range.primitiveCount = instCount;
     const VkAccelerationStructureBuildRangeInfoKHR* pRange = &range;
 
-    auto cmdRes = beginCommandList(QueueType::Graphics);
-    if (!cmdRes) {
-        destroyBuffer(scratchRes.value());
-        vkDestroyAccelerationStructureKHR(device_, vkAs, nullptr);
-        destroyBuffer(storageRes.value());
-        destroyBuffer(instBufRes.value());
-        return cmdRes.status();
-    }
-    auto* vkCmd = static_cast<VulkanCommandList*>(cmdRes.value().get());
-    vkCmdBuildAccelerationStructuresKHR(vkCmd->vkCommandBuffer(), 1u, &buildInfo, &pRange);
+    {
+        std::lock_guard<std::mutex> scratchLock(asBuildMutex_);
+        auto scratchRes = ensureAsScratchLocked(sizeInfo.buildScratchSize);
+        if (!scratchRes) {
+            return scratchRes.status();
+        }
+        buildInfo.dstAccelerationStructure = vkAs;
+        buildInfo.scratchData.deviceAddress = scratchRes.value();
 
-    Status st = submitAndWait(cmdRes.takeValue());
-    destroyBuffer(scratchRes.value());
-    destroyBuffer(instBufRes.value());
-    if (!st.isOk()) {
-        vkDestroyAccelerationStructureKHR(device_, vkAs, nullptr);
-        destroyBuffer(storageRes.value());
-        return st;
+        auto cmdRes = beginCommandList(QueueType::Graphics);
+        if (!cmdRes) {
+            return cmdRes.status();
+        }
+        auto* vkCmd = static_cast<VulkanCommandList*>(cmdRes.value().get());
+        vkCmdBuildAccelerationStructuresKHR(vkCmd->vkCommandBuffer(), 1u, &buildInfo, &pRange);
+        Status st = submitAndWait(cmdRes.takeValue());
+        if (!st.isOk()) {
+            return st;
+        }
     }
 
     VkAccelerationStructureDeviceAddressInfoKHR addrInfo{
@@ -2211,56 +3646,84 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
 
     VulkanAccelerationStructure out{};
     out.handle = vkAs;
-    out.storageBuffer = storageRes.value();
+    out.storageBuffer = storageBuf;
     out.deviceAddress = vkGetAccelerationStructureDeviceAddressKHR(device_, &addrInfo);
     out.bindlessIndex = bindlessHeap_.registerAccelerationStructure(vkAs);
     out.isTlas = true;
     out.allowUpdate = desc.allowUpdate;
+    out.buildFlags = buildInfo.flags;
 
-    std::lock_guard<std::mutex> lock(resourceMutex_);
-    return accelStructs_.insert(out);
+    succeeded = true;
+    ResourceWriteLock lock(resourceMutex_);
+    return accelStructs_.insert(std::move(out));
 }
 
 void VulkanDevice::destroyAccelerationStructure(AccelerationStructureHandle handle) {
     VulkanAccelerationStructure removed{};
     {
-        std::lock_guard<std::mutex> lock(resourceMutex_);
+        ResourceWriteLock lock(resourceMutex_);
         if (!accelStructs_.remove(handle, &removed)) {
             return;
         }
     }
     if (removed.bindlessIndex != kInvalidBindlessIndex) {
-        bindlessHeap_.unregisterAccelerationStructure(removed.bindlessIndex);
+        std::lock_guard<std::mutex> lock(retireMutex_);
+        deferSlotReleaseLocked(BindlessSlotKind::AccelerationStructure, removed.bindlessIndex,
+                               currentTicketLocked());
     }
-    if (removed.handle != VK_NULL_HANDLE && vkDestroyAccelerationStructureKHR != nullptr) {
-        vkDestroyAccelerationStructureKHR(device_, removed.handle, nullptr);
+    destroyAccelerationStructureNative(removed);
+}
+
+void VulkanDevice::destroyAccelerationStructureNative(VulkanAccelerationStructure& as) {
+    if (as.handle != VK_NULL_HANDLE && vkDestroyAccelerationStructureKHR != nullptr) {
+        vkDestroyAccelerationStructureKHR(device_, as.handle, nullptr);
     }
-    if (removed.storageBuffer.valid()) {
-        destroyBuffer(removed.storageBuffer);
+    as.handle = VK_NULL_HANDLE;
+    if (as.micromap != VK_NULL_HANDLE && vkDestroyMicromapEXT != nullptr) {
+        vkDestroyMicromapEXT(device_, as.micromap, nullptr);
+    }
+    as.micromap = VK_NULL_HANDLE;
+    for (const BufferHandle b : as.ommIndexBuffers) {
+        destroyBuffer(b);
+    }
+    as.ommIndexBuffers.clear();
+    if (as.micromapStorageBuffer.valid()) {
+        destroyBuffer(as.micromapStorageBuffer);
+        as.micromapStorageBuffer = {};
+    }
+    if (as.clasClustersStorageBuffer.valid()) {
+        destroyBuffer(as.clasClustersStorageBuffer);
+        as.clasClustersStorageBuffer = {};
+    }
+    if (as.storageBuffer.valid()) {
+        destroyBuffer(as.storageBuffer);
+        as.storageBuffer = {};
     }
 }
 
 u32 VulkanDevice::getAccelerationStructureBindlessIndex(
     AccelerationStructureHandle handle) const noexcept {
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceReadLock lock(resourceMutex_);
     const auto* as = accelStructs_.get(handle);
     return (as != nullptr) ? as->bindlessIndex : kInvalidBindlessIndex;
 }
 
 u64 VulkanDevice::getAccelerationStructureDeviceAddress(
     AccelerationStructureHandle handle) const noexcept {
-    std::lock_guard<std::mutex> lock(resourceMutex_);
+    ResourceReadLock lock(resourceMutex_);
     const auto* as = accelStructs_.get(handle);
     return (as != nullptr) ? as->deviceAddress : 0ull;
 }
 
-void VulkanDevice::recycleCompletedBatchesLocked(QueueState& q) {
-    if (q.inFlightBatches.empty()) {
-        return;
+VkResult VulkanDevice::recycleCompletedBatchesLocked(QueueState& q) {
+    // q.poolMutex must be held.
+    if (q.inFlightBatches.empty() || q.timelineSemaphore == VK_NULL_HANDLE) {
+        return VK_SUCCESS;
     }
     u64 completed = 0ull;
-    if (vkGetSemaphoreCounterValue(device_, q.timelineSemaphore, &completed) != VK_SUCCESS) {
-        return;
+    const VkResult res = vkGetSemaphoreCounterValue(device_, q.timelineSemaphore, &completed);
+    if (res != VK_SUCCESS) {
+        return res;
     }
     while (!q.inFlightBatches.empty() && q.inFlightBatches.front().signalValue <= completed) {
         CommandBatch b = q.inFlightBatches.front();
@@ -2269,22 +3732,35 @@ void VulkanDevice::recycleCompletedBatchesLocked(QueueState& q) {
         b.signalValue = 0ull;
         q.freeBatches.push_back(b);
     }
+    return VK_SUCCESS;
 }
 
 void VulkanDevice::releaseCommandBatch(CommandBatch batch) {
-    std::lock_guard<std::mutex> lock(queueMutex_);
+    if (batch.pool == VK_NULL_HANDLE) {
+        return;
+    }
     QueueState& q = queueState(batch.queueType);
+    std::lock_guard<std::mutex> lock(q.poolMutex);
     vkResetCommandPool(device_, batch.pool, 0u);
     batch.signalValue = 0ull;
     q.freeBatches.push_back(batch);
 }
 
 Result<std::unique_ptr<CommandList>> VulkanDevice::beginCommandList(QueueType queue) {
+    if (isDeviceLost()) {
+        return Result<std::unique_ptr<CommandList>>::error(
+            StatusCode::DeviceLost, "Cannot begin command list: Vulkan device is lost");
+    }
+    QueueState& q = queueState(queue);
+    if (q.timelineSemaphore == VK_NULL_HANDLE) {
+        return Result<std::unique_ptr<CommandList>>::error(StatusCode::InvalidArgument,
+                                                           "Device is not initialized");
+    }
     CommandBatch batch{};
+    VkResult recycleRes = VK_SUCCESS;
     {
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        QueueState& q = queueState(queue);
-        recycleCompletedBatchesLocked(q);
+        std::lock_guard<std::mutex> lock(q.poolMutex);
+        recycleRes = recycleCompletedBatchesLocked(q);
 
         if (!q.freeBatches.empty()) {
             batch = q.freeBatches.back();
@@ -2311,6 +3787,11 @@ Result<std::unique_ptr<CommandList>> VulkanDevice::beginCommandList(QueueType qu
             }
         }
     }
+    if (recycleRes == VK_ERROR_DEVICE_LOST) {
+        releaseCommandBatch(batch);
+        notifyDeviceLost("vkGetSemaphoreCounterValue(beginCommandList)");
+        return vkErrorStatus(StatusCode::DeviceLost, recycleRes, "vkGetSemaphoreCounterValue");
+    }
 
     VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -2324,6 +3805,10 @@ Result<std::unique_ptr<CommandList>> VulkanDevice::beginCommandList(QueueType qu
 }
 
 Result<u64> VulkanDevice::submit(std::unique_ptr<CommandList> cmd, const SubmitInfo& submitInfo) {
+    if (isDeviceLost()) {
+        return Result<u64>::error(StatusCode::DeviceLost,
+                                  "Cannot submit command list: Vulkan device is lost");
+    }
     if (!cmd) {
         return Result<u64>::error(StatusCode::InvalidArgument, "CommandList is null");
     }
@@ -2335,48 +3820,158 @@ Result<u64> VulkanDevice::submit(std::unique_ptr<CommandList> cmd, const SubmitI
 
     CommandBatch batch = vkCmd->takeBatch();
     cmd.reset();
+    return submitImpl(batch, submitInfo);
+}
 
-    std::lock_guard<std::mutex> lock(queueMutex_);
+Result<u64> VulkanDevice::submitImpl(CommandBatch batch, const SubmitInfo& submitInfo) {
     QueueState& q = queueState(batch.queueType);
-    const u64 signalValue = ++q.lastSubmittedValue;
-    batch.signalValue = signalValue;
+    if (q.submitMutex == nullptr || q.queue == VK_NULL_HANDLE) {
+        releaseCommandBatch(batch);
+        return Result<u64>::error(StatusCode::InvalidArgument, "Device is not initialized");
+    }
 
-    std::vector<VkSemaphoreSubmitInfo> waitInfos;
-    waitInfos.reserve(submitInfo.waits.size());
+    // Wait list: small inline storage, heap only for unusually long lists.
+    constexpr usize kInlineWaits = 8u;
+    std::array<VkSemaphoreSubmitInfo, kInlineWaits> inlineWaits{};
+    std::vector<VkSemaphoreSubmitInfo> heapWaits;
+    VkSemaphoreSubmitInfo* waits = inlineWaits.data();
+    if (submitInfo.waits.size() > kInlineWaits) {
+        heapWaits.resize(submitInfo.waits.size());
+        waits = heapWaits.data();
+    }
+    u32 waitCount = 0u;
     for (const auto& w : submitInfo.waits) {
+        if (w.value == 0ull) {
+            continue;
+        }
+        if (w.value > queueState(w.queue).lastSubmittedValue.load(std::memory_order_acquire)) {
+            releaseCommandBatch(batch);
+            return Result<u64>::error(StatusCode::InvalidArgument,
+                                      "SubmitInfo waits on a timeline value that was never "
+                                      "submitted (would deadlock the queue)");
+        }
         VkSemaphoreSubmitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
         wi.semaphore = queueState(w.queue).timelineSemaphore;
         wi.value = w.value;
         wi.stageMask = toVkStage2(w.stage);
-        waitInfos.push_back(wi);
+        waits[waitCount++] = wi;
     }
 
     VkCommandBufferSubmitInfo cmdInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
     cmdInfo.commandBuffer = batch.cmd;
 
-    VkSemaphoreSubmitInfo signalInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-    signalInfo.semaphore = q.timelineSemaphore;
-    signalInfo.value = signalValue;
-    signalInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkResult res = VK_SUCCESS;
+    u64 signalValue = 0ull;
+    {
+        std::lock_guard<std::mutex> lock(*q.submitMutex);
+        // The timeline value is only consumed when vkQueueSubmit2 succeeds: a failed submission
+        // never leaves a hole that a later wait would block on forever.
+        signalValue = q.lastSubmittedValue.load(std::memory_order_acquire) + 1ull;
 
-    VkSubmitInfo2 vkSubmit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-    vkSubmit.waitSemaphoreInfoCount = static_cast<u32>(waitInfos.size());
-    vkSubmit.pWaitSemaphoreInfos = waitInfos.empty() ? nullptr : waitInfos.data();
-    vkSubmit.commandBufferInfoCount = 1u;
-    vkSubmit.pCommandBufferInfos = &cmdInfo;
-    vkSubmit.signalSemaphoreInfoCount = 1u;
-    vkSubmit.pSignalSemaphoreInfos = &signalInfo;
+        VkSemaphoreSubmitInfo signalInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+        signalInfo.semaphore = q.timelineSemaphore;
+        signalInfo.value = signalValue;
+        signalInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
-    const VkResult res = vkQueueSubmit2(q.queue, 1u, &vkSubmit, VK_NULL_HANDLE);
-    if (res != VK_SUCCESS) {
-        vkResetCommandPool(device_, batch.pool, 0u);
-        batch.signalValue = 0ull;
-        q.freeBatches.push_back(batch);
-        return vkErrorStatus(StatusCode::InternalError, res, "vkQueueSubmit2");
+        VkSubmitInfo2 vkSubmit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        vkSubmit.waitSemaphoreInfoCount = waitCount;
+        vkSubmit.pWaitSemaphoreInfos = waitCount > 0u ? waits : nullptr;
+        vkSubmit.commandBufferInfoCount = 1u;
+        vkSubmit.pCommandBufferInfos = &cmdInfo;
+        vkSubmit.signalSemaphoreInfoCount = 1u;
+        vkSubmit.pSignalSemaphoreInfos = &signalInfo;
+
+        res = vkQueueSubmit2(q.queue, 1u, &vkSubmit, VK_NULL_HANDLE);
+        if (res == VK_SUCCESS) {
+            q.lastSubmittedValue.store(signalValue, std::memory_order_release);
+            batch.signalValue = signalValue;
+            std::lock_guard<std::mutex> poolLock(q.poolMutex);
+            q.inFlightBatches.push_back(batch);
+        }
     }
 
-    q.inFlightBatches.push_back(batch);
+    // Error handling runs without any queue lock held (no re-entrant locking from
+    // notifyDeviceLost or a user callback).
+    if (res != VK_SUCCESS) {
+        if (res == VK_ERROR_DEVICE_LOST) {
+            // The command buffer may be left pending: keep its pool out of circulation (destroyed
+            // at shutdown) instead of resetting it.
+            {
+                std::lock_guard<std::mutex> poolLock(q.poolMutex);
+                batch.signalValue = ~0ull;
+                q.inFlightBatches.push_back(batch);
+            }
+            notifyDeviceLost("vkQueueSubmit2");
+        } else {
+            releaseCommandBatch(batch);
+        }
+        return vkErrorStatus(StatusCode::InternalError, res, "vkQueueSubmit2");
+    }
     return signalValue;
+}
+
+Result<u64> VulkanDevice::submitSemaphoreOperations(QueueType queue, VkSemaphore waitBinary,
+                                                    VkPipelineStageFlags2 waitStage,
+                                                    VkSemaphore signalBinary) {
+    if (isDeviceLost()) {
+        return Result<u64>::error(StatusCode::DeviceLost, "Cannot submit: Vulkan device is lost");
+    }
+    QueueState& q = queueState(queue);
+    if (q.submitMutex == nullptr || q.queue == VK_NULL_HANDLE) {
+        return Result<u64>::error(StatusCode::InvalidArgument, "Device is not initialized");
+    }
+
+    VkSemaphoreSubmitInfo waitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    waitInfo.semaphore = waitBinary;
+    waitInfo.stageMask = waitStage;
+
+    VkResult res = VK_SUCCESS;
+    u64 signalValue = 0ull;
+    {
+        std::lock_guard<std::mutex> lock(*q.submitMutex);
+        signalValue = q.lastSubmittedValue.load(std::memory_order_acquire) + 1ull;
+
+        std::array<VkSemaphoreSubmitInfo, 2> signals{};
+        u32 signalCount = 0u;
+        signals[signalCount] = VkSemaphoreSubmitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+        signals[signalCount].semaphore = q.timelineSemaphore;
+        signals[signalCount].value = signalValue;
+        signals[signalCount].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        ++signalCount;
+        if (signalBinary != VK_NULL_HANDLE) {
+            signals[signalCount] = VkSemaphoreSubmitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+            signals[signalCount].semaphore = signalBinary;
+            signals[signalCount].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            ++signalCount;
+        }
+
+        VkSubmitInfo2 vkSubmit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        vkSubmit.waitSemaphoreInfoCount = (waitBinary != VK_NULL_HANDLE) ? 1u : 0u;
+        vkSubmit.pWaitSemaphoreInfos = (waitBinary != VK_NULL_HANDLE) ? &waitInfo : nullptr;
+        vkSubmit.signalSemaphoreInfoCount = signalCount;
+        vkSubmit.pSignalSemaphoreInfos = signals.data();
+
+        res = vkQueueSubmit2(q.queue, 1u, &vkSubmit, VK_NULL_HANDLE);
+        if (res == VK_SUCCESS) {
+            q.lastSubmittedValue.store(signalValue, std::memory_order_release);
+        }
+    }
+    if (res != VK_SUCCESS) {
+        if (res == VK_ERROR_DEVICE_LOST) {
+            notifyDeviceLost("vkQueueSubmit2(SemaphoreOperations)");
+        }
+        return vkErrorStatus(StatusCode::InternalError, res, "vkQueueSubmit2(SemaphoreOperations)");
+    }
+    return signalValue;
+}
+
+VkResult VulkanDevice::queuePresent(QueueType queue, const VkPresentInfoKHR& presentInfo) {
+    QueueState& q = queueState(queue);
+    if (q.submitMutex == nullptr || q.queue == VK_NULL_HANDLE) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    std::lock_guard<std::mutex> lock(*q.submitMutex);
+    return vkQueuePresentKHR(q.queue, &presentInfo);
 }
 
 Status VulkanDevice::submitAndWait(std::unique_ptr<CommandList> cmd) {
@@ -2392,19 +3987,56 @@ Status VulkanDevice::submitAndWait(std::unique_ptr<CommandList> cmd) {
 }
 
 u64 VulkanDevice::queueTimelineValue(QueueType queue) const noexcept {
-    std::lock_guard<std::mutex> lock(queueMutex_);
-    return queueState(queue).lastSubmittedValue;
+    return queueState(queue).lastSubmittedValue.load(std::memory_order_acquire);
+}
+
+u64 VulkanDevice::completedTimelineValue(QueueType queue) const noexcept {
+    const QueueState& q = queueState(queue);
+    if (device_ == VK_NULL_HANDLE || q.timelineSemaphore == VK_NULL_HANDLE) {
+        return ~0ull;
+    }
+    u64 completed = 0ull;
+    const VkResult res = vkGetSemaphoreCounterValue(device_, q.timelineSemaphore, &completed);
+    if (res != VK_SUCCESS) {
+        if (res == VK_ERROR_DEVICE_LOST) {
+            // The device object itself is never const; only this query is.
+            const_cast<VulkanDevice*>(this)->notifyDeviceLost("vkGetSemaphoreCounterValue");
+        }
+        return 0ull;
+    }
+    return completed;
+}
+
+bool VulkanDevice::isTimelineComplete(QueueType queue, u64 value) const noexcept {
+    if (value == 0ull) {
+        return true;
+    }
+    if (device_ == VK_NULL_HANDLE || isDeviceLost()) {
+        return false;
+    }
+    if (value > queueState(queue).lastSubmittedValue.load(std::memory_order_acquire)) {
+        return false;
+    }
+    return completedTimelineValue(queue) >= value;
 }
 
 Status VulkanDevice::waitTimeline(QueueType queue, u64 value, u64 timeoutNs) {
     if (value == 0ull) {
         return Status::ok();
     }
-    VkSemaphore sem = VK_NULL_HANDLE;
-    {
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        sem = queueState(queue).timelineSemaphore;
+    if (isDeviceLost()) {
+        return Status::error(StatusCode::DeviceLost, "Cannot waitTimeline: Vulkan device is lost");
     }
+    QueueState& q = queueState(queue);
+    if (q.timelineSemaphore == VK_NULL_HANDLE) {
+        return Status::error(StatusCode::InvalidArgument, "Device is not initialized");
+    }
+    if (value > q.lastSubmittedValue.load(std::memory_order_acquire)) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "waitTimeline: value " + std::to_string(value) +
+                                 " was never submitted on this queue");
+    }
+    VkSemaphore sem = q.timelineSemaphore;
 
     VkSemaphoreWaitInfo waitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     waitInfo.semaphoreCount = 1u;
@@ -2413,11 +4045,52 @@ Status VulkanDevice::waitTimeline(QueueType queue, u64 value, u64 timeoutNs) {
 
     const VkResult res = vkWaitSemaphores(device_, &waitInfo, timeoutNs);
     if (res != VK_SUCCESS) {
+        if (res == VK_ERROR_DEVICE_LOST) {
+            notifyDeviceLost("vkWaitSemaphores");
+        }
         return vkErrorStatus(StatusCode::InternalError, res, "vkWaitSemaphores");
     }
 
-    std::lock_guard<std::mutex> lock(queueMutex_);
-    recycleCompletedBatchesLocked(queueState(queue));
+    VkResult recycleRes = VK_SUCCESS;
+    {
+        std::lock_guard<std::mutex> lock(q.poolMutex);
+        recycleRes = recycleCompletedBatchesLocked(q);
+    }
+    if (recycleRes == VK_ERROR_DEVICE_LOST) {
+        notifyDeviceLost("vkGetSemaphoreCounterValue(waitTimeline)");
+        return vkErrorStatus(StatusCode::DeviceLost, recycleRes, "vkGetSemaphoreCounterValue");
+    }
+    return Status::ok();
+}
+
+Status VulkanDevice::waitIdleAllQueues(const char* context) {
+    if (device_ == VK_NULL_HANDLE) {
+        return Status::ok();
+    }
+    VkResult res = VK_SUCCESS;
+    {
+        // vkDeviceWaitIdle requires external synchronization of every VkQueue of the device.
+        std::array<std::unique_lock<std::mutex>, 3> locks;
+        std::array<std::mutex*, 3> taken{};
+        usize takenCount = 0u;
+        for (usize i = 0; i < queues_.size(); ++i) {
+            std::mutex* m = queues_[i].submitMutex;
+            if (m == nullptr || std::find(taken.begin(), taken.begin() + static_cast<std::ptrdiff_t>(takenCount), m) !=
+                                    taken.begin() + static_cast<std::ptrdiff_t>(takenCount)) {
+                continue;
+            }
+            taken[takenCount] = m;
+            locks[takenCount] = std::unique_lock<std::mutex>(*m);
+            ++takenCount;
+        }
+        res = vkDeviceWaitIdle(device_);
+    }
+    if (res != VK_SUCCESS) {
+        if (res == VK_ERROR_DEVICE_LOST) {
+            notifyDeviceLost(context);
+        }
+        return vkErrorStatus(StatusCode::InternalError, res, context);
+    }
     return Status::ok();
 }
 
@@ -2425,15 +4098,970 @@ Status VulkanDevice::waitIdle() {
     if (device_ == VK_NULL_HANDLE) {
         return Status::ok();
     }
-    const VkResult res = vkDeviceWaitIdle(device_);
-    if (res != VK_SUCCESS) {
-        return vkErrorStatus(StatusCode::InternalError, res, "vkDeviceWaitIdle");
+    if (isDeviceLost()) {
+        return Status::error(StatusCode::DeviceLost, "Cannot waitIdle: Vulkan device is lost");
     }
-    std::lock_guard<std::mutex> lock(queueMutex_);
+    Status st = waitIdleAllQueues("vkDeviceWaitIdle");
+    if (!st.isOk()) {
+        return st;
+    }
     for (auto& q : queues_) {
-        recycleCompletedBatchesLocked(q);
+        std::lock_guard<std::mutex> lock(q.poolMutex);
+        (void)recycleCompletedBatchesLocked(q);
+    }
+    collectGarbage();
+    return Status::ok();
+}
+
+Status VulkanDevice::initializePipelineCache(const std::string& path) {
+    std::vector<u8> initialData;
+    pipelineCacheLoadedFromDisk_ = false;
+    if (!path.empty()) {
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (ifs.is_open()) {
+            const std::streamsize fileSize = ifs.tellg();
+            if (fileSize >= static_cast<std::streamsize>(sizeof(PipelineCacheDiskHeader))) {
+                ifs.seekg(0, std::ios::beg);
+                PipelineCacheDiskHeader hdr{};
+                if (ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) {
+                    const u64 rem = static_cast<u64>(fileSize) - sizeof(hdr);
+                    if (hdr.magic == kPipelineCacheFileMagic &&
+                        hdr.version == kPipelineCacheFileVersion &&
+                        hdr.vendorId == capabilities_.vendorId &&
+                        hdr.deviceId == capabilities_.deviceId &&
+                        hdr.driverVersion == capabilities_.driverVersion &&
+                        std::memcmp(hdr.pipelineCacheUuid, pipelineCacheUuid_, VK_UUID_SIZE) == 0 &&
+                        hdr.payloadSize == rem && rem > 0ull) {
+                        initialData.resize(static_cast<usize>(rem));
+                        if (ifs.read(reinterpret_cast<char*>(initialData.data()),
+                                     static_cast<std::streamsize>(rem))) {
+                            pipelineCacheLoadedFromDisk_ = true;
+                        } else {
+                            initialData.clear();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    VkPipelineCacheCreateInfo cacheInfo{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    cacheInfo.initialDataSize = initialData.size();
+    cacheInfo.pInitialData = initialData.empty() ? nullptr : initialData.data();
+    const VkResult res = vkCreatePipelineCache(device_, &cacheInfo, nullptr, &pipelineCache_);
+    if (res != VK_SUCCESS) {
+        return vkErrorStatus(StatusCode::DeviceCreationFailed, res, "vkCreatePipelineCache");
     }
     return Status::ok();
+}
+
+Result<std::vector<u8>> VulkanDevice::serializePipelineCache() const {
+    if (device_ == VK_NULL_HANDLE || pipelineCache_ == VK_NULL_HANDLE) {
+        return Result<std::vector<u8>>::error(StatusCode::InvalidArgument,
+                                              "Pipeline cache is not initialized");
+    }
+    if (isDeviceLost()) {
+        return Result<std::vector<u8>>::error(StatusCode::DeviceLost,
+                                              "Cannot serialize pipeline cache: device lost");
+    }
+    size_t dataSize = 0;
+    VkResult res = vkGetPipelineCacheData(device_, pipelineCache_, &dataSize, nullptr);
+    if (res != VK_SUCCESS) {
+        return vkErrorStatus(StatusCode::InternalError, res, "vkGetPipelineCacheData(size)");
+    }
+    std::vector<u8> payload(dataSize);
+    if (dataSize > 0) {
+        res = vkGetPipelineCacheData(device_, pipelineCache_, &dataSize, payload.data());
+        if (res != VK_SUCCESS) {
+            return vkErrorStatus(StatusCode::InternalError, res, "vkGetPipelineCacheData(read)");
+        }
+        payload.resize(dataSize);
+    }
+
+    PipelineCacheDiskHeader hdr{};
+    hdr.vendorId = capabilities_.vendorId;
+    hdr.deviceId = capabilities_.deviceId;
+    hdr.driverVersion = capabilities_.driverVersion;
+    std::memcpy(hdr.pipelineCacheUuid, pipelineCacheUuid_, VK_UUID_SIZE);
+    hdr.payloadSize = static_cast<u64>(payload.size());
+
+    std::vector<u8> out(sizeof(hdr) + payload.size());
+    std::memcpy(out.data(), &hdr, sizeof(hdr));
+    if (!payload.empty()) {
+        std::memcpy(out.data() + sizeof(hdr), payload.data(), payload.size());
+    }
+    return out;
+}
+
+Status VulkanDevice::savePipelineCache(std::string_view filePath) const {
+    if (filePath.empty()) {
+        return Status::error(StatusCode::InvalidArgument, "Pipeline cache path is empty");
+    }
+    auto bytesRes = serializePipelineCache();
+    if (!bytesRes) {
+        return bytesRes.status();
+    }
+    const auto& bytes = bytesRes.value();
+    std::filesystem::path p(filePath);
+    if (p.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(p.parent_path(), ec);
+    }
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+        return Status::error(StatusCode::IoError,
+                             "Failed to open pipeline cache file for writing: " + p.string());
+    }
+    ofs.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+    if (!ofs.good()) {
+        return Status::error(StatusCode::IoError,
+                             "Failed to write pipeline cache file: " + p.string());
+    }
+    return Status::ok();
+}
+
+u64 VulkanDevice::pipelineCacheSizeBytes() const noexcept {
+    if (device_ == VK_NULL_HANDLE || pipelineCache_ == VK_NULL_HANDLE || isDeviceLost()) {
+        return 0ull;
+    }
+    size_t sz = 0;
+    if (vkGetPipelineCacheData(device_, pipelineCache_, &sz, nullptr) != VK_SUCCESS) {
+        return 0ull;
+    }
+    return static_cast<u64>(sz);
+}
+
+Status VulkanDevice::initializeStagingRing(u64 capacityBytes) {
+    const u64 cap = alignUp(std::max<u64>(1024ull * 1024ull, capacityBytes), 256ull);
+    BufferDesc desc{};
+    desc.size = cap;
+    desc.usage = BufferUsage::TransferSrc;
+    desc.memory = MemoryUsage::CpuToGpu;
+    desc.registerBindless = false;
+    desc.debugName = "Cyveyl.AsyncTransferStagingRing";
+    auto res = createBuffer(desc);
+    if (!res) {
+        return res.status();
+    }
+    stagingRingBuffer_ = res.value();
+    auto info = bufferInfo(stagingRingBuffer_);
+    if (!info || info.value().mappedData == nullptr) {
+        destroyBuffer(stagingRingBuffer_);
+        stagingRingBuffer_ = {};
+        return Status::error(StatusCode::AllocationFailed,
+                             "Async transfer staging ring buffer is not host-mapped");
+    }
+    std::lock_guard<std::mutex> lock(stagingMutex_);
+    stagingRingMapped_ = static_cast<u8*>(info.value().mappedData);
+    stagingRingCapacity_ = cap;
+    stagingRingHead_ = 0ull;
+    stagingRingTail_ = 0ull;
+    stagingRingUsed_ = 0ull;
+    stagingRingTotalUploaded_ = 0ull;
+    stagingRingSubmissions_ = 0ull;
+    stagingRingInFlight_.clear();
+    stagingRingPending_.clear();
+    return Status::ok();
+}
+
+void VulkanDevice::reclaimStagingRingLocked() {
+    // stagingMutex_ held. Never publishes device loss here (a lock is held): a failing query just
+    // leaves the slices in flight; the loss is reported by the next wait/submit.
+    if (!stagingRingInFlight_.empty() && device_ != VK_NULL_HANDLE && !isDeviceLost()) {
+        const VkSemaphore sem = queueState(QueueType::Transfer).timelineSemaphore;
+        u64 completed = 0ull;
+        if (sem != VK_NULL_HANDLE &&
+            vkGetSemaphoreCounterValue(device_, sem, &completed) == VK_SUCCESS) {
+            while (!stagingRingInFlight_.empty() &&
+                   stagingRingInFlight_.front().transferTimeline <= completed) {
+                const auto slice = stagingRingInFlight_.front();
+                stagingRingInFlight_.pop_front();
+                stagingRingTail_ = (slice.offset + slice.size) % stagingRingCapacity_;
+                stagingRingUsed_ =
+                    (stagingRingUsed_ >= slice.size) ? (stagingRingUsed_ - slice.size) : 0ull;
+            }
+        }
+    }
+    // Only rewind when nothing is in flight AND the batch being recorded owns no slice
+    // (pending slices are counted in stagingRingUsed_).
+    if (stagingRingUsed_ == 0ull && stagingRingInFlight_.empty() && stagingRingPending_.empty()) {
+        stagingRingHead_ = 0ull;
+        stagingRingTail_ = 0ull;
+    }
+}
+
+bool VulkanDevice::tryAllocateStagingLocked(u64 alignedSize, u64& outOffset) {
+    // stagingMutex_ held. Free space is [head, cap) + [0, tail) when head >= tail, or [head, tail)
+    // when the ring wrapped (head < tail). head == tail means empty (used == 0) or full.
+    if (alignedSize == 0ull || alignedSize > stagingRingCapacity_ ||
+        alignedSize > stagingRingCapacity_ - stagingRingUsed_) {
+        return false;
+    }
+    u64 offset = 0ull;
+    if (stagingRingHead_ >= stagingRingTail_) {
+        if (stagingRingCapacity_ - stagingRingHead_ >= alignedSize) {
+            offset = stagingRingHead_;
+        } else if (stagingRingTail_ >= alignedSize) {
+            // Wrap: the unused end of the ring becomes a padding slice of the current batch.
+            const u64 pad = stagingRingCapacity_ - stagingRingHead_;
+            if (pad > 0ull) {
+                stagingRingPending_.push_back({stagingRingHead_, pad, 0ull});
+                stagingRingUsed_ += pad;
+            }
+            offset = 0ull;
+        } else {
+            return false;
+        }
+    } else {
+        if (stagingRingTail_ - stagingRingHead_ >= alignedSize) {
+            offset = stagingRingHead_;
+        } else {
+            return false;
+        }
+    }
+    stagingRingHead_ = offset + alignedSize;
+    if (stagingRingHead_ >= stagingRingCapacity_) {
+        stagingRingHead_ = 0ull;
+    }
+    stagingRingUsed_ += alignedSize;
+    stagingRingPending_.push_back({offset, alignedSize, 0ull});
+    outOffset = offset;
+    return true;
+}
+
+Result<u64> VulkanDevice::enqueueAsyncBufferUploads(std::span<const AsyncBufferUpload> uploads) {
+    if (isDeviceLost()) {
+        return Result<u64>::error(StatusCode::DeviceLost,
+                                  "Cannot enqueue async uploads: Vulkan device is lost");
+    }
+    if (uploads.empty()) {
+        return queueTimelineValue(QueueType::Transfer);
+    }
+
+    // Validate every destination range up front (nothing is written on error).
+    for (const auto& u : uploads) {
+        if (!u.dstBuffer.valid() || u.data == nullptr || u.sizeBytes == 0ull) {
+            continue;
+        }
+        auto info = bufferInfo(u.dstBuffer);
+        if (!info) {
+            return info.status();
+        }
+        const u64 dstSize = info.value().size;
+        if (u.dstOffset > dstSize || u.sizeBytes > dstSize - u.dstOffset) {
+            return Result<u64>::error(StatusCode::OutOfBounds,
+                                      "enqueueAsyncBufferUploads: dstOffset + sizeBytes exceeds "
+                                      "the destination buffer size");
+        }
+    }
+
+    struct PlannedCopy {
+        BufferHandle srcBuf{};
+        u64 srcOffset = 0ull;
+        BufferHandle dstBuf{};
+        u64 dstOffset = 0ull;
+        u64 size = 0ull;
+    };
+
+    // Lock order: lostScope (outermost) -> stagingUploadMutex_ -> stagingMutex_ (short sections).
+    DeviceLostNotifyScope lostScope(*this);
+    std::lock_guard<std::mutex> uploadLock(stagingUploadMutex_);
+
+    std::vector<PlannedCopy> planned;
+    planned.reserve(uploads.size());
+    std::vector<BufferHandle> tempStagingBufs;
+    u64 batchBytes = 0ull;
+    u64 lastValue = 0ull;
+
+    // Abandons the slices of the batch being recorded (never submitted): rewinds the ring head.
+    auto rollbackPending = [&]() {
+        {
+            std::lock_guard<std::mutex> lock(stagingMutex_);
+            if (!stagingRingPending_.empty()) {
+                u64 bytes = 0ull;
+                for (const auto& sl : stagingRingPending_) {
+                    bytes += sl.size;
+                }
+                stagingRingHead_ = stagingRingPending_.front().offset;
+                stagingRingUsed_ = (stagingRingUsed_ >= bytes) ? (stagingRingUsed_ - bytes) : 0ull;
+                stagingRingPending_.clear();
+            }
+            reclaimStagingRingLocked();
+        }
+        for (const BufferHandle tb : tempStagingBufs) {
+            destroyBuffer(tb);
+        }
+        tempStagingBufs.clear();
+        planned.clear();
+        batchBytes = 0ull;
+    };
+
+    // Submits the copies recorded so far; their ring slices become in-flight.
+    auto flushBatch = [&]() -> Status {
+        if (planned.empty()) {
+            return Status::ok();
+        }
+        if (const VulkanBuffer* ringBuf = getBuffer(stagingRingBuffer_)) {
+            const VkResult flushRes =
+                vmaFlushAllocation(allocator_, ringBuf->allocation, 0ull, VK_WHOLE_SIZE);
+            if (flushRes != VK_SUCCESS) {
+                rollbackPending();
+                return vkErrorStatus(StatusCode::InternalError, flushRes,
+                                     "vmaFlushAllocation(StagingRing)");
+            }
+        }
+        auto cmdRes = beginCommandList(QueueType::Transfer);
+        if (!cmdRes) {
+            rollbackPending();
+            return cmdRes.status();
+        }
+        auto cmd = cmdRes.takeValue();
+        for (const auto& pc : planned) {
+            cmd->copyBuffer(pc.srcBuf, pc.dstBuf, pc.size, pc.srcOffset, pc.dstOffset);
+        }
+        auto subRes = submit(std::move(cmd));
+        if (!subRes) {
+            rollbackPending();
+            return subRes.status();
+        }
+        const u64 transferVal = subRes.value();
+        {
+            std::lock_guard<std::mutex> lock(stagingMutex_);
+            for (auto& sl : stagingRingPending_) {
+                sl.transferTimeline = transferVal;
+                stagingRingInFlight_.push_back(sl);
+            }
+            stagingRingPending_.clear();
+            for (const BufferHandle tb : tempStagingBufs) {
+                deferredDestroyBuffers_.push_back({tb, QueueType::Transfer, transferVal});
+            }
+            stagingRingTotalUploaded_ += batchBytes;
+            ++stagingRingSubmissions_;
+        }
+        tempStagingBufs.clear();
+        planned.clear();
+        batchBytes = 0ull;
+        lastValue = transferVal;
+        return Status::ok();
+    };
+
+    for (const auto& u : uploads) {
+        if (!u.dstBuffer.valid() || u.data == nullptr || u.sizeBytes == 0ull) {
+            continue;
+        }
+        const u64 alignedSize = alignUp(u.sizeBytes, 16ull);
+
+        // Oversized single upload fallback: dedicated staging buffer retired asynchronously
+        if (alignedSize > stagingRingCapacity_ || stagingRingMapped_ == nullptr) {
+            BufferDesc sd{};
+            sd.size = alignedSize;
+            sd.usage = BufferUsage::TransferSrc;
+            sd.memory = MemoryUsage::CpuToGpu;
+            sd.registerBindless = false;
+            sd.debugName = "Cyveyl.AsyncTransferOverflowStaging";
+            auto sRes = createBuffer(sd);
+            if (!sRes) {
+                rollbackPending();
+                return sRes.status();
+            }
+            tempStagingBufs.push_back(sRes.value());
+            const VulkanBuffer* sb = getBuffer(sRes.value());
+            if (sb == nullptr || sb->info.mappedData == nullptr) {
+                rollbackPending();
+                return Result<u64>::error(StatusCode::AllocationFailed,
+                                          "Overflow staging buffer is not host-mapped");
+            }
+            std::memcpy(sb->info.mappedData, u.data, static_cast<usize>(u.sizeBytes));
+            const VkResult flushRes =
+                vmaFlushAllocation(allocator_, sb->allocation, 0ull, u.sizeBytes);
+            if (flushRes != VK_SUCCESS) {
+                rollbackPending();
+                return vkErrorStatus(StatusCode::InternalError, flushRes,
+                                     "vmaFlushAllocation(OverflowStaging)");
+            }
+            planned.push_back({sRes.value(), 0ull, u.dstBuffer, u.dstOffset, u.sizeBytes});
+            batchBytes += u.sizeBytes;
+            continue;
+        }
+
+        // Allocate a ring slice. When the ring is full: first submit the partial batch so its
+        // slices become reclaimable, then wait ONLY on the oldest in-flight slice (never waitIdle).
+        // No lock but stagingUploadMutex_ is held while waiting.
+        u64 sliceOffset = 0ull;
+        while (true) {
+            bool allocated = false;
+            bool hasPending = false;
+            u64 oldestInFlight = 0ull;
+            {
+                std::lock_guard<std::mutex> lock(stagingMutex_);
+                reclaimStagingRingLocked();
+                allocated = tryAllocateStagingLocked(alignedSize, sliceOffset);
+                hasPending = !stagingRingPending_.empty();
+                if (!allocated && !stagingRingInFlight_.empty()) {
+                    oldestInFlight = stagingRingInFlight_.front().transferTimeline;
+                }
+            }
+            if (allocated) {
+                break;
+            }
+            if (hasPending || !planned.empty()) {
+                Status fst = flushBatch();
+                if (!fst.isOk()) {
+                    return fst;
+                }
+                continue;
+            }
+            if (oldestInFlight == 0ull) {
+                rollbackPending();
+                return Result<u64>::error(StatusCode::InternalError,
+                                          "Async staging ring allocation failed on an idle ring");
+            }
+            Status wst = waitTimeline(QueueType::Transfer, oldestInFlight);
+            if (!wst.isOk()) {
+                rollbackPending();
+                return wst;
+            }
+        }
+
+        // The slice is reserved for this batch (pending), so it can be written without stagingMutex_.
+        std::memcpy(stagingRingMapped_ + sliceOffset, u.data, static_cast<usize>(u.sizeBytes));
+        planned.push_back(
+            {stagingRingBuffer_, sliceOffset, u.dstBuffer, u.dstOffset, u.sizeBytes});
+        batchBytes += u.sizeBytes;
+    }
+
+    Status fst = flushBatch();
+    if (!fst.isOk()) {
+        return fst;
+    }
+    if (lastValue == 0ull) {
+        return queueTimelineValue(QueueType::Transfer);
+    }
+    // Every split submission targets the Transfer timeline in order: waiting on the last value
+    // covers the whole request.
+    return lastValue;
+}
+
+void VulkanDevice::deferDestroyBuffer(BufferHandle handle, QueueType queue, u64 timelineValue) {
+    if (!handle.valid()) {
+        return;
+    }
+    if (isTimelineComplete(queue, timelineValue)) {
+        destroyBuffer(handle);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(stagingMutex_);
+    deferredDestroyBuffers_.push_back({handle, queue, timelineValue});
+}
+
+void VulkanDevice::collectGarbage() {
+    DeviceLostNotifyScope lostScope(*this);
+    std::vector<BufferHandle> readyToDestroy;
+    {
+        std::array<u64, 3> done{};
+        for (usize i = 0; i < done.size(); ++i) {
+            done[i] = completedTimelineValue(static_cast<QueueType>(i));
+        }
+        std::lock_guard<std::mutex> lock(stagingMutex_);
+        reclaimStagingRingLocked();
+        auto it = deferredDestroyBuffers_.begin();
+        while (it != deferredDestroyBuffers_.end()) {
+            if (it->timelineValue <= done[static_cast<usize>(it->queue)]) {
+                readyToDestroy.push_back(it->handle);
+                it = deferredDestroyBuffers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const auto h : readyToDestroy) {
+        destroyBuffer(h);
+    }
+    reclaimRetired(false);
+}
+
+StagingRingStats VulkanDevice::stagingRingStats() const noexcept {
+    StagingRingStats s{};
+    {
+        std::lock_guard<std::mutex> lock(stagingMutex_);
+        s.capacityBytes = stagingRingCapacity_;
+        s.inFlightBytes = stagingRingUsed_;
+        s.totalUploadedBytes = stagingRingTotalUploaded_;
+        s.uploadSubmissions = stagingRingSubmissions_;
+        s.deferredDestroysPending = static_cast<u64>(deferredDestroyBuffers_.size());
+    }
+    {
+        std::lock_guard<std::mutex> lock(retireMutex_);
+        s.deferredDestroysPending += static_cast<u64>(retiredObjects_.size());
+    }
+    return s;
+}
+
+// ---------------------------------------------------------------------------------------------
+// GPU-safe retirement
+// ---------------------------------------------------------------------------------------------
+
+VulkanDevice::GpuTicket VulkanDevice::currentTicketLocked() const noexcept {
+    GpuTicket t{};
+    for (usize i = 0; i < queues_.size(); ++i) {
+        t.values[i] = queues_[i].lastSubmittedValue.load(std::memory_order_acquire);
+    }
+    return t;
+}
+
+bool VulkanDevice::isTicketComplete(const GpuTicket& ticket) const noexcept {
+    for (usize i = 0; i < queues_.size(); ++i) {
+        if (ticket.values[i] == 0ull) {
+            continue;
+        }
+        if (completedTimelineValue(static_cast<QueueType>(i)) < ticket.values[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void VulkanDevice::deferSlotReleaseLocked(BindlessSlotKind kind, u32 index,
+                                          const GpuTicket& ticket) {
+    if (index == kInvalidBindlessIndex) {
+        return;
+    }
+    pendingSlotReleases_.push_back({ticket, kind, index});
+}
+
+void VulkanDevice::reclaimRetired(bool force) {
+    std::array<u64, 3> done{};
+    if (force) {
+        done.fill(~0ull);
+    } else {
+        if (isDeviceLost()) {
+            return;
+        }
+        for (usize i = 0; i < done.size(); ++i) {
+            done[i] = completedTimelineValue(static_cast<QueueType>(i));
+        }
+    }
+    auto ticketDone = [&](const GpuTicket& t) {
+        for (usize i = 0; i < done.size(); ++i) {
+            if (t.values[i] > done[i]) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::vector<std::function<void()>> destroys;
+    std::vector<PendingSlotRelease> slots;
+    {
+        // Tickets are captured under retireMutex_, so both queues are ordered per component:
+        // stop at the first entry that is not complete yet.
+        std::lock_guard<std::mutex> lock(retireMutex_);
+        while (!pendingSlotReleases_.empty() && ticketDone(pendingSlotReleases_.front().ticket)) {
+            slots.push_back(pendingSlotReleases_.front());
+            pendingSlotReleases_.pop_front();
+        }
+        while (!retiredObjects_.empty() && ticketDone(retiredObjects_.front().ticket)) {
+            destroys.push_back(std::move(retiredObjects_.front().destroy));
+            retiredObjects_.pop_front();
+        }
+    }
+    // Slots first: they are rewritten to the fallback descriptor before the object goes away.
+    for (const auto& s : slots) {
+        bindlessHeap_.releaseSlot(s.kind, s.index);
+    }
+    for (auto& fn : destroys) {
+        if (fn) {
+            fn();
+        }
+    }
+}
+
+void VulkanDevice::retireBuffer(BufferHandle handle) {
+    VulkanBuffer removed{};
+    {
+        ResourceWriteLock lock(resourceMutex_);
+        if (!buffers_.remove(handle, &removed)) {
+            return;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(retireMutex_);
+        const GpuTicket ticket = currentTicketLocked();
+        deferSlotReleaseLocked(BindlessSlotKind::StorageBuffer, removed.info.bindlessIndex, ticket);
+        retiredObjects_.push_back(
+            {ticket, [this, removed]() mutable { destroyBufferNative(removed); }});
+    }
+    reclaimRetired(false);
+}
+
+void VulkanDevice::retireTexture(TextureHandle handle) {
+    VulkanTexture removed{};
+    {
+        ResourceWriteLock lock(resourceMutex_);
+        if (!textures_.remove(handle, &removed)) {
+            return;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(retireMutex_);
+        const GpuTicket ticket = currentTicketLocked();
+        deferTextureSlotsLocked(removed, ticket);
+        retiredObjects_.push_back(
+            {ticket, [this, removed]() mutable { destroyTextureNative(removed); }});
+    }
+    reclaimRetired(false);
+}
+
+void VulkanDevice::retireSampler(SamplerHandle handle) {
+    VulkanSampler removed{};
+    {
+        ResourceWriteLock lock(resourceMutex_);
+        if (!samplers_.remove(handle, &removed)) {
+            return;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(retireMutex_);
+        const GpuTicket ticket = currentTicketLocked();
+        deferSlotReleaseLocked(BindlessSlotKind::Sampler, removed.bindlessIndex, ticket);
+        const VkSampler sampler = removed.sampler;
+        retiredObjects_.push_back({ticket, [this, sampler]() {
+                                       if (sampler != VK_NULL_HANDLE) {
+                                           vkDestroySampler(device_, sampler, nullptr);
+                                       }
+                                   }});
+    }
+    reclaimRetired(false);
+}
+
+void VulkanDevice::retireAccelerationStructure(AccelerationStructureHandle handle) {
+    VulkanAccelerationStructure removed{};
+    {
+        ResourceWriteLock lock(resourceMutex_);
+        if (!accelStructs_.remove(handle, &removed)) {
+            return;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(retireMutex_);
+        const GpuTicket ticket = currentTicketLocked();
+        deferSlotReleaseLocked(BindlessSlotKind::AccelerationStructure, removed.bindlessIndex,
+                               ticket);
+        retiredObjects_.push_back(
+            {ticket, [this, removed]() mutable { destroyAccelerationStructureNative(removed); }});
+    }
+    reclaimRetired(false);
+}
+
+Result<u32> VulkanDevice::reserveSampledTextureSlot() {
+    const u32 slot = bindlessHeap_.reserveSampledTexture();
+    if (slot == kInvalidBindlessIndex) {
+        return Result<u32>::error(StatusCode::AllocationFailed,
+                                  "Bindless sampled-texture heap is full");
+    }
+    std::lock_guard<std::mutex> lock(retireMutex_);
+    if (stableSampledSlots_.size() <= slot) {
+        stableSampledSlots_.resize(static_cast<usize>(slot) + 1u, 0u);
+    }
+    stableSampledSlots_[slot] = 1u;
+    return slot;
+}
+
+Status VulkanDevice::writeSampledTextureSlot(u32 slot, TextureHandle texture) {
+    {
+        std::lock_guard<std::mutex> lock(retireMutex_);
+        if (slot >= stableSampledSlots_.size() || stableSampledSlots_[slot] == 0u) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 "writeSampledTextureSlot: slot was not reserved through "
+                                 "reserveSampledTextureSlot()");
+        }
+    }
+    VkImageView view = VK_NULL_HANDLE;
+    Format format = Format::Undefined;
+    {
+        ResourceReadLock lock(resourceMutex_);
+        const VulkanTexture* t = textures_.get(texture);
+        if (t == nullptr) {
+            return Status::error(StatusCode::NotFound, "Invalid TextureHandle");
+        }
+        if (!hasAnyFlag(t->info.usage, TextureUsage::Sampled)) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 "writeSampledTextureSlot: texture lacks TextureUsage::Sampled");
+        }
+        view = t->view;
+        format = t->info.format;
+    }
+    const VkImageLayout layout = isDepthFormat(format)
+                                     ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                     : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    bindlessHeap_.writeSampledTexture(slot, view, layout);
+    return Status::ok();
+}
+
+void VulkanDevice::releaseSampledTextureSlot(u32 slot) {
+    {
+        std::lock_guard<std::mutex> lock(retireMutex_);
+        if (slot >= stableSampledSlots_.size() || stableSampledSlots_[slot] == 0u) {
+            return;
+        }
+        stableSampledSlots_[slot] = 0u;
+        deferSlotReleaseLocked(BindlessSlotKind::SampledTexture, slot, currentTicketLocked());
+    }
+    reclaimRetired(false);
+}
+
+Status VulkanDevice::createFallbackResources() {
+    // Best effort: a missing fallback only means the released slot keeps its stale descriptor
+    // (still never recycled before the GPU is done with it).
+    auto warn = [](const char* what, const Status& st) {
+        std::fprintf(stderr, "[Cyveyl] Bindless fallback %s unavailable: %s\n", what,
+                     st.message.c_str());
+    };
+
+    VkBuffer fbBuffer = VK_NULL_HANDLE;
+    {
+        BufferDesc bd{};
+        bd.size = 256ull;
+        bd.usage = BufferUsage::Storage | BufferUsage::TransferDst;
+        bd.memory = MemoryUsage::GpuOnly;
+        bd.registerBindless = false;
+        bd.debugName = "Cyveyl.BindlessFallbackBuffer";
+        auto res = createBuffer(bd);
+        if (res) {
+            fallbackBuffer_ = res.value();
+            const u8 zeros[256]{};
+            Status up = uploadBuffer(fallbackBuffer_, zeros, sizeof(zeros));
+            if (!up.isOk()) {
+                warn("storage buffer", up);
+            }
+            if (const VulkanBuffer* b = getBuffer(fallbackBuffer_)) {
+                fbBuffer = b->buffer;
+            }
+        } else {
+            warn("storage buffer", res.status());
+        }
+    }
+
+    VkImageView fbView = VK_NULL_HANDLE;
+    {
+        TextureDesc td{};
+        td.extent = {1u, 1u, 1u};
+        td.format = Format::RGBA8_UNORM;
+        td.usage = TextureUsage::Sampled | TextureUsage::Storage | TextureUsage::TransferDst;
+        td.registerBindless = false;
+        td.debugName = "Cyveyl.BindlessFallbackTexture";
+        auto res = createTexture(td);
+        if (res) {
+            fallbackTexture_ = res.value();
+            Status st = Status::ok();
+            auto cmdRes = beginCommandList(QueueType::Graphics);
+            if (cmdRes) {
+                auto cmd = cmdRes.takeValue();
+                BarrierBatch toGeneral{};
+                TextureBarrierDesc b0{};
+                b0.texture = fallbackTexture_;
+                b0.srcStage = PipelineStage::TopOfPipe;
+                b0.dstStage = PipelineStage::Transfer;
+                b0.dstAccess = AccessFlags::TransferWrite;
+                b0.oldLayout = TextureLayout::Undefined;
+                b0.newLayout = TextureLayout::General;
+                toGeneral.textureBarriers.push_back(b0);
+                cmd->pipelineBarrier(toGeneral);
+                ClearColorValue zero{};
+                zero.rgba = {0.0f, 0.0f, 0.0f, 0.0f};
+                cmd->clearColorTexture(fallbackTexture_, TextureLayout::General, zero);
+                BarrierBatch toShaders{};
+                TextureBarrierDesc b1{};
+                b1.texture = fallbackTexture_;
+                b1.srcStage = PipelineStage::Transfer;
+                b1.srcAccess = AccessFlags::TransferWrite;
+                b1.dstStage = PipelineStage::AllCommands;
+                b1.dstAccess = AccessFlags::ShaderRead | AccessFlags::ShaderWrite;
+                b1.oldLayout = TextureLayout::General;
+                b1.newLayout = TextureLayout::General;
+                toShaders.textureBarriers.push_back(b1);
+                cmd->pipelineBarrier(toShaders);
+                st = submitAndWait(std::move(cmd));
+            } else {
+                st = cmdRes.status();
+            }
+            if (!st.isOk()) {
+                warn("texture", st);
+            } else if (const VulkanTexture* t = getTexture(fallbackTexture_)) {
+                fbView = t->view;
+            }
+        } else {
+            warn("texture", res.status());
+        }
+    }
+
+    VkSampler fbSampler = VK_NULL_HANDLE;
+    {
+        SamplerDesc sd{};
+        sd.minFilter = FilterMode::Nearest;
+        sd.magFilter = FilterMode::Nearest;
+        sd.mipFilter = FilterMode::Nearest;
+        sd.debugName = "Cyveyl.BindlessFallbackSampler";
+        auto res = createSampler(sd);
+        if (res) {
+            fallbackSampler_ = res.value();
+            ResourceReadLock lock(resourceMutex_);
+            if (const VulkanSampler* s = samplers_.get(fallbackSampler_)) {
+                fbSampler = s->sampler;
+            }
+        } else {
+            warn("sampler", res.status());
+        }
+    }
+
+    VkAccelerationStructureKHR fbTlas = VK_NULL_HANDLE;
+    if (bindlessHeap_.hasAccelerationStructureBinding()) {
+        TlasDesc tdesc{};
+        tdesc.debugName = "Cyveyl.BindlessFallbackTlas";
+        auto res = createTlas(tdesc);
+        if (res) {
+            fallbackTlas_ = res.value();
+            ResourceReadLock lock(resourceMutex_);
+            if (const VulkanAccelerationStructure* as = accelStructs_.get(fallbackTlas_)) {
+                fbTlas = as->handle;
+            }
+        } else {
+            warn("TLAS", res.status());
+        }
+    }
+
+    bindlessHeap_.setFallbackDescriptors(fbBuffer, 256ull, fbView, VK_IMAGE_LAYOUT_GENERAL, fbView,
+                                         fbSampler, fbTlas);
+    return Status::ok();
+}
+
+void VulkanDevice::destroyFallbackResources() {
+    if (fallbackTlas_.valid()) {
+        destroyAccelerationStructure(fallbackTlas_);
+        fallbackTlas_ = {};
+    }
+    if (fallbackSampler_.valid()) {
+        destroySampler(fallbackSampler_);
+        fallbackSampler_ = {};
+    }
+    if (fallbackTexture_.valid()) {
+        destroyTexture(fallbackTexture_);
+        fallbackTexture_ = {};
+    }
+    if (fallbackBuffer_.valid()) {
+        destroyBuffer(fallbackBuffer_);
+        fallbackBuffer_ = {};
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Device lost & breadcrumbs
+// ---------------------------------------------------------------------------------------------
+
+void VulkanDevice::setDeviceLostCallback(DeviceLostCallback callback) {
+    std::lock_guard<std::mutex> lock(deviceLostMutex_);
+    deviceLostCallback_ = std::move(callback);
+}
+
+DeviceLostInfo VulkanDevice::lastDeviceLostInfo() const {
+    std::lock_guard<std::mutex> lock(deviceLostMutex_);
+    return deviceLostInfo_;
+}
+
+u32 VulkanDevice::readLastGpuBreadcrumb() const noexcept {
+    return readLastGpuBreadcrumb(QueueType::Graphics);
+}
+
+u32 VulkanDevice::readLastGpuBreadcrumb(QueueType queue) const noexcept {
+    if (breadcrumbMapped_ == nullptr || allocator_ == VK_NULL_HANDLE) {
+        return 0u;
+    }
+    const u64 slotOffset = static_cast<u64>(queue) * kBreadcrumbSlotStrideBytes;
+    // GpuToCpu memory may be non-coherent: invalidate before the host read.
+    (void)vmaInvalidateAllocation(allocator_, breadcrumbAllocation_, slotOffset, sizeof(u32));
+    const volatile u32* slot =
+        breadcrumbMapped_ + static_cast<usize>(slotOffset / sizeof(u32));
+    return *slot;
+}
+
+void VulkanDevice::registerBreadcrumbLabel(u32 markerId, std::string_view label) {
+    std::lock_guard<std::mutex> lock(breadcrumbMutex_);
+    for (auto& kv : breadcrumbLabels_) {
+        if (kv.first == markerId) {
+            kv.second = std::string(label);
+            return;
+        }
+    }
+    breadcrumbLabels_.emplace_back(markerId, std::string(label));
+}
+
+std::string VulkanDevice::breadcrumbLabel(u32 markerId) const {
+    std::lock_guard<std::mutex> lock(breadcrumbMutex_);
+    for (const auto& kv : breadcrumbLabels_) {
+        if (kv.first == markerId) {
+            return kv.second;
+        }
+    }
+    return {};
+}
+
+void VulkanDevice::notifyDeviceLost(std::string_view context) {
+    const bool alreadyLost = deviceLost_.exchange(true, std::memory_order_acq_rel);
+    if (alreadyLost) {
+        return;
+    }
+    if (tlsDeviceLostDeferDepth > 0u &&
+        (tlsDeviceLostPendingDevice == nullptr || tlsDeviceLostPendingDevice == this)) {
+        // Internal locks are held further up the stack: publish when the outermost
+        // DeviceLostNotifyScope exits.
+        tlsDeviceLostPendingDevice = this;
+        tlsDeviceLostPendingContext = std::string(context);
+        return;
+    }
+    publishDeviceLost(context);
+}
+
+void VulkanDevice::publishDeviceLost(std::string_view context) {
+    // Called without any queue / staging / retire lock held: the user callback may re-enter the
+    // device freely.
+    DeviceLostInfo info{};
+    info.context = std::string(context);
+    info.lastCompletedBreadcrumb = readLastGpuBreadcrumb(QueueType::Graphics);
+    info.lastCompletedPassName = breadcrumbLabel(info.lastCompletedBreadcrumb);
+    info.lastGraphicsTimeline = queueTimelineValue(QueueType::Graphics);
+    info.lastComputeTimeline = queueTimelineValue(QueueType::AsyncCompute);
+    info.lastTransferTimeline = queueTimelineValue(QueueType::Transfer);
+    const VkQueue gfxQueue = queueState(QueueType::Graphics).queue;
+    if (capabilities_.hasDiagnosticCheckpoints && vkGetQueueCheckpointDataNV != nullptr &&
+        gfxQueue != VK_NULL_HANDLE) {
+        u32 cpCount = 0u;
+        vkGetQueueCheckpointDataNV(gfxQueue, &cpCount, nullptr);
+        if (cpCount > 0u) {
+            std::vector<VkCheckpointDataNV> cps(
+                cpCount, VkCheckpointDataNV{VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
+            vkGetQueueCheckpointDataNV(gfxQueue, &cpCount, cps.data());
+            for (const auto& cp : cps) {
+                const u32 id = static_cast<u32>(reinterpret_cast<uintptr_t>(cp.pCheckpointMarker));
+                const std::string lbl = breadcrumbLabel(id);
+                info.activeCheckpoints.push_back(lbl.empty() ? ("Marker#" + std::to_string(id))
+                                                             : lbl);
+            }
+        }
+    }
+    DeviceLostCallback cb{};
+    {
+        std::lock_guard<std::mutex> lock(deviceLostMutex_);
+        deviceLostInfo_ = info;
+        cb = deviceLostCallback_;
+    }
+    if (cb) {
+        cb(info);
+    }
+}
+
+void VulkanDevice::simulateDeviceLostForTesting(std::string_view reason) {
+    notifyDeviceLost(reason.empty() ? "SimulatedDeviceLost" : reason);
 }
 
 Result<std::unique_ptr<Swapchain>> VulkanDevice::createSwapchain(const SwapchainDesc& desc) {

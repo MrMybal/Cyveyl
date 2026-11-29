@@ -3,18 +3,23 @@ module RayQueryCommon;
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.SurfaceFrame;
 import cyveyl.material.OpenPbrBsdf;
+import cyveyl.material.MaterialSampling;
 
-// Matches cyveyl::scene::GpuRtMeshData (48 bytes)
+// Matches cyveyl::scene::GpuRtMeshData (64 bytes)
 public struct GpuRtMeshData {
     public float4* positions;
     public float4* normals;
     public float2* uvs;
     public uint* indices;
+    public uint* clusterTriOffsets;
     public uint surfaceFlags;
     public uint triangleCount;
     public uint vertexCount;
+    public uint clusterCount;
     public uint pad0;
+    public uint pad1;
 };
 
 // Matches cyveyl::scene::GpuRtInstanceData (144 bytes)
@@ -29,6 +34,7 @@ public struct GpuRtInstanceData {
 
 public struct RtSurfaceHit {
     public bool hit;
+    public bool frontFace;
     public float t;
     public float3 posCamRel;
     public float3 normal;
@@ -40,25 +46,118 @@ public struct RtSurfaceHit {
     public uint instanceIndex;
 };
 
-static const uint kSurfaceFlagAlphaMasked = (1u << 1u);
+public static const uint kSurfaceFlagAlphaMasked = (1u << 1u);
 
-bool evaluateAlphaMaskCandidate(GpuRtInstanceData inst, GpuRtMeshData* rtMeshes,
-                                GpuMaterial* materials, uint primIdx, float2 b2) {
-    GpuMaterial mat = materials[inst.materialIndex];
-    if (mat.albedoTexIndex != 0xFFFFFFFFu && mat.samplerIndex != 0xFFFFFFFFu) {
-        GpuRtMeshData mesh = rtMeshes[inst.rtMeshIndex];
-        uint i0 = mesh.indices[primIdx * 3u + 0u];
-        uint i1 = mesh.indices[primIdx * 3u + 1u];
-        uint i2 = mesh.indices[primIdx * 3u + 2u];
-        float3 bary = float3(1.0 - b2.x - b2.y, b2.x, b2.y);
-        float2 uv = mesh.uvs[i0] * bary.x + mesh.uvs[i1] * bary.y + mesh.uvs[i2] * bary.z;
-        Texture2D<float4> albTex = gSampledTextures[NonUniformResourceIndex(mat.albedoTexIndex)];
-        SamplerState samp = gSamplers[NonUniformResourceIndex(mat.samplerIndex)];
-        float alpha = albTex.SampleLevel(samp, uv, 0.0).a;
-        return alpha >= mat.alphaCutoff;
+uint rtResolveGlobalTriangle(GpuRtMeshData mesh, uint geomIdx, uint primIdx) {
+    uint globalTri = primIdx;
+    if (mesh.clusterCount > 0u) {
+        globalTri += mesh.clusterTriOffsets[min(geomIdx, mesh.clusterCount - 1u)];
     }
-    // Untextured fallback procedural alpha-mask test
-    return (b2.x + b2.y) > 0.15;
+    return globalTri;
+}
+
+// Alpha test of a non-opaque candidate (RayQuery traversal AND hardware any-hit shaders).
+// Uses the shared materialAlphaTestPasses(): untextured masked surfaces are opaque.
+public bool rtAlphaTestPasses(GpuRtInstanceData inst, GpuRtMeshData* rtMeshes,
+                              GpuMaterial* materials, uint geomIdx, uint primIdx, float2 b2) {
+    if ((inst.surfaceFlags & kSurfaceFlagAlphaMasked) == 0u) {
+        return true;
+    }
+    GpuMaterial mat = materials[inst.materialIndex];
+    if (mat.albedoTexIndex == 0xFFFFFFFFu || mat.samplerIndex == 0xFFFFFFFFu) {
+        return true;
+    }
+    GpuRtMeshData mesh = rtMeshes[inst.rtMeshIndex];
+    uint globalTri = rtResolveGlobalTriangle(mesh, geomIdx, primIdx);
+    uint i0 = mesh.indices[globalTri * 3u + 0u];
+    uint i1 = mesh.indices[globalTri * 3u + 1u];
+    uint i2 = mesh.indices[globalTri * 3u + 2u];
+    float3 bary = float3(1.0 - b2.x - b2.y, b2.x, b2.y);
+    float2 uv = mesh.uvs[i0] * bary.x + mesh.uvs[i1] * bary.y + mesh.uvs[i2] * bary.z;
+    mat.surfaceFlags |= kMaterialFlagAlphaMasked; // instance flag is authoritative here
+    return materialAlphaTestPasses(mat, uv, 0.0);
+}
+
+// Full surface reconstruction of a committed triangle hit (shared by RayQuery and HW RT).
+// N: inverse-transpose; T: vertex tangent when RtScene provides one (asuint(normal.w) != 0 is an
+// octahedral packed tangent), otherwise the triangle dP/du; Gram-Schmidt; handedness from UVs.
+// normal/geomNormal are flipped to face the incoming ray; frontFace tells the winding side.
+public RtSurfaceHit buildRtSurfaceHit(GpuRtInstanceData inst, GpuRtMeshData mesh, uint instanceIdx,
+                                      uint geomIdx, uint primIdx, float2 b2, float tHit,
+                                      float3 rayDir) {
+    RtSurfaceHit outHit;
+    outHit.hit = true;
+    outHit.t = tHit;
+    outHit.instanceIndex = instanceIdx;
+    uint globalTri = rtResolveGlobalTriangle(mesh, geomIdx, primIdx);
+    float3 bary = float3(1.0 - b2.x - b2.y, b2.x, b2.y);
+
+    uint i0 = mesh.indices[globalTri * 3u + 0u];
+    uint i1 = mesh.indices[globalTri * 3u + 1u];
+    uint i2 = mesh.indices[globalTri * 3u + 2u];
+
+    float3 p0 = mesh.positions[i0].xyz;
+    float3 p1 = mesh.positions[i1].xyz;
+    float3 p2 = mesh.positions[i2].xyz;
+    float3 localPos = p0 * bary.x + p1 * bary.y + p2 * bary.z;
+
+    float4 n0 = mesh.normals[i0];
+    float4 n1 = mesh.normals[i1];
+    float4 n2 = mesh.normals[i2];
+    float3 nSum = n0.xyz * bary.x + n1.xyz * bary.y + n2.xyz * bary.z;
+    float3 geomCross = cross(p1 - p0, p2 - p0);
+    float3 localGeomN = (dot(geomCross, geomCross) > 1e-20) ? geomCross : float3(0.0, 1.0, 0.0);
+    float3 localN = (dot(nSum, nSum) > 1e-12) ? nSum : localGeomN;
+
+    float2 uv0 = mesh.uvs[i0];
+    float2 uv1 = mesh.uvs[i1];
+    float2 uv2 = mesh.uvs[i2];
+
+    uint tp0 = asuint(n0.w);
+    uint tp1 = asuint(n1.w);
+    uint tp2 = asuint(n2.w);
+    bool hasVertexTangent = (tp0 != 0u) && (tp1 != 0u) && (tp2 != 0u) &&
+                            !(tp0 == kCyprismeNoTangentPacked && tp1 == kCyprismeNoTangentPacked &&
+                              tp2 == kCyprismeNoTangentPacked);
+    float3 localT = float3(0.0);
+    if (hasVertexTangent) {
+        localT = decodeOctahedralSnorm16Packed(tp0) * bary.x +
+                 decodeOctahedralSnorm16Packed(tp1) * bary.y +
+                 decodeOctahedralSnorm16Packed(tp2) * bary.z;
+    }
+    float3 dpdu;
+    float3 dpdv;
+    bool uvValid = computeTriangleUvDerivatives(p0, p1, p2, uv0, uv1, uv2, dpdu, dpdv);
+
+    outHit.posCamRel = mulMat4Point(inst.modelMatrix, localPos);
+    float3 N;
+    float3 T;
+    float3 B;
+    buildWorldShadingFrame(inst.modelMatrix, inst.invModelMatrix, localN, localT, hasVertexTangent,
+                           dpdu, dpdv, uvValid, N, T, B);
+    float3 Ng = transformNormalInvTranspose(inst.invModelMatrix, localGeomN);
+    outHit.frontFace = (dot(Ng, -rayDir) >= 0.0);
+    if (!outHit.frontFace) {
+        Ng = -Ng;
+    }
+    if (dot(N, -rayDir) < 0.0) {
+        flipShadingFrame(N, T, B);
+    }
+    outHit.normal = N;
+    outHit.tangent = T;
+    outHit.bitangent = B;
+    outHit.geomNormal = Ng;
+    outHit.uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
+    outHit.materialIndex = inst.materialIndex;
+    return outHit;
+}
+
+// Robust secondary-ray origin: offset along the geometric normal on the side of the outgoing
+// direction (geomNormal already faces the incoming ray).
+public float3 offsetRayOrigin(float3 pos, float3 geomNormalFacingRay, float3 newDir) {
+    float s = (dot(newDir, geomNormalFacingRay) >= 0.0) ? 1.0 : -1.0;
+    float scale = 1e-3 + 1e-5 * max(abs(pos.x), max(abs(pos.y), abs(pos.z)));
+    return pos + geomNormalFacingRay * (s * scale);
 }
 
 public bool traceShadowRay(uint tlasIndex, float3 origin, float3 dir, float tMin, float tMax,
@@ -77,15 +176,9 @@ public bool traceShadowRay(uint tlasIndex, float3 origin, float3 dir, float tMin
 
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
-            uint instIdx = q.CandidateInstanceID();
-            GpuRtInstanceData inst = rtInstances[instIdx];
-            if ((inst.surfaceFlags & kSurfaceFlagAlphaMasked) != 0u) {
-                if (evaluateAlphaMaskCandidate(inst, rtMeshes, materials,
-                                               q.CandidatePrimitiveIndex(),
-                                               q.CandidateTriangleBarycentrics())) {
-                    q.CommitNonOpaqueTriangleHit();
-                }
-            } else {
+            GpuRtInstanceData inst = rtInstances[q.CandidateInstanceID()];
+            if (rtAlphaTestPasses(inst, rtMeshes, materials, q.CandidateGeometryIndex(),
+                                  q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics())) {
                 q.CommitNonOpaqueTriangleHit();
             }
         }
@@ -98,6 +191,7 @@ public RtSurfaceHit traceClosestHit(uint tlasIndex, float3 origin, float3 dir, f
                                     GpuRtInstanceData* rtInstances, GpuMaterial* materials) {
     RtSurfaceHit outHit;
     outHit.hit = false;
+    outHit.frontFace = true;
     outHit.t = tMax;
     outHit.posCamRel = float3(0.0);
     outHit.normal = float3(0.0, 1.0, 0.0);
@@ -121,15 +215,9 @@ public RtSurfaceHit traceClosestHit(uint tlasIndex, float3 origin, float3 dir, f
 
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
-            uint instIdx = q.CandidateInstanceID();
-            GpuRtInstanceData inst = rtInstances[instIdx];
-            if ((inst.surfaceFlags & kSurfaceFlagAlphaMasked) != 0u) {
-                if (evaluateAlphaMaskCandidate(inst, rtMeshes, materials,
-                                               q.CandidatePrimitiveIndex(),
-                                               q.CandidateTriangleBarycentrics())) {
-                    q.CommitNonOpaqueTriangleHit();
-                }
-            } else {
+            GpuRtInstanceData inst = rtInstances[q.CandidateInstanceID()];
+            if (rtAlphaTestPasses(inst, rtMeshes, materials, q.CandidateGeometryIndex(),
+                                  q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics())) {
                 q.CommitNonOpaqueTriangleHit();
             }
         }
@@ -139,49 +227,9 @@ public RtSurfaceHit traceClosestHit(uint tlasIndex, float3 origin, float3 dir, f
         return outHit;
     }
 
-    outHit.hit = true;
-    outHit.t = q.CommittedRayT();
-    outHit.instanceIndex = q.CommittedInstanceID();
-    uint primIdx = q.CommittedPrimitiveIndex();
-    float2 b2 = q.CommittedTriangleBarycentrics();
-    float3 bary = float3(1.0 - b2.x - b2.y, b2.x, b2.y);
-
-    GpuRtInstanceData inst = rtInstances[outHit.instanceIndex];
+    GpuRtInstanceData inst = rtInstances[q.CommittedInstanceID()];
     GpuRtMeshData mesh = rtMeshes[inst.rtMeshIndex];
-
-    uint i0 = mesh.indices[primIdx * 3u + 0u];
-    uint i1 = mesh.indices[primIdx * 3u + 1u];
-    uint i2 = mesh.indices[primIdx * 3u + 2u];
-
-    float3 p0 = mesh.positions[i0].xyz;
-    float3 p1 = mesh.positions[i1].xyz;
-    float3 p2 = mesh.positions[i2].xyz;
-    float3 localPos = p0 * bary.x + p1 * bary.y + p2 * bary.z;
-
-    float3 n0 = mesh.normals[i0].xyz;
-    float3 n1 = mesh.normals[i1].xyz;
-    float3 n2 = mesh.normals[i2].xyz;
-    float3 nSum = n0 * bary.x + n1 * bary.y + n2 * bary.z;
-    float3 geomCross = cross(p1 - p0, p2 - p0);
-    float3 localGeomN = (dot(geomCross, geomCross) > 1e-12) ? normalize(geomCross)
-                                                             : float3(0.0, 1.0, 0.0);
-    float3 localN = (dot(nSum, nSum) > 1e-12) ? normalize(nSum) : localGeomN;
-
-    float2 uv0 = mesh.uvs[i0];
-    float2 uv1 = mesh.uvs[i1];
-    float2 uv2 = mesh.uvs[i2];
-
-    outHit.posCamRel = mulMat4Point(inst.modelMatrix, localPos);
-    outHit.normal = normalize(mulMat4Dir(inst.modelMatrix, localN));
-    outHit.geomNormal = normalize(mulMat4Dir(inst.modelMatrix, localGeomN));
-    if (dot(outHit.geomNormal, -dir) < 0.0) {
-        outHit.geomNormal = -outHit.geomNormal;
-    }
-    if (dot(outHit.normal, -dir) < 0.0) {
-        outHit.normal = -outHit.normal;
-    }
-    buildOrthonormalBasis(outHit.normal, outHit.tangent, outHit.bitangent);
-    outHit.uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
-    outHit.materialIndex = inst.materialIndex;
-    return outHit;
+    return buildRtSurfaceHit(inst, mesh, q.CommittedInstanceID(), q.CommittedGeometryIndex(),
+                             q.CommittedPrimitiveIndex(), q.CommittedTriangleBarycentrics(),
+                             q.CommittedRayT(), dir);
 }

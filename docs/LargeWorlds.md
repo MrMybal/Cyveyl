@@ -13,7 +13,7 @@
 ## 3. Virtualized DAG Streaming (`StreamingManager` + `DagCutGpu.slang`)
 - Connects directly to `cyprisme::selectDagCut` (zero-allocation scratch buffers) and `cyprisme::PageStreamer` under a strict VRAM byte budget.
 - **Root Page 0 is permanently pinned** so every asset remains immediately renderable even under aggressive eviction.
-- `DagCutGpu.slang` evaluates projected screen-space geometric error on GPU and emits page residency feedback flags.
+- `DagCutGpu.slang` evaluates projected screen-space geometric error on GPU for statistics/feedback; the authoritative cut selection runs on the CPU (`StreamingManager`). Known limitation: without a parent index in `GpuDagNode`, the GPU pass can select a fallback parent together with resident children.
 
 ## 4. GPU Compute Skinning & Fast Dynamic BLAS Refit (`SkeletalRefitPipeline`)
 - Consumes `cyprisme::gpu::GpuSkinWeights` directly from `Cyprisme::Runtime`.

@@ -1,21 +1,12 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Lights;
 import cyveyl.material.SlabInterface;
 import cyveyl.material.OpenPbrBsdf;
 import cyveyl.material.MaterialSampling;
 import cyveyl.atmosphere.SkyAndMultiScale;
 import cyveyl.pathtracing.RayQueryCommon;
-
-struct GpuLight {
-    float4 posOrDirAndType;
-    float4 colorAndIntensity;
-    float4 radiusAndRange;
-    uint flags;
-    uint pad0;
-    uint pad1;
-    uint pad2;
-};
 
 struct PathTraceParams {
     GpuCameraData* camera;
@@ -32,8 +23,8 @@ struct PathTraceParams {
     uint height;
     uint maxBounces;
     uint sampleIndex; // 0 = reset accumulation, N = progressive blend 1/(N+1)
-    uint flags;       // bit0=multiScaleAtmosphere
-    uint pad0;
+    uint flags;       // bit0=multiScaleAtmosphere, bit1=volumetricClouds
+    float cloudCoverage;
 };
 
 struct PathTracePushConstants {
@@ -43,7 +34,16 @@ struct PathTracePushConstants {
 [[vk::push_constant]]
 ConstantBuffer<PathTracePushConstants> pc;
 
-// Progressive unbiased Monte Carlo Ground-Truth Path Tracer (VK_KHR_ray_query + OpenPBR + NEE/MIS)
+// Progressive UNBIASED Monte Carlo ground-truth path tracer (VK_KHR_ray_query + OpenPBR).
+//  * NEE: one light per vertex picked by the shared light selection (common/Lights.slang),
+//    sampled with the shared light model (cone for spheres, area for rects, delta for
+//    directional/point/spot), MIS (power heuristic) against BSDF sampling for area lights.
+//  * BSDF-sampled rays hit area lights analytically and are MIS-weighted with the NEE density
+//    of the previous vertex; delta BSDF lobes (smooth glass) count light hits with weight 1.
+//  * The sky's decorative sun disk is only added to camera rays and rays leaving a delta lobe
+//    (or a vertex without NEE) when the sun is the NEE-sampled directional light (lights[0]):
+//    otherwise it would double count the directional light.
+//  * No throughput/radiance clamp, no +0.01 in 1/d^2 (both biased the reference).
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csOfflinePathTrace(uint3 tid : SV_DispatchThreadID) {
@@ -56,7 +56,7 @@ void csOfflinePathTrace(uint3 tid : SV_DispatchThreadID) {
     GpuSkyParams sky = p.sky[0];
     RngState rng = RngState(tid.xy, p.sampleIndex, 31337u);
 
-    // Subpixel stratified jitter for antialiasing
+    // Subpixel jitter for antialiasing
     float2 jitter = rng.nextFloat2();
     float2 uv = (float2(tid.xy) + jitter) * cam.viewportAndInv.zw;
     float3 farPt = reconstructCameraRelativePos(uv, 0.0001, cam);
@@ -65,17 +65,56 @@ void csOfflinePathTrace(uint3 tid : SV_DispatchThreadID) {
 
     float3 throughput = float3(1.0, 1.0, 1.0);
     float3 radiance = float3(0.0, 0.0, 0.0);
-    float prevBsdfPdf = 1.0;
+    bool inMedium = false;
+    float3 mediumSigmaA = float3(0.0, 0.0, 0.0);
+    bool multiScale = (p.flags & 1u) != 0u;
+    float cloudCov = ((p.flags & 2u) != 0u) ? p.cloudCoverage : 0.0;
+    bool sunIsNeeLight = (p.lightCount > 0u) && (lightType(p.lights[0]) == kLightDirectional);
 
-    uint bounces = max(1u, min(p.maxBounces, 8u));
+    // State of the previous scattering vertex (for MIS of BSDF-sampled light hits)
+    bool prevSpecular = true; // camera ray / delta lobe / vertex without NEE
+    float prevBsdfPdf = 0.0;
+    float3 prevPos = float3(0.0);
+    float prevLightTotal = -1.0;
+
+    uint bounces = max(1u, min(p.maxBounces, 16u));
 
     for (uint bounce = 0u; bounce < bounces; ++bounce) {
-        RtSurfaceHit hit = traceClosestHit(p.tlasIndex, rayOrigin, rayDir, 1e-3, 1e6, p.rtMeshes,
+        RtSurfaceHit hit = traceClosestHit(p.tlasIndex, rayOrigin, rayDir, 1e-4, 1e6, p.rtMeshes,
                                            p.rtInstances, p.materials);
+        float tGeom = hit.hit ? hit.t : 1e30;
+
+        // Analytic area lights hit by the BSDF-sampled ray (closer than the geometry)
+        if (p.lightCount > 0u && !inMedium) {
+            for (uint li = 0u; li < p.lightCount; ++li) {
+                GpuLight l = p.lights[li];
+                if (!lightIsArea(l)) {
+                    continue;
+                }
+                float tl;
+                float3 Le;
+                float pdfL;
+                if (intersectAreaLight(l, rayOrigin, rayDir, tGeom, tl, Le, pdfL)) {
+                    float w = 1.0;
+                    if (!prevSpecular) {
+                        float pmf = lightSelectionPmf(p.lights, p.lightCount, prevPos, li, prevLightTotal);
+                        w = powerHeuristic(prevBsdfPdf, pmf * pdfL);
+                    }
+                    radiance += throughput * Le * w;
+                }
+            }
+        }
+
         if (!hit.hit) {
-            float3 skyRad = evaluatePhysicalSky(rayDir, sky, (p.flags & 1u) != 0u);
+            bool includeSun = prevSpecular || !sunIsNeeLight;
+            float3 skyRad = evaluatePhysicalSkyWithCloudsEx(rayDir, sky, multiScale, cloudCov, includeSun);
             radiance += throughput * skyRad;
             break;
+        }
+
+        // Exact Beer-Lambert volumetric absorption while travelling inside a dielectric
+        if (inMedium) {
+            throughput *= exp(-mediumSigmaA * hit.t);
         }
 
         ResolvedSurfaceMaterial rm = resolveMaterialTextures(
@@ -85,76 +124,58 @@ void csOfflinePathTrace(uint3 tid : SV_DispatchThreadID) {
         OpenPbrSlab bsdf;
         bsdf.mat = mat;
 
-        // Direct emission contribution
-        float3 em = bsdf.emission();
-        if (any(em > float3(0.0))) {
-            radiance += throughput * em;
-        }
+        // Emissive surfaces are not light-sampled: BSDF hits always count fully
+        radiance += throughput * bsdf.emission();
 
         float3 V = -rayDir;
         float3 N = rm.normal;
         float3 T = rm.tangent;
         float3 B = rm.bitangent;
-        float3 offsetOrigin = hit.posCamRel + hit.geomNormal * 2e-3;
+        float3 P = hit.posCamRel;
 
-        // Next Event Estimation (NEE) + MIS against analytical lights
-        if (p.lightCount > 0u) {
-            uint li = min(uint(rng.nextFloat() * float(p.lightCount)), p.lightCount - 1u);
-            float lightSelectPdf = 1.0 / float(p.lightCount);
-            GpuLight l = p.lights[li];
-            uint lType = uint(l.posOrDirAndType.w + 0.5);
-
-            float3 L = float3(0.0, 1.0, 0.0);
-            float maxDist = 1e5;
-            float3 lightRadiance = l.colorAndIntensity.rgb * l.colorAndIntensity.w;
-            float lightPdf = 1.0;
-
-            if (lType == 0u) {
-                // Soft directional sun cone
-                float3 sunDir = normalize(l.posOrDirAndType.xyz);
-                float3 st, sb;
-                buildOrthonormalBasis(sunDir, st, sb);
-                float2 disk = rng.nextFloat2();
-                float r = sqrt(disk.x) * max(l.radiusAndRange.x, 0.005);
-                float phi = kTwoPi * disk.y;
-                L = normalize(sunDir + (st * cos(phi) + sb * sin(phi)) * r);
-                maxDist = 1e5;
-                lightPdf = 1.0;
-            } else {
-                float3 toL = l.posOrDirAndType.xyz - offsetOrigin;
-                float distSq = max(dot(toL, toL), 1e-4);
-                float dist = sqrt(distSq);
-                L = toL / dist;
-                maxDist = max(dist - 2e-3, 1e-3);
-                float rangeFalloff = saturate(1.0 - pow(dist / max(l.radiusAndRange.y, 0.1), 4.0));
-                lightRadiance *= (rangeFalloff * rangeFalloff) / (distSq + 0.01);
-                lightPdf = 1.0;
-            }
-
-            float NdotL = max(dot(N, L), 0.0);
-            if (NdotL > 1e-4) {
-                bool occluded = traceShadowRay(p.tlasIndex, offsetOrigin, L, 1e-3, maxDist,
-                                               p.rtMeshes, p.rtInstances, p.materials);
-                if (!occluded) {
-                    BsdfEval e = bsdf.eval(V, L, N, T, B);
-                    // Analytical directional & point lights are Dirac delta lights (no BSDF hit)
-                    radiance += throughput * e.f * lightRadiance * (NdotL / lightSelectPdf);
+        // Next Event Estimation with MIS
+        bool didNee = false;
+        float lightTotal = -1.0;
+        if (p.lightCount > 0u && !inMedium) {
+            didNee = true;
+            float pmf;
+            uint li = selectLight(p.lights, p.lightCount, P, rng.nextFloat(), pmf, lightTotal);
+            float2 uL = rng.nextFloat2();
+            if (li != 0xFFFFFFFFu && pmf > 0.0) {
+                LightSample ls = sampleLight(p.lights[li], P, uL);
+                float cosL = dot(N, ls.wi);
+                if (ls.valid && abs(cosL) > 1e-5) {
+                    BsdfEval e = bsdf.evalWithSide(V, ls.wi, N, T, B, hit.frontFace);
+                    if (any(e.f > float3(0.0))) {
+                        float3 so = offsetRayOrigin(P, hit.geomNormal, ls.wi);
+                        float maxDist = ls.isDelta && ls.dist >= kLightInfiniteDistance
+                                            ? kLightInfiniteDistance
+                                            : ls.dist * (1.0 - 1e-4);
+                        if (!traceShadowRay(p.tlasIndex, so, ls.wi, 1e-4, maxDist, p.rtMeshes,
+                                            p.rtInstances, p.materials)) {
+                            float w = ls.isDelta ? 1.0 : powerHeuristic(pmf * ls.pdf, e.pdf);
+                            radiance += throughput * e.f * ls.Li * (abs(cosL) * w / (pmf * ls.pdf));
+                        }
+                    }
                 }
             }
         }
 
-        // Importance-sample unified OpenPBR BSDF for next bounce
+        // Importance-sample the unified OpenPBR BSDF (Snell refraction + TIR)
         float2 u = rng.nextFloat2();
         float uLobe = rng.nextFloat();
-        BsdfSample smp = bsdf.sample(V, N, T, B, u, uLobe);
-        if (smp.pdf <= 1e-6 || all(smp.weight <= float3(1e-6))) {
+        BsdfSample smp = bsdf.sampleWithSide(V, N, T, B, u, uLobe, hit.frontFace);
+        if (smp.pdf <= 0.0 || all(smp.weight <= float3(0.0))) {
             break;
         }
 
-        throughput *= clamp(smp.weight, float3(0.0), float3(10.0));
+        throughput *= smp.weight;
+        prevSpecular = smp.isDelta || !didNee;
         prevBsdfPdf = smp.pdf;
+        prevPos = P;
+        prevLightTotal = lightTotal;
 
-        // Russian roulette after bounce 2
+        // Russian roulette after bounce 2 (unbiased: survivors are re-weighted)
         if (bounce >= 2u) {
             float survive = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.95);
             if (rng.nextFloat() > survive) {
@@ -163,12 +184,24 @@ void csOfflinePathTrace(uint3 tid : SV_DispatchThreadID) {
             throughput /= survive;
         }
 
-        rayOrigin = offsetOrigin;
+        if (smp.isTransmission) {
+            if (hit.frontFace) {
+                inMedium = true;
+                mediumSigmaA = computeBeerLambertSigmaA(mat);
+            } else {
+                inMedium = false;
+                mediumSigmaA = float3(0.0);
+            }
+        }
+        rayOrigin = offsetRayOrigin(P, hit.geomNormal, smp.wi);
         rayDir = smp.wi;
     }
 
-    // Clamp fireflies conservatively without biasing normal diffuse/specular energy
-    radiance = min(max(radiance, float3(0.0)), float3(64.0));
+    // NaN/Inf guard only (no firefly clamp: this is the unbiased reference)
+    if (any(isnan(radiance)) || any(isinf(radiance))) {
+        radiance = float3(0.0);
+    }
+    radiance = max(radiance, float3(0.0));
 
     RWTexture2D<float4> accumTex =
         gStorageTextures[NonUniformResourceIndex(p.accumStorageIndex)];

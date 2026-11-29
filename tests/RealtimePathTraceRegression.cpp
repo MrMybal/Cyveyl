@@ -1,4 +1,5 @@
 #include "cyveyl/Cyveyl.h"
+#include "TestSupport.h"
 
 #include <cyprisme/cook/Cooker.h>
 
@@ -181,10 +182,19 @@ int main() {
     devDesc.applicationName = "CyveylRealtimePathTraceRegression";
     devDesc.enableValidation = true;
     devDesc.headless = true;
+    cyveyl::test::applyValidationPolicy(devDesc);
     auto devRes = rhi::createVulkanDevice(devDesc);
+    if (cyveyl::test::isMissingMandatoryValidation(devRes)) {
+        return cyveyl::test::kSkipExitCode;
+    }
     CYVEYL_CHECK(devRes.hasValue());
     if (!devRes) return 1;
     auto device = devRes.takeValue();
+    // Without ray query the renderer falls back to raster: the comparison would be raster vs
+    // raster and pass for the wrong reason -> skip instead.
+    if (cyveyl::test::skipWithoutRayQuery(*device, "RealtimePathTraceRegression")) {
+        return cyveyl::test::kSkipExitCode;
+    }
 
     shader::ShaderSystem shaderSys(device.get());
     const std::filesystem::path srcRoot(CYVEYL_SOURCE_DIR);
@@ -312,6 +322,13 @@ int main() {
         if (f == 10u) imgFrame11 = readback();
         if (f == 11u) imgFrame12 = readback();
     }
+    {
+        bool modeKnown = false;
+        CYVEYL_CHECK(cyveyl::test::reportedModeMatches(renderer.lastFrameGraphStats(), sRtPt.mode, modeKnown));
+        if (!modeKnown) {
+            std::printf("[INFO] effective render mode not reported by FrameGraphStats (check skipped)\n");
+        }
+    }
     const double noiseSvgf = computeSpatialNoise(imgFrame12, kW, kH);
     const double temporalPsnr = computePsnr(imgFrame11, imgFrame12);
 
@@ -328,10 +345,8 @@ int main() {
     CYVEYL_CHECK(renderer.renderFrame(gpuScene, cam, rt, sRtPt).isOk());
     renderer.setDenoiserHook(nullptr);
     renderer.setUpscalerHook(nullptr);
-    if (device->capabilities().hasRayQuery) {
-        CYVEYL_CHECK(customDenoiser.callCount == 1u);
-        CYVEYL_CHECK(customUpscaler.callCount == 1u);
-    }
+    CYVEYL_CHECK(customDenoiser.callCount == 1u);
+    CYVEYL_CHECK(customUpscaler.callCount == 1u);
 
     // 5. Compare converged Real-Time PT + ReSTIR + SVGF against 48 spp Offline Ground-Truth PT
     renderer.resetTemporalHistory();
@@ -341,6 +356,13 @@ int main() {
     for (u32 s = 0u; s < 48u; ++s) {
         sGt.resetAccumulation = (s == 0u);
         CYVEYL_CHECK(renderer.renderFrame(gpuScene, cam, rt, sGt).isOk());
+    }
+    {
+        bool modeKnown = false;
+        CYVEYL_CHECK(cyveyl::test::reportedModeMatches(renderer.lastFrameGraphStats(), sGt.mode, modeKnown));
+        if (!modeKnown) {
+            std::printf("[INFO] effective render mode not reported by FrameGraphStats (check skipped)\n");
+        }
     }
     const auto imgGt = readback();
     const double psnrVsGt = computePsnr(imgFrame12, imgGt);
@@ -352,8 +374,9 @@ int main() {
                 temporalPsnr, psnrVsGt);
 
     CYVEYL_CHECK(noiseSvgf < noiseRaw * 0.70);
-    CYVEYL_CHECK(temporalPsnr > 26.0);
-    CYVEYL_CHECK(psnrVsGt > 14.0);
+    // Measured after the audit fixes: temporal 47.8 dB, vs 48 spp ground truth 24.4 dB
+    CYVEYL_CHECK(temporalPsnr > 40.0);
+    CYVEYL_CHECK(psnrVsGt > 21.0);
 
     device->destroyBuffer(rbBuf);
     device->destroyTexture(outTex);

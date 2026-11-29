@@ -63,11 +63,24 @@ struct MaterialBuilder {
         mat.diffuseAndSubsurface.x = r;
         return *this;
     }
-    MaterialBuilder& transmission(f32 w, f32 ar = 1.0f, f32 ag = 1.0f, f32 ab = 1.0f) noexcept {
+    MaterialBuilder& transmission(f32 w, f32 ar = 1.0f, f32 ag = 1.0f, f32 ab = 1.0f,
+                                  f32 absorptionDistance = 1.0f) noexcept {
         mat.diffuseAndSubsurface.y = w;
+        if (mat.diffuseAndSubsurface.z <= 1e-4f) {
+            mat.diffuseAndSubsurface.w = absorptionDistance;
+        }
         mat.absorptionAndThinFilm.x = ar;
         mat.absorptionAndThinFilm.y = ag;
         mat.absorptionAndThinFilm.z = ab;
+        return *this;
+    }
+    MaterialBuilder& subsurface(f32 w, f32 radius = 0.5f, f32 sr = 1.0f, f32 sg = 0.45f,
+                                f32 sb = 0.35f) noexcept {
+        mat.diffuseAndSubsurface.z = w;
+        mat.diffuseAndSubsurface.w = radius;
+        mat.absorptionAndThinFilm.x = sr;
+        mat.absorptionAndThinFilm.y = sg;
+        mat.absorptionAndThinFilm.z = sb;
         return *this;
     }
     MaterialBuilder& thinFilm(f32 w, f32 thicknessNm, f32 filmIor = 1.5f) noexcept {
@@ -97,6 +110,13 @@ struct MaterialBuilder {
     }
     MaterialBuilder& flags(cyprisme::SurfaceFlags f) noexcept {
         mat.surfaceFlags = static_cast<u32>(f);
+        return *this;
+    }
+    MaterialBuilder& opacity(f32 alpha) noexcept {
+        mat.baseColorWeight.w = alpha;
+        if (alpha < 0.999f) {
+            mat.surfaceFlags |= static_cast<u32>(cyprisme::SurfaceFlags::Translucent);
+        }
         return *this;
     }
     MaterialBuilder& sampler(u32 samplerIdx) noexcept {

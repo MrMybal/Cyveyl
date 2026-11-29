@@ -16,6 +16,7 @@
 #include <cyprisme/shared/GpuMeshlet.h>
 #include <cyprisme/shared/GpuVertex.h>
 
+#include <cstddef>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -43,6 +44,9 @@ struct alignas(16) GpuMeshHeader {
     u32 dagNodeCount = 0u;
     u32 maxLodLevel = 0u;
 };
+static_assert(sizeof(GpuMeshHeader) == 96, "GpuMeshHeader must be 96 bytes (SceneData.slang)");
+static_assert(offsetof(GpuMeshHeader, quantOriginPad) == 48, "GpuMeshHeader::quantOriginPad offset");
+static_assert(offsetof(GpuMeshHeader, meshletCount) == 80, "GpuMeshHeader::meshletCount offset");
 
 struct alignas(16) GpuInstanceData {
     cyprisme::Mat4 modelMatrix{};
@@ -58,6 +62,10 @@ struct alignas(16) GpuInstanceData {
     u32 pad1 = 0u;
     u32 pad2 = 0u;
 };
+static_assert(sizeof(GpuInstanceData) == 240, "GpuInstanceData must be 240 bytes (SceneData.slang)");
+static_assert(offsetof(GpuInstanceData, prevModelMatrix) == 64, "GpuInstanceData::prevModelMatrix offset");
+static_assert(offsetof(GpuInstanceData, boundingSphere) == 192, "GpuInstanceData::boundingSphere offset");
+static_assert(offsetof(GpuInstanceData, meshIndex) == 208, "GpuInstanceData::meshIndex offset");
 
 struct GpuClusterTask {
     u32 instanceIndex = 0u;
@@ -65,6 +73,7 @@ struct GpuClusterTask {
     u32 meshletIndex = 0u;
     u32 lodLevel = 0u;
 };
+static_assert(sizeof(GpuClusterTask) == 16, "GpuClusterTask must be 16 bytes (SceneData.slang)");
 
 struct GpuVisibleCluster {
     u32 instanceIndex = 0u;
@@ -72,6 +81,46 @@ struct GpuVisibleCluster {
     u32 meshletIndex = 0u;
     u32 lodLevel = 0u;
 };
+
+// 32-byte compact GPU instance for massive indirect instancing (100k instances = 3.2 MB GPU-only)
+struct alignas(16) CompactInstanceData {
+    cyprisme::Vec3 posOffset{0.0f, 0.0f, 0.0f}; // offset relative to batch WorldPos origin
+    f32 scale = 1.0f;
+    f32 yawRad = 0.0f;
+    f32 pitchRad = 0.0f;
+    u32 materialOverride = 0xFFFFFFFFu; // 0xFFFFFFFF = use batch default material
+    u32 seed = 0u;                      // deterministic phase for GPU wind sway
+};
+static_assert(sizeof(CompactInstanceData) == 32, "CompactInstanceData must be 32 bytes");
+
+struct MassiveInstanceBatchDesc {
+    MeshHandle mesh{};
+    cyprisme::WorldPos batchOrigin{0.0, 0.0, 0.0}; // double-precision LWC origin
+    u32 materialIndex = 0u;
+    f32 maxDrawDistance = 250.0f;
+    f32 lod1Distance = 45.0f;
+    f32 windStrength = 0.0f;
+    f32 windFrequency = 2.0f;
+    std::string debugName = "MassiveBatch";
+};
+
+struct alignas(16) GpuMassiveBatchHeader {
+    u64 instancesAddr = 0ull;
+    u32 instanceCount = 0u;
+    u32 meshIndex = 0u;
+    cyprisme::Vec4 batchOriginCamRelAndRadius{};
+    cyprisme::Vec4 prevBatchOriginCamRelAndLod1{};
+    cyprisme::Vec4 windAndDist{};
+    u32 defaultMaterialIndex = 0u;
+    u32 lod0FirstMeshlet = 0u;
+    u32 lod0MeshletCount = 0u;
+    u32 lod1FirstMeshlet = 0u;
+    u32 lod1MeshletCount = 0u;
+    u32 pad0 = 0u;
+    u32 pad1 = 0u;
+    u32 pad2 = 0u;
+};
+static_assert(sizeof(GpuMassiveBatchHeader) == 96, "GpuMassiveBatchHeader must be 96 bytes");
 
 struct InstanceDesc {
     MeshHandle mesh{};
@@ -92,11 +141,25 @@ struct GpuSceneBuffers {
     u64 materialsAddr = 0ull;
     u64 lightsAddr = 0ull;
     u64 skyAddr = 0ull;
+    u64 decalsAddr = 0ull;
     u32 meshCount = 0u;
     u32 instanceCount = 0u;
     u32 totalClusterTasks = 0u;
     u32 materialCount = 0u;
     u32 lightCount = 0u;
+    u32 decalCount = 0u;
+    u64 massiveBatchesAddr = 0ull;
+    u32 massiveBatchCount = 0u;
+    u32 massiveTotalInstances = 0u;
+    u32 massiveBaseInstanceOffset = 0u;
+    u32 maxMassiveVisibleInstances = 0u;
+};
+
+// Snapshot of GpuScene object counts used to roll back a partially failed batch load (glTF).
+struct GpuSceneCheckpoint {
+    u32 meshCount = 0u;
+    u32 instanceCount = 0u;
+    u32 materialCount = 0u;
 };
 
 struct PlanetaryBodyDesc {
@@ -109,6 +172,10 @@ struct PlanetaryBodyDesc {
     f32 mieG = 0.76f;
 };
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 class GpuScene {
 public:
     explicit GpuScene(rhi::Device& device);
@@ -122,30 +189,99 @@ public:
                                                  std::string_view debugName = "CyprismeMesh");
 
     // Re-uploads GPU streams for a mesh after Cyprisme::PageStreamer loads/evicts streaming pages.
+    // Non-blocking: the upload goes through the Transfer queue and the new streams are swapped in
+    // by the next pollAsyncMeshUploads() / syncToGpu() once the Transfer timeline completed. Until
+    // then the previous GPU streams (and the DAG cut resolved against them) keep being rendered.
     [[nodiscard]] Status updateStreamedMesh(MeshHandle handle, const cyprisme::CyprismeAsset& asset,
                                             std::string_view debugName = "StreamedMesh");
 
+    // 100% asynchronous upload via dedicated Transfer queue staging ring-buffer (zero waitIdle()).
+    // Returns the Transfer timeline value; call pollAsyncMeshUploads() each frame to atomically swap.
+    [[nodiscard]] Result<u64> beginAsyncStreamedMeshUpload(
+        MeshHandle handle, const cyprisme::CyprismeAsset& asset,
+        std::string_view debugName = "StreamedMeshAsync");
+
+    // Non-blocking poll: swaps any completed Transfer uploads into active mesh slots and retires the
+    // old buffers GPU-safely (Device::retireBuffer, zero waitIdle()). The active DAG cut is stored as
+    // (pageIndex, localMeshletIndex) and re-resolved against the new page layout on every swap.
+    u32 pollAsyncMeshUploads();
+
+    [[nodiscard]] u32 pendingAsyncUploadCount() const noexcept {
+        return static_cast<u32>(pendingAsyncUploads_.size());
+    }
+
     // Binds an active crack-free DAG cut selected by cyprisme::selectDagCut / DagCutGpu.
+    // The cut is kept as (pageIndex, localMeshletIndex) references; refs pointing at pages that are
+    // not yet resident on the GPU (upload still in flight) are applied once the upload is swapped in.
     void setMeshActiveCut(MeshHandle handle, std::span<const cyprisme::SelectedClusterRef> cut);
 
     // Binds a GPU-deformed Float4 position buffer (from SkeletalRefitPipeline) for rendering.
-    void bindDeformedPositions(MeshHandle handle, rhi::BufferHandle deformedPositionsFloat4Buf);
+    // `deformedMeshletsBuf` optionally redirects the meshlet stream (per-frame refitted bounds).
+    // Rebinding is cheap: mesh headers are versioned and re-uploaded per frame slot.
+    void bindDeformedPositions(MeshHandle handle, rhi::BufferHandle deformedPositionsFloat4Buf,
+                               rhi::BufferHandle deformedMeshletsBuf = {});
 
     [[nodiscard]] Result<InstanceHandle> addInstance(const InstanceDesc& desc);
+    // Sets the current transform. The previous-frame transform used for motion vectors is the one
+    // uploaded by the last syncToGpu() (refreshed once per frame), so several updates within a
+    // frame keep the true previous-frame transform and stopped objects get zero motion.
     void updateInstanceTransform(InstanceHandle handle, const cyprisme::WorldPos& worldPos,
                                  const cyprisme::Quat& rotation, const cyprisme::Vec3& scale);
     void setInstanceMaterial(InstanceHandle handle, u32 materialIndex);
+
+    // Massive GPU Indirect Instancing (v0.6): uploads up to 100k+ compact instances ONCE to GPU VRAM;
+    // culling (Frustum + Distance + Hi-Z), LOD selection & wind animation execute 100% on GPU!
+    static constexpr u32 kMaxVisibleMassiveInstances = 16384u;
+    [[nodiscard]] Result<u32> addMassiveInstanceBatch(
+        const MassiveInstanceBatchDesc& desc, std::span<const CompactInstanceData> instances);
+    void clearMassiveInstanceBatches();
+    void setAnimationTime(f32 timeSeconds) noexcept {
+        if (animationTimeSec_ != timeSeconds) {
+            ++contentVersion_;
+        }
+        animationTimeSec_ = timeSeconds;
+    }
+    [[nodiscard]] u32 massiveBatchCount() const noexcept {
+        return static_cast<u32>(massiveBatches_.size());
+    }
+    [[nodiscard]] u32 massiveBatchInstanceCount(u32 batchIdx) const noexcept {
+        return (batchIdx < massiveBatches_.size()) ? massiveBatches_[batchIdx].instanceCount : 0u;
+    }
+    [[nodiscard]] rhi::BufferHandle instancesBuffer() const noexcept {
+        return instancesBuffer_[activeFrameSlot_];
+    }
 
     // OpenPBR materials, lights (camera-relative on GPU), and sky/multi-scale planetary parameters
     u32 addMaterial(const GpuMaterial& mat);
     void updateMaterial(u32 materialIndex, const GpuMaterial& mat);
     u32 addLight(const LightDesc& light);
     void clearLights();
+    u32 addDecal(const DecalDesc& decal);
+    void clearDecals();
     void setSkyParams(const GpuSkyParams& sky) noexcept {
         skyParams_ = sky;
+        ++contentVersion_;
+    }
+    void setIblEnvironment(u32 envSampledIndex, u32 irradianceSampledIndex,
+                           u32 specularSampledIndex, u32 samplerIndex, f32 intensity = 1.0f,
+                           f32 maxSpecularMip = 4.0f, f32 rotationRad = 0.0f) noexcept {
+        skyParams_.iblEnvSampledIndex = envSampledIndex;
+        skyParams_.iblIrradianceSampledIndex = irradianceSampledIndex;
+        skyParams_.iblSpecularSampledIndex = specularSampledIndex;
+        skyParams_.iblSamplerIndex = samplerIndex;
+        skyParams_.iblParams = {intensity, maxSpecularMip, rotationRad, 0.0f};
+        ++contentVersion_;
+    }
+    void clearIblEnvironment() noexcept {
+        skyParams_.iblEnvSampledIndex = kInvalidBindlessIndex;
+        skyParams_.iblIrradianceSampledIndex = kInvalidBindlessIndex;
+        skyParams_.iblSpecularSampledIndex = kInvalidBindlessIndex;
+        skyParams_.iblSamplerIndex = kInvalidBindlessIndex;
+        ++contentVersion_;
     }
     void setPlanetaryBody(const PlanetaryBodyDesc& planet) noexcept {
         planetaryBody_ = planet;
+        ++contentVersion_;
     }
     [[nodiscard]] const GpuSkyParams& skyParams() const noexcept {
         return skyParams_;
@@ -153,20 +289,35 @@ public:
     [[nodiscard]] const std::vector<LightDesc>& lights() const noexcept {
         return lights_;
     }
+    [[nodiscard]] const std::vector<DecalDesc>& decals() const noexcept {
+        return decals_;
+    }
     [[nodiscard]] const std::vector<GpuMaterial>& materials() const noexcept {
         return materials_;
     }
+    [[nodiscard]] bool hasTranslucentMaterials() const noexcept {
+        for (const auto& m : materials_) {
+            if (m.diffuseAndSubsurface.y > 0.01f ||
+                (m.surfaceFlags & static_cast<u32>(cyprisme::SurfaceFlags::Translucent)) != 0u) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static constexpr u32 kMaxFrameSlots = 3u;
 
     // Recomputes camera-relative transforms in double precision via cyprisme::toCameraRelative
-    // and uploads GpuCameraData, GpuMeshHeader[], GpuInstanceData[], and GpuClusterTask[].
-    [[nodiscard]] Status syncToGpu(const Camera& camera, u32 hizMipCount = 1u);
+    // and uploads GpuCameraData, GpuMeshHeader[], GpuInstanceData[], GpuClusterTask[], Lights & Decals
+    // into `frameSlot % kMaxFrameSlots` (safe for 2-3 pipelined Frames-in-Flight).
+    [[nodiscard]] Status syncToGpu(const Camera& camera, u32 hizMipCount = 1u, u32 frameSlot = 0u);
 
     [[nodiscard]] GpuSceneBuffers gpuBuffers() const noexcept;
     [[nodiscard]] rhi::BufferHandle cameraBuffer() const noexcept {
-        return cameraBuffer_;
+        return cameraBuffer_[activeFrameSlot_];
     }
     [[nodiscard]] rhi::BufferHandle clusterTasksBuffer() const noexcept {
-        return clusterTasksBuffer_;
+        return clusterTasksBuffer_[activeFrameSlot_];
     }
     [[nodiscard]] u32 totalClusterTasks() const noexcept {
         return totalClusterTasks_;
@@ -177,6 +328,25 @@ public:
     [[nodiscard]] u32 meshCount() const noexcept {
         return static_cast<u32>(meshes_.size());
     }
+    // Monotonic version of everything that affects the rendered image (meshes, streamed swaps,
+    // DAG cuts, skin deformation, instances, transforms, materials, lights, decals, sky / IBL /
+    // planet, animation time, massive batches). Unchanged value == identical scene content
+    // (e.g. used as a path-tracing accumulation key; the camera is not part of it).
+    [[nodiscard]] u64 contentVersion() const noexcept {
+        return contentVersion_;
+    }
+    // Frame slot selected by the last syncToGpu() (RtScene uses it for its per-slot tables).
+    [[nodiscard]] u32 activeFrameSlot() const noexcept {
+        return activeFrameSlot_;
+    }
+    // Monotonic version of the mesh source geometry (bumped on upload and on each streamed swap,
+    // NOT when deformed positions are bound). Used by RtScene for per-mesh BLAS invalidation.
+    [[nodiscard]] u64 meshGeometryVersion(MeshHandle handle) const noexcept;
+
+    // Batch-load rollback support (GltfSceneLoader): records current counts / removes everything
+    // created after the checkpoint (GPU buffers are retired GPU-safely).
+    [[nodiscard]] GpuSceneCheckpoint checkpoint() const noexcept;
+    void rollbackTo(const GpuSceneCheckpoint& cp);
 
     // Access uploaded source asset & GPU buffer metadata (RT BLAS, streaming, skeletal refit)
     [[nodiscard]] const cyprisme::CyprismeAsset* meshAssetSnapshot(MeshHandle handle) const noexcept;
@@ -195,8 +365,14 @@ private:
         cyprisme::BoundingSphere localSphere{};
         std::vector<u32> meshletLodLevels;
         std::unordered_map<u32, u32> pageMeshletBase;
+        // Flat meshlet indices of the active cut, resolved against THIS mesh's page layout.
         std::vector<u32> activeCutMeshlets;
+        // Latest cut requested by setMeshActiveCut() (page-relative, layout independent).
+        std::vector<cyprisme::SelectedClusterRef> requestedCutRefs;
+        // Page-relative refs that produced activeCutMeshlets.
+        std::vector<cyprisme::SelectedClusterRef> resolvedCutRefs;
         u32 minResidentLod = 0u;
+        u64 geometryVersion = 0ull;
         cyprisme::CyprismeAsset assetCopy;
 
         rhi::BufferHandle meshletsBuf{};
@@ -209,14 +385,45 @@ private:
 
     [[nodiscard]] Result<UploadedMesh> buildUploadedMesh(const cyprisme::CyprismeAsset& asset,
                                                          std::string_view debugName);
+    [[nodiscard]] Result<UploadedMesh> buildUploadedMeshAsync(const cyprisme::CyprismeAsset& asset,
+                                                              std::string_view debugName,
+                                                              u64& outTransferTimeline);
     void destroyUploadedMesh(UploadedMesh& um);
+    void retireUploadedMesh(UploadedMesh& um);
+    // Resolves `refs` against mesh's page layout; returns true when every ref resolved.
+    [[nodiscard]] static bool resolveCut(const UploadedMesh& mesh,
+                                         std::span<const cyprisme::SelectedClusterRef> refs,
+                                         std::vector<u32>& outFlat);
+    // Re-resolves the stored cut of `mesh` after its GPU streams changed (streamed swap).
+    static void reresolveCutAfterSwap(UploadedMesh& mesh);
+    void swapInMesh(u32 meshIndex, UploadedMesh&& newMesh);
+    void rebuildClusterTasks();
+
+    struct PendingAsyncMeshUpload {
+        MeshHandle mesh{};
+        UploadedMesh stagedMesh{};
+        u64 transferTimelineValue = 0ull;
+    };
 
     struct SceneInstance {
         InstanceDesc desc{};
+        // Transform uploaded by the previous syncToGpu() (refreshed once per frame).
         cyprisme::WorldPos prevWorldPos{0.0, 0.0, 0.0};
         cyprisme::Quat prevRotation = cyprisme::Quat::identity();
         cyprisme::Vec3 prevScale{1.0f, 1.0f, 1.0f};
         bool hasPrev = false;
+        u32 firstClusterTask = 0u;
+        u32 clusterTaskCount = 0u;
+    };
+
+    struct MassiveBatch {
+        MassiveInstanceBatchDesc desc{};
+        rhi::BufferHandle compactInstancesBuf{};
+        u32 instanceCount = 0u;
+        u32 lod0FirstMeshlet = 0u;
+        u32 lod0MeshletCount = 0u;
+        u32 lod1FirstMeshlet = 0u;
+        u32 lod1MeshletCount = 0u;
     };
 
     [[nodiscard]] Status ensureDynamicBuffer(rhi::BufferHandle& handle, u64 requiredBytes,
@@ -225,22 +432,45 @@ private:
     rhi::Device& device_;
     std::vector<UploadedMesh> meshes_;
     std::vector<SceneInstance> instances_;
+    std::vector<MassiveBatch> massiveBatches_;
 
-    rhi::BufferHandle cameraBuffer_{};
-    rhi::BufferHandle meshesBuffer_{};
-    rhi::BufferHandle instancesBuffer_{};
-    rhi::BufferHandle clusterTasksBuffer_{};
-    rhi::BufferHandle materialsBuffer_{};
-    rhi::BufferHandle lightsBuffer_{};
-    rhi::BufferHandle skyBuffer_{};
+    std::array<rhi::BufferHandle, kMaxFrameSlots> cameraBuffer_{};
+    // Per frame slot: frames N-1 / N-2 keep reading their own copy while frame N is written.
+    std::array<rhi::BufferHandle, kMaxFrameSlots> meshesBuffer_{};
+    std::array<rhi::BufferHandle, kMaxFrameSlots> instancesBuffer_{};
+    std::array<rhi::BufferHandle, kMaxFrameSlots> clusterTasksBuffer_{};
+    std::array<rhi::BufferHandle, kMaxFrameSlots> materialsBuffer_{};
+    std::array<rhi::BufferHandle, kMaxFrameSlots> lightsBuffer_{};
+    std::array<rhi::BufferHandle, kMaxFrameSlots> skyBuffer_{};
+    std::array<rhi::BufferHandle, kMaxFrameSlots> decalsBuffer_{};
+    std::array<rhi::BufferHandle, kMaxFrameSlots> massiveBatchesBuffer_{};
+    u32 activeFrameSlot_ = 0u;
+    u32 totalClusterTasks_ = 0u;
+    u32 massiveTotalInstances_ = 0u;
+    u32 massiveBaseInstanceOffset_ = 0u;
+    f32 animationTimeSec_ = 0.0f;
+    u64 contentVersion_ = 1ull;
 
     std::vector<GpuMaterial> materials_;
     std::vector<LightDesc> lights_;
+    std::vector<DecalDesc> decals_;
     GpuSkyParams skyParams_{};
     PlanetaryBodyDesc planetaryBody_{};
-    u32 totalClusterTasks_ = 0u;
-    bool meshesDirty_ = true;
-    bool materialsDirty_ = true;
+    std::vector<PendingAsyncMeshUpload> pendingAsyncUploads_;
+
+    // Version counters: a slot buffer is re-uploaded only when its version is stale.
+    u64 meshesVersion_ = 1ull;
+    u64 materialsVersion_ = 1ull;
+    u64 clusterTasksVersion_ = 1ull;
+    std::array<u64, kMaxFrameSlots> meshesSlotVersion_{};
+    std::array<u64, kMaxFrameSlots> materialsSlotVersion_{};
+    std::array<u64, kMaxFrameSlots> clusterTasksSlotVersion_{};
+    // CPU cluster task list, rebuilt only when instances / residency / DAG cuts change.
+    std::vector<GpuClusterTask> clusterTasksCpu_;
+    bool clusterTasksDirty_ = true;
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 } // namespace cyveyl::scene

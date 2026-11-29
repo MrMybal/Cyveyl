@@ -1,4 +1,5 @@
 #include "cyveyl/Cyveyl.h"
+#include "TestSupport.h"
 
 #include <cyprisme/cook/Cooker.h>
 
@@ -128,12 +129,21 @@ int main() {
     devDesc.applicationName = "CyveylRasterVsPathTraceRegression";
     devDesc.enableValidation = true;
     devDesc.headless = true;
+    cyveyl::test::applyValidationPolicy(devDesc);
     auto devRes = rhi::createVulkanDevice(devDesc);
+    if (cyveyl::test::isMissingMandatoryValidation(devRes)) {
+        return cyveyl::test::kSkipExitCode;
+    }
     CYVEYL_CHECK(devRes.hasValue());
     if (!devRes) {
         return 1;
     }
     auto device = devRes.takeValue();
+    // Without ray query the renderer falls back to raster: the comparison would be raster vs
+    // raster and pass for the wrong reason -> skip instead.
+    if (cyveyl::test::skipWithoutRayQuery(*device, "RasterVsPathTraceRegression")) {
+        return cyveyl::test::kSkipExitCode;
+    }
 
     shader::ShaderSystem shaderSys(device.get());
     const std::filesystem::path srcRoot(CYVEYL_SOURCE_DIR);
@@ -286,10 +296,15 @@ int main() {
         sPt.resetAccumulation = (s == 0u);
         CYVEYL_CHECK(renderer.renderFrame(gpuScene, cam, rt, sPt).isOk());
     }
-    const auto imgPt = readbackImage();
-    if (device->capabilities().hasRayQuery) {
-        CYVEYL_CHECK(renderer.pathTraceAccumulatedSamples() == kPtSamples);
+    {
+        bool modeKnown = false;
+        CYVEYL_CHECK(cyveyl::test::reportedModeMatches(renderer.lastFrameGraphStats(), sPt.mode, modeKnown));
+        if (!modeKnown) {
+            std::printf("[INFO] effective render mode not reported by FrameGraphStats (check skipped)\n");
+        }
     }
+    const auto imgPt = readbackImage();
+    CYVEYL_CHECK(renderer.pathTraceAccumulatedSamples() == kPtSamples);
 
     const double lumRaster = computeMeanLum(imgRaster);
     const double lumHybrid = computeMeanLum(imgHybrid);
@@ -308,7 +323,9 @@ int main() {
     CYVEYL_CHECK(lumPt > 0.08 && lumPt < 0.90);
     // Hybrid (with ray-traced shadows + 1-bounce GI/reflections) must closely track Ground-Truth PT
     // and clearly outperform Pure Raster!
-    CYVEYL_CHECK(psnrRasterVsPt > 10.0);
+    // Measured after the audit fixes (shared light model, AgX, BSDF): Raster 15.2 dB, Hybrid
+    // 16.5 dB (Hybrid = 1 traced bounce vs 4-bounce reference in a high-albedo box).
+    CYVEYL_CHECK(psnrRasterVsPt > 13.5);
     CYVEYL_CHECK(psnrHybridVsPt > 16.0);
     CYVEYL_CHECK(psnrHybridVsPt > psnrRasterVsPt);
 

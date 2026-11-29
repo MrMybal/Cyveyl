@@ -5,6 +5,8 @@
 #include "cyveyl/graph/GpuProfiler.h"
 #include "cyveyl/graph/RenderGraph.h"
 #include "cyveyl/renderer/DenoiserHook.h"
+#include "cyveyl/renderer/FrameBlackboard.h"
+#include "cyveyl/renderer/RenderExtension.h"
 #include "cyveyl/renderer/RenderSettings.h"
 #include "cyveyl/renderer/UpscalerHook.h"
 #include "cyveyl/renderer/VisibilityBufferPipeline.h"
@@ -14,8 +16,15 @@
 #include "cyveyl/scene/RtScene.h"
 #include "cyveyl/shader/ShaderSystem.h"
 
+#include <array>
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <vector>
+
+namespace cyveyl::scene {
+class TextureManager;
+} // namespace cyveyl::scene
 
 namespace cyveyl::renderer {
 
@@ -23,6 +32,72 @@ struct RendererDesc {
     std::filesystem::path shaderSourceRoot;
     std::filesystem::path precompiledSpvDir;
     u32 shadowMapResolution = 1024u;
+};
+
+struct FrameGraphStats {
+    u32 totalPasses = 0u;
+    u32 asyncComputePasses = 0u;
+    u32 submissionCount = 0u;
+    u32 crossQueueSyncCount = 0u;
+    bool hasAsyncComputeOverlap = false;
+    u32 framesInFlightConfigured = 1u;
+    u32 framesInFlightActive = 0u;
+    // Mode actually rendered (after ray-query / pipeline / TLAS-readiness fallback)
+    RenderMode effectiveMode = RenderMode::RasterPure;
+    u32 localShadowCasters = 0u;
+    bool usedClusteredLights = false;
+    bool usedVirtualShadowMaps = false;
+    bool usedDdgi = false;
+    bool usedHardwareRtPipeline = false;
+    bool usedHardwareSer = false;
+    bool usedWboit = false;
+    bool usedTwoPassHiz = false;
+    bool usedSsr = false;
+    bool usedMipFeedback = false;
+    bool usedHistogramAutoExposure = false;
+    bool usedLightShafts = false;
+    bool usedFxaaLensFx = false;
+    u32 parallelRecordedBatches = 0u;
+    u32 lastGpuBreadcrumb = 0u;             // last marker reached on the Graphics queue
+    u32 lastGpuBreadcrumbAsyncCompute = 0u; // last marker reached on the AsyncCompute queue
+    u32 extensionStageInvocations = 0u;
+    u32 massiveInstancedSubmitted = 0u;
+};
+
+struct ExtensionStagePriorities {
+    std::array<i32, static_cast<usize>(RenderStage::Count)> priorities{};
+
+    ExtensionStagePriorities() noexcept {
+        priorities.fill(0);
+    }
+    explicit ExtensionStagePriorities(i32 uniformPriority) noexcept {
+        priorities.fill(uniformPriority);
+    }
+    ExtensionStagePriorities& set(RenderStage stage, i32 priority) noexcept {
+        priorities[static_cast<usize>(stage)] = priority;
+        return *this;
+    }
+};
+
+struct VsmStats {
+    u32 requestedPages = 0u;
+    u32 allocatedPhysicalPages = 0u;
+    u32 emittedDraws = 0u;
+};
+
+struct IblEnvironmentSet {
+    rhi::TextureHandle irradianceTex{};
+    rhi::TextureHandle specularTex{};
+    u32 envSampledIndex = kInvalidBindlessIndex;
+    u32 irradianceSampledIndex = kInvalidBindlessIndex;
+    u32 specularSampledIndex = kInvalidBindlessIndex;
+    u32 samplerIndex = kInvalidBindlessIndex;
+    u32 specularMipCount = 5u;
+    f32 intensity = 1.0f;
+
+    [[nodiscard]] bool valid() const noexcept {
+        return irradianceTex.valid() && specularTex.valid();
+    }
 };
 
 struct RenderTargetDesc {
@@ -33,31 +108,95 @@ struct RenderTargetDesc {
     rhi::TextureLayout finalLayout = rhi::TextureLayout::TransferSrc;
 };
 
+struct StereoRenderTargetDesc {
+    rhi::TextureHandle colorTargetArray{}; // 2-layer Texture2DArray (layer 0 = Left eye, layer 1 = Right eye)
+    Extent2D eyeExtent{1280u, 720u};
+    rhi::Format format = rhi::Format::RGBA8_UNORM;
+    rhi::TextureLayout initialLayout = rhi::TextureLayout::Undefined;
+    rhi::TextureLayout finalLayout = rhi::TextureLayout::TransferSrc;
+    bool enableFoveatedVrs = false; // Optional dynamic VK_KHR_fragment_shading_rate
+    u32 vrsFragmentWidth = 2u;
+    u32 vrsFragmentHeight = 2u;
+};
+
 class Renderer {
 public:
     Renderer() = default;
+    // Calls shutdown(). Registered raw-pointer extensions receive onUnregister() there, so they
+    // MUST outlive the Renderer or be unregistered first; extensions registered through the
+    // std::shared_ptr overload are kept alive by the Renderer itself.
     ~Renderer();
 
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
 
+    // (Re-)initializes the renderer. On failure every partially created resource is released and
+    // the Renderer is left uninitialized. Extensions registered before (or across a previous
+    // initialize()/shutdown() cycle) are re-registered (onRegister) against the new device.
     [[nodiscard]] Status initialize(rhi::Device& device, shader::ShaderSystem& shaderSys,
                                     const RendererDesc& desc);
+    // Releases every GPU resource. Registered extensions receive onUnregister() but stay in the
+    // registration list (re-registered by the next initialize()); call unregisterExtension() to
+    // drop them for good.
     void shutdown();
 
+    [[nodiscard]] bool isInitialized() const noexcept {
+        return device_ != nullptr;
+    }
+
+    static constexpr u32 kMaxFramesInFlight = 3u;
+    static constexpr u32 kMaxPathTraceSamplesPerFrame = 16u;
+
     // Renders one complete frame in the active RenderMode into `target` (offscreen texture or
-    // swapchain image). Synchronizes via timeline semaphores and optionally captures GPU timings.
+    // swapchain image). Supports 1..3 pipelined Frames-in-Flight via `settings.framesInFlight`.
+    // Temporal state (TAA/upscaler/denoiser history, Hi-Z, DDGI, PT accumulation, frame counter,
+    // camera previous-frame matrices) is only committed when the frame executed successfully.
     [[nodiscard]] Status renderFrame(scene::GpuScene& scene, scene::Camera& camera,
                                      const RenderTargetDesc& target,
                                      const RenderSettings& settings,
                                      graph::GpuProfiler* profiler = nullptr);
 
+    // Renders a VR stereo pair (Left + Right eyes) in a single VK_KHR_multiview graphics pass
+    // (+ optional dynamic VK_KHR_fragment_shading_rate) into a 2-layer Texture2DArray.
+    // Supported settings: exposureBias (manual exposure), enableMultiScaleAtmosphere and every
+    // extension stage. NOT supported in stereo (ignored): shadows, GTAO, TAA/upscaler, bloom,
+    // auto-exposure, tone-mapper selection (always AgX), DoF, motion blur, fog, WBOIT, SSR.
+    [[nodiscard]] Status renderStereoFrame(scene::GpuScene& scene, scene::Camera& leftEye,
+                                           scene::Camera& rightEye,
+                                           const StereoRenderTargetDesc& target,
+                                           const RenderSettings& settings,
+                                           graph::GpuProfiler* profiler = nullptr);
+
+    // Waits for all pipelined Frames-in-Flight to finish and releases their transient allocations.
+    [[nodiscard]] Status flushInFlightFrames();
+
+    // Returns the number of frames currently executing on the GPU (non-blocking timeline check).
+    [[nodiscard]] u32 inFlightFrameCount() const noexcept;
+
+    // GPU-prefilters an equirectangular HDR environment texture into Diffuse Irradiance + 5-mip
+    // GGX Specular IBL maps and binds them directly onto `scene` (v0.5).
+    [[nodiscard]] Result<IblEnvironmentSet> buildAndBindIblEnvironment(
+        scene::GpuScene& scene, u32 envSampledIndex, u32 samplerIndex, f32 intensity = 1.0f,
+        f32 rotationRad = 0.0f);
+    void destroyIblEnvironment(IblEnvironmentSet& ibl);
+
+    // Invalidates every temporal history (non-blocking: in-flight frames are not drained; the
+    // next frame simply starts without history).
     void resetTemporalHistory() noexcept {
         taaHistoryValid_ = false;
+        upscalerHistoryValid_ = false;
         ptAccumSampleCount_ = 0u;
         rtPtHistoryValid_ = false;
         rtPtPingPong_ = 0u;
+        ddgiHistoryValid_ = false;
         visPipeline_.invalidateHizHistory();
+    }
+
+    // Restarts the PathTraceOffline progressive accumulation on the next frame (non-blocking).
+    // Use it when the scene changes in a way the automatic detection cannot see (e.g. skinned
+    // vertex deformation, texture content updates).
+    void requestAccumulationReset() noexcept {
+        ptAccumSampleCount_ = 0u;
     }
 
     // Optional external denoiser hook (e.g. NRD / OIDN); nullptr uses Cyveyl's native SVGF denoiser.
@@ -68,6 +207,16 @@ public:
         return denoiserHook_;
     }
 
+    // Optional texture streaming: when set, every renderFrame() feeds the latest COMPLETED
+    // frame's GPU mip-feedback readback (enable RenderSettings::enableTextureMipFeedback) to
+    // TextureManager::processMipFeedbackFrame() and runs its streaming update. Not owned.
+    void setTextureManager(scene::TextureManager* textureManager) noexcept {
+        textureManager_ = textureManager;
+    }
+    [[nodiscard]] scene::TextureManager* textureManager() const noexcept {
+        return textureManager_;
+    }
+
     // Optional external upscaler hook (e.g. DLSS-RR / FSR / XeSS); nullptr uses native TAA.
     void setUpscalerHook(UpscalerHook* hook) noexcept {
         upscalerHook_ = hook;
@@ -75,6 +224,24 @@ public:
     [[nodiscard]] UpscalerHook* upscalerHook() const noexcept {
         return upscalerHook_;
     }
+
+    // External render extensions (VFX/Particles, Procedural Terrain, HUD, Cyphys/CyPhonyr Debug
+    // Draw, CyFold GPU decompression, CyUI/ImGui). Lower priority executes earlier per RenderStage.
+    // Thread-safe. Calls made while a frame is being built (e.g. from recordPasses()) are queued
+    // and applied once that frame has been executed; onRegister() errors of a deferred
+    // registration are then reported by the next renderFrame().
+    // Raw-pointer overloads: the caller keeps ownership and the object must stay alive until it
+    // is unregistered or the Renderer is destroyed.
+    [[nodiscard]] Status registerExtension(IRenderExtension* extension, i32 priority = 0);
+    [[nodiscard]] Status registerExtension(IRenderExtension* extension,
+                                           const ExtensionStagePriorities& stagePriorities);
+    // Shared-ownership overloads: the Renderer keeps the extension alive while registered.
+    [[nodiscard]] Status registerExtension(std::shared_ptr<IRenderExtension> extension,
+                                           i32 priority = 0);
+    [[nodiscard]] Status registerExtension(std::shared_ptr<IRenderExtension> extension,
+                                           const ExtensionStagePriorities& stagePriorities);
+    bool unregisterExtension(IRenderExtension* extension);
+    [[nodiscard]] usize extensionCount() const noexcept;
 
     [[nodiscard]] u32 pathTraceAccumulatedSamples() const noexcept {
         return ptAccumSampleCount_;
@@ -89,6 +256,31 @@ public:
         return lastPickResult_;
     }
 
+    // Last executed RenderGraph multi-queue scheduling telemetry (v0.4 Async Compute overlap).
+    [[nodiscard]] const FrameGraphStats& lastFrameGraphStats() const noexcept {
+        return lastFrameGraphStats_;
+    }
+
+    // GPU telemetry readbacks (VSM, massive instancing, two-pass culling, texture mip feedback).
+    // Each frame copies its GPU counters into a per-frame-slot host buffer at the end of the
+    // frame; these accessors return the most recent frame whose GPU work has COMPLETED (never a
+    // buffer the GPU may still be writing). Zero/empty when no completed frame produced the data.
+    [[nodiscard]] VsmStats readVsmStats() const;
+    [[nodiscard]] MassiveInstancingStats readMassiveInstancingStats() const;
+    [[nodiscard]] TwoPassCullStats readTwoPassCullStats() const;
+    // Texture Mip-Feedback array (indexed by bindless sampled texture slot; 0xFFFFFFFF = unseen).
+    // Pass directly to TextureManager::applyGpuMipFeedback().
+    [[nodiscard]] std::vector<u32> readTextureMipFeedback() const;
+
+    // Captures an RGBA8/BGRA8 LDR texture to disk (`.bmp` 24-bit or `.ppm` P6 binary, zero external deps).
+    [[nodiscard]] Status captureLdrTextureToFile(
+        rhi::TextureHandle texture, Extent2D extent, rhi::TextureLayout currentLayout,
+        const std::filesystem::path& outputPath,
+        rhi::TextureLayout restoreLayout = rhi::TextureLayout::Undefined);
+
+    // Captures the progressive linear HDR PathTraceOffline accumulation buffer to Radiance `.hdr` (RGBE).
+    [[nodiscard]] Status capturePathTraceHdrToFile(const std::filesystem::path& outputPath);
+
     [[nodiscard]] const scene::RtScene* rtScene() const noexcept {
         return rtScene_.get();
     }
@@ -97,12 +289,121 @@ public:
     }
 
 private:
-    [[nodiscard]] Status ensureHistoryResources(Extent2D viewport);
+    struct FrameContext; // per-frame recording state (defined in Renderer.cpp)
+
+    // --- Resource management ---------------------------------------------------------------
+    [[nodiscard]] Status ensureTaaHistory(Extent2D viewport);
+    [[nodiscard]] Status ensurePtAccumResources(Extent2D viewport);
     [[nodiscard]] Status ensureRealtimePtResources(Extent2D viewport);
-    [[nodiscard]] cyprisme::Mat4 computeDirectionalShadowViewProj(
-        const scene::GpuScene& scene) const noexcept;
+    [[nodiscard]] Status ensureTaskDrawArgs(u32 taskCount);
+    [[nodiscard]] Status ensureVsmPool();
+    void releaseRealtimePtResources(bool immediate) noexcept;
+    void computeCsmCascades(const scene::GpuScene& scene, std::array<cyprisme::Mat4, 4>& outViewProj,
+                            cyprisme::Vec4& outSplits) const noexcept;
+    u32 computeLocalShadowMatrices(const scene::GpuScene& scene, const scene::Camera& camera,
+                                   std::array<cyprisme::Mat4, 4>& outViewProj) const noexcept;
+
+    // --- Frame slots / synchronization -------------------------------------------------------
+    [[nodiscard]] Status reclaimFrameSlot(u32 slot);
+    [[nodiscard]] Status reclaimSlotsForFrame(u32 configuredFif, u32 slot);
+    void buildCrossFrameWaits();
+    enum class ReadbackKind : u32 { Vsm, MipFeedback, VisTelemetry };
+    [[nodiscard]] i32 latestCompletedReadbackSlot(ReadbackKind kind) const noexcept;
+    [[nodiscard]] Status processTextureStreaming();
+
+    // --- Frame recording (renderFrame stages) -------------------------------------------------
+    [[nodiscard]] Status recordPathTraceOffline(FrameContext& fc);
+    [[nodiscard]] Status recordVisibility(FrameContext& fc);
+    void recordMipFeedback(FrameContext& fc);
+    void recordDdgi(FrameContext& fc);
+    [[nodiscard]] Status recordPathTraceRealtime(FrameContext& fc);
+    void recordHybridLighting(FrameContext& fc);
+    void recordRasterLighting(FrameContext& fc);
+    void recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& outCsm,
+                             graph::RgTextureHandle& outLocal);
+    void recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle& outPool,
+                                 graph::RgBufferHandle& outPageTable);
+    void addWboitPasses(FrameContext& fc, graph::RgTextureHandle opaqueHdr,
+                        graph::RgTextureHandle outHdr, const char* accumName,
+                        const char* revealName);
+    void recordScreenSpaceEffects(FrameContext& fc);
+    [[nodiscard]] Status recordTemporalAndPost(FrameContext& fc);
+    void recordDepthOfFieldAndMotionBlur(FrameContext& fc, Extent2D extent);
+    void recordToneMapAndLens(FrameContext& fc);
+    void recordTelemetryReadback(FrameContext& fc);
+    [[nodiscard]] Status submitFrame(FrameContext& fc);
+    void commitFrame(FrameContext& fc);
+    void discardFrame(FrameContext& fc, bool executionAttempted);
+
+    // --- Extensions ----------------------------------------------------------------------------
+    struct RegisteredExtension {
+        IRenderExtension* extension = nullptr;
+        std::shared_ptr<IRenderExtension> owner{}; // non-null for shared_ptr registrations
+        ExtensionStagePriorities stagePriorities{};
+        u64 registrationOrder = 0ull;
+        bool registeredWithContext = false;
+        bool recordedThisFrame = false;
+    };
+    struct PendingExtensionOp {
+        bool isRegister = true;
+        RegisteredExtension entry{};
+    };
+
+    [[nodiscard]] Status registerExtensionImpl(RegisteredExtension entry);
+    [[nodiscard]] Status addExtensionLocked(RegisteredExtension entry);
+    bool removeExtensionLocked(IRenderExtension* extension);
+    [[nodiscard]] Status applyPendingExtensionOps();
+    void rebuildExtensionStageOrder();
+    [[nodiscard]] ExtensionContext makeExtensionContext() const;
+    [[nodiscard]] Status dispatchExtensions(RenderStage stage, graph::RenderGraph& rg,
+                                            const FrameBlackboard& blackboard,
+                                            u32& invocationCounter);
+    void notifyExtensionsFrameEnd(u32 frameSlot, bool committed) noexcept;
+
+    struct InFlightSlot {
+        graph::ExecutionReceipt receipt{};
+        bool active = false;
+    };
+
+    // Host-visible telemetry produced by one frame slot (read only once that frame completed)
+    struct FrameReadbackState {
+        u64 frameSerial = 0ull;
+        u64 graphicsTimeline = 0ull;
+        u64 computeTimeline = 0ull;
+        bool vsm = false;
+        bool mipFeedback = false;
+        bool visTelemetry = false;
+    };
+
+    // Inputs that, when changed, restart the PathTraceOffline progressive accumulation
+    struct PtAccumKey {
+        cyprisme::Mat4 viewProj{};
+        cyprisme::WorldPos cameraPos{0.0, 0.0, 0.0};
+        u64 sceneVersion = 0ull;   // GpuScene::contentVersion()
+        u64 rtSceneVersion = 0ull; // RtScene::contentVersion()
+        u32 maxBounces = 0u;
+        u32 flags = 0u;
+        f32 cloudCoverage = 0.0f;
+        Extent2D extent{0u, 0u};
+        bool useHwRt = false;
+        bool valid = false;
+    };
 
     rhi::Device* device_ = nullptr;
+    shader::ShaderSystem* shaderSys_ = nullptr;
+    // Recycles RenderGraph transient textures/buffers/memory blocks across frames (GPU-safe)
+    std::unique_ptr<graph::TransientResourcePool> transientPool_;
+    std::filesystem::path shaderSourceRoot_;
+    std::filesystem::path precompiledSpvDir_;
+
+    mutable std::recursive_mutex extensionsMutex_;
+    std::vector<RegisteredExtension> extensions_;
+    std::array<std::vector<u32>, static_cast<usize>(RenderStage::Count)> extensionStageOrder_{};
+    std::vector<PendingExtensionOp> pendingExtensionOps_;
+    Status deferredExtensionError_ = Status::ok();
+    bool frameInProgress_ = false;
+    u64 nextExtensionOrder_ = 1ull;
+
     VisibilityBufferPipeline visPipeline_{};
     std::unique_ptr<scene::RtScene> rtScene_;
     DenoiserHook* denoiserHook_ = nullptr;
@@ -111,8 +412,36 @@ private:
     rhi::PipelineHandle shadowPipeline_{};
     rhi::PipelineHandle gtaoPipeline_{};
     rhi::PipelineHandle resolvePipeline_{};
+    rhi::PipelineHandle ssRefractionPipeline_{};
+    rhi::PipelineHandle wboitAccumPipeline_{};
+    rhi::PipelineHandle wboitCompositePipeline_{};
+    rhi::PipelineHandle hizSsrPipeline_{};
+    rhi::PipelineHandle mipFeedbackPipeline_{};
+    rhi::PipelineHandle stereoMultiviewPipeline_{};
+    rhi::PipelineHandle stereoToneMapPipeline_{};
+    rhi::PipelineHandle autoExposureHistPipeline_{};
+    rhi::PipelineHandle autoExposureReducePipeline_{};
+    rhi::PipelineHandle lightShaftsPipeline_{};
+    rhi::PipelineHandle fxaaLensPipeline_{};
+    rhi::PipelineHandle volumetricInjectPipeline_{};
+    rhi::PipelineHandle volumetricAccumPipeline_{};
+    rhi::PipelineHandle volumetricCompositePipeline_{};
+    rhi::PipelineHandle iblIrradiancePipeline_{};
+    rhi::PipelineHandle iblSpecularPipeline_{};
+    rhi::PipelineHandle clusterLightCullPipeline_{};
+    rhi::PipelineHandle dofPipeline_{};
+    rhi::PipelineHandle motionBlurPipeline_{};
     rhi::PipelineHandle hybridPipeline_{};
     rhi::PipelineHandle offlinePtPipeline_{};
+    rhi::PipelineHandle hwRtPathTracePipeline_{};
+    bool hwRtPipelineUsesSer_ = false;
+    rhi::PipelineHandle vsmMarkPipeline_{};
+    rhi::PipelineHandle vsmAllocPipeline_{};
+    rhi::PipelineHandle vsmBuildDrawsPipeline_{};
+    rhi::PipelineHandle vsmShadowGfxPipeline_{};
+    rhi::PipelineHandle ddgiTracePipeline_{};
+    rhi::PipelineHandle ddgiIrrPipeline_{};
+    rhi::PipelineHandle ddgiVisPipeline_{};
     rhi::PipelineHandle wfPrimaryPipeline_{};
     rhi::PipelineHandle wfBucketPrefixPipeline_{};
     rhi::PipelineHandle wfBucketScatterPipeline_{};
@@ -128,17 +457,66 @@ private:
     rhi::PipelineHandle toneMapPipeline_{};
 
     rhi::SamplerHandle linearSampler_{};
-    rhi::BufferHandle resolveParamsBuf_{};
-    rhi::BufferHandle hybridParamsBuf_{};
-    rhi::BufferHandle ptParamsBuf_{};
-    rhi::BufferHandle wfPrimaryParamsBuf_{};
-    rhi::BufferHandle wfSortParamsBuf_{};
-    rhi::BufferHandle restirDiParamsBuf_{};
-    rhi::BufferHandle wfTraceParamsBuf_{};
-    rhi::BufferHandle restirGiParamsBuf_{};
-    rhi::BufferHandle exposureBuf_{};
+    // Per-frame-slot parameter buffers (safe for up to 3 Frames-in-Flight without CPU/GPU stalls)
+    using SlotBuffers = std::array<rhi::BufferHandle, kMaxFramesInFlight>;
+    SlotBuffers resolveParamsBuf_{};
+    SlotBuffers ssRefractionParamsBuf_{};
+    SlotBuffers wboitParamsBuf_{};
+    SlotBuffers ssrParamsBuf_{};
+    SlotBuffers mipFeedbackParamsBuf_{};
+    SlotBuffers stereoParamsBuf_{};
+    SlotBuffers stereoCamerasBuf_{};
+    SlotBuffers volumetricFogParamsBuf_{};
+    SlotBuffers clusterLightParamsBuf_{};
+    SlotBuffers dofParamsBuf_{};
+    SlotBuffers hybridParamsBuf_{};
+    SlotBuffers ptParamsBuf_{}; // kMaxPathTraceSamplesPerFrame entries per slot
+    SlotBuffers wfPrimaryParamsBuf_{};
+    SlotBuffers wfSortParamsBuf_{};
+    SlotBuffers restirDiParamsBuf_{};
+    SlotBuffers wfTraceParamsBuf_{};
+    SlotBuffers restirGiParamsBuf_{};
+    SlotBuffers vsmParamsBuf_{};
+    SlotBuffers ddgiParamsBuf_{};
+    // Per-slot GPU buffers rewritten every frame (clustered light grid)
+    SlotBuffers clusterLightGridBuf_{};
+    SlotBuffers clusterLightIndicesBuf_{};
+    // GPU-local telemetry targets + per-slot host readback copies
+    rhi::BufferHandle mipFeedbackOutBuf_{};
+    SlotBuffers mipFeedbackReadbackBuf_{};
+    rhi::BufferHandle vsmStatsBuf_{};
+    SlotBuffers vsmStatsReadbackBuf_{};
+    std::array<FrameReadbackState, kMaxFramesInFlight> readbackState_{};
+    scene::TextureManager* textureManager_ = nullptr;
+    std::vector<u32> mipFeedbackScratch_;
+    u64 lastConsumedMipFeedbackSerial_ = 0ull;
+    u64 frameSerial_ = 0ull;
 
-    // Wavefront + ReSTIR DI/GI + SVGF persistent resources (resized on viewport change)
+    rhi::BufferHandle autoExposureHistBuf_{};
+    rhi::BufferHandle vsmPageRequestsBuf_{};
+    rhi::BufferHandle vsmPageTableBuf_{};
+    rhi::BufferHandle vsmActivePagesBuf_{};
+    rhi::BufferHandle vsmDrawItemsBuf_{};
+    rhi::BufferHandle vsmDrawArgsBuf_{};
+    rhi::BufferHandle vsmDrawCountBuf_{};
+    rhi::TextureHandle vsmPhysicalPoolTex_{}; // persistent 2048^2 physical page pool
+    rhi::BufferHandle ddgiRayBuf_{};
+    rhi::TextureHandle ddgiIrradianceTex_{};
+    rhi::TextureHandle ddgiVisibilityTex_{};
+    bool ddgiHistoryValid_ = false;
+    rhi::BufferHandle exposureBuf_{};
+    // Immutable draw(124*3, 1, 0, i) argument array for per-cluster indirect draws (stereo)
+    rhi::BufferHandle taskDrawArgsBuf_{};
+    u32 taskDrawArgsCapacity_ = 0u;
+
+    std::array<InFlightSlot, kMaxFramesInFlight> inFlightSlots_{};
+    u64 lastSubmittedGraphicsTimeline_ = 0ull;
+    u64 lastSubmittedComputeTimeline_ = 0ull;
+    std::vector<rhi::TimelineWait> crossFrameWaits_; // reused every frame
+
+    // Wavefront + ReSTIR DI/GI + SVGF persistent resources (resized on viewport change).
+    // Not duplicated per frame slot (pixel-sized, >100 MB at 1080p): inter-frame hazards are
+    // prevented by the cross-frame timeline waits applied to both queues.
     rhi::BufferHandle wfSurfacesBuf_{};
     rhi::BufferHandle wfRayQueueBuf_{};
     rhi::BufferHandle wfSortedRayQueueBuf_{};
@@ -153,17 +531,29 @@ private:
     rhi::TextureHandle svgfMomentsHistory_[2]{};
     rhi::TextureHandle svgfNormalDepthHistory_[2]{};
     Extent2D rtPtExtent_{0u, 0u};
-    bool rtPtHistoryValid_ = false;
+    bool rtPtHistoryValid_ = false;   // normal/depth + ReSTIR reservoir history of prev slot
+    bool svgfHistoryValid_ = false;   // SVGF color/moments history of prev slot
     u32 rtPtPingPong_ = 0u;
 
     rhi::TextureHandle taaHistoryTex_{};
-    rhi::TextureHandle ptAccumTex_{};
-    Extent2D historyExtent_{0u, 0u};
+    Extent2D taaHistoryExtent_{0u, 0u};
     bool taaHistoryValid_ = false;
+    RenderMode taaHistoryMode_ = RenderMode::RasterPure;
+    bool upscalerHistoryValid_ = false;
+    UpscalerHook* upscalerHistoryHook_ = nullptr;
+    Extent2D upscalerHistoryRenderExtent_{0u, 0u};
+    Extent2D upscalerHistoryDisplayExtent_{0u, 0u};
+    RenderMode upscalerHistoryMode_ = RenderMode::RasterPure;
+
+    rhi::TextureHandle ptAccumTex_{};
+    Extent2D ptAccumExtent_{0u, 0u};
     u32 ptAccumSampleCount_ = 0u;
+    PtAccumKey ptAccumKey_{};
+
     u32 shadowMapResolution_ = 1024u;
     u32 frameCounter_ = 0u;
     PickResult lastPickResult_{};
+    FrameGraphStats lastFrameGraphStats_{};
 };
 
 } // namespace cyveyl::renderer
