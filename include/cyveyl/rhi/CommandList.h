@@ -4,6 +4,7 @@
 #include "cyveyl/rhi/Resources.h"
 
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace cyveyl::rhi {
@@ -104,7 +105,11 @@ public:
 
     virtual void pushConstants(const void* data, u32 sizeBytes, u32 offsetBytes = 0u) = 0;
 
+    // Pushes a whole struct. Pointers are excluded so that pushConstants(&pc, sizeof(pc)) selects
+    // the (data, size) overload above instead of silently pushing the pointer value at offset
+    // sizeof(pc).
     template <typename T>
+        requires(!std::is_pointer_v<T>)
     void pushConstants(const T& value, u32 offsetBytes = 0u) {
         pushConstants(&value, static_cast<u32>(sizeof(T)), offsetBytes);
     }

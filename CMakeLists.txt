@@ -11,6 +11,7 @@ option(CYVEYL_BUILD_MEASUREMENTS "Build Cyveyl GPU timestamp measurement benchma
 option(CYVEYL_ENABLE_VALIDATION "Enable Vulkan Validation Layers by default in tests/debug builds" ON)
 option(CYVEYL_ENABLE_SLANG_RUNTIME "Enable optional in-process libslang runtime hot-reload if found" OFF)
 option(CYVEYL_SANITIZE_ADDRESS "Enable AddressSanitizer/UBSan for validation builds" OFF)
+option(CYVEYL_ENABLE_NEURAL "Build the experimental Cyveyl::Neural inference runtime (docs/NeuralRenderingPlan.md)" OFF)
 
 include(cmake/SlangShaders.cmake)
 
@@ -221,6 +222,34 @@ if(TARGET Cyprisme::Gltf)
     cyveyl_apply_strict_warnings(CyveylGltf)
     cyveyl_apply_sanitizer(CyveylGltf)
     list(APPEND CYVEYL_EXPORT_TARGETS CyveylGltf)
+endif()
+
+# ---------------------------------------------------------------------------
+# Cyveyl::Neural — Experimental neural inference runtime (opt-in, CYVEYL_ENABLE_NEURAL)
+# Cross-vendor only: VK_KHR_cooperative_matrix with ScalarF16 / ScalarF32 fallbacks.
+# ---------------------------------------------------------------------------
+if(CYVEYL_ENABLE_NEURAL)
+    add_library(CyveylNeural STATIC
+        src/neural/ReferenceExecutor.cpp
+        src/neural/NeuralRuntime.cpp
+    )
+    add_library(Cyveyl::Neural ALIAS CyveylNeural)
+    set_target_properties(CyveylNeural PROPERTIES
+        EXPORT_NAME Neural
+        DEBUG_POSTFIX "d"
+        CXX_EXTENSIONS OFF
+        POSITION_INDEPENDENT_CODE ON
+    )
+    target_compile_features(CyveylNeural PUBLIC cxx_std_20)
+    target_link_libraries(CyveylNeural PUBLIC Cyveyl::Core)
+    target_compile_definitions(CyveylNeural PUBLIC CYVEYL_HAS_NEURAL=1)
+    target_include_directories(CyveylNeural
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    cyveyl_apply_strict_warnings(CyveylNeural)
+    cyveyl_apply_sanitizer(CyveylNeural)
+    list(APPEND CYVEYL_EXPORT_TARGETS CyveylNeural)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -509,6 +538,34 @@ if(CYVEYL_HAS_SLANGC)
         "${_spv_ae_hist_cs}" "${_spv_ae_red_cs}"
         "${_spv_lightshafts_cs}" "${_spv_fxaa_lens_cs}"
     )
+
+    # Cyveyl Neural kernels (opt-in): one SPIR-V per op and storage variant.
+    if(CYVEYL_ENABLE_NEURAL)
+        set(_nn_dir "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/neural")
+        set(_nn_deps "${_nn_dir}/NnCommon.slang")
+        foreach(_nn_prec F32 F16)
+            set(_nn_defines)
+            if(_nn_prec STREQUAL "F16")
+                set(_nn_defines DEFINES CYV_NN_F16=1)
+            endif()
+            set(_nn_out "${_cyveyl_shader_out_dir}/NnConv2d${_nn_prec}.cs.spv")
+            cyveyl_compile_slang_shader(SOURCE "${_nn_dir}/NnConvScalar.slang" ENTRY csNnConv2d STAGE compute
+                OUTPUT "${_nn_out}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_nn_deps} ${_nn_defines})
+            list(APPEND _cyveyl_spv_outputs "${_nn_out}")
+            foreach(_nn_op Add Mul Clamp Concat PixelShuffle PixelUnshuffle UpsampleBilinear2x AvgPool2x2 MaxPool2x2)
+                set(_nn_out "${_cyveyl_shader_out_dir}/NnEltwise${_nn_op}${_nn_prec}.cs.spv")
+                cyveyl_compile_slang_shader(SOURCE "${_nn_dir}/NnEltwise.slang" ENTRY csNn${_nn_op} STAGE compute
+                    OUTPUT "${_nn_out}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_nn_deps} ${_nn_defines})
+                list(APPEND _cyveyl_spv_outputs "${_nn_out}")
+            endforeach()
+        endforeach()
+        set(_nn_out "${_cyveyl_shader_out_dir}/NnConv2dCoopMatF16.cs.spv")
+        cyveyl_compile_slang_shader(SOURCE "${_nn_dir}/NnConvCoopMat.slang" ENTRY csNnConv2dCoopMat STAGE compute
+            OUTPUT "${_nn_out}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_nn_deps}
+            DEFINES CYV_NN_F16=1 CAPABILITIES spvCooperativeMatrixKHR)
+        list(APPEND _cyveyl_spv_outputs "${_nn_out}")
+    endif()
+
     add_custom_target(cyveyl_shaders ALL DEPENDS ${_cyveyl_spv_outputs} ${_cyveyl_spv_test_outputs})
     # Runtime SPIR-V for consumers (test-only modules are not installed)
     install(FILES ${_cyveyl_spv_outputs} DESTINATION ${CYVEYL_INSTALL_SPIRV_DIR})
@@ -584,6 +641,12 @@ if(CYVEYL_BUILD_TESTS)
     cyveyl_add_test(cyveyl_extension_hook_regression tests/ExtensionHookRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_aaa_features_v07_regression tests/AaaFeaturesV07Regression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_upload_formats_regression tests/UploadAndFormatsRegression.cpp)
+    if(CYVEYL_ENABLE_NEURAL)
+        cyveyl_add_test(cyveyl_neural_contracts tests/NeuralContracts.cpp Cyveyl::Neural)
+        set_tests_properties(cyveyl_neural_contracts PROPERTIES LABELS "cpu;neural")
+        cyveyl_add_test(cyveyl_neural_op_parity_regression tests/NeuralOpParityRegression.cpp Cyveyl::Neural)
+        set_tests_properties(cyveyl_neural_op_parity_regression PROPERTIES LABELS "gpu;neural")
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------

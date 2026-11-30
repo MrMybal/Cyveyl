@@ -130,8 +130,8 @@ int main() {
     }
 
     // 2. Create Compute & Graphics (Dynamic Rendering) pipelines
-    auto computePipeRes = device->createComputePipeline(
-        rhi::ComputePipelineDesc{csHandleRes.value(), "Cyveyl.TestComputeFill"});
+    auto computePipeRes = device->createComputePipeline(rhi::ComputePipelineDesc{
+        .computeShader = csHandleRes.value(), .debugName = "Cyveyl.TestComputeFill"});
     CYVEYL_CHECK(computePipeRes.hasValue());
 
     rhi::GraphicsPipelineDesc gfxDesc{};

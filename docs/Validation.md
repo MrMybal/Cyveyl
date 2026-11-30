@@ -23,6 +23,20 @@ All GPU tests run headless with **Vulkan Validation Layers (`VK_LAYER_KHRONOS_va
 | `cyveyl_aaa_features_v07_regression` | `tests/AaaFeaturesV07Regression.cpp` | Single-pass Stereo VR (`VK_KHR_multiview` + `VK_KHR_fragment_shading_rate` VRS), Hi-Z Screen-Space Reflections (SSR), GPU Texture Mip-Feedback Streaming, 256-bin Histogram Auto-Exposure, Volumetric Light Shafts, FXAA 3.11 + Lens FX, exact intra-frame Two-Pass Hi-Z occlusion rescue (`99.00 dB`), Multi-Threaded CommandList Recording (`99.00 dB`), and GPU Crash Breadcrumbs/Checkpoints. |
 | `cyveyl_upload_formats_regression` | `tests/UploadAndFormatsRegression.cpp` | Staged buffer/texture uploads and supported texture formats. |
 
+### Experimental neural inference tests (`-DCYVEYL_ENABLE_NEURAL=ON`, 2 extra targets, label `neural`)
+
+| Target | Source | What It Validates |
+| :--- | :--- | :--- |
+| `cyveyl_neural_contracts` | `tests/NeuralContracts.cpp` | CPU only: exact f32 ↔ f16 conversion (special values, ties-to-even, subnormals, exhaustive round trip, nearest-value property), tensor / Conv2d / element-wise shape rules, hand-computed `ReferenceExecutor` results and f16 storage emulation, kernel-variant selection from synthetic capabilities. |
+| `cyveyl_neural_op_parity_regression` | `tests/NeuralOpParityRegression.cpp` | Every op × every supported variant (`CoopMatF16`, `ScalarF16`, `ScalarF32`) against the CPU reference with reproducible random inputs: ScalarF32 within `1e-4 + 1e-4·|ref|`, f16 variants within 1 f16 ulp, CoopMat vs ScalarF16 within 2 ulp; a capability-supported variant must load; rejections of bad shapes / types; Conv2d 3×3 32→32 1920×1080 timing; 0 validation errors. `CYVEYL_TEST_DEVICE_INDEX`, `CYVEYL_NEURAL_FORCE_VARIANT`, `CYVEYL_NEURAL_SKIP_PERF` select the GPU / variant / skip the timing. |
+
+Neural N0 measurements (median, Conv2d 3×3 32→32, 1920×1080, bias, one submission per dispatch, validation layers on):
+
+| GPU | CoopMatF16 | ScalarF16 | ScalarF32 |
+| :--- | ---: | ---: | ---: |
+| NVIDIA GeForce RTX 3090 (driver 610.47) | 5.97 ms | 15.6 ms | 25.7 ms |
+| AMD Radeon iGPU (driver 25.10) | 381 ms | 885 ms | 1957 ms |
+
 ## External Consumer Package Test (`examples/ExternalExtensionPlugin`)
 
 Compiles and runs a standalone downstream CMake project against the installed `build/install` SDK using `find_package(Cyveyl CONFIG REQUIRED)`, `Cyveyl::Cyveyl`, `Cyveyl_SLANG_INCLUDE_DIRS`, an external `IRenderExtension` importing `Bindless` & `Camera`, and `.bmp` / `.ppm` / `.hdr` frame capture:

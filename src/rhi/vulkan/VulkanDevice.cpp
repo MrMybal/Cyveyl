@@ -397,8 +397,14 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     // Query properties and dynamic hardware capabilities
     VkPhysicalDeviceVulkan12Properties props12{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+    VkPhysicalDeviceVulkan11Properties props11{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES};
+    VkPhysicalDeviceVulkan13Properties props13{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
     VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     props2.pNext = &props12;
+    props12.pNext = &props11;
+    props11.pNext = &props13;
     vkGetPhysicalDeviceProperties2(physicalDevice_, &props2);
 
     const auto devExts = enumerateDeviceExtensions(physicalDevice_);
@@ -424,6 +430,7 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
         hasExtension(devExts, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     const bool extSwapchain =
         !headless_ && hasExtension(devExts, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    const bool extCoopMatrix = hasExtension(devExts, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
 
     // Query optional RT/OMM/CLAS/SER/Multiview properties
     VkPhysicalDeviceMultiviewProperties propsMultiview{
@@ -503,6 +510,8 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT};
     VkPhysicalDeviceFragmentShadingRateFeaturesKHR queryFsr{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR queryCoopMatrix{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
 
     if (extRayQuery) {
         appendQuery(&queryRayQuery, queryRayQuery.pNext);
@@ -528,6 +537,9 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     }
     if (extFsr) {
         appendQuery(&queryFsr, queryFsr.pNext);
+    }
+    if (extCoopMatrix) {
+        appendQuery(&queryCoopMatrix, queryCoopMatrix.pNext);
     }
 
     vkGetPhysicalDeviceFeatures2(physicalDevice_, &query2);
@@ -600,6 +612,65 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     capabilities_.hasFragmentShadingRate =
         extFsr && queryFsr.pipelineFragmentShadingRate == VK_TRUE;
     capabilities_.hasDiagnosticCheckpoints = extCheckpoints;
+
+    // Compute numerics & matrix units (Cyveyl Neural)
+    capabilities_.hasShaderFloat16 = (query12.shaderFloat16 == VK_TRUE);
+    capabilities_.hasVulkanMemoryModel = (query12.vulkanMemoryModel == VK_TRUE &&
+                                          query12.vulkanMemoryModelDeviceScope == VK_TRUE);
+    capabilities_.subgroupSize = props11.subgroupSize;
+    capabilities_.minSubgroupSize =
+        props13.minSubgroupSize != 0u ? props13.minSubgroupSize : props11.subgroupSize;
+    capabilities_.maxSubgroupSize =
+        props13.maxSubgroupSize != 0u ? props13.maxSubgroupSize : props11.subgroupSize;
+    capabilities_.hasSubgroupSizeControl =
+        query13.subgroupSizeControl == VK_TRUE && query13.computeFullSubgroups == VK_TRUE &&
+        (props13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u;
+    capabilities_.hasCooperativeMatrixKhr =
+        extCoopMatrix && queryCoopMatrix.cooperativeMatrix == VK_TRUE &&
+        vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR != nullptr;
+    capabilities_.cooperativeMatrixShapes.clear();
+    if (capabilities_.hasCooperativeMatrixKhr) {
+        u32 shapeCount = 0u;
+        vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(physicalDevice_, &shapeCount, nullptr);
+        std::vector<VkCooperativeMatrixPropertiesKHR> shapes(
+            shapeCount, VkCooperativeMatrixPropertiesKHR{
+                            VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
+        if (shapeCount > 0u) {
+            vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(physicalDevice_, &shapeCount,
+                                                              shapes.data());
+        }
+        auto toNumeric = [](VkComponentTypeKHR t) {
+            switch (t) {
+            case VK_COMPONENT_TYPE_FLOAT16_KHR: return NumericType::F16;
+            case VK_COMPONENT_TYPE_FLOAT32_KHR: return NumericType::F32;
+            case VK_COMPONENT_TYPE_FLOAT64_KHR: return NumericType::F64;
+            case VK_COMPONENT_TYPE_BFLOAT16_KHR: return NumericType::BF16;
+            case VK_COMPONENT_TYPE_SINT8_KHR: return NumericType::I8;
+            case VK_COMPONENT_TYPE_UINT8_KHR: return NumericType::U8;
+            case VK_COMPONENT_TYPE_SINT16_KHR: return NumericType::I16;
+            case VK_COMPONENT_TYPE_UINT16_KHR: return NumericType::U16;
+            case VK_COMPONENT_TYPE_SINT32_KHR: return NumericType::I32;
+            case VK_COMPONENT_TYPE_UINT32_KHR: return NumericType::U32;
+            case VK_COMPONENT_TYPE_SINT64_KHR: return NumericType::I64;
+            case VK_COMPONENT_TYPE_UINT64_KHR: return NumericType::U64;
+            default: return NumericType::Unknown;
+            }
+        };
+        for (u32 i = 0u; i < shapeCount; ++i) {
+            const VkCooperativeMatrixPropertiesKHR& s = shapes[i];
+            CooperativeMatrixShape shape{};
+            shape.m = s.MSize;
+            shape.n = s.NSize;
+            shape.k = s.KSize;
+            shape.aType = toNumeric(s.AType);
+            shape.bType = toNumeric(s.BType);
+            shape.cType = toNumeric(s.CType);
+            shape.resultType = toNumeric(s.ResultType);
+            shape.saturatingAccumulation = (s.saturatingAccumulation == VK_TRUE);
+            shape.subgroupScope = (s.scope == VK_SCOPE_SUBGROUP_KHR);
+            capabilities_.cooperativeMatrixShapes.push_back(shape);
+        }
+    }
     capabilities_.hasTextureCompressionBc = (query2.features.textureCompressionBC == VK_TRUE);
     capabilities_.hasTextureCompressionAstc =
         (query2.features.textureCompressionASTC_LDR == VK_TRUE);
@@ -750,6 +821,9 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     enable12.timelineSemaphore = VK_TRUE;
     enable12.bufferDeviceAddress = VK_TRUE;
     enable12.drawIndirectCount = query12.drawIndirectCount;
+    // Required by SPIR-V that uses cooperative matrices (Slang emits VulkanMemoryModel).
+    enable12.vulkanMemoryModel = query12.vulkanMemoryModel;
+    enable12.vulkanMemoryModelDeviceScope = query12.vulkanMemoryModelDeviceScope;
 
     VkPhysicalDeviceVulkan13Features enable13{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
@@ -757,6 +831,8 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     enable13.dynamicRendering = VK_TRUE;
     enable13.maintenance4 = query13.maintenance4;
     enable13.shaderDemoteToHelperInvocation = query13.shaderDemoteToHelperInvocation;
+    enable13.subgroupSizeControl = query13.subgroupSizeControl;
+    enable13.computeFullSubgroups = query13.computeFullSubgroups;
 
     enable2.pNext = &enable11;
     enable11.pNext = &enable12;
@@ -785,6 +861,8 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT};
     VkPhysicalDeviceFragmentShadingRateFeaturesKHR enableFsr{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR enableCoopMatrix{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
 
     if (capabilities_.hasRayQuery) {
         enabledDeviceExts.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
@@ -837,6 +915,11 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     }
     if (capabilities_.hasDiagnosticCheckpoints) {
         enabledDeviceExts.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+    }
+    if (capabilities_.hasCooperativeMatrixKhr) {
+        enabledDeviceExts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        enableCoopMatrix.cooperativeMatrix = VK_TRUE;
+        appendEnable(&enableCoopMatrix, enableCoopMatrix.pNext);
     }
 
     VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
@@ -2107,6 +2190,29 @@ Result<PipelineHandle> VulkanDevice::createComputePipeline(const ComputePipeline
     stageInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     stageInfo.module = shader.module;
     stageInfo.pName = shader.entryPoint.c_str();
+
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo requiredSubgroup{
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+    if (desc.requiredSubgroupSize != 0u || desc.requireFullSubgroups) {
+        if (!capabilities_.hasSubgroupSizeControl) {
+            return Result<PipelineHandle>::error(
+                StatusCode::UnsupportedFeature,
+                "Compute pipeline requests subgroup size control (unsupported on this device)");
+        }
+        if (desc.requiredSubgroupSize != 0u) {
+            if (desc.requiredSubgroupSize < capabilities_.minSubgroupSize ||
+                desc.requiredSubgroupSize > capabilities_.maxSubgroupSize) {
+                return Result<PipelineHandle>::error(
+                    StatusCode::UnsupportedFeature,
+                    "Requested compute subgroup size outside [minSubgroupSize, maxSubgroupSize]");
+            }
+            requiredSubgroup.requiredSubgroupSize = desc.requiredSubgroupSize;
+            stageInfo.pNext = &requiredSubgroup;
+        }
+        if (desc.requireFullSubgroups) {
+            stageInfo.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+        }
+    }
 
     VkComputePipelineCreateInfo pipeInfo{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     pipeInfo.stage = stageInfo;

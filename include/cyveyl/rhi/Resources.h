@@ -389,6 +389,11 @@ struct ShaderDesc {
 struct ComputePipelineDesc {
     ShaderHandle computeShader{};
     std::string debugName;
+    // 0 = driver default. Otherwise requires DeviceCapabilities::hasSubgroupSizeControl and a
+    // value in [minSubgroupSize, maxSubgroupSize]; pipeline creation fails explicitly if not.
+    u32 requiredSubgroupSize = 0u;
+    // VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT (needs hasSubgroupSizeControl).
+    bool requireFullSubgroups = false;
 };
 
 struct GraphicsPipelineDesc {

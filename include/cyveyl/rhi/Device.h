@@ -26,6 +26,36 @@ enum class ValidationSeverity : u8 {
 using ValidationCallback =
     std::function<void(ValidationSeverity severity, std::string_view message)>;
 
+// Scalar component types reported for cooperative matrix tile shapes.
+enum class NumericType : u8 {
+    Unknown = 0,
+    F16,
+    F32,
+    F64,
+    BF16,
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+};
+
+// One supported VK_KHR_cooperative_matrix shape: D (MxN, resultType) = A (MxK) * B (KxN) + C (MxN).
+struct CooperativeMatrixShape {
+    u32 m = 0u;
+    u32 n = 0u;
+    u32 k = 0u;
+    NumericType aType = NumericType::Unknown;
+    NumericType bType = NumericType::Unknown;
+    NumericType cType = NumericType::Unknown;
+    NumericType resultType = NumericType::Unknown;
+    bool saturatingAccumulation = false;
+    bool subgroupScope = true; // VK_SCOPE_SUBGROUP_KHR (the only scope used by Cyveyl)
+};
+
 struct DeviceCapabilities {
     u32 apiVersionMajor = 0u;
     u32 apiVersionMinor = 0u;
@@ -64,6 +94,18 @@ struct DeviceCapabilities {
     bool hasTextureCompressionAstc = false;
     u32 maxOpacity2StateSubdivisionLevel = 0u;
     u32 maxClusterGeometryIndex = 0u;
+
+    // Compute numerics & matrix units (probed for Cyveyl Neural, enabled whenever present).
+    // VK_KHR_cooperative_matrix is the cross-vendor Khronos extension; vendor-specific matrix
+    // extensions (VK_NV_cooperative_vector / VK_NV_cooperative_matrix*) are never enabled.
+    bool hasShaderFloat16 = false;
+    bool hasVulkanMemoryModel = false; // vulkanMemoryModel + vulkanMemoryModelDeviceScope
+    u32 subgroupSize = 0u;             // default subgroup size
+    u32 minSubgroupSize = 0u;
+    u32 maxSubgroupSize = 0u;
+    bool hasSubgroupSizeControl = false; // subgroupSizeControl + computeFullSubgroups (compute)
+    bool hasCooperativeMatrixKhr = false;
+    std::vector<CooperativeMatrixShape> cooperativeMatrixShapes;
 
     // Queue capabilities
     bool hasDedicatedComputeQueue = false;
