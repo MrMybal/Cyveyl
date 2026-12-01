@@ -16,7 +16,8 @@ namespace cyveyl::rhi::vk {
 namespace {
 
 constexpr u32 kPipelineCacheFileMagic = 0x43505643u; // "CVPC"
-constexpr u32 kPipelineCacheFileVersion = 1u;
+// Version 2 (Cyveyl 2.0): caches written by 1.x hold pipelines of the former frame and are ignored.
+constexpr u32 kPipelineCacheFileVersion = 2u;
 
 struct PipelineCacheDiskHeader {
     u32 magic = kPipelineCacheFileMagic;

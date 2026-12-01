@@ -1,8 +1,9 @@
 # Cyveyl in Cyngine's frame: what changed for dependent libraries
 
-Cyveyl uses the frame, unit and maths of every Cyngine library since migration phase 2 (CySkalyr
-0.8, CySokl 0.2, Cyprisme 0.4). This page is for the libraries built on Cyveyl (CyVekyr, CyNebyr):
-what their code must now assume, and what changed in the API.
+Cyveyl **2.0.0** uses the frame, unit and maths of every Cyngine library (CySkalyr 0.10, CySokl 0.2,
+Cyprisme 0.5). This page is for the libraries built on Cyveyl (CyVekyr, CyNebyr): what their code must
+now assume, and what changed in the API since 1.x. `find_package(Cyveyl 2.0)` finds the three
+dependencies itself.
 
 ## Conventions
 
@@ -17,8 +18,10 @@ what their code must now assume, and what changed in the API.
 | Front faces | `cross(b - a, c - a)` points out of the surface: vertices clockwise seen from the front. `rhi::GraphicsPipelineDesc::frontFace` defaults to `FrontFace::Clockwise` |
 | Angles | radians; a positive rotation about +Z turns +X toward +Y (a positive yaw turns right) |
 
-Assets from Cyprisme 0.4 (format 2.0) are already in this frame. glTF files are converted by
-Cyprisme's importer; nothing else in Cyveyl converts frames.
+Assets of Cyprisme format 2.0 are already in this frame. glTF files are converted by Cyprisme's
+importer; nothing else in Cyveyl converts frames. Assets of format 1.x (metres, +Y up) are refused by
+Cyprisme's reader and by `GpuScene::uploadAsset`: re-cook them. Pipeline-cache files written by
+Cyveyl 1.x are ignored (cache format 2) and rebuilt.
 
 ## Photometry (unchanged units)
 

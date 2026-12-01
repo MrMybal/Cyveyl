@@ -4,7 +4,7 @@
 
 ## Distribution actuelle
 
-La version **1.0.0** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **15 suites de tests CTest automatisées**. Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
+La version **2.0.0** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **19 suites de tests CTest automatisées**. Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
 
 ### Périmètre & notes
 
@@ -13,6 +13,36 @@ La version **1.0.0** est distribuée sous forme de sources avec export CMake com
 - Les toolchains externes `Cyprisme` et `Slang` doivent être installées avant une compilation hors ligne (zéro téléchargement pendant le configure CMake).
 
 Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pour les signalements.
+
+## 2.0.0 — Socle Cyngine : maths CySkalyr, repère de Cyngine et centimètres
+
+Version incompatible : Cyveyl utilise désormais les types, les maths, le repère et l'unité de toutes
+les bibliothèques Cyngine. Les applications et les extensions de rendu écrites pour la 1.x doivent
+être portées ; voir [`docs/CyngineFrameMigration.md`](docs/CyngineFrameMigration.md).
+
+- **Dépendances** : CySokl **0.2**, CySkalyr **0.10** et Cyprisme **0.5** (`find_package(Cyveyl)` les
+  trouve). CySkalyr et CySokl statiques ou partagés, la même variante pour les deux.
+- **Types** : chaque type public est un type CySkalyr écrit en entier (`cyskalyr::Vec3`,
+  `cyskalyr::DVec3`, `cyskalyr::Mat4`, `cyskalyr::Frustum`...). `cyprisme/math` et
+  `cyveyl/neural/Half.h` disparaissent (demi-flottants : `cyskalyr/extra/Half.h`).
+- **Repère et unités** : +X devant, +Y à droite, +Z en haut, main gauche ; 1 unité = 1 cm pour toutes
+  les longueurs ; l'espace vue est le repère de la caméra (la profondeur est `view.x`) ; profondeur
+  inversée infinie dans l'espace de découpe natif de Vulkan ; faces avant dans le sens horaire
+  (`FrontFace::Clockwise` par défaut).
+- **Photométrie** inchangée et documentée sur chaque champ d'intensité : candela (point, spot,
+  sphère), lux (soleil), nits (lumières rectangulaires, émission).
+- **API** : `LightDesc::angularRadius` (soleil) séparé de `radius` ; `PlanetaryBodyDesc::radius` et
+  `atmosphereHeight` en cm ; `Camera::setSectorPosition(SectorCoord, Vec3, f64)` ; distances du
+  brouillard, de la profondeur de champ, du SSR, du DDGI, de la diffusion sous-surfacique, de la
+  transmission et de l'instancing massif en cm.
+- **Formats** : les fichiers Cyprisme de format 1.x (mètres, +Y en haut) sont refusés par Cyprisme 0.5
+  et par `GpuScene::uploadAsset` ; les caches de pipelines écrits par la 1.x sont ignorés (format de
+  cache 2).
+- **Corrections** : les niveaux de détail des meshlets viennent des nœuds du graphe de clusters (des
+  meshlets plus grossiers étaient dessinés par-dessus le LOD 0) ; la passe de visibilité translucide
+  garde le fragment translucide le plus proche, quel que soit l'ordre de dessin ; compilation Linux
+  (GCC) et Android.
+- **Expérimental** : runtime d'inférence `Cyveyl::Neural` (jalon N0).
 
 ## 1.0.0 — Cœur de Rendu Production Complet & Architecture d'Extensions Externes
 

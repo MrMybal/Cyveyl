@@ -6,7 +6,7 @@ All GPU tests run headless with **Vulkan Validation Layers (`VK_LAYER_KHRONOS_va
 
 | Target | Source | What It Validates |
 | :--- | :--- | :--- |
-| `cyveyl_contracts` | `tests/Contracts.cpp` | Pure CPU contracts: version `1.0.0`, types, SPIR-V reflection, RenderGraph cycle detection, dead-pass culling, Sync2 barriers, VRAM aliasing. |
+| `cyveyl_contracts` | `tests/Contracts.cpp` | Pure CPU contracts: version `2.0.0`, types, SPIR-V reflection, RenderGraph cycle detection, dead-pass culling, Sync2 barriers, VRAM aliasing. |
 | `cyveyl_rhi_headless_regression` | `tests/RhiHeadlessRegression.cpp` | Live Vulkan 1.3/1.4 headless execution: BDA compute, BindlessHeap, Dynamic Rendering, VRAM aliasing savings, GpuProfiler timestamps, Slang hot-reload. |
 | `cyveyl_visibility_buffer_regression` | `tests/VisibilityBufferRegression.cpp` | `Cyprisme::Runtime` asset rendering, LWC 10M-meter offset, Frustum + Normal Cone + Hi-Z occlusion culling, Mesh Shader vs Compute/Indirect pixel parity. |
 | `cyveyl_material_bsdf_regression` | `tests/MaterialBsdfRegression.cpp` | **White Furnace Test** (`< 1%` energy conservation error across OpenPBR dielectrics, EON diffuse, F82 conductors, coated slabs) + Pure Raster PBR render. |
@@ -42,7 +42,7 @@ Neural N0 measurements (median, Conv2d 3×3 32→32, 1920×1080, bias, one submi
 Compiles and runs a standalone downstream CMake project against the installed `build/install` SDK using `find_package(Cyveyl CONFIG REQUIRED)`, `Cyveyl::Cyveyl`, `Cyveyl_SLANG_INCLUDE_DIRS`, an external `IRenderExtension` importing `Bindless` & `Camera`, and `.bmp` / `.ppm` / `.hdr` frame capture:
 
 ```powershell
-cmake -S examples/ExternalExtensionPlugin -B build/external-consumer-test -DCMAKE_PREFIX_PATH="$env:CYPRISME_PREFIX;$((Resolve-Path build/install).Path)"
+cmake -S examples/ExternalExtensionPlugin -B build/external-consumer-test -DCMAKE_PREFIX_PATH="$env:CYPRISME_PREFIX;$env:CYSKALYR_PREFIX;$env:CYSOKL_PREFIX;$((Resolve-Path build/install).Path)"
 cmake --build build/external-consumer-test --config Release
 ./build/external-consumer-test/Release/cyveyl_external_extension_demo.exe
 ```

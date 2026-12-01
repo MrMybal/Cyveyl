@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <string>
 
 namespace cyveyl::scene {
 
@@ -60,7 +61,16 @@ struct FlattenedMesh {
     u32 vertexCount = 0u;
 };
 
+// First Cyprisme format in Cyngine's frame and unit (+X forward, +Z up, left-handed, centimetres).
+constexpr u16 kCyngineFrameFormatMajor = 2u;
+
 Status flattenAsset(const cyprisme::CyprismeAsset& asset, FlattenedMesh& out) {
+    if (asset.formatMajor < kCyngineFrameFormatMajor) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "CyprismeAsset of format " + std::to_string(asset.formatMajor) + "." +
+                                 std::to_string(asset.formatMinor) +
+                                 " (metres, +Y up) is refused: re-cook it with Cyprisme 0.5");
+    }
     if (asset.pages.empty()) {
         return Status::error(StatusCode::InvalidArgument,
                              "CyprismeAsset has no resident meshlet pages");

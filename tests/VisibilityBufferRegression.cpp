@@ -164,6 +164,15 @@ int main() {
     auto sphereMesh = gpuScene.uploadAsset(sphereCooked.value().asset, "TestSphere");
     auto wallMesh = gpuScene.uploadAsset(wallCooked.value().asset, "OccluderWall");
     CYVEYL_CHECK(sphereMesh.hasValue() && wallMesh.hasValue());
+    {
+        // Format 1.x assets (metres, +Y up) are refused rather than drawn in the wrong frame.
+        cyprisme::CyprismeAsset former = sphereCooked.value().asset;
+        former.formatMajor = 1u;
+        former.formatMinor = 4u;
+        const auto refused = gpuScene.uploadAsset(former, "FormerFormat");
+        CYVEYL_CHECK(!refused.hasValue());
+        CYVEYL_CHECK(gpuScene.meshCount() == 2u);
+    }
 
     // Instance 0: Foreground visible sphere on the left (unobstructed, many meshlets!)
     CYVEYL_CHECK(gpuScene.addInstance({sphereMesh.value(), {-kLwcOffset, kLwcOffset - 140.0, 0.0},

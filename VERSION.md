@@ -4,7 +4,7 @@
 
 ## Current distribution
 
-Version **1.0.0** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 15 automated CTest suites. The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
+Version **2.0.0** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 19 automated CTest suites. The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
 
 ### Current scope & notes
 
@@ -13,6 +13,32 @@ Version **1.0.0** is distributed as source with CMake package export (`find_pack
 - External `Cyprisme` and `Slang` toolchains must be installed before building offline (zero network downloads at configure time).
 
 Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
+
+## 2.0.0 — Cyngine Foundation: CySkalyr Maths, Cyngine's Frame and Centimetres
+
+Breaking release: Cyveyl now uses the types, maths, frame and unit shared by every Cyngine library.
+Applications and render extensions written for 1.x must be ported; see
+[`docs/CyngineFrameMigration.md`](docs/CyngineFrameMigration.md).
+
+- **Dependencies**: CySokl **0.2**, CySkalyr **0.10** and Cyprisme **0.5** (`find_package(Cyveyl)` finds
+  them). Static or shared CySkalyr/CySokl, one flavour for both.
+- **Types**: every public type is a CySkalyr type written out (`cyskalyr::Vec3`, `cyskalyr::DVec3`,
+  `cyskalyr::Mat4`, `cyskalyr::Frustum`...). `cyprisme/math` and `cyveyl/neural/Half.h` are gone (half
+  floats: `cyskalyr/extra/Half.h`).
+- **Frame and units**: +X forward, +Y right, +Z up, left-handed; 1 unit = 1 cm for every length; view
+  space is the camera's own frame (depth is `view.x`); reversed infinite depth in Vulkan's native clip
+  space; front faces are clockwise (`FrontFace::Clockwise` is the pipeline default).
+- **Photometry** unchanged and documented on every intensity field: candela (point, spot, sphere),
+  lux (sun), nits (rect lights, emission).
+- **API**: `LightDesc::angularRadius` (sun) split from `radius`; `PlanetaryBodyDesc::radius` and
+  `atmosphereHeight` in cm; `Camera::setSectorPosition(SectorCoord, Vec3, f64)`; fog, DoF, SSR, DDGI,
+  subsurface, transmission and massive-instancing distances in cm.
+- **Formats**: Cyprisme files of format 1.x (metres, +Y up) are refused by Cyprisme 0.5 and by
+  `GpuScene::uploadAsset`; pipeline-cache files written by 1.x are ignored (cache format 2).
+- **Fixes**: meshlet LOD levels come from the cluster DAG nodes (coarser meshlets were drawn over LOD 0);
+  the translucent visibility pass keeps the nearest translucent fragment whatever the drawing order;
+  Linux (GCC) and Android builds.
+- **Experimental**: `Cyveyl::Neural` inference runtime (milestone N0).
 
 ## 1.0.0 — Complete Production Rendering Core & External Extension Architecture
 
