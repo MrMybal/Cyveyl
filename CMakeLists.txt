@@ -16,7 +16,7 @@ option(CYVEYL_ENABLE_NEURAL "Build the experimental Cyveyl::Neural inference run
 include(cmake/SlangShaders.cmake)
 
 # Consume Cyprisme::Runtime as the single geometry source of truth (zero duplication)
-find_package(Cyprisme 0.4 CONFIG REQUIRED)
+find_package(Cyprisme 0.5 CONFIG REQUIRED)
 if(NOT DEFINED Cyprisme_SHADERS_DIR)
     get_filename_component(_cyprisme_prefix "${Cyprisme_DIR}/../../.." ABSOLUTE)
     set(Cyprisme_SHADERS_DIR "${_cyprisme_prefix}/share/Cyprisme/shaders")
@@ -30,7 +30,7 @@ message(STATUS "Cyveyl: Found Cyprisme shaders at ${Cyprisme_SHADERS_DIR}")
 # Cyngine foundation: CySokl (base types) and CySkalyr (deterministic maths). Use one flavour,
 # static or shared, for both prefixes: a shared CySkalyr requires a shared CySokl.
 find_package(CySokl 0.2 CONFIG REQUIRED)
-find_package(CySkalyr 0.8 CONFIG REQUIRED)
+find_package(CySkalyr 0.10 CONFIG REQUIRED)
 get_target_property(CYVEYL_CYSKALYR_TYPE CySkalyr::CySkalyr TYPE)
 message(STATUS "Cyveyl: CySkalyr ${CySkalyr_VERSION} (${CYVEYL_CYSKALYR_TYPE}), CySokl ${CySokl_VERSION}")
 

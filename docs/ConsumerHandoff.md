@@ -20,7 +20,7 @@ target_compile_definitions(MyViewportApp PRIVATE
 )
 ```
 Configure with `CMAKE_PREFIX_PATH="<Cyprisme>/build/install;<CySkalyr>/build/install;<CySokl>/build/install;<Cyveyl>/build/install"`
-(CySkalyr 0.8 and CySokl 0.2, in the flavour Cyveyl was built with: static, or shared for both).
+(CySkalyr 0.10 and CySokl 0.2, in the flavour Cyveyl was built with: static, or shared for both).
 
 ## 3. Minimal C++20 Headless Viewport Embedding
 ```cpp
