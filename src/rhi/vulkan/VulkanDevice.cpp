@@ -2858,7 +2858,7 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
         VkAccelerationStructureGeometryKHR vg{
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
         vg.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-        vg.flags = g.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0u;
+        vg.flags = g.opaque ? static_cast<VkGeometryFlagsKHR>(VK_GEOMETRY_OPAQUE_BIT_KHR) : 0u;
         vg.geometry.triangles.sType =
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
         vg.geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
@@ -3378,7 +3378,7 @@ Result<AccelerationStructureHandle> VulkanDevice::createClasBlas(const ClasBlasD
         dst.opacityMicromapIndexType = 0u;
         dst.baseGeometryIndexAndGeometryFlags.geometryIndex = c;
         dst.baseGeometryIndexAndGeometryFlags.geometryFlags =
-            cl.opaque ? VK_CLUSTER_ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT_NV : 0u;
+            cl.opaque ? static_cast<u32>(VK_CLUSTER_ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT_NV) : 0u;
         dst.indexBufferStride = static_cast<u16>(desc.indexStrideBytes);
         dst.vertexBufferStride = static_cast<u16>(desc.vertexStride);
         dst.indexBuffer = iBaseAddr + static_cast<u64>(cl.triangleOffset) * desc.indexStrideBytes;
@@ -3625,7 +3625,8 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
         vi.mask = inst.mask;
         vi.instanceShaderBindingTableRecordOffset = 0u;
         vi.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
-                   (inst.forceOpaque ? VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR : 0u);
+                   (inst.forceOpaque ? static_cast<VkGeometryInstanceFlagsKHR>(VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR)
+                                      : 0u);
         vi.accelerationStructureReference = blasAddr;
         vkInstances.push_back(vi);
     }
@@ -3668,7 +3669,9 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
     buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
     buildInfo.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
-                      (desc.allowUpdate ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR : 0u);
+                      (desc.allowUpdate ? static_cast<VkBuildAccelerationStructureFlagsKHR>(
+                                             VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)
+                                       : 0u);
     buildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
     buildInfo.geometryCount = 1u;
     buildInfo.pGeometries = &geom;

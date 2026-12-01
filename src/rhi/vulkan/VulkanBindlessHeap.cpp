@@ -185,7 +185,9 @@ Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig&
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     layoutInfo.pNext = &flagsInfo;
     layoutInfo.flags =
-        anyUpdateAfterBind ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0u;
+        anyUpdateAfterBind ? static_cast<VkDescriptorSetLayoutCreateFlags>(
+                                 VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)
+                           : 0u;
     layoutInfo.bindingCount = static_cast<u32>(bindings.size());
     layoutInfo.pBindings = bindings.data();
 
@@ -218,7 +220,9 @@ Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig&
                     reinterpret_cast<u64>(pipelineLayout_), "Cyveyl.GlobalPipelineLayout");
 
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolInfo.flags = anyUpdateAfterBind ? VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT : 0u;
+    poolInfo.flags = anyUpdateAfterBind ? static_cast<VkDescriptorPoolCreateFlags>(
+                                           VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT)
+                                     : 0u;
     poolInfo.maxSets = 1u;
     poolInfo.poolSizeCount = static_cast<u32>(poolSizes.size());
     poolInfo.pPoolSizes = poolSizes.data();

@@ -321,7 +321,7 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
     }
 
     createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                            (transferDstSupported ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0u);
+                            (transferDstSupported ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_DST_BIT) : 0u);
     createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     createInfo.preTransform = caps.currentTransform;
     createInfo.compositeAlpha = compositeAlpha;

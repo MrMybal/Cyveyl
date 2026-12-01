@@ -105,6 +105,10 @@ target_include_directories(CyveylRhi
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+# Vendored headers: their own warnings (VMA's Clang nullability specifiers) are not Cyveyl's.
+target_include_directories(CyveylRhi SYSTEM
+    PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/volk
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vma/include
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include
@@ -140,6 +144,11 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
     target_link_libraries(CyveylRhi PRIVATE dl)
 endif()
 cyveyl_apply_strict_warnings(CyveylRhi)
+# Vulkan structures are written `VkXxx info{VK_STRUCTURE_TYPE_XXX};`: every other member is meant
+# to start at zero, which GCC and Clang report member by member.
+if(NOT MSVC)
+    target_compile_options(CyveylRhi PRIVATE -Wno-missing-field-initializers)
+endif()
 cyveyl_apply_sanitizer(CyveylRhi)
 
 # ---------------------------------------------------------------------------
