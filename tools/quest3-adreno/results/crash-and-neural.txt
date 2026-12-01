@@ -1,0 +1,20 @@
+# Quest 3 (Adreno 740, Android 14, build UP1A.231005.007.A1), 2026-12-01.
+
+## cyveyl_visibility_buffer_regression: tombstone excerpt (adb logcat)
+Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 13168 (cyveyl_visibili)
+Cause: null pointer dereference
+#00 pc 0000000000d07308  /vendor/lib64/libllvm-qgl.so (BuildId: dbb6ed66f617ada18b517a06bfa96510)
+#01 pc 0000000000d58b1c  /vendor/lib64/libllvm-qgl.so
+#02 pc 0000000000d07344  /vendor/lib64/libllvm-qgl.so
+#03 pc 0000000000d591e4  /vendor/lib64/libllvm-qgl.so
+#04 pc 0000000000ea29a0  /vendor/lib64/libllvm-qgl.so
+(21 frames; the test's own frames are unreadable from /data/local/tmp.)
+The test printed "Cooked Cyprisme sphere" and crashed while its pipelines were created.
+
+## cyveyl_neural_op_parity_regression: the two failures
+GPU: Adreno (TM) 740 | fp16=1 storage16=1 memoryModel=1 subgroup=64 [64, 128] sizeControl=1 coopMatKHR=0
+Variant CoopMatF16 capability=0 loaded=0 (VK_KHR_cooperative_matrix is not supported)
+Default variant: ScalarF16
+ScalarF16  Conv2d k1 s2 [7,33,3]->40 None      bias=1 : maxAbs=0.000977 maxUlp=597.00 violations=1
+ScalarF16  Conv2d k3 s1 [9,70,12]->80 ReLU     bias=1 : maxAbs=0.00195  maxUlp=720.00 violations=3
+Every ScalarF32 case passes (maxUlp 0 to 0.00 on the same shapes).

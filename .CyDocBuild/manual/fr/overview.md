@@ -4,15 +4,17 @@ title: Cyveyl
 description: Un moteur Vulkan modulaire pour applications C++ et vues intégrées.
 section: Guides
 order: 0
-sourceRevision: 2
+sourceRevision: 3
 next: quickstart
 ---
+
+> **Problème connu — Meta Quest 3 (Adreno 740).** En 2.0.1, 13 tests sur 19 font planter le compilateur de shaders du pilote Adreno à la création de leurs pipelines, comme en 1.0.0, et le test de parité neuronale dépasse sa tolérance sur deux convolutions F16. Les 16 shaders compute qui font planter le compilateur : `ClusterCull`, `ClusterCullPass1`, `ClusterCullPass2`, `ClusteredLights`, `DagCutGpu`, `DdgiTraceProbes`, `DdgiUpdateIrradiance`, `DdgiUpdateVisibility`, `DebugVisualize`, `DepthOfField`, `ExtHookSim`, `Gtao`, `HizSsr`, `HybridLighting`, `MassiveInstanceCull`, `MipFeedback`. Les passes GPU de Cyveyl ne tournent pas sur ce casque. La sonde et les résultats sont dans `tools/quest3-adreno/` du dépôt des sources.
 
 ## Ce que vous pouvez créer {#purpose}
 
 Cyveyl est un moteur de rendu C++20 pour les applications qui ont besoin d'une vue hors écran ou d'une swapchain Vulkan. Il associe une interface de rendu indépendante du backend, un graphe de rendu, la géométrie virtualisée Cyprisme et un modèle de matériau OpenPBR partagé. Vous pouvez afficher une scène en rastérisation, en éclairage hybride, en path tracing temps réel ou en path tracing progressif hors ligne.
 
-Cette distribution des sources porte la version **2.0.0**, sous licence MIT. Elle ne contient pas d'installateur autonome. Compilez les bibliothèques et le sandbox facultatif avec votre compilateur local, des installations de CySokl 0.2, CySkalyr 0.10 et Cyprisme 0.5, et les outils Slang.
+Cette distribution des sources porte la version **2.0.1**, sous licence MIT. Elle ne contient pas d'installateur autonome. Compilez les bibliothèques et le sandbox facultatif avec votre compilateur local, des installations de CySokl 0.2, CySkalyr 0.10 et Cyprisme 0.5, et les outils Slang.
 
 ## Commencer {#getting-started}
 

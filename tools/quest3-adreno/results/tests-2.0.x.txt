@@ -1,0 +1,22 @@
+# Cyveyl tests on the Quest 3 (Android arm64-v8a, Release, CYVEYL_ENABLE_VALIDATION=OFF), 2026-12-01.
+# Built from the tree of migration phase 4 (2.0.0 + persistent instance tables); the shaders are
+# the same in 2.0.1. run-tests.sh output: name, result (exit code), seconds.
+cyveyl_aaa_features_v07_regression FAILED(139) 0s
+cyveyl_advanced_v03_regression FAILED(139) 0s
+cyveyl_contracts PASSED 0s
+cyveyl_cyskalyr_link_contracts PASSED 0s
+cyveyl_extension_hook_regression FAILED(139) 0s
+cyveyl_material_bsdf_regression FAILED(139) 1s
+cyveyl_neural_contracts PASSED 0s
+cyveyl_neural_op_parity_regression FAILED(1) 7s
+cyveyl_nextgen_v06_regression FAILED(139) 1s
+cyveyl_pipelining_cinematic_v05_regression FAILED(139) 0s
+cyveyl_raster_vs_pathtrace_regression FAILED(139) 0s
+cyveyl_realtime_pathtrace_regression FAILED(139) 0s
+cyveyl_rhi_headless_regression PASSED 0s
+cyveyl_runtime_async_v04_regression FAILED(139) 0s
+cyveyl_streaming_lwc_regression FAILED(139) 1s
+cyveyl_textured_pbr_picking_regression FAILED(139) 0s
+cyveyl_upload_formats_regression PASSED 0s
+cyveyl_visibility_buffer_regression FAILED(139) 0s
+cyveyl_wboit_regression FAILED(139) 0s

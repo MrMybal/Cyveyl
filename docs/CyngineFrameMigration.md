@@ -1,6 +1,6 @@
 # Cyveyl in Cyngine's frame: what changed for dependent libraries
 
-Cyveyl **2.0.0** uses the frame, unit and maths of every Cyngine library (CySkalyr 0.10, CySokl 0.2,
+Cyveyl **2.0** (2.0.0 and later) uses the frame, unit and maths of every Cyngine library (CySkalyr 0.10, CySokl 0.2,
 Cyprisme 0.5). This page is for the libraries built on Cyveyl (CyVekyr, CyNebyr): what their code must
 now assume, and what changed in the API since 1.x. `find_package(Cyveyl 2.0)` finds the three
 dependencies itself.

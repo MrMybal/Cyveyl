@@ -88,8 +88,12 @@ Debug et ASan sont construits sur les dépendances reconstruites depuis leur der
   `DebugVisualize`, `DepthOfField`, `ExtHookSim`, `Gtao`, `HizSsr`, `HybridLighting`,
   `MassiveInstanceCull`, `MipFeedback`. Les 15 autres shaders compute de cette partie de la liste
   passent.
-- Juste après `MipFeedback`, deux fois de suite, le casque a redémarré. C'est probablement
-  `MotionBlur.cs.spv`. Je n'ai pas sondé la suite pour ne pas le relancer en boucle.
+- Deux fois de suite, le casque a redémarré pendant la sonde. Correction après relecture des
+  résultats : `MotionBlur.cs.spv` **passe** ; la coupure survient sur le fichier suivant,
+  `NnConv2dCoopMatF16.cs.spv`, un shader à matrices coopératives que l'Adreno 740 ne gère pas (le
+  runtime neuronal ne le charge jamais sur ce casque). Je n'ai pas sondé la suite pour ne pas le
+  relancer en boucle.
+- La sonde, la procédure et les résultats sont rangés dans `tools/quest3-adreno/`.
 
 Ce n'est donc pas une régression du portage. **Cyveyl ne tourne pas sur le pilote du Quest 3**, et
 c'était déjà le cas en 1.0.0. Je n'ai pas cherché le motif commun aux shaders fautifs : c'est un

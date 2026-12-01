@@ -1,10 +1,15 @@
 # Cyveyl Consumer Handoff Guide
 
+> **Known issue — Meta Quest 3 (Adreno 740).** In 2.0.1, 13 of the 19 tests crash in the shader compiler of the Adreno driver (`libllvm-qgl.so`) when their pipelines are created, as in 1.0.0, and `cyveyl_neural_op_parity_regression` exceeds its tolerance on two F16 convolutions. The 16 compute shaders that crash the compiler with both the 1.0.0 and the 2.0.x SPIR-V: `ClusterCull`, `ClusterCullPass1`, `ClusterCullPass2`, `ClusteredLights`, `DagCutGpu`, `DdgiTraceProbes`, `DdgiUpdateIrradiance`, `DdgiUpdateVisibility`, `DebugVisualize`, `DepthOfField`, `ExtHookSim`, `Gtao`, `HizSsr`, `HybridLighting`, `MassiveInstanceCull`, `MipFeedback`. Cyveyl's GPU passes therefore do not run on this headset. Details, probe and results: [`tools/quest3-adreno/`](../tools/quest3-adreno/README.md).
+>
+> **2.0.1 changes the layout of `scene::GpuScene` and `scene::RtScene`** (private members only): every
+> consumer must recompile against the 2.0.1 headers.
+
 This document defines the stable integration contract for downstream engines and applications (`CyGameSDK`, `CyUI`, `Cy3DView`, `CyVR_UI`, `Cyngine`) consuming an installed **Cyveyl** package.
 
 ## 1. Installed Package Layout (`build/install`)
 - `lib/cmake/Cyveyl/CyveylConfig.cmake` — exports separate targets `Cyveyl::Rhi`, `Cyveyl::RenderGraph`, `Cyveyl::Core`, `Cyveyl::Cyveyl` (plus optional `Cyveyl::Gltf`), along with `Cyveyl_SHADERS_DIR`, `Cyveyl_SLANG_INCLUDE_DIRS`, and `SlangShaders.cmake`.
-- `lib/Cyveyl{Rhi,RenderGraph,Core}.lib` (Release) and `lib/Cyveyl{Rhi,RenderGraph,Core}d.lib` (Debug).
+- `lib/Cyveyl{Rhi,RenderGraph,Core,Neural}.lib` (Release only, like the CySkalyr and CySokl prefixes it links: a Debug consumer needs Debug builds of all three).
 - `include/cyveyl/Cyveyl.h` — umbrella header (0 Vulkan headers exposed), including `RenderExtension.h` and `FrameBlackboard.h`.
 - `share/Cyveyl/shaders/cyveyl/...` — complete Slang shader source tree (`Bindless.slang`, `Camera.slang`, `OpenPbrBsdf.slang`, etc.).
 - `share/Cyveyl/licenses/` + `share/Cyveyl/manifest.json` — third-party notices & SHA-256 manifest.

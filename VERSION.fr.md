@@ -4,7 +4,7 @@
 
 ## Distribution actuelle
 
-La version **2.0.0** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **19 suites de tests CTest automatisées**. Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
+La version **2.0.1** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **19 suites de tests CTest automatisées**. Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
 
 ### Périmètre & notes
 
@@ -13,6 +13,22 @@ La version **2.0.0** est distribuée sous forme de sources avec export CMake com
 - Les toolchains externes `Cyprisme` et `Slang` doivent être installées avant une compilation hors ligne (zéro téléchargement pendant le configure CMake).
 
 Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pour les signalements.
+
+## 2.0.1 — Tables par image, compilations propres et état du Quest 3
+
+- **Recompilez tout consommateur : la disposition de `scene::GpuScene` et `scene::RtScene` change.**
+  Elles gagnent trois membres privés (les tables d'instances par image ci-dessous) ; l'API publique ne
+  change pas.
+- `GpuScene::syncToGpu` et `RtScene::syncFromScene` gardent leurs tables d'instances d'une image à
+  l'autre au lieu de les allouer (12 Mo pour 50 176 instances) : temps médian -35 % pour les deux ; les
+  données écrites sont identiques au bit près.
+- Plus aucun avertissement non plus avec GCC et le NDK Android (en-têtes tiers inclus comme en-têtes
+  système ; initialisation des structures Vulkan ; sept conditions sur des drapeaux corrigées).
+- Le manuel et `docs/` décrivent le repère, les unités et les dépendances de la 2.0.
+- **Problème connu — Meta Quest 3 (Adreno 740)** : 13 tests sur 19 font planter le compilateur de
+  shaders du pilote Adreno, comme en 1.0.0, et deux convolutions F16 du runtime neuronal dépassent leur
+  tolérance. Voir [`tools/quest3-adreno/`](tools/quest3-adreno/README.md) pour les 16 shaders compute
+  concernés.
 
 ## 2.0.0 — Socle Cyngine : maths CySkalyr, repère de Cyngine et centimètres
 

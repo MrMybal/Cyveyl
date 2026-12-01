@@ -1,0 +1,20 @@
+# Compute-pipeline probe, Cyveyl 2.0.0 SPIR-V (build/quest3-gpu/shaders), Quest 3, 2026-12-01.
+# The first sweep printed only the files whose probe process did not exit with 0; adb lost the
+# headset (it rebooted) after MipFeedback.cs.spv, so the passing files before it were not
+# recorded and nothing after it was probed. Exit code 139 = SIGSEGV in libllvm-qgl.so.
+ClusterCull.cs.spv 139
+ClusterCullPass1.cs.spv 139
+ClusterCullPass2.cs.spv 139
+ClusteredLights.cs.spv 139
+DagCutGpu.cs.spv 139
+DdgiTraceProbes.cs.spv 139
+DdgiUpdateIrradiance.cs.spv 139
+DdgiUpdateVisibility.cs.spv 139
+DebugVisualize.cs.spv 139
+DepthOfField.cs.spv 139
+ExtHookSim.cs.spv 139
+Gtao.cs.spv 139
+HizSsr.cs.spv 139
+HybridLighting.cs.spv 139
+MassiveInstanceCull.cs.spv 139
+MipFeedback.cs.spv 139

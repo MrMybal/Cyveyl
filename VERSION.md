@@ -4,7 +4,7 @@
 
 ## Current distribution
 
-Version **2.0.0** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 19 automated CTest suites. The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
+Version **2.0.1** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 19 automated CTest suites. The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
 
 ### Current scope & notes
 
@@ -13,6 +13,20 @@ Version **2.0.0** is distributed as source with CMake package export (`find_pack
 - External `Cyprisme` and `Slang` toolchains must be installed before building offline (zero network downloads at configure time).
 
 Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
+
+## 2.0.1 — Per-Frame Tables, Clean Builds and the Quest 3 Status
+
+- **Recompile every consumer: the layout of `scene::GpuScene` and `scene::RtScene` changes.** They gain
+  three private members (the per-frame instance tables below); no public API changes.
+- `GpuScene::syncToGpu` and `RtScene::syncFromScene` keep their per-frame instance tables between frames
+  instead of allocating them (12 MB for 50 176 instances): median time -35 % for both; the data written is
+  bit-identical.
+- No warning with GCC and the Android NDK either (vendored headers included as system headers; Vulkan
+  structure initialisation; seven flag conditionals fixed).
+- The manual and `docs/` describe 2.0's frame, units and dependencies.
+- **Known issue — Meta Quest 3 (Adreno 740)**: 13 of the 19 tests crash in the Adreno driver's shader
+  compiler, as in 1.0.0, and two F16 convolutions of the neural runtime exceed their tolerance. See
+  [`tools/quest3-adreno/`](tools/quest3-adreno/README.md) for the 16 compute shaders involved.
 
 ## 2.0.0 — Cyngine Foundation: CySkalyr Maths, Cyngine's Frame and Centimetres
 

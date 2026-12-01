@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.24)
+project(CyveylSpirvProbe LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+find_package(Cyveyl CONFIG REQUIRED)
+add_executable(cyveyl_spirv_probe main.cpp)
+target_link_libraries(cyveyl_spirv_probe PRIVATE Cyveyl::Cyveyl)

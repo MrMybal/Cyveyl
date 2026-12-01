@@ -1,0 +1,35 @@
+# Compute-pipeline probe, Cyveyl 1.0.0 SPIR-V (phase 0 baseline, build/phase0/shaders), Quest 3, 2026-12-01.
+# One adb call per file, "name exit-code": 0 = pipeline created, 139 = SIGSEGV in libllvm-qgl.so.
+# adb lost the headset (it had rebooted) during the next file, NnConv2dCoopMatF16.cs.spv (cooperative
+# matrices, which the Adreno 740 does not support); nothing after it was probed.
+AutoExposure.cs.spv 0
+AutoExposureHistogram.cs.spv 0
+AutoExposureReduce.cs.spv 0
+Bloom.cs.spv 0
+ClusterCull.cs.spv 139
+ClusterCullPass1.cs.spv 139
+ClusterCullPass2.cs.spv 139
+ClusteredLights.cs.spv 139
+ComputeFill.cs.spv 0
+DagCutGpu.cs.spv 139
+DdgiTraceProbes.cs.spv 139
+DdgiUpdateIrradiance.cs.spv 139
+DdgiUpdateVisibility.cs.spv 139
+DebugVisualize.cs.spv 139
+DepthOfField.cs.spv 139
+ExtHookSim.cs.spv 139
+FsrRcasSharpen.cs.spv 0
+FsrTemporalUpscale.cs.spv 0
+FxaaLensFx.cs.spv 0
+Gtao.cs.spv 139
+HizDownsample.cs.spv 0
+HizSsr.cs.spv 139
+HybridLighting.cs.spv 139
+IblPrefilterIrradiance.cs.spv 0
+IblPrefilterSpecular.cs.spv 0
+JointBilateralSpatial.cs.spv 0
+JointBilateralTemporal.cs.spv 0
+LightShafts.cs.spv 0
+MassiveInstanceCull.cs.spv 139
+MipFeedback.cs.spv 139
+MotionBlur.cs.spv 0
