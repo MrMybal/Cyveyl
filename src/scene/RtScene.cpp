@@ -245,6 +245,8 @@ void RtScene::clear() {
     }
     ++rtMeshesVersion_;
     lastTlasInstances_.clear();
+    tlasInstancesScratch_ = {};
+    rtInstancesScratch_ = {};
     tlasDirty_ = true;
     ++contentVersion_;
     lastInstanceCount_ = 0u;
@@ -661,9 +663,11 @@ Status RtScene::syncFromScene(const GpuScene& scene, const Camera& camera) {
 
     // 3. Camera-relative TLAS instances & GPU instance metadata table (this frame slot).
     const u32 instCount = scene.instanceCount();
-    std::vector<rhi::TlasInstanceDesc> tlasInstances;
+    std::vector<rhi::TlasInstanceDesc>& tlasInstances = tlasInstancesScratch_;
+    tlasInstances.clear();
     tlasInstances.reserve(instCount);
-    std::vector<GpuRtInstanceData> gpuInstances;
+    std::vector<GpuRtInstanceData>& gpuInstances = rtInstancesScratch_;
+    gpuInstances.clear();
     gpuInstances.reserve(std::max<usize>(1u, instCount));
 
     for (u32 i = 0u; i < instCount; ++i) {
@@ -733,7 +737,7 @@ Status RtScene::syncFromScene(const GpuScene& scene, const Camera& camera) {
         }
         tlas_ = tlasRes.value();
         tlasBindlessIndex_ = device_.getAccelerationStructureBindlessIndex(tlas_);
-        lastTlasInstances_ = std::move(tlasInstances);
+        lastTlasInstances_.swap(tlasInstances);
         tlasDirty_ = false;
     }
     lastInstanceCount_ = static_cast<u32>(lastTlasInstances_.size());

@@ -153,6 +153,10 @@ private:
     u64 rtMeshesVersion_ = 1ull;
     u32 activeSlot_ = 0u;
     std::vector<rhi::TlasInstanceDesc> lastTlasInstances_;
+    // Per-frame tables kept between frames (no per-frame allocation); the TLAS table is swapped with
+    // lastTlasInstances_ when the TLAS is rebuilt.
+    std::vector<rhi::TlasInstanceDesc> tlasInstancesScratch_;
+    std::vector<GpuRtInstanceData> rtInstancesScratch_;
     bool tlasDirty_ = true;
     u32 lastInstanceCount_ = 0u;
     u64 contentVersion_ = 1ull;

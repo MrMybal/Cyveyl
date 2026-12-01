@@ -476,6 +476,9 @@ private:
     std::array<u64, kMaxFrameSlots> clusterTasksSlotVersion_{};
     // CPU cluster task list, rebuilt only when instances / residency / DAG cuts change.
     std::vector<GpuClusterTask> clusterTasksCpu_;
+    // Per-frame instance table, kept between frames: reallocating 240 bytes x instances every frame
+    // (12 MB for 50k instances) cost a third of syncToGpu.
+    std::vector<GpuInstanceData> instanceUploadScratch_;
     bool clusterTasksDirty_ = true;
 };
 #if defined(_MSC_VER)

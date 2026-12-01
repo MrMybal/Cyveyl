@@ -198,6 +198,7 @@ void GpuScene::clear() {
     lights_.clear();
     decals_.clear();
     clusterTasksCpu_.clear();
+    instanceUploadScratch_ = {};
     activeFrameSlot_ = 0u;
     totalClusterTasks_ = 0u;
     massiveTotalInstances_ = 0u;
@@ -910,9 +911,10 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
         rebuildClusterTasks();
     }
 
-    // 3a. Camera-relative instance transforms (double -> float via cyskalyr::toCameraRelative)
-    std::vector<GpuInstanceData> gpuInstances;
-    gpuInstances.reserve(std::max<usize>(1u, instances_.size()));
+    // 3a. Camera-relative instance transforms (double -> float via cyskalyr::toCameraRelative),
+    //     written into a table kept between frames (no per-frame allocation).
+    std::vector<GpuInstanceData>& gpuInstances = instanceUploadScratch_;
+    gpuInstances.resize(instances_.size());
 
     for (u32 i = 0u; i < static_cast<u32>(instances_.size()); ++i) {
         const auto& inst = instances_[i];
@@ -924,10 +926,10 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
             cyskalyr::toCameraRelative(inst.hasPrev ? inst.prevWorldPos : inst.desc.worldPos,
                                        camera.prevWorldPosition());
 
-        const cyskalyr::Mat4 model =
-            cyskalyr::Mat4::fromTRS(relPos, unitRotation(inst.desc.rotation), inst.desc.scale);
+        const cyskalyr::Quat rotation = unitRotation(inst.desc.rotation);
+        const cyskalyr::Mat4 model = cyskalyr::Mat4::fromTRS(relPos, rotation, inst.desc.scale);
         const cyskalyr::Mat4 prevModel = cyskalyr::Mat4::fromTRS(
-            prevRelPos, unitRotation(inst.hasPrev ? inst.prevRotation : inst.desc.rotation),
+            prevRelPos, inst.hasPrev ? unitRotation(inst.prevRotation) : rotation,
             inst.hasPrev ? inst.prevScale : inst.desc.scale);
         const cyskalyr::Mat4 invModel =
             invertRigidScaleMat4(relPos, inst.desc.rotation, inst.desc.scale);
@@ -938,7 +940,8 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
             std::max({std::abs(inst.desc.scale.x), std::abs(inst.desc.scale.y),
                       std::abs(inst.desc.scale.z)});
 
-        GpuInstanceData gi{};
+        GpuInstanceData& gi = gpuInstances[i];
+        gi = GpuInstanceData{};
         gi.modelMatrix = model;
         gi.prevModelMatrix = prevModel;
         gi.invModelMatrix = invModel;
@@ -949,7 +952,6 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
         gi.flags = inst.desc.flags;
         gi.firstClusterTask = inst.firstClusterTask;
         gi.clusterTaskCount = inst.clusterTaskCount;
-        gpuInstances.push_back(gi);
     }
 
     if (gpuInstances.empty()) {
