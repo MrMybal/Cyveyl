@@ -80,10 +80,10 @@ cmake --install build/windows-x64-tests --config Release --prefix build/install
 
 Les applications lient `Cyveyl::Cyveyl` avec `find_package(Cyveyl CONFIG REQUIRED)`. Le SDK installé contient les en-têtes, les bibliothèques statiques, les sources des shaders, les notices et le manuel complet. Déployez aussi les shaders compilés et les ressources d'exécution de votre application.
 
-Avec Ninja et un préfixe Cyprisme local compatible :
+Avec Ninja et des préfixes Cyprisme, CySkalyr et CySokl locaux compatibles (tous statiques ou tous partagés) :
 
 ```sh
-cmake --preset portable-tests -DCMAKE_PREFIX_PATH=/opt/cyprisme -DCYVEYL_BUILD_EXAMPLES=ON -DCYVEYL_BUILD_SANDBOX=ON
+cmake --preset portable-tests -DCMAKE_PREFIX_PATH="/opt/cyprisme;/opt/cyskalyr;/opt/cysokl" -DCYVEYL_BUILD_EXAMPLES=ON -DCYVEYL_BUILD_SANDBOX=ON
 cmake --build --preset portable-tests
 ```
 

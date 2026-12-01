@@ -14,6 +14,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Cross-compile Cyveyl for Android ARM64-v8a")
     parser.add_argument("--ndk", default=os.environ.get("ANDROID_NDK_HOME", ""))
     parser.add_argument("--cyprisme-android-prefix", default="", help="Installed Cyprisme Android ARM64 prefix")
+    parser.add_argument("--cyskalyr-android-prefix", default="", help="Installed CySkalyr Android ARM64 prefix")
+    parser.add_argument("--cysokl-android-prefix", default="", help="Installed CySokl Android ARM64 prefix")
     parser.add_argument("--abi", default="arm64-v8a")
     parser.add_argument("--api", default="android-33")
     parser.add_argument("--build-dir", default=str(ROOT / "build" / "android-arm64"))
@@ -44,8 +46,10 @@ def main() -> int:
         "-DCYVEYL_BUILD_TESTS=OFF",
         "-DCYVEYL_BUILD_SANDBOX=OFF",
     ]
-    if args.cyprisme_android_prefix:
-        cmd.append(f"-DCMAKE_PREFIX_PATH={args.cyprisme_android_prefix}")
+    prefixes = [p for p in (args.cyprisme_android_prefix, args.cyskalyr_android_prefix, args.cysokl_android_prefix) if p]
+    if prefixes:
+        cmd.append("-DCMAKE_PREFIX_PATH=" + ";".join(prefixes))
+        cmd.append("-DCMAKE_FIND_ROOT_PATH=" + ";".join(prefixes))
 
     subprocess.run(cmd, cwd=ROOT, check=True)
     subprocess.run([cmake, "--build", args.build_dir, "--parallel"], cwd=ROOT, check=True)

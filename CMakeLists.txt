@@ -27,6 +27,13 @@ if(NOT DEFINED Cyprisme_SHARED_HEADERS_DIR)
 endif()
 message(STATUS "Cyveyl: Found Cyprisme shaders at ${Cyprisme_SHADERS_DIR}")
 
+# Cyngine foundation: CySokl (base types) and CySkalyr (deterministic maths). Use one flavour,
+# static or shared, for both prefixes: a shared CySkalyr requires a shared CySokl.
+find_package(CySokl 0.2 CONFIG REQUIRED)
+find_package(CySkalyr 0.8 CONFIG REQUIRED)
+get_target_property(CYVEYL_CYSKALYR_TYPE CySkalyr::CySkalyr TYPE)
+message(STATUS "Cyveyl: CySkalyr ${CySkalyr_VERSION} (${CYVEYL_CYSKALYR_TYPE}), CySokl ${CySokl_VERSION}")
+
 function(cyveyl_apply_strict_warnings target_name)
     if(MSVC)
         target_compile_options(${target_name} PRIVATE /W4 /permissive- /utf-8)
@@ -180,7 +187,7 @@ set_target_properties(CyveylCore PROPERTIES
     POSITION_INDEPENDENT_CODE ON
 )
 target_compile_features(CyveylCore PUBLIC cxx_std_20)
-target_link_libraries(CyveylCore PUBLIC Cyveyl::RenderGraph Cyprisme::Runtime)
+target_link_libraries(CyveylCore PUBLIC Cyveyl::RenderGraph Cyprisme::Runtime CySkalyr::CySkalyr)
 target_include_directories(CyveylCore
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -585,6 +592,13 @@ function(cyveyl_configure_app_target target_name)
     endif()
     cyveyl_apply_strict_warnings(${target_name})
     cyveyl_apply_sanitizer(${target_name})
+    # Shared CySkalyr / CySokl on Windows: put their DLLs next to the executable.
+    if(WIN32 AND CYVEYL_CYSKALYR_TYPE STREQUAL "SHARED_LIBRARY")
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_RUNTIME_DLLS:${target_name}> $<TARGET_FILE_DIR:${target_name}>
+            COMMAND_EXPAND_LISTS)
+    endif()
 endfunction()
 
 # ---------------------------------------------------------------------------
@@ -619,6 +633,8 @@ if(CYVEYL_BUILD_TESTS)
 
     cyveyl_add_test(cyveyl_contracts tests/Contracts.cpp)
     set_tests_properties(cyveyl_contracts PROPERTIES LABELS cpu)
+    cyveyl_add_test(cyveyl_cyskalyr_link_contracts tests/CySkalyrLinkContracts.cpp)
+    set_tests_properties(cyveyl_cyskalyr_link_contracts PROPERTIES LABELS cpu)
     target_compile_definitions(cyveyl_contracts PRIVATE CYVEYL_PROJECT_VERSION_STRING="${PROJECT_VERSION}")
     cyveyl_add_test(cyveyl_rhi_headless_regression tests/RhiHeadlessRegression.cpp)
     cyveyl_add_test(cyveyl_visibility_buffer_regression tests/VisibilityBufferRegression.cpp Cyprisme::Cook)
