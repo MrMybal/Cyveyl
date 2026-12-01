@@ -1,4 +1,5 @@
 import cyveyl.common.Bindless;
+import cyveyl.common.Units;
 
 // Production Albedo-Demodulated Spatio-Temporal Joint Bilateral Denoiser (OIDN/NRD-style)
 // Plugs cleanly into Cyveyl::renderer::DenoiserHook.
@@ -197,7 +198,7 @@ void csJointBilateralSpatial(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_Gro
 
             float wSpatial = kGauss[dx + 2] * kGauss[dy + 2];
             float wNorm = pow(max(dot(cNorm, qNorm), 0.0), 32.0);
-            float relDepthDiff = abs(cDepth - qDepth) / max(cDepth * 0.08, 0.05);
+            float relDepthDiff = abs(cDepth - qDepth) / max(cDepth * 0.08, 0.05 * kUnitsPerMetre);
             float wDepth = exp(-relDepthDiff * relDepthDiff);
             float albDiff = length(cAlb - qAlb);
             float wAlb = exp(-albDiff * albDiff * 16.0);

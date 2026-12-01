@@ -2,6 +2,7 @@ module SurfaceFrame;
 
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 
 // Shared shading-frame construction used by EVERY surface decoder (raster visibility resolve,
 // hybrid, wavefront primary, RayQuery & hardware RT path tracers, DDGI, WBOIT, refraction, stereo)
@@ -20,7 +21,7 @@ public float3 transformNormalInvTranspose(Mat4Col invModel, float3 nLocal) {
     float3 n = float3(dot(invModel.c0.xyz, nLocal), dot(invModel.c1.xyz, nLocal),
                       dot(invModel.c2.xyz, nLocal));
     float len2 = dot(n, n);
-    return (len2 > 1e-20) ? n * rsqrt(len2) : float3(0.0, 1.0, 0.0);
+    return (len2 > 1e-20) ? n * rsqrt(len2) : kWorldUp;
 }
 
 // Triangle position derivatives with respect to the UV parameterization (dP/du, dP/dv).

@@ -104,7 +104,7 @@ public:
     [[nodiscard]] Result<TextureAssetHandle> loadHdrEnvironmentFromFile(
         const std::filesystem::path& path);
     [[nodiscard]] Result<TextureAssetHandle> createProceduralHdrEnvironment(
-        u32 width = 256u, u32 height = 128u, std::array<f32, 3> sunDir = {0.4f, 0.72f, 0.4f},
+        u32 width = 256u, u32 height = 128u, std::array<f32, 3> sunDir = {-0.4f, 0.4f, 0.72f}, // Cyngine axes (+Z up)
         std::array<f32, 3> sunColor = {12.0f, 10.5f, 8.5f},
         std::array<f32, 3> skyColor = {0.35f, 0.65f, 1.35f},
         std::array<f32, 3> groundColor = {0.18f, 0.14f, 0.11f});

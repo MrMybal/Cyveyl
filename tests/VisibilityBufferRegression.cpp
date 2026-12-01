@@ -31,11 +31,12 @@ cyprisme::RawMesh makeUvSphere(float radius, int stacks, int slices) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
-            const float sy = cyskalyr::cos(phi);
-            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
-            m.positions.push_back({sx * radius, sy * radius, sz * radius});
-            m.normals.push_back({sx, sy, sz});
+            // Poles along +Z; theta = 90 deg faces -X (towards a camera looking down +X).
+            const float nx = -cyskalyr::sin(phi) * cyskalyr::sin(theta);
+            const float ny = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float nz = cyskalyr::cos(phi);
+            m.positions.push_back({nx * radius, ny * radius, nz * radius});
+            m.normals.push_back({nx, ny, nz});
             m.uv0.push_back({u, v});
         }
     }
@@ -46,12 +47,13 @@ cyprisme::RawMesh makeUvSphere(float radius, int stacks, int slices) {
             const cyprisme::u32 b = static_cast<cyprisme::u32>((i + 1) * ring + j);
             const cyprisme::u32 c = static_cast<cyprisme::u32>((i + 1) * ring + j + 1);
             const cyprisme::u32 d = static_cast<cyprisme::u32>(i * ring + j + 1);
+            // Clockwise seen from outside: cross(b - a, c - a) points outward.
             m.indices.push_back(a);
-            m.indices.push_back(c);
             m.indices.push_back(b);
-            m.indices.push_back(a);
-            m.indices.push_back(d);
             m.indices.push_back(c);
+            m.indices.push_back(a);
+            m.indices.push_back(c);
+            m.indices.push_back(d);
         }
     }
     m.materials.push_back({"DefaultOpaque", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
@@ -59,6 +61,8 @@ cyprisme::RawMesh makeUvSphere(float radius, int stacks, int slices) {
     return m;
 }
 
+// Axis-aligned box with half extents hx (along X, forward), hy (along Y, right), hz (along Z, up);
+// every face is clockwise seen from outside (cross(b - a, c - a) points outward).
 cyprisme::RawMesh makeBox(float hx, float hy, float hz) {
     cyprisme::RawMesh m;
     const cyskalyr::Vec3 verts[8] = {
@@ -98,13 +102,12 @@ int main() {
 
     // 1. Cook real Cyprisme meshlet + Cluster DAG assets (zero duplicated mesh format!)
     cyprisme::CookSettings cookCfg{};
-    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.positionQuantization = cyprisme::PositionQuantizationMode::Unorm16;
     cookCfg.buildClusterDag = true;
     cookCfg.buildRtMetadata = true;
 
-    auto sphereCooked = cyprisme::cookMesh(makeUvSphere(1.2f, 24, 32), cookCfg);
-    auto wallCooked = cyprisme::cookMesh(makeBox(1.5f, 2.5f, 0.15f), cookCfg);
+    auto sphereCooked = cyprisme::cookMesh(makeUvSphere(120.0f, 24, 32), cookCfg);
+    auto wallCooked = cyprisme::cookMesh(makeBox(15.0f, 150.0f, 250.0f), cookCfg);
     CYVEYL_CHECK(sphereCooked.hasValue());
     CYVEYL_CHECK(wallCooked.hasValue());
     if (!sphereCooked || !wallCooked) {
@@ -147,14 +150,14 @@ int main() {
         return 1;
     }
 
-    // 3. Build LWC scene at 10,000,000 meters from world origin to validate Camera-Relative rendering!
-    constexpr f64 kLwcOffset = 10'000'000.0;
+    // 3. Build LWC scene at 10,000 km (1e9 cm) from world origin to validate Camera-Relative rendering!
+    constexpr f64 kLwcOffset = 1'000'000'000.0;
     constexpr u32 kWidth = 256u;
     constexpr u32 kHeight = 256u;
 
     scene::Camera cam;
-    cam.setPerspective(1.04719755f, kWidth, kHeight, 0.1f);
-    cam.lookAt({kLwcOffset, 0.0, kLwcOffset + 5.0}, {kLwcOffset, 0.0, kLwcOffset}, {0.0f, 1.0f, 0.0f});
+    cam.setPerspective(1.04719755f, kWidth, kHeight, 10.0f);
+    cam.lookAt({-kLwcOffset - 500.0, kLwcOffset, 0.0}, {-kLwcOffset, kLwcOffset, 0.0});
     cam.beginFrame(0u);
 
     scene::GpuScene gpuScene(*device);
@@ -163,19 +166,19 @@ int main() {
     CYVEYL_CHECK(sphereMesh.hasValue() && wallMesh.hasValue());
 
     // Instance 0: Foreground visible sphere on the left (unobstructed, many meshlets!)
-    CYVEYL_CHECK(gpuScene.addInstance({sphereMesh.value(), {kLwcOffset - 1.4, 0.0, kLwcOffset},
+    CYVEYL_CHECK(gpuScene.addInstance({sphereMesh.value(), {-kLwcOffset, kLwcOffset - 140.0, 0.0},
                                        cyskalyr::Quat::identity(), {1.0f, 1.0f, 1.0f}})
                      .hasValue());
     // Instance 1: Large occluder wall strictly on the right half
-    CYVEYL_CHECK(gpuScene.addInstance({wallMesh.value(), {kLwcOffset + 1.6, 0.0, kLwcOffset + 1.2},
+    CYVEYL_CHECK(gpuScene.addInstance({wallMesh.value(), {-kLwcOffset - 120.0, kLwcOffset + 160.0, 0.0},
                                        cyskalyr::Quat::identity(), {1.0f, 1.0f, 1.0f}})
                      .hasValue());
     // Instance 2: Occluded sphere hidden strictly behind the right wall!
-    CYVEYL_CHECK(gpuScene.addInstance({sphereMesh.value(), {kLwcOffset + 1.6, 0.0, kLwcOffset - 2.5},
+    CYVEYL_CHECK(gpuScene.addInstance({sphereMesh.value(), {-kLwcOffset + 250.0, kLwcOffset + 160.0, 0.0},
                                        cyskalyr::Quat::identity(), {0.65f, 0.65f, 0.65f}})
                      .hasValue());
     // Instance 3: Completely off-screen sphere behind camera (must be 100% frustum-culled!)
-    CYVEYL_CHECK(gpuScene.addInstance({sphereMesh.value(), {kLwcOffset, 0.0, kLwcOffset + 25.0},
+    CYVEYL_CHECK(gpuScene.addInstance({sphereMesh.value(), {-kLwcOffset - 2500.0, kLwcOffset, 0.0},
                                        cyskalyr::Quat::identity(), {1.0f, 1.0f, 1.0f}})
                      .hasValue());
 

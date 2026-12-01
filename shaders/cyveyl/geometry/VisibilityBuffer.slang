@@ -1,5 +1,6 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
+import cyveyl.common.Units;
 import cyveyl.material.OpenPbrBsdf;
 import cyveyl.material.MaterialSampling;
 #include "cyveyl/material/MaterialEval.slang"
@@ -220,7 +221,7 @@ void csDebugVisualize(uint3 tid : SV_DispatchThreadID) {
     } else if (dbgPc.debugMode == 5u) {
         // Linearized Reversed-Z depth
         float linD = linearizeReversedZ(ndcDepth, cam.cameraDeltaAndNear.w);
-        float v = 1.0 / (1.0 + linD * 0.15);
+        float v = 1.0 / (1.0 + linD * (0.15 * kMetresPerUnit)); // same ramp as with metres
         outColor = float3(v, v, v);
     } else {
         outColor = hashColorFromId(vc.meshletIndex);
@@ -233,7 +234,7 @@ void csDebugVisualize(uint3 tid : SV_DispatchThreadID) {
 // GPU Visibility Buffer Pixel Picking (1-thread compute pass, 48-byte readback)
 // ---------------------------------------------------------------------------
 struct GpuPickResult {
-    float4 posCamRelAndDepth; // xyz = camera-relative world pos, w = linear depth (0 if sky/miss)
+    float4 posCamRelAndDepth; // xyz = camera-relative world pos, w = distance (cm, 0 if sky/miss)
     uint hit;                 // 1 = geometry hit, 0 = sky/miss
     uint instanceIndex;
     uint meshIndex;

@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 import cyveyl.common.Lights;
 import cyveyl.material.SlabInterface;
 import cyveyl.material.OpenPbrBsdf;
@@ -77,8 +78,9 @@ void csWavefrontTrace(uint3 tid : SV_DispatchThreadID) {
     float3 mediumSigmaA = inMedium ? computeBeerLambertSigmaA(p.materials[primaryMaterial]) : float3(0.0);
 
     // First bounce hit forms the ReSTIR GI sample point
-    RtSurfaceHit firstHit = traceClosestHit(p.tlasIndex, rayOrigin, rayDir, 1e-4, 1e5, p.rtMeshes,
-                                            p.rtInstances, p.materials);
+    RtSurfaceHit firstHit = traceClosestHit(p.tlasIndex, rayOrigin, rayDir, 1e-4 * kUnitsPerMetre,
+                                            1e5 * kUnitsPerMetre, p.rtMeshes, p.rtInstances,
+                                            p.materials);
     GpuReservoirGi gi = emptyReservoirGi();
     if (!firstHit.hit) {
         // The primary vertex already received the sun through ReSTIR DI unless the lobe was delta
@@ -143,7 +145,7 @@ void csWavefrontTrace(uint3 tid : SV_DispatchThreadID) {
                         float3 so = offsetRayOrigin(P, hit.geomNormal, ls.wi);
                         float maxDist = (ls.dist >= kLightInfiniteDistance) ? kLightInfiniteDistance
                                                                             : ls.dist * (1.0 - 1e-4);
-                        if (!traceShadowRay(p.tlasIndex, so, ls.wi, 1e-4, maxDist, p.rtMeshes,
+                        if (!traceShadowRay(p.tlasIndex, so, ls.wi, 1e-4 * kUnitsPerMetre, maxDist, p.rtMeshes,
                                             p.rtInstances, p.materials)) {
                             Lo += subThroughput * e.f * ls.Li * (abs(cosL) / (pmf * ls.pdf));
                         }
@@ -177,8 +179,9 @@ void csWavefrontTrace(uint3 tid : SV_DispatchThreadID) {
         }
         float3 nextOrigin = offsetRayOrigin(P, hit.geomNormal, smp.wi);
         curDir = smp.wi;
-        RtSurfaceHit nextHit = traceClosestHit(p.tlasIndex, nextOrigin, curDir, 1e-4, 1e5, p.rtMeshes,
-                                               p.rtInstances, p.materials);
+        RtSurfaceHit nextHit = traceClosestHit(p.tlasIndex, nextOrigin, curDir, 1e-4 * kUnitsPerMetre,
+                                               1e5 * kUnitsPerMetre, p.rtMeshes, p.rtInstances,
+                                               p.materials);
         float tGeom = nextHit.hit ? nextHit.t : 1e30;
         if (prevSpecular && !inMedium) {
             // Analytic area lights are only reachable here after a delta lobe (no NEE for it)

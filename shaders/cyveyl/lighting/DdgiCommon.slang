@@ -2,12 +2,13 @@ module DdgiCommon;
 
 import cyveyl.common.Bindless;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 
 // Matches C++ GpuDdgiVolume (64 bytes, 16-byte aligned)
 public struct GpuDdgiVolume {
-    public float4 originCamRelAndSpacing; // xyz = grid min corner (cam-rel), w = probe spacing (m)
+    public float4 originCamRelAndSpacing; // xyz = grid min corner (cam-rel), w = probe spacing (cm)
     public uint4 gridCountsAndRays;       // x=dimX, y=dimY, z=dimZ, w=raysPerProbe
-    public float4 biasAndStrength;        // x=normalBias, y=viewBias, z=giIntensity, w=hysteresis
+    public float4 biasAndStrength;        // x=normalBias (cm), y=viewBias (cm), z=giIntensity, w=hysteresis
     public uint irradianceSampledIndex;
     public uint visibilitySampledIndex;
     public uint samplerIndex;
@@ -62,7 +63,7 @@ public float3 sampleDdgiIrradiance(float3 posCamRel, float3 N, float3 V, GpuDdgi
     }
 
     uint3 dims = vol.gridCountsAndRays.xyz;
-    float spacing = max(vol.originCamRelAndSpacing.w, 0.1);
+    float spacing = max(vol.originCamRelAndSpacing.w, 0.1 * kUnitsPerMetre);
     float3 biasedPos = posCamRel + N * vol.biasAndStrength.x + V * vol.biasAndStrength.y;
     float3 gridRel = (biasedPos - vol.originCamRelAndSpacing.xyz) / spacing;
     float3 maxCoord = float3(dims) - float3(1.001);
@@ -102,12 +103,14 @@ public float3 sampleDdgiIrradiance(float3 posCamRel, float3 N, float3 V, GpuDdgi
             float biasedDist = length(biasedToProbe);
             float3 probeToSurf = biasedToProbe / max(biasedDist, 1e-5);
             float2 visUv = ddgiProbeAtlasUv(pcCoord, dims, probeToSurf, 14u);
+            // The visibility atlas (RG16F) holds the distance moments in metres and m^2.
             float2 moments = visTex.SampleLevel(samp, visUv, 0.0).xy;
             float mean = moments.x;
             float mean2 = moments.y;
-            if (biasedDist > mean && mean > 0.0) {
+            float biasedDistMetres = biasedDist * kMetresPerUnit;
+            if (biasedDistMetres > mean && mean > 0.0) {
                 float variance = max(abs(mean2 - mean * mean), 1e-4);
-                float d = biasedDist - mean;
+                float d = biasedDistMetres - mean;
                 float cheb = variance / (variance + d * d);
                 cheb = max(cheb * cheb * cheb, 0.05);
                 w *= cheb;

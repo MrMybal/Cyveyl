@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 import cyveyl.common.Lights;
 import cyveyl.material.SlabInterface;
 import cyveyl.material.OpenPbrBsdf;
@@ -76,7 +77,7 @@ float3 evalLightContribution(GpuPrimarySurface surf, GpuMaterial mat, GpuLight l
 float3 shadowOrigin(GpuPrimarySurface surf, float3 L) {
     float3 N = surf.normalAndMatId.xyz;
     float side = (dot(L, N) >= 0.0) ? 1.0 : -1.0;
-    return surf.posAndDepth.xyz + N * (side * (1e-3 + 1e-5 * surf.posAndDepth.w));
+    return surf.posAndDepth.xyz + N * (side * (1e-3 * kUnitsPerMetre + 1e-5 * surf.posAndDepth.w));
 }
 
 // Pass 1: Initial RIS Candidate Sampling (scales to thousands of lights in O(M) = 8 candidates)
@@ -136,7 +137,7 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
         float3 L;
         float maxDist;
         (void)evalLightContribution(surf, mat, selL, res.samplePosAndPdf.xyz, L, maxDist);
-        if (traceShadowRay(p.tlasIndex, shadowOrigin(surf, L), L, 1e-4, maxDist, p.rtMeshes,
+        if (traceShadowRay(p.tlasIndex, shadowOrigin(surf, L), L, 1e-4 * kUnitsPerMetre, maxDist, p.rtMeshes,
                            p.rtInstances, p.materials)) {
             res.W = 0.0;
             res.weightSum = 0.0;
@@ -199,7 +200,7 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
             if (prevPx.x >= 0 && prevPx.x < int(p.width) && prevPx.y >= 0 &&
                 prevPx.y < int(p.height)) {
                 float4 prevND = prevNormDepthTex.Load(int3(prevPx, 0));
-                float depthRelErr = abs(prevND.w - surf.posAndDepth.w) / max(surf.posAndDepth.w, 0.1);
+                float depthRelErr = abs(prevND.w - surf.posAndDepth.w) / max(surf.posAndDepth.w, 0.1 * kUnitsPerMetre);
                 float normDot = dot(prevND.xyz, surf.normalAndMatId.xyz);
                 if (prevND.w > 0.0 && depthRelErr < 0.12 && normDot > 0.85) {
                     uint prevIdx = uint(prevPx.y) * p.width + uint(prevPx.x);
@@ -238,7 +239,7 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
                 continue;
             }
             float depthRelErr =
-                abs(nbSurf.posAndDepth.w - surf.posAndDepth.w) / max(surf.posAndDepth.w, 0.1);
+                abs(nbSurf.posAndDepth.w - surf.posAndDepth.w) / max(surf.posAndDepth.w, 0.1 * kUnitsPerMetre);
             float normDot = dot(nbSurf.normalAndMatId.xyz, surf.normalAndMatId.xyz);
             if (depthRelErr > 0.12 || normDot < 0.85) {
                 continue;
@@ -269,7 +270,7 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
         combined.W = (pHat > 0.0) ? combined.weightSum / (float(combined.M) * pHat) : 0.0;
         combined.M = min(combined.M, 32u);
         if (combined.W > 0.0 &&
-            !traceShadowRay(p.tlasIndex, shadowOrigin(surf, L), L, 1e-4, maxDist, p.rtMeshes,
+            !traceShadowRay(p.tlasIndex, shadowOrigin(surf, L), L, 1e-4 * kUnitsPerMetre, maxDist, p.rtMeshes,
                             p.rtInstances, p.materials)) {
             directRad = contrib * combined.W;
         } else {

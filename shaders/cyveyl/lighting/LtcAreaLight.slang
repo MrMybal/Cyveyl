@@ -1,6 +1,8 @@
 module LtcAreaLight;
 
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
+import cyveyl.common.Lights;
 
 // Analytical Linearly Transformed Cosines (Heitz et al. 2016) for noise-free rectangular Area Lights
 // in Pure Raster mode (matches OpenPBR GGX specular + Lambertian diffuse energy).
@@ -187,7 +189,7 @@ public LtcEvalResult evaluateRectAreaLightLtc(float3 posCamRel, float3 N, float3
 
     float3 toCenter = rectCenter - posCamRel;
     float dist = length(toCenter);
-    float rangeFade = saturate(1.0 - pow(dist / max(range, 0.5), 4.0));
+    float rangeFade = saturate(1.0 - pow(dist / max(range, 0.5 * kUnitsPerMetre), 4.0));
     rangeFade *= rangeFade;
     if (rangeFade <= 1e-5) {
         return outRes;
@@ -195,11 +197,11 @@ public LtcEvalResult evaluateRectAreaLightLtc(float3 posCamRel, float3 N, float3
 
     float3 nL = normalize(rectNormal);
     float3 baseT, baseB;
-    buildOrthonormalBasis(nL, baseT, baseB);
+    rectLightBasis(nL, baseT, baseB); // same roll reference as Lights.rectLightFrame()
     float cr = cos(rollRad);
     float sr = sin(rollRad);
-    float3 rRight = (baseT * cr + baseB * sr) * max(halfW, 0.05);
-    float3 rUp = (-baseT * sr + baseB * cr) * max(halfH, 0.05);
+    float3 rRight = (baseT * cr + baseB * sr) * max(halfW, 0.05 * kUnitsPerMetre);
+    float3 rUp = (-baseT * sr + baseB * cr) * max(halfH, 0.05 * kUnitsPerMetre);
 
     float3 corners[4];
     corners[0] = rectCenter - rRight - rUp;

@@ -36,11 +36,12 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
-            const float sy = cyskalyr::cos(phi);
-            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
-            m.positions.push_back({sx * radius, sy * radius, sz * radius});
-            m.normals.push_back({sx, sy, sz});
+            // Poles along +Z; theta = 90 deg faces -X (towards a camera looking down +X).
+            const float nx = -cyskalyr::sin(phi) * cyskalyr::sin(theta);
+            const float ny = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float nz = cyskalyr::cos(phi);
+            m.positions.push_back({nx * radius, ny * radius, nz * radius});
+            m.normals.push_back({nx, ny, nz});
             m.uv0.push_back({u * 2.0f, v * 2.0f});
         }
     }
@@ -51,12 +52,13 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
             const cyprisme::u32 b = static_cast<cyprisme::u32>((i + 1) * ring + j);
             const cyprisme::u32 c = static_cast<cyprisme::u32>((i + 1) * ring + j + 1);
             const cyprisme::u32 d = static_cast<cyprisme::u32>(i * ring + j + 1);
+            // Clockwise seen from outside: cross(b - a, c - a) points outward.
             m.indices.push_back(a);
-            m.indices.push_back(c);
             m.indices.push_back(b);
-            m.indices.push_back(a);
-            m.indices.push_back(d);
             m.indices.push_back(c);
+            m.indices.push_back(a);
+            m.indices.push_back(c);
+            m.indices.push_back(d);
         }
     }
     m.materials.push_back({"Mat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
@@ -64,17 +66,19 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
     return m;
 }
 
-cyprisme::RawMesh makeQuadXY(float halfW, float halfH, cyprisme::SurfaceFlags flags) {
+// Quad in the YZ plane facing -X (towards a camera looking down +X): halfW along Y (right),
+// halfH along Z (up).
+cyprisme::RawMesh makeQuadYZ(float halfW, float halfH, cyprisme::SurfaceFlags flags) {
     cyprisme::RawMesh m;
     m.positions = {
-        {-halfW, -halfH, 0.0f},
-        {+halfW, -halfH, 0.0f},
-        {+halfW, +halfH, 0.0f},
-        {-halfW, +halfH, 0.0f},
+        {0.0f, -halfW, -halfH},
+        {0.0f, +halfW, -halfH},
+        {0.0f, +halfW, +halfH},
+        {0.0f, -halfW, +halfH},
     };
-    m.normals = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
+    m.normals = {{-1, 0, 0}, {-1, 0, 0}, {-1, 0, 0}, {-1, 0, 0}};
     m.uv0 = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
-    m.indices = {0, 1, 2, 0, 2, 3};
+    m.indices = {0, 2, 1, 0, 3, 2}; // clockwise seen from -X: cross(b - a, c - a) = -X
     m.materials.push_back({"Quad", flags, 0.5f, 0u});
     m.submeshes.push_back({0u, 0u, 6u});
     return m;
@@ -160,7 +164,8 @@ double computeStdDev(const std::vector<cyveyl::u8>& img) {
 #if defined(CYVEYL_HAS_GLTF) && CYVEYL_HAS_GLTF
 // Build a valid binary glTF 2.0 (.glb) in memory with 2 node instances of a quad/pyramid mesh.
 std::vector<cyveyl::u8> buildSyntheticGlb() {
-    // 4 vertices forming a front-facing quad in XY
+    // 4 vertices forming a front-facing quad in XY, in glTF's own frame (metres, +Y up, facing +Z):
+    // the importer converts it to Cyngine's frame.
     const float positions[4 * 3] = {
         -0.75f, -0.75f, 0.0f,
         +0.75f, -0.75f, 0.0f,
@@ -418,16 +423,15 @@ int main() {
     rt.finalLayout = rhi::TextureLayout::General;
 
     cyprisme::CookSettings cookCfg{};
-    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = true;
     cookCfg.buildRtMetadata = true;
-    auto sphereAsset = cyprisme::cookMesh(makeSphere(0.75f, 20, 32), cookCfg).takeValue().asset;
+    auto sphereAsset = cyprisme::cookMesh(makeSphere(75.0f, 20, 32), cookCfg).takeValue().asset;
     auto cutoutAsset =
-        cyprisme::cookMesh(makeQuadXY(0.85f, 0.85f, cyprisme::SurfaceFlags::AlphaMasked), cookCfg)
+        cyprisme::cookMesh(makeQuadYZ(85.0f, 85.0f, cyprisme::SurfaceFlags::AlphaMasked), cookCfg)
             .takeValue()
             .asset;
     auto wallAsset =
-        cyprisme::cookMesh(makeQuadXY(2.2f, 2.2f, cyprisme::SurfaceFlags::DefaultOpaque), cookCfg)
+        cyprisme::cookMesh(makeQuadYZ(220.0f, 220.0f, cyprisme::SurfaceFlags::DefaultOpaque), cookCfg)
             .takeValue()
             .asset;
 
@@ -469,20 +473,20 @@ int main() {
                 .albedoTexture(texMgr.bindlessIndex(cutoutTex), samp)
                 .build());
 
-        (void)texScene.addInstance({mWall, {0.0, 0.0, -1.6}, {}, {1, 1, 1}, matWall});
-        (void)texScene.addInstance({mSphere, {-1.05, 0.0, 0.0}, {}, {1, 1, 1}, matTexturedSphere});
-        (void)texScene.addInstance({mCutout, {+1.05, 0.0, 0.2}, {}, {1, 1, 1}, matCutout});
+        (void)texScene.addInstance({mWall, {160.0, 0.0, 0.0}, {}, {1, 1, 1}, matWall});
+        (void)texScene.addInstance({mSphere, {0.0, -105.0, 0.0}, {}, {1, 1, 1}, matTexturedSphere});
+        (void)texScene.addInstance({mCutout, {-20.0, 105.0, 0.0}, {}, {1, 1, 1}, matCutout});
 
         scene::LightDesc sun{};
         sun.type = scene::LightType::Directional;
-        sun.direction = {0.35f, 0.65f, 0.80f};
+        sun.direction = {-0.80f, 0.35f, 0.65f};
         sun.color = {1.0f, 0.98f, 0.95f};
         sun.intensity = 3.2f;
         texScene.addLight(sun);
 
         scene::Camera cam;
-        cam.setPerspective(0.95f, kW, kH, 0.1f);
-        cam.lookAt({0.0, 0.0, 3.8}, {0.0, 0.0, 0.0});
+        cam.setPerspective(0.95f, kW, kH, 10.0f);
+        cam.lookAt({-380.0, 0.0, 0.0}, {0.0, 0.0, 0.0});
 
         renderer::RenderSettings rs{};
         rs.enableTaa = false;
@@ -576,12 +580,12 @@ int main() {
         const u32 matB = pickScene.addMaterial(
             scene::MaterialBuilder{}.baseColor(0.2f, 0.8f, 0.3f).roughness(0.4f).build());
 
-        (void)pickScene.addInstance({mSphere, {-1.35, 0.0, 0.0}, {}, {1, 1, 1}, matA}); // inst 0
-        (void)pickScene.addInstance({mSphere, {+1.35, 0.0, 0.0}, {}, {1, 1, 1}, matB}); // inst 1
+        (void)pickScene.addInstance({mSphere, {0.0, -135.0, 0.0}, {}, {1, 1, 1}, matA}); // inst 0
+        (void)pickScene.addInstance({mSphere, {0.0, +135.0, 0.0}, {}, {1, 1, 1}, matB}); // inst 1
 
         scene::Camera cam;
-        cam.setPerspective(1.04719755f, kW, kH, 0.1f);
-        cam.lookAt({0.0, 0.0, 4.5}, {0.0, 0.0, 0.0});
+        cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+        cam.lookAt({-450.0, 0.0, 0.0}, {0.0, 0.0, 0.0});
 
         renderer::RenderSettings rs{};
         rs.mode = renderer::RenderMode::RasterPure;
@@ -590,9 +594,9 @@ int main() {
         rs.enableBloom = false;
         rs.enablePick = true;
 
-        // Compute exact screen-space pixel of sphere front poles (-1.35, 0, +0.75) and (+1.35, 0, +0.75)
-        // With fovY = 60 deg (tan(30)=0.57735), aspect = 160/120 = 4/3, z = 4.5 - 0.75 = 3.75:
-        // halfH = 3.75 * 0.57735 = 2.165, halfW = 2.165 * 4/3 = 2.887 -> x=1.35 -> ndcX = 0.4676
+        // Compute exact screen-space pixel of sphere front poles (-75, -135, 0) and (-75, +135, 0)
+        // With fovY = 60 deg (tan(30)=0.57735), aspect = 160/120 = 4/3, depth = 450 - 75 = 375:
+        // halfH = 375 * 0.57735 = 216.5, halfW = 216.5 * 4/3 = 288.7 -> y=135 -> ndcX = 0.4676
         const u32 pxLeft = static_cast<u32>((0.5 - 0.4676 * 0.5) * kW);
         const u32 pxRight = static_cast<u32>((0.5 + 0.4676 * 0.5) * kW);
         const u32 pyMid = kH / 2u;
@@ -605,10 +609,10 @@ int main() {
         CYVEYL_CHECK(pkLeft.hit);
         CYVEYL_CHECK(pkLeft.instanceIndex == 0u);
         CYVEYL_CHECK(pkLeft.materialIndex == matA);
-        const double errLeft = cyskalyr::sqrt((pkLeft.worldPos.x - (-1.35)) * (pkLeft.worldPos.x - (-1.35)) +
-                                         pkLeft.worldPos.y * pkLeft.worldPos.y +
-                                         (pkLeft.worldPos.z - 0.75) * (pkLeft.worldPos.z - 0.75));
-        CYVEYL_CHECK(errLeft < 0.12);
+        const double errLeft = cyskalyr::sqrt((pkLeft.worldPos.x - (-75.0)) * (pkLeft.worldPos.x - (-75.0)) +
+                                         (pkLeft.worldPos.y - (-135.0)) * (pkLeft.worldPos.y - (-135.0)) +
+                                         pkLeft.worldPos.z * pkLeft.worldPos.z);
+        CYVEYL_CHECK(errLeft < 12.0);
 
         // 2. Pick Right Sphere (inst 1, matB)
         rs.pickPixelX = pxRight;
@@ -618,10 +622,10 @@ int main() {
         CYVEYL_CHECK(pkRight.hit);
         CYVEYL_CHECK(pkRight.instanceIndex == 1u);
         CYVEYL_CHECK(pkRight.materialIndex == matB);
-        const double errRight = cyskalyr::sqrt((pkRight.worldPos.x - 1.35) * (pkRight.worldPos.x - 1.35) +
-                                          pkRight.worldPos.y * pkRight.worldPos.y +
-                                          (pkRight.worldPos.z - 0.75) * (pkRight.worldPos.z - 0.75));
-        CYVEYL_CHECK(errRight < 0.12);
+        const double errRight = cyskalyr::sqrt((pkRight.worldPos.x - (-75.0)) * (pkRight.worldPos.x - (-75.0)) +
+                                          (pkRight.worldPos.y - 135.0) * (pkRight.worldPos.y - 135.0) +
+                                          pkRight.worldPos.z * pkRight.worldPos.z);
+        CYVEYL_CHECK(errRight < 12.0);
 
         // 3. Pick Sky corner (2, 2) -> must miss cleanly
         rs.pickPixelX = 2u;
@@ -631,8 +635,8 @@ int main() {
         CYVEYL_CHECK(!pkSky.hit);
         CYVEYL_CHECK(pkSky.instanceIndex == 0xFFFFFFFFu);
 
-        std::printf("[TexturedPbrAndPicking] GPU Picking: Left(inst=%u, err=%.4f m), "
-                    "Right(inst=%u, err=%.4f m), Sky(hit=%d)\n",
+        std::printf("[TexturedPbrAndPicking] GPU Picking: Left(inst=%u, err=%.4f cm), "
+                    "Right(inst=%u, err=%.4f cm), Sky(hit=%d)\n",
                     pkLeft.instanceIndex, errLeft, pkRight.instanceIndex, errRight,
                     static_cast<int>(pkSky.hit));
         pickScene.clear();
@@ -656,19 +660,19 @@ int main() {
             CYVEYL_CHECK(loaded.totalTriangles == 4u);
             CYVEYL_CHECK(loaded.totalMeshlets >= 2u);
 
+            // Cyprisme imports glTF into Cyngine's frame (glTF (x, y, z) m -> (z, -x, y) cm): the
+            // cards face +X, LeftCard (glTF x = -1.1 m) lands at y = +110 cm and RightCard at
+            // y = -110 cm. Sun and camera are placed in front of the cards (on +X).
             scene::LightDesc sun{};
             sun.type = scene::LightType::Directional;
-            sun.direction = {0.2f, 0.4f, 0.9f};
+            sun.direction = {0.9f, -0.2f, 0.4f};
             sun.intensity = 3.0f;
             gltfScene.addLight(sun);
 
-            // Cyprisme 0.4 imports glTF into Cyngine's frame (+X forward, +Z up, centimetres): the
-            // cards face +X and are 150 units wide. Until migration phase 2b moves the renderer to
-            // that frame, look at them from +X with +Z up, from the same relative distance.
+            // Looking down -X, the screen's left is +Y: pixel kW / 3 hits LeftCard.
             scene::Camera cam;
-            cam.setPerspective(1.04719755f, kW, kH, 0.1f);
-            const cyskalyr::DVec3 c = loaded.boundsCenter;
-            cam.lookAt({c.x + 400.0, c.y, c.z}, c, {0.0f, 0.0f, 1.0f});
+            cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+            cam.lookAt({400.0, 0.0, 0.0}, loaded.boundsCenter);
 
             renderer::RenderSettings rs{};
             rs.mode = renderer::RenderMode::RasterPure;
@@ -684,7 +688,7 @@ int main() {
             CYVEYL_CHECK(computeStdDev(gltfImg) > 5.0);
             CYVEYL_CHECK(renderer.lastPickResult().hit);
             std::printf("[TexturedPbrAndPicking] Cyveyl::Gltf GLB load & render: %zu instances, "
-                        "boundsRadius=%.2f m, pickHit=%d (inst=%u)\n",
+                        "boundsRadius=%.2f cm, pickHit=%d (inst=%u)\n",
                         loaded.instances.size(), loaded.boundsRadius,
                         static_cast<int>(renderer.lastPickResult().hit),
                         renderer.lastPickResult().instanceIndex);

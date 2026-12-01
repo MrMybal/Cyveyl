@@ -1,10 +1,11 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
+import cyveyl.common.Units;
 #include "cyveyl/common/SceneData.slang"
 
 // 32-byte compact instance record (100,000 instances = 3.2 MB uploaded ONCE to GPU VRAM!)
 struct CompactInstanceData {
-    float3 posOffset;      // offset from batch double-precision LWC origin
+    float3 posOffset;      // offset from batch double-precision LWC origin (cm)
     float scale;
     float yawRad;
     float pitchRad;
@@ -17,9 +18,9 @@ struct GpuMassiveBatchHeader {
     CompactInstanceData* instances;
     uint instanceCount;
     uint meshIndex;
-    float4 batchOriginCamRelAndRadius; // xyz = batch origin (cam-rel), w = mesh local bounding radius
-    float4 prevBatchOriginCamRelAndLod1; // xyz = prev batch origin (cam-rel), w = lod1Distance
-    float4 windAndDist; // x = maxDrawDist, y = windStrength, z = windFreq, w = timeSec
+    float4 batchOriginCamRelAndRadius; // xyz = batch origin (cam-rel), w = mesh local bounding radius (cm)
+    float4 prevBatchOriginCamRelAndLod1; // xyz = prev batch origin (cam-rel), w = lod1Distance (cm)
+    float4 windAndDist; // x = maxDrawDist (cm), y = windStrength (rad), z = windFreq, w = timeSec
     uint defaultMaterialIndex;
     uint lod0FirstMeshlet;
     uint lod0MeshletCount;
@@ -66,7 +67,7 @@ bool isMassiveSphereInFrustum(float3 center, float radius, GpuCameraData cam) {
 bool isMassiveSphereOccludedByHiz(float3 centerCamRel, float radius, GpuCameraData cam,
                                   uint hizSampledIdx, uint hizSamplerIdx) {
     float3 viewPos = mulMat4Point(cam.view, centerCamRel);
-    float distToCam = -viewPos.z;
+    float distToCam = viewPos.x; // view +X = linear depth
     if (distToCam - radius <= cam.cameraDeltaAndNear.w * 1.05) {
         return false;
     }
@@ -76,7 +77,7 @@ bool isMassiveSphereOccludedByHiz(float3 centerCamRel, float radius, GpuCameraDa
 
     float3 bmin = viewPos - float3(radius, radius, radius);
     float3 bmax = viewPos + float3(radius, radius, radius);
-    bmax.z = min(bmax.z, -cam.cameraDeltaAndNear.w);
+    bmin.x = max(bmin.x, cam.cameraDeltaAndNear.w); // keep the box in front of the near plane
 
     float2 uvMin = float2(1.0, 1.0);
     float2 uvMax = float2(0.0, 0.0);
@@ -114,19 +115,41 @@ bool isMassiveSphereOccludedByHiz(float3 centerCamRel, float radius, GpuCameraDa
     return sphereMaxDepth < hizMinDepth - 1e-4;
 }
 
-// Build column-major TRS matrix with Yaw (Y), Pitch/WindSway (X/Z), uniform Scale, and Translation
-Mat4Col buildInstanceMat4(float3 pos, float scale, float yaw, float pitch, float swayZ) {
+// Instance rotation. Authoring convention (unchanged values): R = Ry(yaw) * Rx(pitch) * Rz(swayZ)
+// in the former Y-up axes (yaw about the vertical axis, pitch about the instance right axis,
+// sway about the instance forward/back axis). It is built in those axes and conjugated into
+// Cyngine axes, R' = M R M^-1 with M: (x, y, z) -> (-z, x, y), so a converted instance keeps
+// exactly the same physical orientation. In Cyngine terms yaw rotates about +Z (up) and a
+// positive yaw turns forward (+X) toward LEFT (-Y), i.e. counter-clockwise seen from above (the
+// former right-handed sense); a positive pitch raises the forward axis.
+// Columns: R' e_x = M R (-e_z), R' e_y = M R e_x, R' e_z = M R e_y.
+void buildInstanceRotation(float yaw, float pitch, float swayZ, out float3 c0, out float3 c1,
+                           out float3 c2) {
+    // Cyngine's sense: a positive yaw turns +X (forward) toward +Y (right), seen from above that
+    // is clockwise, the opposite of the former right-handed yaw: hence sin(-yaw).
     float cy = cos(yaw);
-    float sy = sin(yaw);
+    float sy = -sin(yaw);
     float cp = cos(pitch);
     float sp = sin(pitch);
     float cs = cos(swayZ);
     float ss = sin(swayZ);
 
-    // R = Ry(yaw) * Rx(pitch) * Rz(swayZ)
+    // Former Y-up columns of Ry(yaw) * Rx(pitch) * Rz(swayZ)
     float3 r0 = float3(cy * cs + sy * sp * ss, cp * ss, -sy * cs + cy * sp * ss);
     float3 r1 = float3(-cy * ss + sy * sp * cs, cp * cs, sy * ss + cy * sp * cs);
     float3 r2 = float3(sy * cp, -sp, cy * cp);
+
+    c0 = -yUpToCyngine(r2);
+    c1 = yUpToCyngine(r0);
+    c2 = yUpToCyngine(r1);
+}
+
+// Build column-major TRS matrix (rotation above, uniform scale, translation)
+Mat4Col buildInstanceMat4(float3 pos, float scale, float yaw, float pitch, float swayZ) {
+    float3 r0;
+    float3 r1;
+    float3 r2;
+    buildInstanceRotation(yaw, pitch, swayZ, r0, r1, r2);
 
     Mat4Col m;
     m.c0 = float4(r0 * scale, 0.0);
@@ -138,16 +161,10 @@ Mat4Col buildInstanceMat4(float3 pos, float scale, float yaw, float pitch, float
 
 Mat4Col buildInvInstanceMat4(float3 pos, float scale, float yaw, float pitch, float swayZ) {
     float invS = 1.0 / max(abs(scale), 1e-5);
-    float cy = cos(yaw);
-    float sy = sin(yaw);
-    float cp = cos(pitch);
-    float sp = sin(pitch);
-    float cs = cos(swayZ);
-    float ss = sin(swayZ);
-
-    float3 r0 = float3(cy * cs + sy * sp * ss, cp * ss, -sy * cs + cy * sp * ss);
-    float3 r1 = float3(-cy * ss + sy * sp * cs, cp * cs, sy * ss + cy * sp * cs);
-    float3 r2 = float3(sy * cp, -sp, cy * cp);
+    float3 r0;
+    float3 r1;
+    float3 r2;
+    buildInstanceRotation(yaw, pitch, swayZ, r0, r1, r2);
 
     // Inverse of T * R * S is S^-1 * R^T * T^-1
     float3 it = float3(-dot(r0, pos), -dot(r1, pos), -dot(r2, pos)) * invS;
@@ -184,9 +201,9 @@ void csMassiveInstanceCull(uint3 tid : SV_DispatchThreadID) {
     CompactInstanceData ci = b.instances[active ? instLocalIdx : 0u];
 
     float3 posCamRel = b.batchOriginCamRelAndRadius.xyz + ci.posOffset;
-    float radiusWorld = max(b.batchOriginCamRelAndRadius.w * abs(ci.scale), 0.05);
+    float radiusWorld = max(b.batchOriginCamRelAndRadius.w * abs(ci.scale), 0.05 * kUnitsPerMetre);
     float distSq = dot(posCamRel, posCamRel);
-    float maxDist = max(b.windAndDist.x, 1.0);
+    float maxDist = max(b.windAndDist.x, 1.0 * kUnitsPerMetre);
 
     bool culledFrustumOrDist = false;
     bool culledOcclusion = false;
@@ -227,7 +244,9 @@ void csMassiveInstanceCull(uint3 tid : SV_DispatchThreadID) {
 
     if (visible) {
         // 5. GPU Wind Sway Animation (deterministic per-instance phase, continuous prev-frame motion!)
-        float phase = float(ci.seed & 0xFFFFu) * 0.0173 + ci.posOffset.x * 0.37 + ci.posOffset.z * 0.29;
+        // Same phase as before: former horizontal offsets (x, z) in metres = (y, -x) * kMetresPerUnit
+        float phase = float(ci.seed & 0xFFFFu) * 0.0173 + ci.posOffset.y * (0.37 * kMetresPerUnit) -
+                      ci.posOffset.x * (0.29 * kMetresPerUnit);
         float windAmp = b.windAndDist.y;
         float windFreq = b.windAndDist.z;
         float timeNow = b.windAndDist.w;

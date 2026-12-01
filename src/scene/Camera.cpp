@@ -1,5 +1,6 @@
 #include "cyveyl/scene/Camera.h"
 
+#include <cyskalyr/conventions/Projection.h>
 #include <cyskalyr/core/Math.h>
 #include <cyskalyr/random/Sequences.h>
 
@@ -33,16 +34,14 @@ void Camera::lookAt(const cyskalyr::DVec3& eye, const cyskalyr::DVec3& target,
 }
 
 void Camera::setOrientation(const cyskalyr::Vec3& forward, const cyskalyr::Vec3& up) noexcept {
-    forward_ = cyskalyr::normalizeOr(forward, cyskalyr::Vec3{0.0f, 0.0f, -1.0f}, kMinNormalizeLength);
-    cyskalyr::Vec3 upN = cyskalyr::normalizeOr(up, cyskalyr::Vec3{0.0f, 1.0f, 0.0f}, kMinNormalizeLength);
-    if (std::abs(cyskalyr::dot(forward_, upN)) > 0.999f) {
-        upN = (std::abs(forward_.y) < 0.9f) ? cyskalyr::Vec3{0.0f, 1.0f, 0.0f}
-                                            : cyskalyr::Vec3{1.0f, 0.0f, 0.0f};
-    }
-    right_ = cyskalyr::normalizeOr(cyskalyr::cross(forward_, upN), cyskalyr::Vec3{1.0f, 0.0f, 0.0f},
-                                   kMinNormalizeLength);
-    up_ = cyskalyr::normalizeOr(cyskalyr::cross(right_, forward_), cyskalyr::Vec3{0.0f, 1.0f, 0.0f},
-                                kMinNormalizeLength);
+    // Cyngine's camera frame (left-handed): columns forward, right, up. A forward parallel to `up`
+    // gets an arbitrary perpendicular right vector (cyskalyr::lookBasis).
+    const cyskalyr::Vec3 f = cyskalyr::normalizeOr(forward, cyskalyr::Vec3::forward(), kMinNormalizeLength);
+    const cyskalyr::Vec3 u = cyskalyr::normalizeOr(up, cyskalyr::Vec3::up(), kMinNormalizeLength);
+    const cyskalyr::Mat3 basis = cyskalyr::lookBasis(f, u);
+    forward_ = basis.c0;
+    right_ = basis.c1;
+    up_ = basis.c2;
 }
 
 void Camera::setPerspective(f32 fovYRadians, u32 viewportWidth, u32 viewportHeight,
@@ -84,27 +83,22 @@ cyskalyr::Vec2 Camera::haltonJitterNdc(u32 frameIndex, u32 width, u32 height) no
 }
 
 cyskalyr::Mat4 Camera::viewMatrix() const noexcept {
-    // Camera-relative right-handed view matrix (camera sits at origin (0,0,0), looks down -Z):
-    // its rows are right, up and -forward.
-    return cyskalyr::Mat4::fromRows({right_, 0.0f}, {up_, 0.0f}, {-forward_, 0.0f},
+    // View space is the camera's own frame (+X forward, +Y right, +Z up) and the camera sits at the
+    // camera-relative origin: the view matrix is the inverse of the rotation (forward, right, up).
+    return cyskalyr::Mat4::fromRows({forward_, 0.0f}, {right_, 0.0f}, {up_, 0.0f},
                                     {0.0f, 0.0f, 0.0f, 1.0f});
 }
 
 cyskalyr::Mat4 Camera::projectionMatrix(bool applyJitter) const noexcept {
     const f32 aspect =
         static_cast<f32>(viewportWidth_) / static_cast<f32>(std::max(1u, viewportHeight_));
-    const f32 f = 1.0f / cyskalyr::tan(fovYRadians_ * 0.5f);
-
-    // Infinite Reversed-Z Vulkan projection (near -> 1.0, far -> 0.0, Y flipped for Vulkan NDC)
-    // at(row, column): clip.w = -view.z, clip.z = near (depth = near / distance).
-    cyskalyr::Mat4 p = cyskalyr::Mat4::zero();
-    p.at(0, 0) = f / aspect;
-    p.at(1, 1) = -f;
-    p.at(3, 2) = -1.0f;
-    p.at(2, 3) = nearPlane_;
+    // Infinite reversed depth (near -> 1, infinity -> 0) in Vulkan's native clip space (+Y down).
+    cyskalyr::Mat4 p = cyskalyr::perspectiveReversedZ(fovYRadians_, aspect, nearPlane_,
+                                                      cyskalyr::ClipSpaceY::Down);
     if (applyJitter && jitterEnabled_) {
-        p.at(0, 2) = curJitter_.x;
-        p.at(1, 2) = curJitter_.y;
+        // clip.w = view.X: these terms move NDC by (-jitter.x, -jitter.y), as before.
+        p.at(0, 0) = -curJitter_.x;
+        p.at(1, 0) = -curJitter_.y;
     }
     return p;
 }

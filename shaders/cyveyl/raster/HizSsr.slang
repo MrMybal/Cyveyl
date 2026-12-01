@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 import cyveyl.material.SlabInterface;
 import cyveyl.material.OpenPbrBsdf;
 import cyveyl.material.MaterialSampling;
@@ -27,8 +28,8 @@ struct HizSsrParams {
     uint height;
     float intensity;
     float maxRoughness;
-    float maxDistance;
-    float thickness;
+    float maxDistance; // cm
+    float thickness;   // cm
 };
 
 struct HizSsrPush {
@@ -94,8 +95,9 @@ void csHizSsr(uint3 tid : SV_DispatchThreadID) {
     roughFade *= roughFade;
 
     float3 R = normalize(reflect(-V, N));
-    float3 rayStart = hit.posCamRel + N * 0.035;
-    float nearP = max(cam.cameraDeltaAndNear.w, 0.01);
+    // All march lengths below are world-space (metres x kUnitsPerMetre)
+    float3 rayStart = hit.posCamRel + N * (0.035 * kUnitsPerMetre);
+    float nearP = max(cam.cameraDeltaAndNear.w, 0.01 * kUnitsPerMetre);
     uint maxMip = (cam.hizMipCount > 1u) ? min(cam.hizMipCount - 1u, 3u) : 0u;
 
     // Hierarchical Reversed-Z ray-march over the Hi-Z (min = farthest) pyramid.
@@ -106,9 +108,9 @@ void csHizSsr(uint3 tid : SV_DispatchThreadID) {
     //  * hitUv is the refined hit, initialised from the detected hit sample.
     bool foundHit = false;
     float2 hitUv = uv;
-    float tPrev = 0.05;
-    float tCur = 0.12;
-    float stepLen = 0.12;
+    float tPrev = 0.05 * kUnitsPerMetre;
+    float tCur = 0.12 * kUnitsPerMetre;
+    float stepLen = 0.12 * kUnitsPerMetre;
     int mip = int(min(2u, maxMip));
     uint missStreak = 0u;
     uint depthW;
@@ -151,14 +153,14 @@ void csHizSsr(uint3 tid : SV_DispatchThreadID) {
             if (mip > 0) {
                 // Step back and drop down a Hi-Z mip level for finer intersection
                 tCur = tPrev;
-                stepLen = max(stepLen * 0.5, 0.02);
+                stepLen = max(stepLen * 0.5, 0.02 * kUnitsPerMetre);
                 mip -= 1;
             } else {
                 // Linear depth thickness check to reject distant background false hits
                 float rayLinZ = linearizeReversedZ(ndc.z, nearP);
                 float sceneLinZ = linearizeReversedZ(sceneZ, nearP);
                 float dz = rayLinZ - sceneLinZ;
-                if (dz >= -0.02 && dz <= p.thickness + rayLinZ * 0.04) {
+                if (dz >= -0.02 * kUnitsPerMetre && dz <= p.thickness + rayLinZ * 0.04) {
                     hitUv = suv;
                     // 4-step binary refinement along [tPrev, tCur]
                     float lo = tPrev;
@@ -183,17 +185,17 @@ void csHizSsr(uint3 tid : SV_DispatchThreadID) {
                 }
                 tPrev = tCur;
                 tCur += stepLen;
-                stepLen = min(stepLen * 1.15, 0.85);
+                stepLen = min(stepLen * 1.15, 0.85 * kUnitsPerMetre);
             }
         } else {
             tPrev = tCur;
             tCur += stepLen;
-            stepLen = min(stepLen * 1.18, 1.25);
+            stepLen = min(stepLen * 1.18, 1.25 * kUnitsPerMetre);
             // Climb back up the pyramid after a run of empty steps (coarser, longer steps)
             if (++missStreak >= 3u && mip < int(maxMip)) {
                 mip += 1;
                 missStreak = 0u;
-                stepLen = min(stepLen * 2.0, 2.5);
+                stepLen = min(stepLen * 2.0, 2.5 * kUnitsPerMetre);
             }
         }
     }

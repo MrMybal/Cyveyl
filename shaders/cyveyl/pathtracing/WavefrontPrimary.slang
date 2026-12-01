@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 import cyveyl.material.SlabInterface;
 import cyveyl.material.OpenPbrBsdf;
 import cyveyl.material.MaterialSampling;
@@ -104,13 +105,13 @@ void csWavefrontPrimary(uint3 tid : SV_DispatchThreadID) {
 
             GpuPrimarySurface surf;
             surf.posAndDepth = float4(0.0, 0.0, 0.0, 0.0);
-            surf.normalAndMatId = float4(0.0, 1.0, 0.0, asfloat(0xFFFFFFFFu));
+            surf.normalAndMatId = float4(kWorldUp, asfloat(0xFFFFFFFFu));
             surf.albedoAndRough = float4(1.0, 1.0, 1.0, 1.0);
             surf.emissionAndMeta = float4(skyRad, 0.0);
             p.outSurfaces[pixelIdx] = surf;
 
             outAlbedo[tid.xy] = float4(1.0, 1.0, 1.0, 1.0);
-            outNormRough[tid.xy] = float4(0.0, 1.0, 0.0, 1.0);
+            outNormRough[tid.xy] = float4(kWorldUp, 1.0);
             outDepth[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
             outMotion[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
             outEmission[tid.xy] = float4(skyRad, 1.0);
@@ -168,19 +169,21 @@ void csWavefrontPrimary(uint3 tid : SV_DispatchThreadID) {
                 bucket = computeMaterialSortBucket(hit.materialIndex, roughness, metallic,
                                                    smp.isTransmission);
                 // Offset along the camera-facing geometric normal, on the side of the new ray
+                // (1 mm + a depth-relative term)
                 float side = (dot(smp.wi, Ng) >= 0.0) ? 1.0 : -1.0;
-                float3 qOrigin = hit.posCamRel + Ng * (side * (1e-3 + 1e-5 * linearDepth));
+                float3 qOrigin =
+                    hit.posCamRel + Ng * (side * (1e-3 * kUnitsPerMetre + 1e-5 * linearDepth));
                 bool entersMedium = smp.isTransmission && hit.frontFace;
                 flags |= smp.isDelta ? kRayFlagDelta : 0u;
                 flags |= entersMedium ? kRayFlagInMedium : 0u;
-                item.originAndTMin = float4(qOrigin, entersMedium ? -1.0e-4 : 1.0e-4);
+                item.originAndTMin = float4(qOrigin, (entersMedium ? -1.0e-4 : 1.0e-4) * kUnitsPerMetre);
                 item.dirAndPixel = float4(smp.wi, asfloat(pixelIdx));
                 item.throughputAndKey = float4(smp.weight, asfloat(bucket));
                 item.metaAndRng = float4(smp.pdf, asfloat(flags), asfloat(hit.materialIndex),
                                          asfloat(rng.nextUint()));
             } else {
                 bucket = 31u;
-                item.originAndTMin = float4(hit.posCamRel, 1.0e-4);
+                item.originAndTMin = float4(hit.posCamRel, 1.0e-4 * kUnitsPerMetre);
                 item.dirAndPixel = float4(0.0, 0.0, 0.0, asfloat(pixelIdx));
                 item.throughputAndKey = float4(0.0, 0.0, 0.0, asfloat(bucket));
                 item.metaAndRng = float4(0.0, asfloat(kRayFlagNull), asfloat(hit.materialIndex), 0.0);

@@ -3,6 +3,7 @@ module RayQueryCommon;
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 import cyveyl.common.SurfaceFrame;
 import cyveyl.material.OpenPbrBsdf;
 import cyveyl.material.MaterialSampling;
@@ -106,7 +107,7 @@ public RtSurfaceHit buildRtSurfaceHit(GpuRtInstanceData inst, GpuRtMeshData mesh
     float4 n2 = mesh.normals[i2];
     float3 nSum = n0.xyz * bary.x + n1.xyz * bary.y + n2.xyz * bary.z;
     float3 geomCross = cross(p1 - p0, p2 - p0);
-    float3 localGeomN = (dot(geomCross, geomCross) > 1e-20) ? geomCross : float3(0.0, 1.0, 0.0);
+    float3 localGeomN = (dot(geomCross, geomCross) > 1e-20) ? geomCross : kWorldUp;
     float3 localN = (dot(nSum, nSum) > 1e-12) ? nSum : localGeomN;
 
     float2 uv0 = mesh.uvs[i0];
@@ -153,10 +154,11 @@ public RtSurfaceHit buildRtSurfaceHit(GpuRtInstanceData inst, GpuRtMeshData mesh
 }
 
 // Robust secondary-ray origin: offset along the geometric normal on the side of the outgoing
-// direction (geomNormal already faces the incoming ray).
+// direction (geomNormal already faces the incoming ray). 1 mm absolute offset plus a relative
+// term (1e-5 x the largest camera-relative coordinate) for float precision far from the camera.
 public float3 offsetRayOrigin(float3 pos, float3 geomNormalFacingRay, float3 newDir) {
     float s = (dot(newDir, geomNormalFacingRay) >= 0.0) ? 1.0 : -1.0;
-    float scale = 1e-3 + 1e-5 * max(abs(pos.x), max(abs(pos.y), abs(pos.z)));
+    float scale = 1e-3 * kUnitsPerMetre + 1e-5 * max(abs(pos.x), max(abs(pos.y), abs(pos.z)));
     return pos + geomNormalFacingRay * (s * scale);
 }
 
@@ -194,10 +196,10 @@ public RtSurfaceHit traceClosestHit(uint tlasIndex, float3 origin, float3 dir, f
     outHit.frontFace = true;
     outHit.t = tMax;
     outHit.posCamRel = float3(0.0);
-    outHit.normal = float3(0.0, 1.0, 0.0);
-    outHit.geomNormal = float3(0.0, 1.0, 0.0);
+    outHit.normal = kWorldUp;
+    outHit.geomNormal = kWorldUp;
     outHit.tangent = float3(1.0, 0.0, 0.0);
-    outHit.bitangent = float3(0.0, 0.0, 1.0);
+    outHit.bitangent = float3(0.0, 1.0, 0.0);
     outHit.uv = float2(0.0);
     outHit.materialIndex = 0u;
     outHit.instanceIndex = 0u;

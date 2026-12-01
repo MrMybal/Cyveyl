@@ -13,22 +13,24 @@ using namespace cyveyl;
 
 namespace {
 
+// Vertical wall quad in the YZ plane facing -X (towards a camera looking down +X): half width
+// along Y (right), half height along Z (up), in centimetres; u runs along +Y, v along +Z.
 cyprisme::RawMesh makeWallQuad(float halfW, float halfH) {
     cyprisme::RawMesh m;
     m.positions = {
-        {-halfW, -halfH, 0.0f},
-        {halfW, -halfH, 0.0f},
-        {halfW, halfH, 0.0f},
-        {-halfW, halfH, 0.0f},
+        {0.0f, -halfW, -halfH},
+        {0.0f, halfW, -halfH},
+        {0.0f, halfW, halfH},
+        {0.0f, -halfW, halfH},
     };
     m.normals = {
-        {0.0f, 0.0f, 1.0f},
-        {0.0f, 0.0f, 1.0f},
-        {0.0f, 0.0f, 1.0f},
-        {0.0f, 0.0f, 1.0f},
+        {-1.0f, 0.0f, 0.0f},
+        {-1.0f, 0.0f, 0.0f},
+        {-1.0f, 0.0f, 0.0f},
+        {-1.0f, 0.0f, 0.0f},
     };
     m.uv0 = {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
-    m.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+    m.indices = {0u, 2u, 1u, 0u, 3u, 2u};
     m.materials.push_back({"WallMat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
     m.submeshes.push_back({0u, 0u, 6u});
     return m;
@@ -79,7 +81,7 @@ std::vector<u8> readbackTarget(rhi::Device& device, rhi::TextureHandle tex, u32 
 struct ExtSimPushGpu {
     u64 cameraAddr = 0ull;
     u64 outParticleAddr = 0ull;
-    f32 targetPosAndSize[4]{0.0f, 0.0f, -2.0f, 0.8f};
+    f32 targetPosAndSize[4]{200.0f, 0.0f, 0.0f, 80.0f}; // camera-relative centre, half size (cm)
     f32 colorAndAlpha[4]{0.15f, 4.5f, 0.35f, 0.85f};
     f32 deltaTime = 1.0f / 60.0f;
     u32 frameIndex = 0u;
@@ -130,8 +132,10 @@ private:
 //  - TransparentAndVolumetric (Graphics): renders depth-tested alpha-blended quad into hdrColorTarget
 class TestVfxExtension final : public renderer::IRenderExtension {
 public:
-    cyskalyr::Vec3 particleCamRelPos{0.0f, 0.0f, -2.2f};
-    f32 particleHalfSize = 1.25f;
+    // Camera-relative centre and half size of the particle quad, in centimetres.
+    // The shader expands the quad in the YZ plane: it faces this test's camera (looking down +X).
+    cyskalyr::Vec3 particleCamRelPos{220.0f, 0.0f, 0.0f};
+    f32 particleHalfSize = 125.0f;
     bool sawValidPreCullBlackboard = false;
     bool sawValidTransparentBlackboard = false;
     bool sawValidHybridTlas = false;
@@ -387,27 +391,26 @@ int main() {
     rt.finalLayout = rhi::TextureLayout::TransferSrc;
 
     cyprisme::CookSettings cookCfg{};
-    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = false;
     cookCfg.buildRtMetadata = true;
-    auto wallAsset = cyprisme::cookMesh(makeWallQuad(3.0f, 3.0f), cookCfg).takeValue().asset;
+    auto wallAsset = cyprisme::cookMesh(makeWallQuad(300.0f, 300.0f), cookCfg).takeValue().asset;
 
     scene::GpuScene scene(*device);
     const auto wallMesh = scene.uploadAsset(wallAsset, "OpaqueWall").takeValue();
     const u32 matWall = scene.addMaterial(
         scene::MaterialBuilder{}.baseColor(0.20f, 0.22f, 0.26f).roughness(0.8f).build());
-    (void)scene.addInstance({wallMesh, {0.0, 0.0, -4.0}, {}, {1.0f, 1.0f, 1.0f}, matWall});
+    (void)scene.addInstance({wallMesh, {400.0, 0.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, matWall});
 
     scene::LightDesc sun{};
     sun.type = scene::LightType::Directional;
-    sun.direction = {0.4f, 0.7f, 0.6f};
+    sun.direction = {-0.6f, 0.4f, 0.7f};
     sun.color = {1.0f, 1.0f, 1.0f};
     sun.intensity = 2.5f;
     scene.addLight(sun);
 
     scene::Camera cam;
-    cam.setPerspective(1.04719755f, kW, kH, 0.1f);
-    cam.lookAt({0.0, 0.0, 1.0}, {0.0, 0.0, -4.0});
+    cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+    cam.lookAt({-100.0, 0.0, 0.0}, {400.0, 0.0, 0.0});
 
     renderer::RenderSettings settings{};
     settings.mode = renderer::RenderMode::RasterPure;
@@ -445,8 +448,9 @@ int main() {
         ok = false;
     }
 
-    // 3. Render with particle quad IN FRONT of opaque wall (cam at z=+1 -> z_camRel=-3.0 is world z=-2.0)
-    vfxExt.particleCamRelPos = {0.0f, 0.0f, -3.0f};
+    // 3. Render with particle quad IN FRONT of opaque wall (cam at x=-100 cm -> x_camRel=+300 is
+    // world x=+200 cm)
+    vfxExt.particleCamRelPos = {300.0f, 0.0f, 0.0f};
     if (!renderer.renderFrame(scene, cam, rt, settings).isOk()) {
         std::fprintf(stderr, "[ExtHook] Extension front renderFrame failed\n");
         return 1;
@@ -459,8 +463,9 @@ int main() {
         (orderLog.size() == 4u) && (orderLog[0] == "EarlyExt:0") && (orderLog[1] == "LateExt:0") &&
         (orderLog[2] == "EarlyExt:6") && (orderLog[3] == "LateExt:6");
 
-    // 4. Render with particle quad BEHIND opaque wall (wall at camRel z=-5.0, quad at camRel z=-6.5)
-    vfxExt.particleCamRelPos = {0.0f, 0.0f, -6.5f};
+    // 4. Render with particle quad BEHIND opaque wall (wall at camRel x=+500 cm, quad at camRel
+    // x=+650 cm)
+    vfxExt.particleCamRelPos = {650.0f, 0.0f, 0.0f};
     if (!renderer.renderFrame(scene, cam, rt, settings).isOk()) {
         std::fprintf(stderr, "[ExtHook] Extension occluded renderFrame failed\n");
         return 1;
@@ -471,7 +476,7 @@ int main() {
     if (device->capabilities().hasRayQuery) {
         renderer::RenderSettings hybSettings = settings;
         hybSettings.mode = renderer::RenderMode::Hybrid;
-        vfxExt.particleCamRelPos = {0.0f, 0.0f, -3.0f};
+        vfxExt.particleCamRelPos = {300.0f, 0.0f, 0.0f};
         if (!renderer.renderFrame(scene, cam, rt, hybSettings).isOk()) {
             std::fprintf(stderr, "[ExtHook] Hybrid extension renderFrame failed\n");
             ok = false;

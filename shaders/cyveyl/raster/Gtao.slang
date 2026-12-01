@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 
 struct GtaoPushConstants {
     GpuCameraData* camera;
@@ -8,8 +9,8 @@ struct GtaoPushConstants {
     uint outAoStorageIndex;
     uint width;
     uint height;
-    float radiusWorld;
-    float bias;
+    float radiusWorld; // cm
+    float bias;        // unitless (sine of the horizon angle)
 };
 
 [[vk::push_constant]]
@@ -55,7 +56,8 @@ void csGtao(uint3 tid : SV_DispatchThreadID) {
     const uint kDirs = 4u;
     const uint kSteps = 3u;
     float linZ = linearizeReversedZ(centerDepth, cam.cameraDeltaAndNear.w);
-    float radiusPx = clamp((pc.radiusWorld / max(linZ, 0.25)) * float(pc.height) * 0.4, 2.0, 24.0);
+    float radiusPx =
+        clamp((pc.radiusWorld / max(linZ, 0.25 * kUnitsPerMetre)) * float(pc.height) * 0.4, 2.0, 24.0);
 
     for (uint d = 0u; d < kDirs; ++d) {
         float ang = rotAngle + (float(d) / float(kDirs)) * kTwoPi;
@@ -72,7 +74,7 @@ void csGtao(uint3 tid : SV_DispatchThreadID) {
             float3 sPos = reconstructCameraRelativePos((float2(sp) + 0.5) * invSize, sd, cam);
             float3 diff = sPos - centerPos;
             float dist = length(diff);
-            if (dist > 1e-4 && dist < pc.radiusWorld) {
+            if (dist > 1e-4 * kUnitsPerMetre && dist < pc.radiusWorld) {
                 float sinH = dot(diff / dist, nEst) - pc.bias;
                 float falloff = 1.0 - (dist / pc.radiusWorld);
                 maxSinH = max(maxSinH, max(0.0, sinH) * falloff);

@@ -1,5 +1,6 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 
 struct IblPrefilterPush {
     uint srcEnvSampledIndex;
@@ -15,15 +16,17 @@ struct IblPrefilterPush {
 [[vk::push_constant]]
 ConstantBuffer<IblPrefilterPush> pc;
 
+// Lat-long images are authored Y-up (image frame: +X, +Y up, +Z): directions in this file are
+// Cyngine directions (forward, right, up), converted at the image boundary only.
 float3 equirectUvToDir(float2 uv) {
     float phi = (uv.x - 0.5) * (2.0 * kPi);
     float theta = uv.y * kPi;
     float sinT = sin(theta);
-    return float3(sinT * cos(phi), cos(theta), sinT * sin(phi));
+    return yUpToCyngine(float3(sinT * cos(phi), cos(theta), sinT * sin(phi)));
 }
 
 float2 dirToEquirectUv(float3 d) {
-    float3 n = normalize(d);
+    float3 n = cyngineToYUp(normalize(d));
     float u = atan2(n.z, n.x) / (2.0 * kPi) + 0.5;
     float v = acos(clamp(n.y, -1.0, 1.0)) / kPi;
     return float2(u, v);

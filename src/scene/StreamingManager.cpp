@@ -21,7 +21,7 @@ struct DagCutParamsGpu {
     u64 outRequestedPageFlagsAddr = 0ull;
     cyskalyr::Vec4 cameraLocalAndScale{};
     f32 maxErrorPixels = 1.5f;
-    f32 nearDistance = 0.05f;
+    f32 nearDistance = 5.0f; // cm
     u32 dagNodeCount = 0u;
     u32 pageCount = 0u;
 };

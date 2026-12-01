@@ -1,6 +1,8 @@
 #include "cyveyl/renderer/Renderer.h"
 #include "cyveyl/scene/TextureManager.h"
 
+#include <cyskalyr/conventions/Projection.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -34,17 +36,17 @@ struct GtaoPushConstants {
     u32 outAoStorageIndex = 0u;
     u32 width = 0u;
     u32 height = 0u;
-    f32 radiusWorld = 1.2f;
+    f32 radiusWorld = 120.0f; // cm
     f32 bias = 0.08f;
 };
 
 struct GpuDdgiVolume {
-    cyskalyr::Vec4 originCamRelAndSpacing{0.0f, 0.0f, 0.0f, 2.0f};
+    cyskalyr::Vec4 originCamRelAndSpacing{0.0f, 0.0f, 0.0f, 200.0f}; // cm
     u32 gridDimX = 8u;
     u32 gridDimY = 4u;
     u32 gridDimZ = 8u;
     u32 raysPerProbe = 64u;
-    cyskalyr::Vec4 biasAndStrength{0.18f, 0.12f, 1.0f, 0.88f};
+    cyskalyr::Vec4 biasAndStrength{18.0f, 12.0f, 1.0f, 0.88f}; // biases in cm
     u32 irradianceSampledIndex = kInvalidBindlessIndex;
     u32 visibilitySampledIndex = kInvalidBindlessIndex;
     u32 samplerIndex = kInvalidBindlessIndex;
@@ -67,8 +69,8 @@ struct ResolveScenePointers {
     u64 padVsmPtr = 0ull;
     cyskalyr::Mat4 cascadeViewProj[4]{};
     cyskalyr::Mat4 localShadowViewProj[4]{};
-    cyskalyr::Vec4 cascadeSplits{8.0f, 24.0f, 72.0f, 220.0f};
-    cyskalyr::Vec4 clusterDepthParams{0.1f, 200.0f, 16.0f, 9.0f};
+    cyskalyr::Vec4 cascadeSplits{800.0f, 2400.0f, 7200.0f, 22000.0f}; // cm
+    cyskalyr::Vec4 clusterDepthParams{10.0f, 20000.0f, 16.0f, 9.0f}; // cm
     GpuDdgiVolume ddgiVolume{};
     u32 lightCount = 0u;
     u32 decalCount = 0u;
@@ -106,7 +108,7 @@ struct VsmParamsGpu {
     u64 vsmStatsAddr = 0ull;
     u64 padPtr = 0ull;
     cyskalyr::Mat4 clipmapViewProj[4]{};
-    cyskalyr::Vec4 clipmapSplits{10.0f, 28.0f, 75.0f, 220.0f};
+    cyskalyr::Vec4 clipmapSplits{1000.0f, 2800.0f, 7500.0f, 22000.0f}; // cm
     u32 depthSampledIndex = 0u;
     u32 width = 0u;
     u32 height = 0u;
@@ -156,8 +158,8 @@ struct ClusterLightCullParamsGpu {
     u32 gridY = 9u;
     u32 gridZ = 24u;
     u32 maxLightsPerCluster = 64u;
-    f32 nearZ = 0.1f;
-    f32 farZ = 200.0f;
+    f32 nearZ = 10.0f;    // cm
+    f32 farZ = 20000.0f;  // cm
     u32 pad0 = 0u;
 };
 
@@ -218,8 +220,8 @@ struct HizSsrParamsGpu {
     u32 height = 0u;
     f32 intensity = 0.85f;
     f32 maxRoughness = 0.45f;
-    f32 maxDistance = 24.0f;
-    f32 thickness = 0.35f;
+    f32 maxDistance = 2400.0f; // cm
+    f32 thickness = 35.0f;     // cm
 };
 
 struct MipFeedbackParamsGpu {
@@ -323,7 +325,7 @@ struct DepthOfFieldParamsGpu {
     u32 hdrOutStorageIndex = 0u;
     u32 width = 0u;
     u32 height = 0u;
-    f32 focusDistance = 4.0f;
+    f32 focusDistance = 400.0f; // cm
     f32 apertureFStop = 2.8f;
     f32 focalLengthMm = 50.0f;
     f32 maxBlurPixels = 12.0f;
@@ -353,9 +355,9 @@ struct ScreenSpaceRefractionParamsGpu {
 // Slang's scalar layout agree without padding.
 struct VolumetricFogParamsGpu {
     cyskalyr::Mat4 cascadeViewProj[4]{};
-    cyskalyr::Vec4 cascadeSplits{8.0f, 24.0f, 72.0f, 220.0f};
+    cyskalyr::Vec4 cascadeSplits{800.0f, 2400.0f, 7200.0f, 22000.0f}; // cm
     cyskalyr::Vec4 fogParams{0.025f, 0.15f, 0.65f, -1.0f};
-    cyskalyr::Vec4 rangeParams{0.25f, 120.0f, 2048.0f, 0.0f};
+    cyskalyr::Vec4 rangeParams{25.0f, 12000.0f, 2048.0f, 0.0f}; // near, far in cm
     u64 cameraAddr = 0ull;
     u64 skyAddr = 0ull;
     u64 rtMeshesAddr = 0ull;
@@ -611,47 +613,18 @@ struct ToneMapPushConstants {
 // The former normalizeSafe() fell back below a squared length of 1e-20.
 constexpr f32 kMinNormalizeLength = 1e-10f;
 
+// DDGI probe grid: 8 (X forward) x 8 (Y right) x 4 (Z up) probes.
+constexpr u32 kDdgiGridX = 8u;
+constexpr u32 kDdgiGridY = 8u;
+constexpr u32 kDdgiGridZ = 4u;
+
 cyskalyr::Vec3 normalizedOr(const cyskalyr::Vec3& v, const cyskalyr::Vec3& fallback) noexcept {
     return cyskalyr::normalizeOr(v, fallback, kMinNormalizeLength);
 }
 
-// Shadow projections of the view space used until migration phase 2b (right-handed, looking down
-// -Z, Vulkan Y down). Elements are written at(row, column).
-cyskalyr::Mat4 makePerspectiveReversedZ(f32 fovYRad, f32 zNear, f32 zFar) noexcept {
-    const f32 f = 1.0f / std::max(cyskalyr::tan(fovYRad * 0.5f), 1e-4f);
-    const f32 invRange = 1.0f / std::max(zFar - zNear, 0.1f);
-    cyskalyr::Mat4 p = cyskalyr::Mat4::zero();
-    p.at(0, 0) = f;
-    p.at(1, 1) = -f; // Vulkan Y down
-    p.at(2, 2) = zNear * invRange;
-    p.at(3, 2) = -1.0f;
-    p.at(2, 3) = (zFar * zNear) * invRange;
-    return p;
-}
-
-cyskalyr::Mat4 makeOrthoReversedZ(f32 halfExtent, f32 zNear, f32 zFar) noexcept {
-    cyskalyr::Mat4 p = cyskalyr::Mat4::zero();
-    const f32 invExtent = 1.0f / std::max(halfExtent, 0.1f);
-    const f32 invDepth = 1.0f / std::max(zFar - zNear, 0.1f);
-    // Maps x,y in [-halfExtent, halfExtent] -> [-1, 1] (Vulkan Y down),
-    // and view z in [-zNear, -zFar] -> Reversed-Z [1, 0].
-    p.at(0, 0) = invExtent;
-    p.at(1, 1) = -invExtent;
-    p.at(2, 2) = invDepth;
-    p.at(2, 3) = zFar * invDepth;
-    p.at(3, 3) = 1.0f;
-    return p;
-}
-
-cyskalyr::Mat4 makeLookAtView(const cyskalyr::Vec3& eye, const cyskalyr::Vec3& target) noexcept {
-    const cyskalyr::Vec3 fwd = normalizedOr(target - eye, {0.0f, -1.0f, 0.0f});
-    cyskalyr::Vec3 upRef = (std::abs(fwd.y) < 0.95f) ? cyskalyr::Vec3{0.0f, 1.0f, 0.0f}
-                                                     : cyskalyr::Vec3{1.0f, 0.0f, 0.0f};
-    const cyskalyr::Vec3 right = normalizedOr(cyskalyr::cross(fwd, upRef), {0.0f, 1.0f, 0.0f});
-    const cyskalyr::Vec3 up = normalizedOr(cyskalyr::cross(right, fwd), {0.0f, 1.0f, 0.0f});
-    // Rows: right, up, -forward, each with its translation.
-    return cyskalyr::Mat4::fromRows({right, -cyskalyr::dot(right, eye)}, {up, -cyskalyr::dot(up, eye)},
-                                    {-fwd, cyskalyr::dot(fwd, eye)}, {0.0f, 0.0f, 0.0f, 1.0f});
+// Light views: Cyngine view space (+X forward, +Z up); clip space is Vulkan's native one.
+cyskalyr::Mat4 lightView(const cyskalyr::Vec3& eye, const cyskalyr::Vec3& target) noexcept {
+    return cyskalyr::lookAt(eye, target, cyskalyr::Vec3::up());
 }
 
 
@@ -1103,7 +1076,7 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
         if (ddgiTracePipeline_.valid() && ddgiIrrPipeline_.valid() && ddgiVisPipeline_.valid()) {
             Status s = createRingParamBuf(sizeof(DdgiUpdateParamsGpu), "Cyveyl.DdgiParams",
                                           ddgiParamsBuf_);
-            constexpr u32 kDdgiProbes = 8u * 4u * 8u;
+            constexpr u32 kDdgiProbes = kDdgiGridX * kDdgiGridY * kDdgiGridZ;
             constexpr u32 kDdgiRaysPerProbe = 64u;
             if (s.isOk()) {
                 rhi::BufferDesc rayBd{};
@@ -1120,7 +1093,8 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
             }
             if (s.isOk()) {
                 rhi::TextureDesc irrTd{};
-                irrTd.extent = {8u * 8u * 8u, 4u * 8u, 1u}; // 512 x 32 (8x8 octahedral tiles)
+                // Atlas: (X * Z) columns x Y rows of 8x8 octahedral tiles (DdgiCommon.slang).
+                irrTd.extent = {kDdgiGridX * kDdgiGridZ * 8u, kDdgiGridY * 8u, 1u};
                 irrTd.format = rhi::Format::RGBA16_FLOAT;
                 irrTd.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
                 irrTd.debugName = "Cyveyl.DdgiIrradianceAtlas";
@@ -1133,7 +1107,7 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
             }
             if (s.isOk()) {
                 rhi::TextureDesc visTd{};
-                visTd.extent = {8u * 8u * 16u, 4u * 16u, 1u}; // 1024 x 64 (16x16 octahedral tiles)
+                visTd.extent = {kDdgiGridX * kDdgiGridZ * 16u, kDdgiGridY * 16u, 1u}; // 16x16 tiles
                 visTd.format = rhi::Format::RG16_FLOAT;
                 visTd.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
                 visTd.debugName = "Cyveyl.DdgiVisibilityAtlas";
@@ -2694,24 +2668,25 @@ Status Renderer::ensureVsmPool() {
 void Renderer::computeCsmCascades(const scene::GpuScene& scene,
                                   std::array<cyskalyr::Mat4, 4>& outViewProj,
                                   cyskalyr::Vec4& outSplits) const noexcept {
-    cyskalyr::Vec3 sunDir = {0.4f, 0.85f, 0.35f};
+    cyskalyr::Vec3 sunDir = {-0.35f, 0.4f, 0.85f};
     for (const auto& l : scene.lights()) {
         if (l.type == scene::LightType::Directional) {
             sunDir = normalizedOr(l.direction, sunDir);
             break;
         }
     }
-    // 4 practical logarithmic-linear cascade splits (meters from camera)
-    outSplits = {10.0f, 28.0f, 75.0f, 220.0f};
-    static constexpr f32 kHalfExtents[4] = {9.0f, 24.0f, 65.0f, 180.0f};
-    static constexpr f32 kDepthRanges[4] = {60.0f, 120.0f, 240.0f, 480.0f};
+    // 4 practical logarithmic-linear cascade splits (centimetres from the camera)
+    outSplits = {1000.0f, 2800.0f, 7500.0f, 22000.0f};
+    static constexpr f32 kHalfExtents[4] = {900.0f, 2400.0f, 6500.0f, 18000.0f};
+    static constexpr f32 kDepthRanges[4] = {6000.0f, 12000.0f, 24000.0f, 48000.0f};
 
     for (u32 c = 0u; c < 4u; ++c) {
         const f32 dist = kDepthRanges[c] * 0.45f;
         const cyskalyr::Vec3 lightEye = sunDir * dist;
-        const cyskalyr::Mat4 view = makeLookAtView(lightEye, {0.0f, 0.0f, 0.0f});
+        const cyskalyr::Mat4 view = lightView(lightEye, cyskalyr::Vec3::zero());
         const cyskalyr::Mat4 proj =
-            makeOrthoReversedZ(kHalfExtents[c], 0.5f, kDepthRanges[c]);
+            cyskalyr::orthographicReversedZ(2.0f * kHalfExtents[c], 2.0f * kHalfExtents[c], 50.0f,
+                                            kDepthRanges[c], cyskalyr::ClipSpaceY::Down);
         outViewProj[c] = proj * view;
     }
 }
@@ -2724,13 +2699,14 @@ u32 Renderer::computeLocalShadowMatrices(const scene::GpuScene& scene, const sce
             continue;
         }
         const cyskalyr::Vec3 eye = cyskalyr::toCameraRelative(l.worldPos, camera.worldPosition());
-        const cyskalyr::Vec3 dir = normalizedOr(l.direction, {0.0f, -1.0f, 0.0f});
+        const cyskalyr::Vec3 dir = normalizedOr(l.direction, -cyskalyr::Vec3::up());
         const f32 fovY = (l.type == scene::LightType::Spot)
                              ? std::clamp(l.spotOuterConeRad * 2.2f, 0.45f, 2.35f)
                              : 1.75f;
-        const f32 zFar = std::max(l.range, 4.0f);
-        const cyskalyr::Mat4 view = makeLookAtView(eye, eye + dir);
-        const cyskalyr::Mat4 proj = makePerspectiveReversedZ(fovY, 0.15f, zFar);
+        const f32 zFar = std::max(l.range, 400.0f);
+        const cyskalyr::Mat4 view = lightView(eye, eye + dir);
+        const cyskalyr::Mat4 proj =
+            cyskalyr::perspectiveReversedZ(fovY, 1.0f, 15.0f, zFar, cyskalyr::ClipSpaceY::Down);
         outViewProj[count++] = proj * view;
     }
     return count;
@@ -2764,7 +2740,7 @@ struct Renderer::FrameContext {
     scene::GpuSceneBuffers sceneBufs{};
     scene::GpuCameraData camGpu{};
     std::array<cyskalyr::Mat4, 4> csmViewProj{};
-    cyskalyr::Vec4 csmSplits{10.0f, 28.0f, 75.0f, 220.0f};
+    cyskalyr::Vec4 csmSplits{1000.0f, 2800.0f, 7500.0f, 22000.0f};
     std::array<cyskalyr::Mat4, 4> localShadowViewProj{};
     u32 localShadowCount = 0u;
 
@@ -3492,9 +3468,9 @@ void Renderer::recordDdgi(FrameContext& fc) {
     }
     graph::RenderGraph& rg = fc.rg;
     const RenderSettings* cfg = &fc.settings;
-    constexpr u32 kDdgiX = 8u;
-    constexpr u32 kDdgiY = 4u;
-    constexpr u32 kDdgiZ = 8u;
+    constexpr u32 kDdgiX = kDdgiGridX;
+    constexpr u32 kDdgiY = kDdgiGridY;
+    constexpr u32 kDdgiZ = kDdgiGridZ;
     constexpr u32 kDdgiProbes = kDdgiX * kDdgiY * kDdgiZ;
     constexpr u32 kDdgiRays = 64u;
 
@@ -3503,12 +3479,12 @@ void Renderer::recordDdgi(FrameContext& fc) {
         cyskalyr::DVec3{cfg->ddgiOriginX, cfg->ddgiOriginY, cfg->ddgiOriginZ},
         fc.camera->worldPosition());
     ddgiVol.originCamRelAndSpacing = {ddgiOriginCamRel.x, ddgiOriginCamRel.y, ddgiOriginCamRel.z,
-                                      std::max(0.25f, cfg->ddgiProbeSpacing)};
+                                      std::max(25.0f, cfg->ddgiProbeSpacing)};
     ddgiVol.gridDimX = kDdgiX;
     ddgiVol.gridDimY = kDdgiY;
     ddgiVol.gridDimZ = kDdgiZ;
     ddgiVol.raysPerProbe = kDdgiRays;
-    ddgiVol.biasAndStrength = {0.18f, 0.12f, std::max(0.0f, cfg->ddgiIntensity),
+    ddgiVol.biasAndStrength = {18.0f, 12.0f, std::max(0.0f, cfg->ddgiIntensity),
                                std::clamp(cfg->ddgiHysteresis, 0.0f, 0.97f)};
     ddgiVol.irradianceSampledIndex =
         device_->textureInfo(ddgiIrradianceTex_).value().bindlessSampledIndex;
@@ -4689,8 +4665,8 @@ void Renderer::recordRasterLighting(FrameContext& fc) {
     const bool useClusteredLights = fc.useClusteredLights;
     graph::RgBufferHandle rgClusterGrid{};
     graph::RgBufferHandle rgClusterIndices{};
-    const f32 clusterNearZ = std::max(0.05f, fc.camera->nearPlane());
-    const f32 clusterFarZ = 200.0f;
+    const f32 clusterNearZ = std::max(5.0f, fc.camera->nearPlane());
+    const f32 clusterFarZ = 20000.0f;
     const rhi::BufferHandle clusterGridBuf = clusterLightGridBuf_[frameSlot];
     const rhi::BufferHandle clusterIndicesBuf = clusterLightIndicesBuf_[frameSlot];
     if (useClusteredLights) {
@@ -4987,9 +4963,9 @@ void Renderer::recordScreenSpaceEffects(FrameContext& fc) {
         const bool useVsmFogShadows =
             !useRtFogShadows && fc.useVsm && rgVsmPool.valid() && rgVsmPageTable.valid();
         const bool useCsmFogShadows = !useRtFogShadows && !useVsmFogShadows && rgCsmAtlas.valid();
-        // Fog base height is camera-relative in the shader (worldBaseHeight - cameraWorldY)
+        // Fog base height is camera-relative in the shader (worldBaseHeight - cameraWorldZ)
         const f32 fogBaseRel = static_cast<f32>(static_cast<f64>(cfg->fogBaseHeight) -
-                                                fc.camera->worldPosition().y);
+                                                fc.camera->worldPosition().z);
         const auto csmViewProj = fc.csmViewProj;
         const auto csmSplits = fc.csmSplits;
         const u32 smAtlasRes = shadowMapResolution_ * 2u;
@@ -5031,7 +5007,7 @@ void Renderer::recordScreenSpaceEffects(FrameContext& fc) {
                 fp.cascadeSplits = csmSplits;
                 fp.fogParams = {cfg->fogDensity, cfg->fogHeightFalloff, cfg->fogAnisotropy,
                                 fogBaseRel};
-                fp.rangeParams = {0.25f, 120.0f, static_cast<f32>(smAtlasRes), 0.0f};
+                fp.rangeParams = {25.0f, 12000.0f, static_cast<f32>(smAtlasRes), 0.0f};
                 fp.froxelW = kFroxelW;
                 fp.froxelH = kFroxelH;
                 fp.froxelSlices = kFroxelSlices;
@@ -5101,7 +5077,7 @@ void Renderer::recordScreenSpaceEffects(FrameContext& fc) {
     // Optional Volumetric Screen-Space Light Shafts / God Rays
     fc.useLightShafts = cfg->enableLightShafts && lightShaftsPipeline_.valid();
     if (fc.useLightShafts) {
-        cyskalyr::Vec3 sunDir{0.4f, 0.85f, 0.35f};
+        cyskalyr::Vec3 sunDir{-0.35f, 0.4f, 0.85f};
         for (const auto& l : fc.scene->lights()) {
             if (l.type == scene::LightType::Directional) {
                 sunDir = normalizedOr(l.direction, sunDir);

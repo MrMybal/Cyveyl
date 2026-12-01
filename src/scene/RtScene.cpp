@@ -187,7 +187,7 @@ GpuSceneOrderGeometry buildGpuSceneOrderGeometry(const cyprisme::CyprismeAsset& 
         for (u32 v = 0u; v < total; ++v) {
             if (hasAttribs[v] == 0u) {
                 const auto n =
-                    cyskalyr::normalizeOr(acc[v], cyskalyr::Vec3{0.0f, 1.0f, 0.0f}, kMinNormalizeLength);
+                    cyskalyr::normalizeOr(acc[v], cyskalyr::Vec3::up(), kMinNormalizeLength);
                 g.normals[v] = {n.x, n.y, n.z, 0.0f};
             }
         }

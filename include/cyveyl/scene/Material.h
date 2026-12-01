@@ -22,7 +22,7 @@ struct alignas(16) GpuMaterial {
     cyskalyr::Vec4 thinFilmParams{400.0f, 1.5f, 0.0f, 0.0f};      // x = thicknessNm, y = thinFilmIor, z = coatWeight, w = coatRoughness
     cyskalyr::Vec4 coatColorIor{1.0f, 1.0f, 1.0f, 1.5f};          // rgb = coatColor, w = coatIor
     cyskalyr::Vec4 fuzzColorWeight{1.0f, 1.0f, 1.0f, 0.0f};       // rgb = fuzzColor, w = fuzzWeight
-    cyskalyr::Vec4 emissionAndFuzzRough{0.0f, 0.0f, 0.0f, 0.5f};  // rgb = emissionRadiance, w = fuzzRoughness
+    cyskalyr::Vec4 emissionAndFuzzRough{0.0f, 0.0f, 0.0f, 0.5f};  // rgb = emitted luminance (nits, cd/m^2), w = fuzzRoughness
     u32 albedoTexIndex = kInvalidBindlessIndex;
     u32 normalTexIndex = kInvalidBindlessIndex;
     u32 ormTexIndex = kInvalidBindlessIndex;
@@ -68,7 +68,7 @@ struct MaterialBuilder {
         return *this;
     }
     MaterialBuilder& transmission(f32 w, f32 ar = 1.0f, f32 ag = 1.0f, f32 ab = 1.0f,
-                                  f32 absorptionDistance = 1.0f) noexcept {
+                                  f32 absorptionDistance = 100.0f) noexcept { // centimetres
         mat.diffuseAndSubsurface.y = w;
         if (mat.diffuseAndSubsurface.z <= 1e-4f) {
             mat.diffuseAndSubsurface.w = absorptionDistance;
@@ -78,7 +78,8 @@ struct MaterialBuilder {
         mat.absorptionAndThinFilm.z = ab;
         return *this;
     }
-    MaterialBuilder& subsurface(f32 w, f32 radius = 0.5f, f32 sr = 1.0f, f32 sg = 0.45f,
+    // `radius`: subsurface mean free path, in centimetres.
+    MaterialBuilder& subsurface(f32 w, f32 radius = 50.0f, f32 sr = 1.0f, f32 sg = 0.45f,
                                 f32 sb = 0.35f) noexcept {
         mat.diffuseAndSubsurface.z = w;
         mat.diffuseAndSubsurface.w = radius;
@@ -106,6 +107,7 @@ struct MaterialBuilder {
         mat.emissionAndFuzzRough.w = r;
         return *this;
     }
+    // Emitted luminance, in nits (cd/m^2).
     MaterialBuilder& emission(f32 r, f32 g, f32 b) noexcept {
         mat.emissionAndFuzzRough.x = r;
         mat.emissionAndFuzzRough.y = g;

@@ -34,7 +34,7 @@ bool isSphereInFrustum(float3 center, float radius, GpuCameraData cam) {
 bool isSphereOccludedByHiz(float3 centerCamRel, float radius, GpuCameraData cam,
                            uint hizSampledIdx, uint hizSamplerIdx) {
     float3 viewPos = mulMat4Point(cam.view, centerCamRel);
-    float distToCam = -viewPos.z;
+    float distToCam = viewPos.x; // view +X = linear depth
     // Sphere intersects or is behind near plane -> conservatively visible
     if (distToCam - radius <= cam.cameraDeltaAndNear.w * 1.05) {
         return false;
@@ -44,10 +44,10 @@ bool isSphereOccludedByHiz(float3 centerCamRel, float radius, GpuCameraData cam,
     float nearZ = max(distToCam - radius, cam.cameraDeltaAndNear.w);
     float sphereMaxDepth = cam.cameraDeltaAndNear.w / nearZ;
 
-    // Project conservative bounding box of the sphere in view space
+    // Project conservative bounding box of the sphere in view space (+X forward, +Y right, +Z up)
     float3 bmin = viewPos - float3(radius, radius, radius);
     float3 bmax = viewPos + float3(radius, radius, radius);
-    bmax.z = min(bmax.z, -cam.cameraDeltaAndNear.w);
+    bmin.x = max(bmin.x, cam.cameraDeltaAndNear.w); // keep the box in front of the near plane
 
     float2 uvMin = float2(1.0, 1.0);
     float2 uvMax = float2(0.0, 0.0);

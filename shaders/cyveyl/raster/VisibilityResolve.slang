@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 import cyveyl.common.Lights;
 import cyveyl.material.SlabInterface;
 import cyveyl.material.OpenPbrBsdf;
@@ -39,8 +40,8 @@ struct ResolveScenePointers {
     uint64_t padVsmPtr; // keeps Mat4Col[4] 16-byte aligned!
     Mat4Col cascadeViewProj[4];
     Mat4Col localShadowViewProj[4];
-    float4 cascadeSplits; // x=c0Far, y=c1Far, z=c2Far, w=c3Far
-    float4 clusterDepthParams; // x=nearZ, y=farZ, z=gridX, w=gridY
+    float4 cascadeSplits; // x=c0Far, y=c1Far, z=c2Far, w=c3Far (cm)
+    float4 clusterDepthParams; // x=nearZ, y=farZ (view depth, cm), z=gridX, w=gridY
     GpuDdgiVolume ddgiVolume; // 80 bytes, 16-byte aligned
     uint lightCount;
     uint decalCount;
@@ -73,7 +74,7 @@ ConstantBuffer<ResolvePushConstants> pc;
 
 float sampleCascadePcf3x3(float3 posCamRel, float3 N, uint cascadeIdx, Mat4Col lightVP,
                           uint shadowIdx, uint samplerIdx, float atlasRes) {
-    float normalBias = 0.02 * pow(2.0, float(cascadeIdx));
+    float normalBias = 0.02 * kUnitsPerMetre * pow(2.0, float(cascadeIdx)); // world-space offset
     float4 lClip = mulMat4(lightVP, float4(posCamRel + N * normalBias, 1.0));
     float3 ndc = lClip.xyz / max(abs(lClip.w), 1e-6);
     float2 uv = ndc.xy * 0.5 + 0.5;
@@ -132,7 +133,7 @@ float3 decodeSpotDirection(uint xyPacked, uint zPacked) {
     float dz = f16tof32(zPacked & 0xFFFFu);
     float3 d = float3(dx, dy, dz);
     float len = length(d);
-    return (len > 1e-4) ? (d / len) : float3(0.0, -1.0, 0.0);
+    return (len > 1e-4) ? (d / len) : -kWorldUp;
 }
 
 float sampleVsmPcf3x3(float3 posCamRel, float3 N, float linearDepth, ResolveScenePointers p) {
@@ -144,7 +145,7 @@ float sampleVsmPcf3x3(float3 posCamRel, float3 N, float linearDepth, ResolveScen
     else if (linearDepth < p.cascadeSplits.y) c = 1u;
     else if (linearDepth < p.cascadeSplits.z) c = 2u;
 
-    float normalBias = 0.015 * pow(2.0, float(c));
+    float normalBias = 0.015 * kUnitsPerMetre * pow(2.0, float(c)); // world-space offset
     float4 lClip = mulMat4(p.cascadeViewProj[c], float4(posCamRel + N * normalBias, 1.0));
     float3 ndc = lClip.xyz / max(abs(lClip.w), 1e-6);
     float2 uv = ndc.xy * 0.5 + 0.5;
@@ -246,7 +247,9 @@ void applyProjectedDecals(float3 posCamRel, ResolveScenePointers p, inout GpuMat
         if (abs(localP.x) > 0.5 || abs(localP.y) > 0.5 || abs(localP.z) > 0.5) {
             continue;
         }
-        float2 duv = localP.xz + 0.5;
+        // Projection along local +Z (up). Former local (x = right, y = up, z = back) is now
+        // (x = forward, y = right, z = up): former uv (x_old, z_old) = (y, -x).
+        float2 duv = float2(localP.y, -localP.x) + 0.5;
         float4 col = dec.baseColorAndOpacity;
         if (dec.albedoTexIndex != 0xFFFFFFFFu && dec.samplerIndex != 0xFFFFFFFFu) {
             float4 tex = gSampledTextures[NonUniformResourceIndex(dec.albedoTexIndex)]
@@ -338,9 +341,9 @@ void csVisibilityResolve(uint3 tid : SV_DispatchThreadID) {
         uint gy = uint(p.clusterDepthParams.w + 0.5);
         uint cx = min(uint(uv.x * float(gx)), gx - 1u);
         uint cy = min(uint(uv.y * float(gy)), gy - 1u);
-        float viewZ = abs(mulMat4(cam.view, float4(hit.posCamRel, 1.0)).z);
-        float nearZ = max(p.clusterDepthParams.x, 0.01);
-        float farZ = max(p.clusterDepthParams.y, nearZ + 1.0);
+        float viewZ = mulMat4(cam.view, float4(hit.posCamRel, 1.0)).x; // view +X = depth
+        float nearZ = max(p.clusterDepthParams.x, 0.01 * kUnitsPerMetre);
+        float farZ = max(p.clusterDepthParams.y, nearZ + 1.0 * kUnitsPerMetre);
         float zNorm = log2(max(viewZ, nearZ) / nearZ) / max(log2(farZ / nearZ), 1e-4);
         uint cz = min(uint(clamp(zNorm, 0.0, 0.9999) * float(p.clusterGridZ)), p.clusterGridZ - 1u);
         uint clusterIdx = (cz * gy + cy) * gx + cx;

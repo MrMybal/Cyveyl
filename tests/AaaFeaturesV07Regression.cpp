@@ -26,6 +26,9 @@ void checkStatus(bool condition, const char* expr, int line) {
 
 #define CYVEYL_CHECK(expr) checkStatus((expr), #expr, __LINE__)
 
+// Axis-aligned box centred on the origin, half extents in centimetres along X (forward),
+// Y (right) and Z (up). Each face's quad (p0..p3) has u along p0->p1 and v along p1->p2; the
+// triangles (0, 2, 1) and (0, 3, 2) have cross(b - a, c - a) along the outward normal.
 cyprisme::RawMesh makeBox(float hx, float hy, float hz) {
     cyprisme::RawMesh m;
     struct Face {
@@ -33,12 +36,12 @@ cyprisme::RawMesh makeBox(float hx, float hy, float hz) {
         cyskalyr::Vec3 p[4];
     };
     const Face faces[6] = {
-        {{0, 0, 1}, {{-hx, -hy, hz}, {hx, -hy, hz}, {hx, hy, hz}, {-hx, hy, hz}}},
-        {{0, 0, -1}, {{hx, -hy, -hz}, {-hx, -hy, -hz}, {-hx, hy, -hz}, {hx, hy, -hz}}},
-        {{1, 0, 0}, {{hx, -hy, hz}, {hx, -hy, -hz}, {hx, hy, -hz}, {hx, hy, hz}}},
-        {{-1, 0, 0}, {{-hx, -hy, -hz}, {-hx, -hy, hz}, {-hx, hy, hz}, {-hx, hy, -hz}}},
-        {{0, 1, 0}, {{-hx, hy, hz}, {hx, hy, hz}, {hx, hy, -hz}, {-hx, hy, -hz}}},
-        {{0, -1, 0}, {{-hx, -hy, -hz}, {hx, -hy, -hz}, {hx, -hy, hz}, {-hx, -hy, hz}}},
+        {{-1, 0, 0}, {{-hx, -hy, -hz}, {-hx, hy, -hz}, {-hx, hy, hz}, {-hx, -hy, hz}}},
+        {{1, 0, 0}, {{hx, hy, -hz}, {hx, -hy, -hz}, {hx, -hy, hz}, {hx, hy, hz}}},
+        {{0, 1, 0}, {{-hx, hy, -hz}, {hx, hy, -hz}, {hx, hy, hz}, {-hx, hy, hz}}},
+        {{0, -1, 0}, {{hx, -hy, -hz}, {-hx, -hy, -hz}, {-hx, -hy, hz}, {hx, -hy, hz}}},
+        {{0, 0, 1}, {{-hx, -hy, hz}, {-hx, hy, hz}, {hx, hy, hz}, {hx, -hy, hz}}},
+        {{0, 0, -1}, {{hx, -hy, -hz}, {hx, hy, -hz}, {-hx, hy, -hz}, {-hx, -hy, -hz}}},
     };
     for (const auto& f : faces) {
         const u32 base = static_cast<u32>(m.positions.size());
@@ -49,11 +52,11 @@ cyprisme::RawMesh makeBox(float hx, float hy, float hz) {
             m.uv0.push_back(uvs[i]);
         }
         m.indices.push_back(base + 0u);
+        m.indices.push_back(base + 2u);
         m.indices.push_back(base + 1u);
-        m.indices.push_back(base + 2u);
         m.indices.push_back(base + 0u);
-        m.indices.push_back(base + 2u);
         m.indices.push_back(base + 3u);
+        m.indices.push_back(base + 2u);
     }
     m.materials.push_back({"BoxMat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
     m.submeshes.push_back({0u, 0u, static_cast<u32>(m.indices.size())});
@@ -164,14 +167,13 @@ int main() {
     }
 
     cyprisme::CookSettings cookCfg{};
-    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = false;
     cookCfg.buildRtMetadata = false;
-    auto boxAsset = cyprisme::cookMesh(makeBox(0.75f, 0.75f, 0.75f), cookCfg).takeValue().asset;
-    auto floorAsset = cyprisme::cookMesh(makeBox(6.0f, 0.1f, 6.0f), cookCfg).takeValue().asset;
-    auto pillarAsset = cyprisme::cookMesh(makeBox(0.55f, 2.5f, 0.45f), cookCfg).takeValue().asset;
-    auto wallAsset = cyprisme::cookMesh(makeBox(8.0f, 8.0f, 0.25f), cookCfg).takeValue().asset;
-    auto smallBoxAsset = cyprisme::cookMesh(makeBox(0.35f, 0.35f, 0.35f), cookCfg).takeValue().asset;
+    auto boxAsset = cyprisme::cookMesh(makeBox(75.0f, 75.0f, 75.0f), cookCfg).takeValue().asset;
+    auto floorAsset = cyprisme::cookMesh(makeBox(600.0f, 600.0f, 10.0f), cookCfg).takeValue().asset;
+    auto pillarAsset = cyprisme::cookMesh(makeBox(45.0f, 55.0f, 250.0f), cookCfg).takeValue().asset;
+    auto wallAsset = cyprisme::cookMesh(makeBox(25.0f, 800.0f, 800.0f), cookCfg).takeValue().asset;
+    auto smallBoxAsset = cyprisme::cookMesh(makeBox(35.0f, 35.0f, 35.0f), cookCfg).takeValue().asset;
 
     constexpr u32 kW = 320u;
     constexpr u32 kH = 240u;
@@ -194,19 +196,19 @@ int main() {
         const auto mBox = stereoScene.uploadAsset(boxAsset, "StereoBox").takeValue();
         const u32 matRed = stereoScene.addMaterial(
             scene::MaterialBuilder{}.baseColor(0.92f, 0.18f, 0.15f).roughness(0.35f).build());
-        CYVEYL_CHECK(stereoScene.addInstance({mBox, {0.0, 0.0, -2.5}, {}, {1.0f, 1.0f, 1.0f}, matRed}).hasValue());
+        CYVEYL_CHECK(stereoScene.addInstance({mBox, {250.0, 0.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, matRed}).hasValue());
         scene::LightDesc sun{};
         sun.type = scene::LightType::Directional;
-        sun.direction = {0.4f, 0.75f, 0.55f};
+        sun.direction = {-0.55f, 0.4f, 0.75f};
         sun.color = {1.0f, 0.98f, 0.94f};
         sun.intensity = 3.2f;
         stereoScene.addLight(sun);
 
         scene::Camera leftEye, rightEye;
-        leftEye.setPerspective(1.04719755f, kW, kH, 0.1f);
-        rightEye.setPerspective(1.04719755f, kW, kH, 0.1f);
-        leftEye.lookAt({-0.40, 0.1, 1.5}, {0.0, 0.0, -2.5});
-        rightEye.lookAt({+0.40, 0.1, 1.5}, {0.0, 0.0, -2.5});
+        leftEye.setPerspective(1.04719755f, kW, kH, 10.0f);
+        rightEye.setPerspective(1.04719755f, kW, kH, 10.0f);
+        leftEye.lookAt({-150.0, -40.0, 10.0}, {250.0, 0.0, 0.0});
+        rightEye.lookAt({-150.0, +40.0, 10.0}, {250.0, 0.0, 0.0});
 
         renderer::StereoRenderTargetDesc srt{};
         srt.colorTargetArray = stereoTex;
@@ -281,19 +283,19 @@ int main() {
                 .albedoTexture(texMgr.bindlessIndex(checkerTex), texMgr.defaultPbrSamplerIndex())
                 .build());
 
-        CYVEYL_CHECK(ssrScene.addInstance({mFloor, {0.0, -0.85, -3.5}, {}, {1.0f, 1.0f, 1.0f}, matMirror}).hasValue());
-        CYVEYL_CHECK(ssrScene.addInstance({mBox, {0.0, 0.25, -3.0}, {}, {1.0f, 1.0f, 1.0f}, matBeacon}).hasValue());
+        CYVEYL_CHECK(ssrScene.addInstance({mFloor, {350.0, 0.0, -85.0}, {}, {1.0f, 1.0f, 1.0f}, matMirror}).hasValue());
+        CYVEYL_CHECK(ssrScene.addInstance({mBox, {300.0, 0.0, 25.0}, {}, {1.0f, 1.0f, 1.0f}, matBeacon}).hasValue());
 
         scene::LightDesc sun{};
         sun.type = scene::LightType::Directional;
-        sun.direction = {0.35f, 0.75f, 0.55f};
+        sun.direction = {-0.55f, 0.35f, 0.75f};
         sun.color = {1.0f, 0.98f, 0.94f};
         sun.intensity = 2.4f;
         ssrScene.addLight(sun);
 
         scene::Camera cam;
-        cam.setPerspective(1.04719755f, kW, kH, 0.1f);
-        cam.lookAt({0.0, 0.85, 1.8}, {0.0, -0.35, -3.0});
+        cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+        cam.lookAt({-180.0, 0.0, 85.0}, {300.0, 0.0, -35.0});
 
         renderer::RenderSettings sBase{};
         sBase.mode = renderer::RenderMode::RasterPure;
@@ -346,20 +348,20 @@ int main() {
         const auto mPillar = postScene.uploadAsset(pillarAsset, "SunPillar").takeValue();
         const u32 matDark = postScene.addMaterial(
             scene::MaterialBuilder{}.baseColor(0.18f, 0.20f, 0.24f).roughness(0.75f).build());
-        CYVEYL_CHECK(postScene.addInstance({mPillar, {-0.6, 0.0, -3.0}, {}, {1.0f, 1.0f, 1.0f}, matDark}).hasValue());
-        CYVEYL_CHECK(postScene.addInstance({mPillar, {+0.9, 0.0, -3.2}, {}, {1.0f, 1.0f, 1.0f}, matDark}).hasValue());
+        CYVEYL_CHECK(postScene.addInstance({mPillar, {300.0, -60.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, matDark}).hasValue());
+        CYVEYL_CHECK(postScene.addInstance({mPillar, {320.0, +90.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, matDark}).hasValue());
 
         // Sun directly in front of camera so light shafts stream past the pillars!
         scene::LightDesc sun{};
         sun.type = scene::LightType::Directional;
-        sun.direction = {0.08f, 0.22f, -0.97f};
+        sun.direction = {0.97f, 0.08f, 0.22f};
         sun.color = {1.0f, 0.92f, 0.78f};
         sun.intensity = 4.0f;
         postScene.addLight(sun);
 
         scene::Camera cam;
-        cam.setPerspective(1.04719755f, kW, kH, 0.1f);
-        cam.lookAt({0.0, 0.2, 2.0}, {0.0, 0.2, -4.0});
+        cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+        cam.lookAt({-200.0, 0.0, 20.0}, {400.0, 0.0, 20.0});
 
         renderer::RenderSettings sClean{};
         sClean.mode = renderer::RenderMode::RasterPure;
@@ -419,20 +421,20 @@ int main() {
             scene::MaterialBuilder{}.baseColor(0.15f, 0.95f, 0.25f).emission(3.0f, 6.0f, 1.0f).build());
 
         const auto wallInst =
-            cullScene.addInstance({mWall, {0.0, 0.0, -2.5}, {}, {1.0f, 1.0f, 1.0f}, matWall})
+            cullScene.addInstance({mWall, {250.0, 0.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, matWall})
                 .takeValue();
-        CYVEYL_CHECK(cullScene.addInstance({mBox, {0.0, 0.0, -5.5}, {}, {1.0f, 1.0f, 1.0f}, matReveal}).hasValue());
+        CYVEYL_CHECK(cullScene.addInstance({mBox, {550.0, 0.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, matReveal}).hasValue());
 
         scene::LightDesc sun{};
         sun.type = scene::LightType::Directional;
-        sun.direction = {0.3f, 0.7f, 0.6f};
+        sun.direction = {-0.6f, 0.3f, 0.7f};
         sun.color = {1.0f, 1.0f, 1.0f};
         sun.intensity = 2.5f;
         cullScene.addLight(sun);
 
         scene::Camera cam;
-        cam.setPerspective(1.04719755f, kW, kH, 0.1f);
-        cam.lookAt({0.0, 0.0, 1.5}, {0.0, 0.0, -5.5});
+        cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+        cam.lookAt({-150.0, 0.0, 0.0}, {550.0, 0.0, 0.0});
 
         renderer::RenderSettings sTwoPass{};
         sTwoPass.mode = renderer::RenderMode::RasterPure;
@@ -450,7 +452,7 @@ int main() {
 
         // Frame 2: Occluder wall slides away while box stays at the exact screen position where
         // Hi-Z(N-1) had depth -> Pass 1 culls box, Pass 2 re-tests against fresh Hi-Z(N) & RESCUES it!
-        cullScene.updateInstanceTransform(wallInst, {25.0, 0.0, -2.5}, {}, {1.0f, 1.0f, 1.0f});
+        cullScene.updateInstanceTransform(wallInst, {250.0, 2500.0, 0.0}, {}, {1.0f, 1.0f, 1.0f});
         CYVEYL_CHECK(renderer.renderFrame(cullScene, cam, rt, sTwoPass).isOk());
         const auto twoPassImg = readbackLayer(*device, targetTex, kW, kH);
         const auto tpStats = renderer.readTwoPassCullStats();

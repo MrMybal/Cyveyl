@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 import cyveyl.common.Lights;
 import cyveyl.material.SlabInterface;
 import cyveyl.material.OpenPbrBsdf;
@@ -39,7 +40,7 @@ struct WboitVsOut {
     float3 posCamRel : TEXCOORD0;
     float3 normalWorld : TEXCOORD1;
     float2 uv : TEXCOORD2;
-    float linearDepth : TEXCOORD3;
+    float linearDepth : TEXCOORD3; // view depth (cm)
     nointerpolation uint materialIndex : TEXCOORD4;
 };
 
@@ -53,7 +54,7 @@ float3 decodeWboitSpotDir(uint xyPacked, uint zPacked) {
     float dz = f16tof32(zPacked & 0xFFFFu);
     float3 d = float3(dx, dy, dz);
     float len = length(d);
-    return (len > 1e-4) ? (d / len) : float3(0.0, -1.0, 0.0);
+    return (len > 1e-4) ? (d / len) : -kWorldUp;
 }
 
 // ---------------------------------------------------------------------------
@@ -75,7 +76,7 @@ WboitVsOut vsWboitAccum(uint vertexId : SV_VertexID, uint instanceId : SV_StartI
     if (!isTranslucentMaterial(mat)) {
         o.position = float4(0.0, 0.0, 0.0, 0.0);
         o.posCamRel = float3(0.0);
-        o.normalWorld = float3(0.0, 1.0, 0.0);
+        o.normalWorld = kWorldUp;
         o.uv = float2(0.0);
         o.linearDepth = 1.0;
         o.materialIndex = inst.materialIndex;
@@ -97,13 +98,13 @@ WboitVsOut vsWboitAccum(uint vertexId : SV_VertexID, uint instanceId : SV_StartI
     float3 worldNorm = transformNormalInvTranspose(inst.invModelMatrix, localNorm);
 
     float4 clipPos = mulMat4(cam.viewProj, float4(camRelPos, 1.0));
-    float viewZ = abs(mulMat4(cam.view, float4(camRelPos, 1.0)).z);
+    float viewZ = mulMat4(cam.view, float4(camRelPos, 1.0)).x; // view +X = depth
 
     o.position = clipPos;
     o.posCamRel = camRelPos;
     o.normalWorld = worldNorm;
     o.uv = decodeMeshVertexUv0(mesh, globalVert);
-    o.linearDepth = max(viewZ, 0.05);
+    o.linearDepth = max(viewZ, 0.05 * kUnitsPerMetre);
     o.materialIndex = inst.materialIndex;
     return o;
 }
@@ -230,8 +231,9 @@ WboitFsOut fsWboitAccum(WboitVsOut input) {
     float effectiveAlpha = clamp(max(alpha, fresnel * 0.85), 0.02, 0.98);
     float3 clampedRad = min(max(radiance, float3(0.0)), float3(64.0));
 
-    // McGuire & Bavoil (2013) linear-depth weight function (Infinite Reversed-Z safe)
-    float zScaled = max(input.linearDepth, 0.05) * max(p.depthWeightScale, 0.01);
+    // McGuire & Bavoil (2013) linear-depth weight function (Infinite Reversed-Z safe). Its
+    // constants assume a depth in METRES: the view depth (cm) is converted first.
+    float zScaled = max(input.linearDepth * kMetresPerUnit, 0.05) * max(p.depthWeightScale, 0.01);
     float zWeight = 10.0 / (1e-5 + pow(zScaled / 5.0, 2.0) + pow(zScaled / 200.0, 6.0));
     float w = clamp(effectiveAlpha * clamp(zWeight, 1e-2, 3e3), 1e-3, 3e3);
 

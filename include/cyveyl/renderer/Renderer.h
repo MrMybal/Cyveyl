@@ -93,7 +93,7 @@ struct IblEnvironmentSet {
     u32 specularSampledIndex = kInvalidBindlessIndex;
     u32 samplerIndex = kInvalidBindlessIndex;
     u32 specularMipCount = 5u;
-    f32 intensity = 1.0f;
+    f32 intensity = 1.0f; // unitless scale of the environment map's luminance (nits)
 
     [[nodiscard]] bool valid() const noexcept {
         return irradianceTex.valid() && specularTex.valid();

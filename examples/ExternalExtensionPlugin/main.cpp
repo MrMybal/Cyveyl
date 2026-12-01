@@ -9,27 +9,31 @@ using namespace cyveyl;
 
 namespace {
 
+// Axis-aligned cube of half extent h centred on the origin (centimetres, +X forward, +Y right,
+// +Z up).
 cyprisme::RawMesh makeCube(float h) {
     cyprisme::RawMesh m;
+    // Each face: outward normal n and in-plane axes (u, v) with cross(u, v) == n, so the corners
+    // c - u - v, c + u - v, c + u + v, c - u + v keep cross(b - a, c - a) pointing outward.
     struct Face {
-        cyskalyr::Vec3 n;
-        cyskalyr::Vec3 p[4];
+        cyskalyr::Vec3 n, u, v;
     };
     const Face faces[6] = {
-        {{0, 0, 1}, {{-h, -h, h}, {h, -h, h}, {h, h, h}, {-h, h, h}}},
-        {{0, 0, -1}, {{h, -h, -h}, {-h, -h, -h}, {-h, h, -h}, {h, h, -h}}},
-        {{1, 0, 0}, {{h, -h, h}, {h, -h, -h}, {h, h, -h}, {h, h, h}}},
-        {{-1, 0, 0}, {{-h, -h, -h}, {-h, -h, h}, {-h, h, h}, {-h, h, -h}}},
-        {{0, 1, 0}, {{-h, h, h}, {h, h, h}, {h, h, -h}, {-h, h, -h}}},
-        {{0, -1, 0}, {{-h, -h, -h}, {h, -h, -h}, {h, -h, h}, {-h, -h, h}}},
+        {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}},   // front (+X)
+        {{-1, 0, 0}, {0, -1, 0}, {0, 0, 1}}, // back (-X)
+        {{0, 1, 0}, {-1, 0, 0}, {0, 0, 1}},  // right (+Y)
+        {{0, -1, 0}, {1, 0, 0}, {0, 0, 1}},  // left (-Y)
+        {{0, 0, 1}, {1, 0, 0}, {0, 1, 0}},   // top (+Z)
+        {{0, 0, -1}, {0, 1, 0}, {1, 0, 0}},  // bottom (-Z)
     };
-    for (const auto& f : faces) {
+    const float su[4] = {-1.0f, 1.0f, 1.0f, -1.0f};
+    const float sv[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
+    for (const Face& f : faces) {
         const u32 b = static_cast<u32>(m.positions.size());
-        const cyskalyr::Vec2 uvs[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
-        for (int i = 0; i < 4; ++i) {
-            m.positions.push_back(f.p[i]);
+        for (int k = 0; k < 4; ++k) {
+            m.positions.push_back((f.n + f.u * su[k] + f.v * sv[k]) * h);
             m.normals.push_back(f.n);
-            m.uv0.push_back(uvs[i]);
+            m.uv0.push_back({su[k] * 0.5f + 0.5f, sv[k] * 0.5f + 0.5f});
         }
         m.indices.push_back(b + 0u);
         m.indices.push_back(b + 1u);
@@ -167,27 +171,26 @@ int main() {
     auto targetTex = device->createTexture(td).takeValue();
 
     cyprisme::CookSettings cookCfg{};
-    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = false;
     cookCfg.buildRtMetadata = true;
-    auto cubeAsset = cyprisme::cookMesh(makeCube(0.85f), cookCfg).takeValue().asset;
+    auto cubeAsset = cyprisme::cookMesh(makeCube(85.0f), cookCfg).takeValue().asset;
 
     scene::GpuScene scene(*device);
     const auto mesh = scene.uploadAsset(cubeAsset, "ExternalCube").takeValue();
     const u32 mat = scene.addMaterial(
         scene::MaterialBuilder{}.baseColor(0.20f, 0.55f, 0.92f).roughness(0.30f).build());
-    (void)scene.addInstance({mesh, {0.0, 0.0, -3.0}, {}, {1.0f, 1.0f, 1.0f}, mat});
+    (void)scene.addInstance({mesh, {300.0, 0.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, mat});
 
     scene::LightDesc sun{};
     sun.type = scene::LightType::Directional;
-    sun.direction = {0.4f, 0.75f, 0.55f};
+    sun.direction = {-0.55f, 0.4f, 0.75f};
     sun.color = {1.0f, 0.98f, 0.95f};
     sun.intensity = 3.2f;
     scene.addLight(sun);
 
     scene::Camera cam;
-    cam.setPerspective(1.04719755f, kW, kH, 0.1f);
-    cam.lookAt({1.4, 0.9, 1.2}, {0.0, 0.0, -3.0});
+    cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+    cam.lookAt({-120.0, 140.0, 90.0}, {300.0, 0.0, 0.0});
 
     renderer::RenderTargetDesc rt{};
     rt.colorTarget = targetTex;

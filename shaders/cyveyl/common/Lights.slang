@@ -1,25 +1,29 @@
 module Lights;
 
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 
 // ===========================================================================================
 // THE single light model of Cyveyl, shared by every render mode (raster resolve, clustered
 // lights, hybrid, WBOIT, screen-space refraction, stereo, DDGI, ReSTIR DI, wavefront PT,
 // RayQuery offline PT and hardware RT PT).
 //
-// Units / semantics (cyveyl::scene::LightDesc packed by GpuScene::syncToGpu):
+// Units / semantics (cyveyl::scene::LightDesc packed by GpuScene::syncToGpu). Positions, radii,
+// ranges and rect half sizes are in world units (centimetres, see common/Units.slang); light
+// intensities keep their SI photometric meaning, so every I / d^2 uses d^2 in square METRES.
 //   Directional : color*intensity = irradiance E at normal incidence. Angular radius
 //                 atan(radiusAndRange.x) -> soft shadows by sampling a uniform cone (still a
 //                 "delta" light for MIS: BSDF rays never hit it; the sky's decorative sun disk
 //                 is excluded from BSDF rays when NEE samples the sun, see SkyAndMultiScale).
-//   Point       : color*intensity = radiant intensity I. Li = I * W(d) / d^2.
+//   Point       : color*intensity = radiant intensity I. Li = I * W(d) / d^2 (d in metres).
 //   Spot        : point + smooth cone falloff smoothstep(cosOuter, cosInner, cos).
 //   AreaSphere  : sphere of radius r with the SAME total intensity I as the equivalent point
-//                 light: emitted radiance Le = I / (pi r^2) (one-sided, outward). Path tracers
+//                 light: emitted radiance Le = I / (pi r^2), r in metres (one-sided, outward). Path tracers
 //                 sample the visible cone (solid angle); raster uses the point approximation
 //                 (exact for unoccluded, non-horizon-clipped receivers).
 //   AreaRect    : color*intensity = emitted radiance Le, TWO-sided, half extents (x, z),
-//                 roll w around the emitting normal (spot direction). Raster: LTC; path
+//                 roll w around the emitting normal (spot direction), see rectLightBasis().
+//                 Raster: LTC; path
 //                 tracers: uniform area sampling. Range fade evaluated at the rectangle centre.
 //   W(d)        : physical-range window (UE4 style) saturate(1 - (d/range)^4)^2, the light's
 //                 own range model shared with the clustered light culling. The former ad-hoc
@@ -43,7 +47,7 @@ public static const uint kLightAreaSphere = 2u;
 public static const uint kLightSpot = 3u;
 public static const uint kLightAreaRect = 4u;
 
-public static const float kLightInfiniteDistance = 1e5;
+public static const float kLightInfiniteDistance = 1e5 * kUnitsPerMetre; // 100 km
 // Exact power/distance-proportional light selection up to this many lights (two O(n) passes);
 // beyond it NEE falls back to uniform selection (ReSTIR DI is the many-light path).
 public static const uint kLightExactSelectionMax = 64u;
@@ -68,11 +72,11 @@ public float3 decodeLightAxis(GpuLight l) {
     float dz = f16tof32(l.spotDirZ & 0xFFFFu);
     float3 d = float3(dx, dy, dz);
     float len = length(d);
-    return (len > 1e-4) ? (d / len) : float3(0.0, -1.0, 0.0);
+    return (len > 1e-4) ? (d / len) : -kWorldUp;
 }
 
 public float lightRangeWindow(float dist, float range) {
-    float x = dist / max(range, 0.1);
+    float x = dist / max(range, 0.1 * kUnitsPerMetre);
     float x2 = x * x;
     float w = saturate(1.0 - x2 * x2);
     return w * w;
@@ -87,6 +91,18 @@ public float spotConeFalloff(GpuLight l, float3 wiToLight) {
     return smoothstep(cosOuter, cosInner, cosAng);
 }
 
+// Reference tangent basis of a rect light around its emitting normal (roll = 0). The roll is
+// defined relative to the Duff basis of the normal expressed in the former Y-up axes: building
+// it there and converting back keeps every (normal, roll) pair at exactly the same physical
+// orientation as before the switch to Cyngine axes. Shared with the raster LTC evaluation.
+public void rectLightBasis(float3 normal, out float3 t, out float3 b) {
+    float3 tY;
+    float3 bY;
+    buildOrthonormalBasis(cyngineToYUp(normal), tY, bY);
+    t = yUpToCyngine(tY);
+    b = yUpToCyngine(bY);
+}
+
 // Rectangle frame (identical to the raster LTC evaluation)
 public void rectLightFrame(GpuLight l, out float3 center, out float3 normal, out float3 halfRight,
                            out float3 halfUp) {
@@ -94,22 +110,23 @@ public void rectLightFrame(GpuLight l, out float3 center, out float3 normal, out
     normal = decodeLightAxis(l);
     float3 bt;
     float3 bb;
-    buildOrthonormalBasis(normal, bt, bb);
+    rectLightBasis(normal, bt, bb);
     float cr = cos(l.radiusAndRange.w);
     float sr = sin(l.radiusAndRange.w);
-    halfRight = (bt * cr + bb * sr) * max(l.radiusAndRange.x, 0.05);
-    halfUp = (-bt * sr + bb * cr) * max(l.radiusAndRange.z, 0.05);
+    halfRight = (bt * cr + bb * sr) * max(l.radiusAndRange.x, 0.05 * kUnitsPerMetre);
+    halfUp = (-bt * sr + bb * cr) * max(l.radiusAndRange.z, 0.05 * kUnitsPerMetre);
 }
 
 public float sphereLightRadius(GpuLight l) {
-    return max(l.radiusAndRange.x, 1e-3);
+    return max(l.radiusAndRange.x, 1e-3 * kUnitsPerMetre);
 }
 
-// Emitted radiance of an area light (before the range window)
+// Emitted radiance of an area light (before the range window). Sphere: Le = I / (pi r^2) with
+// r^2 in square metres (I is an SI intensity).
 public float3 areaLightRadiance(GpuLight l) {
     if (lightType(l) == kLightAreaSphere) {
         float r = sphereLightRadius(l);
-        return lightColorIntensity(l) / (kPi * r * r);
+        return lightColorIntensity(l) / (kPi * r * r * kSquareMetresPerSquareUnit);
     }
     return lightColorIntensity(l);
 }
@@ -128,7 +145,7 @@ public struct LightIncidence {
 
 public LightIncidence evaluateLightIncidence(GpuLight l, float3 P) {
     LightIncidence r;
-    r.wi = float3(0.0, 1.0, 0.0);
+    r.wi = kWorldUp;
     r.dist = kLightInfiniteDistance;
     r.Li = float3(0.0);
     r.valid = false;
@@ -164,8 +181,11 @@ public LightIncidence evaluateLightIncidence(GpuLight l, float3 P) {
     float d = sqrt(max(d2, 1e-12));
     r.wi = toL / max(d, 1e-6);
     r.dist = d;
-    float minD2 = (t == kLightAreaSphere) ? sphereLightRadius(l) * sphereLightRadius(l) : 1e-6;
-    float atten = lightRangeWindow(d, l.radiusAndRange.y) / max(d2, minD2);
+    // Point approximation I / d^2 with d^2 in square metres (sphere: never closer than r)
+    float minD2 = (t == kLightAreaSphere)
+                      ? sphereLightRadius(l) * sphereLightRadius(l) * kSquareMetresPerSquareUnit
+                      : 1e-6;
+    float atten = lightRangeWindow(d, l.radiusAndRange.y) / max(d2 * kSquareMetresPerSquareUnit, minD2);
     if (t == kLightSpot) {
         atten *= spotConeFalloff(l, r.wi);
     }
@@ -190,7 +210,7 @@ public struct LightSample {
 
 LightSample makeInvalidLightSample() {
     LightSample s;
-    s.wi = float3(0.0, 1.0, 0.0);
+    s.wi = kWorldUp;
     s.dist = 0.0;
     s.Li = float3(0.0);
     s.pdf = 0.0;
@@ -294,7 +314,7 @@ public LightSample sampleLight(GpuLight l, float3 P, float2 u) {
         float b = dot(toC, wi);
         float h = b * b - (dc2 - r * r);
         float tHit = b - sqrt(max(h, 0.0));
-        tHit = max(tHit, 1e-5);
+        tHit = max(tHit, 1e-5 * kUnitsPerMetre);
         float3 pos = P + wi * tHit;
         float3 nS = normalize(pos - l.posOrDirAndType.xyz);
         float cosL = max(dot(nS, -wi), 1e-6);
@@ -309,9 +329,9 @@ public LightSample sampleLight(GpuLight l, float3 P, float2 u) {
         return s;
     }
 
-    // Point / Spot (delta)
+    // Point / Spot (delta): I W / d^2, d^2 in square metres
     float3 wi = toC / max(dc, 1e-6);
-    float atten = lightRangeWindow(dc, l.radiusAndRange.y) / max(dc2, 1e-6);
+    float atten = lightRangeWindow(dc, l.radiusAndRange.y) / max(dc2 * kSquareMetresPerSquareUnit, 1e-6);
     if (t == kLightSpot) {
         atten *= spotConeFalloff(l, wi);
     }
@@ -332,7 +352,7 @@ public LightSample sampleLight(GpuLight l, float3 P, float2 u) {
 // delta lights: the same Li as sampleLight; directional: samplePos is the direction).
 public bool evaluateLightAtSamplePoint(GpuLight l, float3 P, float3 samplePos, out float3 wi,
                                        out float dist, out float3 LiG) {
-    wi = float3(0.0, 1.0, 0.0);
+    wi = kWorldUp;
     dist = 0.0;
     LiG = float3(0.0);
     uint t = lightType(l);
@@ -367,7 +387,7 @@ public bool evaluateLightAtSamplePoint(GpuLight l, float3 P, float3 samplePos, o
               (cosL / d2);
         return true;
     }
-    float atten = lightRangeWindow(d, l.radiusAndRange.y) / max(d2, 1e-6);
+    float atten = lightRangeWindow(d, l.radiusAndRange.y) / max(d2 * kSquareMetresPerSquareUnit, 1e-6);
     if (t == kLightSpot) {
         atten *= spotConeFalloff(l, wi);
     }
@@ -397,7 +417,7 @@ public bool intersectAreaLight(GpuLight l, float3 P, float3 dir, float tMax, out
             return false;
         }
         float th = b - sqrt(h);
-        if (th <= 1e-5 || th >= tMax) {
+        if (th <= 1e-5 * kUnitsPerMetre || th >= tMax) {
             return false;
         }
         tHit = th;
@@ -416,7 +436,7 @@ public bool intersectAreaLight(GpuLight l, float3 P, float3 dir, float tMax, out
             return false;
         }
         float th = dot(c - P, n) / denom;
-        if (th <= 1e-5 || th >= tMax) {
+        if (th <= 1e-5 * kUnitsPerMetre || th >= tMax) {
             return false;
         }
         float3 q = P + dir * th - c;
@@ -463,11 +483,12 @@ public float lightSelectionWeight(GpuLight l, float3 P) {
         float area = 4.0 * length(hr) * length(hu);
         return lum * area * window / max(d2, area);
     }
+    // Point-like lights: I / d^2 with d^2 in square metres (same scale as their contribution)
     if (t == kLightAreaSphere) {
         float r = sphereLightRadius(l);
-        return lum * window / max(d2, r * r);
+        return lum * window / max(d2 * kSquareMetresPerSquareUnit, r * r * kSquareMetresPerSquareUnit);
     }
-    float w = lum * window / max(d2, 1e-6);
+    float w = lum * window / max(d2 * kSquareMetresPerSquareUnit, 1e-6);
     if (t == kLightSpot) {
         w *= spotConeFalloff(l, toC / max(d, 1e-6));
     }

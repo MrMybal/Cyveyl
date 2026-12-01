@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 import cyveyl.common.Lights;
 import cyveyl.material.SlabInterface;
 import cyveyl.material.OpenPbrBsdf;
@@ -80,8 +81,9 @@ void csOfflinePathTrace(uint3 tid : SV_DispatchThreadID) {
     uint bounces = max(1u, min(p.maxBounces, 16u));
 
     for (uint bounce = 0u; bounce < bounces; ++bounce) {
-        RtSurfaceHit hit = traceClosestHit(p.tlasIndex, rayOrigin, rayDir, 1e-4, 1e6, p.rtMeshes,
-                                           p.rtInstances, p.materials);
+        RtSurfaceHit hit = traceClosestHit(p.tlasIndex, rayOrigin, rayDir, 1e-4 * kUnitsPerMetre,
+                                           1e6 * kUnitsPerMetre, p.rtMeshes, p.rtInstances,
+                                           p.materials);
         float tGeom = hit.hit ? hit.t : 1e30;
 
         // Analytic area lights hit by the BSDF-sampled ray (closer than the geometry)
@@ -151,7 +153,7 @@ void csOfflinePathTrace(uint3 tid : SV_DispatchThreadID) {
                         float maxDist = ls.isDelta && ls.dist >= kLightInfiniteDistance
                                             ? kLightInfiniteDistance
                                             : ls.dist * (1.0 - 1e-4);
-                        if (!traceShadowRay(p.tlasIndex, so, ls.wi, 1e-4, maxDist, p.rtMeshes,
+                        if (!traceShadowRay(p.tlasIndex, so, ls.wi, 1e-4 * kUnitsPerMetre, maxDist, p.rtMeshes,
                                             p.rtInstances, p.materials)) {
                             float w = ls.isDelta ? 1.0 : powerHeuristic(pmf * ls.pdf, e.pdf);
                             radiance += throughput * e.f * ls.Li * (abs(cosL) * w / (pmf * ls.pdf));

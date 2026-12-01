@@ -22,6 +22,8 @@ int gFailures = 0;
         }                                                                                          \
     } while (0)
 
+// Axis-aligned box centred on the origin, half extents in centimetres along X (forward),
+// Y (right) and Z (up). Front faces: cross(b - a, c - a) points out of the box.
 cyprisme::RawMesh makeBox(float hx, float hy, float hz) {
     cyprisme::RawMesh m;
     struct Face {
@@ -29,12 +31,12 @@ cyprisme::RawMesh makeBox(float hx, float hy, float hz) {
         cyskalyr::Vec3 p[4];
     };
     const Face faces[6] = {
-        {{0, 0, 1}, {{-hx, -hy, hz}, {hx, -hy, hz}, {hx, hy, hz}, {-hx, hy, hz}}},
-        {{0, 0, -1}, {{hx, -hy, -hz}, {-hx, -hy, -hz}, {-hx, hy, -hz}, {hx, hy, -hz}}},
-        {{1, 0, 0}, {{hx, -hy, hz}, {hx, -hy, -hz}, {hx, hy, -hz}, {hx, hy, hz}}},
-        {{-1, 0, 0}, {{-hx, -hy, -hz}, {-hx, -hy, hz}, {-hx, hy, hz}, {-hx, hy, -hz}}},
-        {{0, 1, 0}, {{-hx, hy, hz}, {hx, hy, hz}, {hx, hy, -hz}, {-hx, hy, -hz}}},
-        {{0, -1, 0}, {{-hx, -hy, -hz}, {hx, -hy, -hz}, {hx, -hy, hz}, {-hx, -hy, hz}}},
+        {{-1, 0, 0}, {{-hx, -hy, -hz}, {-hx, hy, -hz}, {-hx, hy, hz}, {-hx, -hy, hz}}},
+        {{1, 0, 0}, {{hx, hy, -hz}, {hx, -hy, -hz}, {hx, -hy, hz}, {hx, hy, hz}}},
+        {{0, 1, 0}, {{-hx, hy, -hz}, {hx, hy, -hz}, {hx, hy, hz}, {-hx, hy, hz}}},
+        {{0, -1, 0}, {{hx, -hy, -hz}, {-hx, -hy, -hz}, {-hx, -hy, hz}, {hx, -hy, hz}}},
+        {{0, 0, 1}, {{-hx, -hy, hz}, {-hx, hy, hz}, {hx, hy, hz}, {hx, -hy, hz}}},
+        {{0, 0, -1}, {{hx, -hy, -hz}, {hx, hy, -hz}, {-hx, hy, -hz}, {-hx, -hy, -hz}}},
     };
     for (const auto& f : faces) {
         const cyveyl::u32 base = static_cast<cyveyl::u32>(m.positions.size());
@@ -45,17 +47,18 @@ cyprisme::RawMesh makeBox(float hx, float hy, float hz) {
             m.uv0.push_back(uvs[i]);
         }
         m.indices.push_back(base + 0);
+        m.indices.push_back(base + 2);
         m.indices.push_back(base + 1);
-        m.indices.push_back(base + 2);
         m.indices.push_back(base + 0);
-        m.indices.push_back(base + 2);
         m.indices.push_back(base + 3);
+        m.indices.push_back(base + 2);
     }
     m.materials.push_back({"BoxMat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
     m.submeshes.push_back({0u, 0u, static_cast<cyprisme::u32>(m.indices.size())});
     return m;
 }
 
+// UV sphere of radius r (centimetres), poles along +Z. Front faces: cross(b - a, c - a) outward.
 cyprisme::RawMesh makeSphere(float r, cyveyl::u32 stacks, cyveyl::u32 slices) {
     cyprisme::RawMesh m;
     constexpr float kPi = 3.14159265358979323846f;
@@ -65,8 +68,8 @@ cyprisme::RawMesh makeSphere(float r, cyveyl::u32 stacks, cyveyl::u32 slices) {
         for (cyveyl::u32 x = 0; x <= slices; ++x) {
             const float u = static_cast<float>(x) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const cyskalyr::Vec3 n{cyskalyr::sin(phi) * cyskalyr::cos(theta), cyskalyr::cos(phi),
-                                   cyskalyr::sin(phi) * cyskalyr::sin(theta)};
+            const cyskalyr::Vec3 n{-cyskalyr::sin(phi) * cyskalyr::sin(theta),
+                                   cyskalyr::sin(phi) * cyskalyr::cos(theta), cyskalyr::cos(phi)};
             m.positions.push_back(n * r);
             m.normals.push_back(n);
             m.uv0.push_back({u, v});
@@ -200,13 +203,12 @@ int main() {
     rt.finalLayout = rhi::TextureLayout::TransferSrc;
 
     cyprisme::CookSettings cookCfg{};
-    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = true;
     cookCfg.buildRtMetadata = true;
-    auto floorAsset = cyprisme::cookMesh(makeBox(40.0f, 0.25f, 40.0f), cookCfg).takeValue().asset;
-    auto sphereAsset = cyprisme::cookMesh(makeSphere(0.75f, 12, 18), cookCfg).takeValue().asset;
-    auto grassBladeAsset = cyprisme::cookMesh(makeBox(0.14f, 0.7f, 0.14f), cookCfg).takeValue().asset;
-    auto pillarAsset = cyprisme::cookMesh(makeBox(0.8f, 3.0f, 1.2f), cookCfg).takeValue().asset;
+    auto floorAsset = cyprisme::cookMesh(makeBox(4000.0f, 4000.0f, 25.0f), cookCfg).takeValue().asset;
+    auto sphereAsset = cyprisme::cookMesh(makeSphere(75.0f, 12, 18), cookCfg).takeValue().asset;
+    auto grassBladeAsset = cyprisme::cookMesh(makeBox(14.0f, 14.0f, 70.0f), cookCfg).takeValue().asset;
+    auto pillarAsset = cyprisme::cookMesh(makeBox(120.0f, 80.0f, 300.0f), cookCfg).takeValue().asset;
 
     // =========================================================================
     // PART A: Massive GPU Indirect Instancing (100,000 instances, 100% GPU-culled + Wind)
@@ -223,19 +225,19 @@ int main() {
         const u32 matGrassWarm = scene.addMaterial(
             scene::MaterialBuilder{}.baseColor(0.45f, 0.58f, 0.16f).roughness(0.70f).build());
 
-        (void)scene.addInstance({mFloor, {0.0, -0.25, 0.0}, {}, {1, 1, 1}, matSoil});
+        (void)scene.addInstance({mFloor, {0.0, 0.0, -25.0}, {}, {1, 1, 1}, matSoil});
 
         // Build 100,000 compact instances spread over a 200m x 200m field (most outside frustum/dist!)
         constexpr u32 kGridSide = 317u; // 317 * 317 = 100,489 instances -> slice to 100,000
         constexpr u32 kTotalInst = 100000u;
         std::vector<scene::CompactInstanceData> compact(kTotalInst);
         for (u32 i = 0u; i < kTotalInst; ++i) {
-            const u32 gx = i % kGridSide;
-            const u32 gz = i / kGridSide;
-            const f32 fx = (static_cast<f32>(gx) - 158.0f) * 0.65f;
-            const f32 fz = (static_cast<f32>(gz) - 158.0f) * 0.65f;
+            const u32 gy = i % kGridSide;
+            const u32 gx = i / kGridSide;
+            const f32 fx = (158.0f - static_cast<f32>(gx)) * 65.0f; // forward (cm)
+            const f32 fy = (static_cast<f32>(gy) - 158.0f) * 65.0f; // right (cm)
             scene::CompactInstanceData ci{};
-            ci.posOffset = {fx, 0.55f, fz};
+            ci.posOffset = {fx, fy, 55.0f};
             ci.scale = 0.75f + 0.45f * static_cast<f32>((i * 2654435761u) & 255u) / 255.0f;
             ci.yawRad = static_cast<f32>(i & 63u) * 0.1f;
             ci.pitchRad = 0.0f;
@@ -248,8 +250,8 @@ int main() {
         batchDesc.mesh = mGrass;
         batchDesc.batchOrigin = {0.0, 0.0, 0.0};
         batchDesc.materialIndex = matGrass;
-        batchDesc.maxDrawDistance = 28.0f;
-        batchDesc.lod1Distance = 14.0f;
+        batchDesc.maxDrawDistance = 2800.0f;
+        batchDesc.lod1Distance = 1400.0f;
         batchDesc.windStrength = 0.35f;
         batchDesc.windFrequency = 3.0f;
         batchDesc.debugName = "MassiveGrassField_100k";
@@ -257,14 +259,14 @@ int main() {
 
         scene::LightDesc sun{};
         sun.type = scene::LightType::Directional;
-        sun.direction = {0.5f, 0.85f, 0.3f};
+        sun.direction = {-0.3f, 0.5f, 0.85f};
         sun.color = {1.0f, 0.96f, 0.88f};
         sun.intensity = 4.0f;
         scene.addLight(sun);
 
         scene::Camera cam;
-        cam.setPerspective(1.04719755f, kW, kH, 0.1f);
-        cam.lookAt({0.0, 3.2, 6.0}, {0.0, 0.8, -8.0});
+        cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+        cam.lookAt({-600.0, 0.0, 320.0}, {800.0, 0.0, 80.0});
 
         renderer::RenderSettings rs{};
         rs.mode = renderer::RenderMode::RasterPure;
@@ -315,21 +317,21 @@ int main() {
         const u32 matGloss = scene.addMaterial(
             scene::MaterialBuilder{}.baseColor(0.75f, 0.72f, 0.68f).roughness(0.18f).metallic(0.25f).build());
 
-        (void)scene.addInstance({mFloor, {0.0, -0.25, 0.0}, {}, {1, 1, 1}, matFloor});
-        (void)scene.addInstance({mPillar, {2.5, 2.5, -5.0}, {}, {1.2f, 1.2f, 2.2f}, matPillar});
-        (void)scene.addInstance({mPillar, {5.5, 3.0, -12.0}, {}, {1.5f, 1.5f, 2.8f}, matPillar});
-        (void)scene.addInstance({mSphere, {-1.5, 0.75, -4.5}, {}, {1, 1, 1}, matGloss});
+        (void)scene.addInstance({mFloor, {0.0, 0.0, -25.0}, {}, {1, 1, 1}, matFloor});
+        (void)scene.addInstance({mPillar, {500.0, 250.0, 250.0}, {}, {2.2f, 1.2f, 1.2f}, matPillar});
+        (void)scene.addInstance({mPillar, {1200.0, 550.0, 300.0}, {}, {2.8f, 1.5f, 1.5f}, matPillar});
+        (void)scene.addInstance({mSphere, {450.0, -150.0, 75.0}, {}, {1, 1, 1}, matGloss});
 
         scene::LightDesc sun{};
         sun.type = scene::LightType::Directional;
-        sun.direction = {0.85f, 0.45f, 0.15f};
+        sun.direction = {-0.15f, 0.85f, 0.45f};
         sun.color = {1.0f, 0.96f, 0.88f};
         sun.intensity = 4.5f;
         scene.addLight(sun);
 
         scene::Camera cam;
-        cam.setPerspective(1.04719755f, kW, kH, 0.1f);
-        cam.lookAt({-2.0, 4.5, 4.0}, {0.0, 0.5, -5.0});
+        cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+        cam.lookAt({-400.0, -200.0, 450.0}, {500.0, 0.0, 50.0});
 
         renderer::RenderSettings rs{};
         rs.mode = renderer::RenderMode::RasterPure;
@@ -367,14 +369,14 @@ int main() {
 
         scene::LightDesc areaPanel{};
         areaPanel.type = scene::LightType::AreaRect;
-        areaPanel.worldPos = {-0.8, 2.8, -3.5};
-        areaPanel.direction = {0.0f, -1.0f, 0.15f};
+        areaPanel.worldPos = {350.0, -80.0, 280.0};
+        areaPanel.direction = {-0.15f, 0.0f, -1.0f};
         areaPanel.color = {1.0f, 0.80f, 0.48f};
         areaPanel.intensity = 22.0f;
-        areaPanel.range = 30.0f;
-        areaPanel.rectHalfWidth = 2.6f;
-        areaPanel.rectHalfHeight = 1.4f;
-        areaPanel.rectRollRad = 0.2f;
+        areaPanel.range = 3000.0f;
+        areaPanel.rectHalfWidth = 260.0f;
+        areaPanel.rectHalfHeight = 140.0f;
+        areaPanel.rectRollRad = 0.2f; // roll reference kept physically identical by rectLightBasis()
         scene.addLight(areaPanel);
 
         CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
@@ -400,7 +402,7 @@ int main() {
     // =========================================================================
     if (caps.hasRayQuery) {
         scene::GpuScene scene(*device);
-        auto wallAsset = cyprisme::cookMesh(makeBox(0.25f, 4.0f, 6.0f), cookCfg).takeValue().asset;
+        auto wallAsset = cyprisme::cookMesh(makeBox(600.0f, 25.0f, 400.0f), cookCfg).takeValue().asset;
         auto mFloor = scene.uploadAsset(floorAsset, "CornellFloor").takeValue();
         auto mWall = scene.uploadAsset(wallAsset, "RedWall").takeValue();
         auto mSphere = scene.uploadAsset(sphereAsset, "WhiteSphere").takeValue();
@@ -412,22 +414,22 @@ int main() {
         const u32 matGold = scene.addMaterial(
             scene::MaterialBuilder{}.baseColor(0.95f, 0.72f, 0.28f).roughness(0.22f).metallic(0.9f).build());
 
-        (void)scene.addInstance({mFloor, {0.0, -0.25, 0.0}, {}, {1, 1, 1}, matWhite});
-        (void)scene.addInstance({mWall, {-3.0, 2.0, -4.0}, {}, {1, 1, 1}, matRedWall});
-        (void)scene.addInstance({mSphere, {-0.5, 0.85, -4.0}, {}, {1, 1, 1}, matWhite});
-        (void)scene.addInstance({mSphere, {1.4, 0.85, -4.5}, {}, {1, 1, 1}, matGold});
+        (void)scene.addInstance({mFloor, {0.0, 0.0, -25.0}, {}, {1, 1, 1}, matWhite});
+        (void)scene.addInstance({mWall, {400.0, -300.0, 200.0}, {}, {1, 1, 1}, matRedWall});
+        (void)scene.addInstance({mSphere, {400.0, -50.0, 85.0}, {}, {1, 1, 1}, matWhite});
+        (void)scene.addInstance({mSphere, {450.0, 140.0, 85.0}, {}, {1, 1, 1}, matGold});
 
         scene::LightDesc pt{};
         pt.type = scene::LightType::Point;
-        pt.worldPos = {-1.2, 2.8, -3.5};
+        pt.worldPos = {350.0, -120.0, 280.0};
         pt.color = {1.0f, 0.96f, 0.90f};
         pt.intensity = 18.0f;
-        pt.range = 20.0f;
+        pt.range = 2000.0f;
         scene.addLight(pt);
 
         scene::Camera cam;
-        cam.setPerspective(1.04719755f, kW, kH, 0.1f);
-        cam.lookAt({0.5, 2.0, 1.5}, {-0.4, 0.9, -4.0});
+        cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+        cam.lookAt({-150.0, 50.0, 200.0}, {400.0, -40.0, 90.0});
 
         // 1. DDGI Probe GI in Mode 1 Pure Raster (6 convergence frames) vs DDGI Off
         renderer::RenderSettings rs{};
@@ -444,10 +446,12 @@ int main() {
         const auto imgDdgiOff = readbackRgba8(*device, outTex, {kW, kH});
 
         rs.enableDdgi = true;
-        rs.ddgiOriginX = -5.0f;
-        rs.ddgiOriginY = 0.25f;
-        rs.ddgiOriginZ = -9.0f;
-        rs.ddgiProbeSpacing = 1.5f;
+        // Lower corner of the 8 (forward) x 8 (right) x 4 (up) probe grid, spanning X in
+        // [-150, 900], Y in [-500, 550] and Z in [25, 475]: the same probes as before.
+        rs.ddgiOriginX = -150.0f;
+        rs.ddgiOriginY = -500.0f;
+        rs.ddgiOriginZ = 25.0f;
+        rs.ddgiProbeSpacing = 150.0f;
         rs.ddgiIntensity = 1.25f;
         rs.ddgiHysteresis = 0.75f;
         for (int f = 0; f < 6; ++f) {

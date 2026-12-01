@@ -58,10 +58,10 @@ struct RenderSettings {
     // Advanced materials, CSM & Volumetrics (v0.3)
     bool enableScreenSpaceRefraction = true;
     bool enableVolumetricFog = false;
-    f32 fogDensity = 0.025f;
-    f32 fogHeightFalloff = 0.15f;
+    f32 fogDensity = 0.00025f;     // extinction per centimetre (0.025 per metre)
+    f32 fogHeightFalloff = 0.0015f; // per centimetre of height (0.15 per metre)
     f32 fogAnisotropy = 0.65f;
-    f32 fogBaseHeight = 0.0f; // World-space height (meters) where the height fog density peaks
+    f32 fogBaseHeight = 0.0f; // World-space height (Z, centimetres) where the height fog density peaks
     bool enableVolumetricClouds = false;
     f32 cloudCoverage = 0.55f;
 
@@ -82,7 +82,7 @@ struct RenderSettings {
 
     // Cinematic Post-Processing: Depth of Field, Motion Blur & 3D Color Grading LUT (v0.5)
     bool enableDepthOfField = false;
-    f32 dofFocusDistance = 4.0f;
+    f32 dofFocusDistance = 400.0f; // centimetres
     f32 dofApertureFStop = 2.8f;
     f32 dofFocalLengthMm = 50.0f;
     f32 dofMaxBlurPixels = 12.0f;
@@ -98,10 +98,11 @@ struct RenderSettings {
     // Virtual Shadow Maps (VSM), DDGI Probes, Hardware RT+SER & Sub-Native Upscaling (v0.6)
     bool enableVirtualShadowMaps = false; // Paged 8x8x4 VSM replacing CSM 4-cascade in Mode 1
     bool enableDdgi = false;              // Dynamic Diffuse GI ray-traced probe grid (Modes 1 & 2)
-    f32 ddgiOriginX = -7.0f;
-    f32 ddgiOriginY = 0.25f;
-    f32 ddgiOriginZ = -7.0f;
-    f32 ddgiProbeSpacing = 2.0f;
+    // Lower corner of the 8 x 8 x 4 probe grid (X forward, Y right, Z up), centimetres.
+    f32 ddgiOriginX = -700.0f;
+    f32 ddgiOriginY = -700.0f;
+    f32 ddgiOriginZ = 25.0f;
+    f32 ddgiProbeSpacing = 200.0f;
     f32 ddgiIntensity = 1.0f;
     f32 ddgiHysteresis = 0.88f;
 
@@ -123,8 +124,8 @@ struct RenderSettings {
     bool enableSsr = false;               // Mode 1 Hierarchical Hi-Z Screen-Space Reflections
     f32 ssrIntensity = 0.85f;
     f32 ssrMaxRoughness = 0.45f;
-    f32 ssrMaxDistance = 24.0f;
-    f32 ssrThickness = 0.35f;
+    f32 ssrMaxDistance = 2400.0f; // centimetres
+    f32 ssrThickness = 35.0f;     // centimetres
 
     bool enableTextureMipFeedback = false; // GPU visibility-driven texture mip feedback pass
 

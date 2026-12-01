@@ -1,5 +1,6 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
+import cyveyl.common.Units;
 #include "cyveyl/common/SceneData.slang"
 
 struct SkinningParams {
@@ -139,13 +140,13 @@ void csRefitMeshletBounds(uint3 tid : SV_DispatchThreadID) {
         maxDistSq = max(maxDistSq, dot(d, d));
     }
 
-    float radius = sqrt(maxDistSq) + 1e-4;
+    float radius = sqrt(maxDistSq) + 1e-4 * kUnitsPerMetre;
     p.meshlets[mIdx].boundingSphere = float4(center, radius);
     // Conservative normal cone disabled during dynamic deformation (1.0 = never backface culled)
-    p.meshlets[mIdx].normalCone = float4(0.0, 1.0, 0.0, 1.0);
+    p.meshlets[mIdx].normalCone = float4(kWorldUp, 1.0);
 
     if (p.outBounds != nullptr) {
         p.outBounds[mIdx].boundingSphere = float4(center, radius);
-        p.outBounds[mIdx].normalCone = float4(0.0, 1.0, 0.0, 1.0);
+        p.outBounds[mIdx].normalCone = float4(kWorldUp, 1.0);
     }
 }

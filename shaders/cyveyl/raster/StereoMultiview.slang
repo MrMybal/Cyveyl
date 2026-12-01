@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 import cyveyl.common.Lights;
 import cyveyl.common.ToneMapping;
 import cyveyl.material.SlabInterface;
@@ -58,7 +59,7 @@ StereoVsOut vsStereoMultiview(uint vertexId : SV_VertexID, uint instanceId : SV_
     if (taskIdx >= p.taskCount) {
         o.position = float4(0.0, 0.0, 0.0, 0.0);
         o.posEyeRel = float3(0.0);
-        o.normalWorld = float3(0.0, 1.0, 0.0);
+        o.normalWorld = kWorldUp;
         o.uv = float2(0.0);
         o.materialIndex = 0u;
         return o;
@@ -72,7 +73,7 @@ StereoVsOut vsStereoMultiview(uint vertexId : SV_VertexID, uint instanceId : SV_
     if (localTriIdx >= m.triangleCount) {
         o.position = float4(0.0, 0.0, 0.0, 0.0);
         o.posEyeRel = float3(0.0);
-        o.normalWorld = float3(0.0, 1.0, 0.0);
+        o.normalWorld = kWorldUp;
         o.uv = float2(0.0);
         o.materialIndex = inst.materialIndex;
         return o;

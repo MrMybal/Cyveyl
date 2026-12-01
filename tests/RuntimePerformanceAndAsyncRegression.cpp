@@ -38,11 +38,12 @@ cyprisme::RawMesh makeHiResSphere(float radius, int stacks, int slices) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
-            const float sy = cyskalyr::cos(phi);
-            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
-            m.positions.push_back({sx * radius, sy * radius, sz * radius});
-            m.normals.push_back({sx, sy, sz});
+            // Poles along +Z; theta = 90 deg faces -X (towards a camera looking down +X).
+            const float nx = -cyskalyr::sin(phi) * cyskalyr::sin(theta);
+            const float ny = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float nz = cyskalyr::cos(phi);
+            m.positions.push_back({nx * radius, ny * radius, nz * radius});
+            m.normals.push_back({nx, ny, nz});
             m.uv0.push_back({u, v});
         }
     }
@@ -53,12 +54,13 @@ cyprisme::RawMesh makeHiResSphere(float radius, int stacks, int slices) {
             const cyprisme::u32 b = static_cast<cyprisme::u32>((i + 1) * ring + j);
             const cyprisme::u32 c = static_cast<cyprisme::u32>((i + 1) * ring + j + 1);
             const cyprisme::u32 d = static_cast<cyprisme::u32>(i * ring + j + 1);
+            // Clockwise seen from outside: cross(b - a, c - a) points outward.
             m.indices.push_back(a);
-            m.indices.push_back(c);
             m.indices.push_back(b);
-            m.indices.push_back(a);
-            m.indices.push_back(d);
             m.indices.push_back(c);
+            m.indices.push_back(a);
+            m.indices.push_back(c);
+            m.indices.push_back(d);
         }
     }
     m.materials.push_back({"SphereMat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
@@ -66,15 +68,16 @@ cyprisme::RawMesh makeHiResSphere(float radius, int stacks, int slices) {
     return m;
 }
 
+// Horizontal floor (z = 0) facing +Z.
 cyprisme::RawMesh makeFloor(float halfSize) {
     cyprisme::RawMesh m;
-    m.positions = {{-halfSize, 0.0f, -halfSize},
-                   {halfSize, 0.0f, -halfSize},
-                   {halfSize, 0.0f, halfSize},
-                   {-halfSize, 0.0f, halfSize}};
-    m.normals = {{0, 1, 0}, {0, 1, 0}, {0, 1, 0}, {0, 1, 0}};
+    m.positions = {{-halfSize, -halfSize, 0.0f},
+                   {halfSize, -halfSize, 0.0f},
+                   {halfSize, halfSize, 0.0f},
+                   {-halfSize, halfSize, 0.0f}};
+    m.normals = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
     m.uv0 = {{0, 0}, {4, 0}, {4, 4}, {0, 4}};
-    m.indices = {0, 2, 1, 0, 3, 2};
+    m.indices = {0, 1, 2, 0, 2, 3}; // clockwise seen from above: cross(b - a, c - a) = +Z
     m.materials.push_back({"FloorMat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
     m.submeshes.push_back({0u, 0u, 6u});
     return m;
@@ -207,12 +210,11 @@ int main() {
         // ---------------------------------------------------------------------
         {
             cyprisme::CookSettings cookCfg{};
-            cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
             cookCfg.buildClusterDag = true;
             cookCfg.targetPageSizeBytes = 12u * 1024u;
             cookCfg.buildRtMetadata = true;
 
-            auto cooked = cyprisme::cookMesh(makeHiResSphere(1.2f, 40, 64), cookCfg);
+            auto cooked = cyprisme::cookMesh(makeHiResSphere(120.0f, 40, 64), cookCfg);
             CYVEYL_CHECK(cooked.hasValue());
             auto bytesRes = cyprisme::writeCyprismeToMemory(cooked.value().asset);
             CYVEYL_CHECK(bytesRes.hasValue());
@@ -251,19 +253,19 @@ int main() {
             const u32 matFloor = scene.addMaterial(
                 scene::MaterialBuilder{}.baseColor(0.55f, 0.56f, 0.58f).roughness(0.75f).build());
 
-            auto floorCook = cyprisme::cookMesh(makeFloor(8.0f), cookCfg);
+            auto floorCook = cyprisme::cookMesh(makeFloor(800.0f), cookCfg);
             CYVEYL_CHECK(floorCook.hasValue());
             auto floorMesh = scene.uploadAsset(floorCook.value().asset, "Floor").takeValue();
             auto meshMem = scene.uploadAsset(rootAssetA, "AsyncStreamMem").takeValue();
             auto meshDisk = scene.uploadAsset(rootAssetB, "AsyncStreamDisk").takeValue();
 
-            (void)scene.addInstance({floorMesh, {0.0, -1.5, 0.0}, {}, {1, 1, 1}, matFloor});
-            (void)scene.addInstance({meshMem, {-1.4, 0.0, 0.0}, {}, {1, 1, 1}, matGold});
-            (void)scene.addInstance({meshDisk, {+1.4, 0.0, 0.0}, {}, {1, 1, 1}, matGold});
+            (void)scene.addInstance({floorMesh, {0.0, 0.0, -150.0}, {}, {1, 1, 1}, matFloor});
+            (void)scene.addInstance({meshMem, {0.0, -140.0, 0.0}, {}, {1, 1, 1}, matGold});
+            (void)scene.addInstance({meshDisk, {0.0, +140.0, 0.0}, {}, {1, 1, 1}, matGold});
 
             scene::LightDesc sun{};
             sun.type = scene::LightType::Directional;
-            sun.direction = {0.45f, 0.82f, 0.35f};
+            sun.direction = {-0.35f, 0.45f, 0.82f};
             sun.color = {1.0f, 0.96f, 0.90f};
             sun.intensity = 3.2f;
             scene.addLight(sun);
@@ -281,7 +283,7 @@ int main() {
                              .isOk());
 
             scene::Camera cam;
-            cam.setPerspective(1.04719755f, kW, kH, 0.1f);
+            cam.setPerspective(1.04719755f, kW, kH, 10.0f);
             renderer::RenderSettings rs{};
             rs.mode = renderer::RenderMode::RasterPure;
             rs.enableTaa = false;
@@ -289,14 +291,14 @@ int main() {
 
             // Run 10 streaming + rendering frames with ZERO device->waitIdle()!
             for (u64 f = 1ull; f <= 10ull; ++f) {
-                const f64 dist = (f <= 6ull) ? (5.5 - static_cast<f64>(f) * 0.45) : 12.0;
-                cam.lookAt({0.0, 0.8, dist}, {0.0, 0.0, 0.0});
+                const f64 dist = (f <= 6ull) ? (550.0 - static_cast<f64>(f) * 45.0) : 1200.0;
+                cam.lookAt({-dist, 0.0, 80.0}, {0.0, 0.0, 0.0});
                 CYVEYL_CHECK(
-                    streamer.updateMeshStreamingAsync(scene, meshMem, {-1.4, 0.0, 0.0}, cam, f,
+                    streamer.updateMeshStreamingAsync(scene, meshMem, {0.0, -140.0, 0.0}, cam, f,
                                                       1.2f)
                         .isOk());
                 CYVEYL_CHECK(
-                    streamer.updateMeshStreamingAsync(scene, meshDisk, {+1.4, 0.0, 0.0}, cam, f,
+                    streamer.updateMeshStreamingAsync(scene, meshDisk, {0.0, +140.0, 0.0}, cam, f,
                                                       1.2f)
                         .isOk());
                 CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
@@ -333,7 +335,7 @@ int main() {
             // Subtest 1B: Multi-Queue Async Compute Overlap vs Single-Queue Parity
             //             (RasterPure + PathTraceRealtime + Multi-Track Chrome Trace)
             // -----------------------------------------------------------------
-            cam.lookAt({0.0, 1.2, 4.2}, {0.0, 0.0, 0.0});
+            cam.lookAt({-420.0, 0.0, 120.0}, {0.0, 0.0, 0.0});
             renderer.resetTemporalHistory();
 
             // Render RasterPure single-queue reference (enableAsyncCompute = false)

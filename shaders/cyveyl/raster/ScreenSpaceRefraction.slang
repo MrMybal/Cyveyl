@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 import cyveyl.common.Lights;
 import cyveyl.material.SlabInterface;
 import cyveyl.material.OpenPbrBsdf;
@@ -89,7 +90,7 @@ void csScreenSpaceRefraction(uint3 tid : SV_DispatchThreadID) {
     if (dot(refractDir, refractDir) < 1e-6) {
         refractDir = -V;
     }
-    float thickness = max(mat.diffuseAndSubsurface.w, 0.35);
+    float thickness = max(mat.diffuseAndSubsurface.w, 0.35 * kUnitsPerMetre); // cm
     float3 refractedWorldPt = hit.posCamRel + normalize(refractDir) * (thickness * 0.65);
     float4 refrClip = mulMat4(cam.viewProj, float4(refractedWorldPt, 1.0));
     float2 refrUv = uv;

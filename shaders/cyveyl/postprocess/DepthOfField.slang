@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 
 struct DepthOfFieldParams {
     GpuCameraData* camera;
@@ -10,7 +11,7 @@ struct DepthOfFieldParams {
     uint hdrOutStorageIndex;
     uint width;
     uint height;
-    float focusDistance;
+    float focusDistance; // cm
     float apertureFStop;
     float focalLengthMm;
     float maxBlurPixels;
@@ -27,13 +28,15 @@ ConstantBuffer<DepthOfFieldPush> pc;
 
 float computeCoCPixels(float linearDepth, float focusDist, float fStop, float focalMm,
                        float maxBlurPx, float viewportHeight) {
-    // Physical thin-lens Circle of Confusion mapped onto a 24mm full-frame vertical sensor
-    float f = max(focalMm * 0.001, 0.005);
-    float focus = max(focusDist, f + 0.05);
-    float depth = max(linearDepth, 0.05);
+    // Physical thin-lens Circle of Confusion mapped onto a 24mm full-frame vertical sensor.
+    // Every length is in world units (cm); the focal length arrives in millimetres.
+    float f = max(focalMm * kUnitsPerMillimetre, 0.005 * kUnitsPerMetre);
+    float focus = max(focusDist, f + 0.05 * kUnitsPerMetre);
+    float depth = max(linearDepth, 0.05 * kUnitsPerMetre);
     float apertureDiam = f / max(fStop, 0.7);
-    float cocMeters = abs(depth - focus) * (f * apertureDiam) / max(depth * (focus - f), 1e-4);
-    float cocPixels = (cocMeters / 0.024) * viewportHeight;
+    float cocWorld = abs(depth - focus) * (f * apertureDiam) /
+                     max(depth * (focus - f), 1e-4 * kSquareUnitsPerSquareMetre);
+    float cocPixels = (cocWorld / (0.024 * kUnitsPerMetre)) * viewportHeight;
     return clamp(cocPixels, 0.0, maxBlurPx);
 }
 
@@ -56,8 +59,8 @@ void csDepthOfField(uint3 tid : SV_DispatchThreadID) {
 
     float3 centerCol = hdrTex.Load(int3(int(tid.x), int(tid.y), 0)).rgb;
     float revZ = depthTex.Load(int3(int(tid.x), int(tid.y), 0)).x;
-    float nearPlane = max(cam.cameraDeltaAndNear.w, 0.01);
-    float centerDepth = (revZ > 1e-5) ? (nearPlane / max(revZ, 1e-5)) : 1000.0;
+    float nearPlane = max(cam.cameraDeltaAndNear.w, 0.01 * kUnitsPerMetre);
+    float centerDepth = (revZ > 1e-5) ? (nearPlane / max(revZ, 1e-5)) : 1000.0 * kUnitsPerMetre;
     float centerCoc = computeCoCPixels(centerDepth, p.focusDistance, p.apertureFStop,
                                        p.focalLengthMm, p.maxBlurPixels, float(p.height));
 
@@ -79,7 +82,7 @@ void csDepthOfField(uint3 tid : SV_DispatchThreadID) {
         float2 sampleUv = clamp(uv + offsetUv, float2(0.001), float2(0.999));
 
         float sRevZ = depthTex.SampleLevel(samp, sampleUv, 0.0).x;
-        float sDepth = (sRevZ > 1e-5) ? (nearPlane / max(sRevZ, 1e-5)) : 1000.0;
+        float sDepth = (sRevZ > 1e-5) ? (nearPlane / max(sRevZ, 1e-5)) : 1000.0 * kUnitsPerMetre;
         float sCoc = computeCoCPixels(sDepth, p.focusDistance, p.apertureFStop, p.focalLengthMm,
                                       p.maxBlurPixels, float(p.height));
 

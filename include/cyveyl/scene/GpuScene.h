@@ -104,8 +104,8 @@ struct MassiveInstanceBatchDesc {
     MeshHandle mesh{};
     cyskalyr::DVec3 batchOrigin{0.0, 0.0, 0.0}; // double-precision LWC origin
     u32 materialIndex = 0u;
-    f32 maxDrawDistance = 250.0f;
-    f32 lod1Distance = 45.0f;
+    f32 maxDrawDistance = 25000.0f; // centimetres
+    f32 lod1Distance = 4500.0f;     // centimetres
     f32 windStrength = 0.0f;
     f32 windFrequency = 2.0f;
     std::string debugName = "MassiveBatch";
@@ -171,11 +171,12 @@ struct GpuSceneCheckpoint {
 
 struct PlanetaryBodyDesc {
     bool enabled = false;
-    cyskalyr::DVec3 worldPos{0.0, -6371000.0, 0.0};
-    f64 radiusMeters = 6371000.0;
-    f32 atmosphereHeightMeters = 100000.0f;
-    f32 rayleighScaleHeight = 8000.0f;
-    f32 mieScaleHeight = 1200.0f;
+    // Centimetres: a planet whose surface passes through the origin, +Z up.
+    cyskalyr::DVec3 worldPos{0.0, 0.0, -637100000.0};
+    f64 radius = 637100000.0;
+    f32 atmosphereHeight = 10000000.0f;
+    f32 rayleighScaleHeight = 800000.0f;
+    f32 mieScaleHeight = 120000.0f;
     f32 mieG = 0.76f;
 };
 
@@ -269,6 +270,7 @@ public:
         skyParams_ = sky;
         ++contentVersion_;
     }
+    // `intensity`: unitless scale of the environment map's luminance (nits).
     void setIblEnvironment(u32 envSampledIndex, u32 irradianceSampledIndex,
                            u32 specularSampledIndex, u32 samplerIndex, f32 intensity = 1.0f,
                            f32 maxSpecularMip = 4.0f, f32 rotationRad = 0.0f) noexcept {

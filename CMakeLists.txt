@@ -408,6 +408,7 @@ if(CYVEYL_HAS_SLANGC)
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/Camera.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/Sampling.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/SceneData.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/Units.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/Lights.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/SurfaceFrame.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/ToneMapping.slang"

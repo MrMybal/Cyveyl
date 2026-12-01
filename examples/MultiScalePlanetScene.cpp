@@ -19,10 +19,12 @@ cyprisme::RawMesh makeOrbitalCraft(float radius) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
+            // phi runs from the top (+Z) down, theta turns from +X toward +Y; the hull is
+            // flattened along Z.
             const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
-            const float sy = cyskalyr::cos(phi);
-            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
-            m.positions.push_back({sx * radius, sy * radius * 0.6f, sz * radius});
+            const float sy = cyskalyr::sin(phi) * cyskalyr::sin(theta);
+            const float sz = cyskalyr::cos(phi);
+            m.positions.push_back({sx * radius, sy * radius, sz * radius * 0.6f});
             m.normals.push_back({sx, sy, sz});
             m.uv0.push_back({u, v});
         }
@@ -34,12 +36,13 @@ cyprisme::RawMesh makeOrbitalCraft(float radius) {
             const cyprisme::u32 b = static_cast<cyprisme::u32>((i + 1) * ring + j);
             const cyprisme::u32 c = static_cast<cyprisme::u32>((i + 1) * ring + j + 1);
             const cyprisme::u32 d = static_cast<cyprisme::u32>(i * ring + j + 1);
+            // cross(b - a, c - a) points out of the hull.
             m.indices.push_back(a);
-            m.indices.push_back(c);
             m.indices.push_back(b);
-            m.indices.push_back(a);
-            m.indices.push_back(d);
             m.indices.push_back(c);
+            m.indices.push_back(a);
+            m.indices.push_back(c);
+            m.indices.push_back(d);
         }
     }
     m.materials.push_back({"CraftHull", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
@@ -49,7 +52,8 @@ cyprisme::RawMesh makeOrbitalCraft(float radius) {
 
 } // namespace
 
-// Example 3: Multi-Scale LWC Planetary Scene at 10^8 km (1e11 m) from World Origin
+// Example 3: Multi-Scale LWC Planetary Scene about 10^8 km (1e13 cm) from the World Origin
+// (all lengths in centimetres, +X forward, +Y right, +Z up)
 int main() {
     using namespace cyveyl;
 
@@ -72,37 +76,39 @@ int main() {
     }
 
     cyprisme::CookSettings cook{};
-    cook.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cook.buildRtMetadata = true;
-    auto craft = cyprisme::cookMesh(makeOrbitalCraft(1.2f), cook).takeValue().asset;
+    auto craft = cyprisme::cookMesh(makeOrbitalCraft(120.0f), cook).takeValue().asset;
 
     scene::GpuScene scene(*device);
     auto mCraft = scene.uploadAsset(craft, "OrbitalStation").takeValue();
     const u32 matGoldFoil = scene.addMaterial(
         scene::MaterialBuilder{}.baseColor(0.95f, 0.78f, 0.30f).metallic(1.0f).roughness(0.22f).build());
 
-    // Place orbital station and Earth-sized planet 10^8 km (1e11 m) from world origin
-    const cyskalyr::DVec3 sectorPos{1.0e11, 2.5e10, -7.5e10};
+    // Place the orbital station and an Earth-sized planet about 10^8 km (1e13 cm) from the world
+    // origin
+    const cyskalyr::DVec3 sectorPos{7.5e12, 1.0e13, 2.5e12};
     (void)scene.addInstance({mCraft, sectorPos, {}, {1, 1, 1}, matGoldFoil});
 
     scene::PlanetaryBodyDesc planet{};
     planet.enabled = true;
-    planet.radiusMeters = 6371000.0;
-    planet.atmosphereHeightMeters = 120000.0f;
-    planet.worldPos = {sectorPos.x, sectorPos.y - (6371000.0 + 420000.0), sectorPos.z - 2200000.0};
+    planet.radius = 637100000.0;           // 6371 km
+    planet.atmosphereHeight = 12000000.0f; // 120 km
+    // The station orbits 420 km above the surface; the planet centre is also 2200 km ahead (+X).
+    planet.worldPos = {sectorPos.x + 220000000.0, sectorPos.y,
+                       sectorPos.z - (planet.radius + 42000000.0)};
     scene.setPlanetaryBody(planet);
 
     scene::LightDesc sun{};
     sun.type = scene::LightType::Directional;
-    sun.direction = {0.72f, 0.48f, 0.50f};
+    sun.direction = {-0.50f, 0.72f, 0.48f};
     sun.intensity = 4.2f;
     scene.addLight(sun);
 
     constexpr u32 kW = 320u;
     constexpr u32 kH = 180u;
     scene::Camera cam;
-    cam.setPerspective(1.04719755f, kW, kH, 0.1f);
-    cam.lookAt({sectorPos.x, sectorPos.y + 0.8, sectorPos.z + 5.0}, sectorPos);
+    cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+    cam.lookAt({sectorPos.x - 500.0, sectorPos.y, sectorPos.z + 80.0}, sectorPos);
 
     rhi::TextureDesc td{};
     td.extent = {kW, kH, 1u};
@@ -125,7 +131,7 @@ int main() {
         return 1;
     }
 
-    std::printf("[Example:MultiScalePlanetScene] Orbital LWC @ (%.2e, %.2e, %.2e) m OK "
+    std::printf("[Example:MultiScalePlanetScene] Orbital LWC @ (%.2e, %.2e, %.2e) cm OK "
                 "(validation errors=%llu)\n",
                 sectorPos.x, sectorPos.y, sectorPos.z,
                 static_cast<unsigned long long>(device->validationErrorCount()));

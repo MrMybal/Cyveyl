@@ -1,6 +1,7 @@
 module OpenPbrBsdf;
 
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 import cyveyl.material.SlabInterface;
 
 // Matches cyveyl::scene::GpuMaterial (176 bytes)
@@ -8,7 +9,7 @@ public struct GpuMaterial {
     public float4 baseColorWeight;      // rgb = baseColor, w = baseWeight
     public float4 specularColorWeight;  // rgb = F82/spec tint, w = specWeight
     public float4 baseParams;           // x = metallic, y = roughness, z = ior, w = anisotropy
-    public float4 diffuseAndSubsurface; // x = baseDiffuseRoughness(EON), y = transmissionWeight, z = sssWeight, w = sssRadius
+    public float4 diffuseAndSubsurface; // x = baseDiffuseRoughness(EON), y = transmissionWeight, z = sssWeight, w = sssRadius (cm)
     public float4 absorptionAndThinFilm;// rgb = absorption/transmissionColor, w = thinFilmWeight
     public float4 thinFilmParams;       // x = thicknessNm, y = thinFilmIor, z = coatWeight, w = coatRoughness
     public float4 coatColorIor;         // rgb = coatColor, w = coatIor
@@ -249,14 +250,17 @@ public float charlieD(float roughness, float NdotH) {
     return (2.0 + invR) * pow(sin2h, invR * 0.5) / kTwoPi;
 }
 
-// Beer-Lambert volumetric absorption coefficient sigma_a from transmission color & reference distance
+// Beer-Lambert volumetric absorption coefficient sigma_a from transmission color & reference distance.
+// The reference distance (sssRadius, cm) is converted to metres where the metre-based minimum
+// applies; the result is per WORLD UNIT (per cm) since callers multiply it by world-space lengths.
 public float3 computeBeerLambertSigmaA(GpuMaterial mat) {
     float3 col = clamp(mat.absorptionAndThinFilm.rgb, float3(0.01), float3(0.999));
-    float distRef = max(mat.diffuseAndSubsurface.w, 0.25);
-    return -log(col) / distRef;
+    float distRefMetres = max(mat.diffuseAndSubsurface.w * kMetresPerUnit, 0.25);
+    return -log(col) / (distRefMetres * kUnitsPerMetre);
 }
 
 // Energy-conserving Christensen-Burley inspired Subsurface Scattering diffuse approximation
+// (sssRadius in METRES: callers convert the material radius from world units)
 public float3 evalSubsurfaceDiffuse(float3 baseCol, float3 sssTint, float sssRadius, float NdotL,
                                     float NdotV) {
     float wrap = clamp(sssRadius * 0.35, 0.15, 0.65);
@@ -560,7 +564,8 @@ public struct OpenPbrSlab : ISlab {
         float sssW = clamp(mat.diffuseAndSubsurface.z, 0.0, 1.0);
         if (sssW > 1e-4) {
             float3 fSss = evalSubsurfaceDiffuse(baseCol, mat.absorptionAndThinFilm.rgb,
-                                                max(mat.diffuseAndSubsurface.w, 0.1), L.z, V.z);
+                                                max(mat.diffuseAndSubsurface.w * kMetresPerUnit, 0.1),
+                                                L.z, V.z);
             fDiff = lerp(fDiff, fSss, sssW);
         }
         // Reciprocal energy-conserving coupling: integral(fSpecDiel + fDiff * couple) = 1

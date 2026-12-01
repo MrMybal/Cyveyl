@@ -58,12 +58,12 @@ public:
     void setSectorPosition(const cyskalyr::SectorCoord& sector, const cyskalyr::Vec3& local,
                            f64 sectorSize = cyskalyr::kDefaultSectorSize) noexcept;
     void lookAt(const cyskalyr::DVec3& eye, const cyskalyr::DVec3& target,
-                const cyskalyr::Vec3& up = {0.0f, 1.0f, 0.0f}) noexcept;
+                const cyskalyr::Vec3& up = cyskalyr::Vec3::up()) noexcept;
     void setOrientation(const cyskalyr::Vec3& forward,
-                        const cyskalyr::Vec3& up = {0.0f, 1.0f, 0.0f}) noexcept;
+                        const cyskalyr::Vec3& up = cyskalyr::Vec3::up()) noexcept;
 
     void setPerspective(f32 fovYRadians, u32 viewportWidth, u32 viewportHeight,
-                        f32 nearPlane = 0.05f) noexcept;
+                        f32 nearPlane = 5.0f) noexcept; // centimetres
     void setJitterEnabled(bool enabled) noexcept {
         jitterEnabled_ = enabled;
     }
@@ -106,9 +106,9 @@ public:
     }
     [[nodiscard]] f32 projectionScale() const noexcept;
 
-    // Camera-relative view matrix (camera sits at (0,0,0), right-handed looking down -Z).
+    // Camera-relative view matrix: view space is the camera's frame (+X forward, +Y right, +Z up).
     [[nodiscard]] cyskalyr::Mat4 viewMatrix() const noexcept;
-    // Infinite Reversed-Z perspective projection (near -> 1.0, far -> 0.0, Vulkan clip Y-down).
+    // Infinite reversed-Z perspective (near -> 1.0, infinity -> 0.0), Vulkan native clip (+Y down).
     [[nodiscard]] cyskalyr::Mat4 projectionMatrix(bool applyJitter = true) const noexcept;
     [[nodiscard]] cyskalyr::Mat4 viewProjectionMatrix(bool applyJitter = true) const noexcept;
     [[nodiscard]] cyskalyr::Frustum extractFrustumPlanes() const noexcept;
@@ -122,12 +122,12 @@ private:
     cyskalyr::DVec3 worldPos_{0.0, 0.0, 0.0};
     cyskalyr::DVec3 prevWorldPos_{0.0, 0.0, 0.0};
     cyskalyr::DVec3 lastFrameWorldPos_{0.0, 0.0, 0.0};
-    cyskalyr::Vec3 right_{1.0f, 0.0f, 0.0f};
-    cyskalyr::Vec3 up_{0.0f, 1.0f, 0.0f};
-    cyskalyr::Vec3 forward_{0.0f, 0.0f, -1.0f};
+    cyskalyr::Vec3 forward_ = cyskalyr::Vec3::forward();
+    cyskalyr::Vec3 right_ = cyskalyr::Vec3::right();
+    cyskalyr::Vec3 up_ = cyskalyr::Vec3::up();
 
     f32 fovYRadians_ = 1.04719755f; // 60 deg
-    f32 nearPlane_ = 0.05f;
+    f32 nearPlane_ = 5.0f; // centimetres
     u32 viewportWidth_ = 1280u;
     u32 viewportHeight_ = 720u;
     u32 frameIndex_ = 0u;

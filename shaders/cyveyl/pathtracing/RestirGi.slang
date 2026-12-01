@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 import cyveyl.material.SlabInterface;
 import cyveyl.material.OpenPbrBsdf;
 import cyveyl.pathtracing.RayQueryCommon;
@@ -83,7 +84,7 @@ GiTargetEval evalGiTarget(GpuPrimarySurface surf, OpenPbrSlab bsdf, float3 sampl
     bool isSky = dot(sampleNormal, sampleNormal) < 1e-6;
     if (isSky) {
         r.wi = normalize(samplePos);
-        r.maxDist = 1e5;
+        r.maxDist = 1e5 * kUnitsPerMetre;
     } else {
         float3 toS = samplePos - x;
         float d2 = dot(toS, toS);
@@ -194,7 +195,7 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
                     prevPx.y < int(p.height)) {
                     float4 prevND = prevNormDepthTex.Load(int3(prevPx, 0));
                     float depthRelErr =
-                        abs(prevND.w - surf.posAndDepth.w) / max(surf.posAndDepth.w, 0.1);
+                        abs(prevND.w - surf.posAndDepth.w) / max(surf.posAndDepth.w, 0.1 * kUnitsPerMetre);
                     float normDot = dot(prevND.xyz, surf.normalAndMatId.xyz);
                     if (prevND.w > 0.0 && depthRelErr < 0.10 && normDot > 0.88) {
                         uint prevIdx = uint(prevPx.y) * p.width + uint(prevPx.x);
@@ -232,7 +233,7 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
                     continue;
                 }
                 float depthRelErr =
-                    abs(nbSurf.posAndDepth.w - surf.posAndDepth.w) / max(surf.posAndDepth.w, 0.1);
+                    abs(nbSurf.posAndDepth.w - surf.posAndDepth.w) / max(surf.posAndDepth.w, 0.1 * kUnitsPerMetre);
                 float normDot = dot(nbSurf.normalAndMatId.xyz, surf.normalAndMatId.xyz);
                 if (depthRelErr > 0.10 || normDot < 0.88) {
                     continue;
@@ -270,8 +271,9 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
             if (W > 0.0) {
                 float3 N = surf.normalAndMatId.xyz;
                 float side = (dot(t.wi, N) >= 0.0) ? 1.0 : -1.0;
-                float3 origin = surf.posAndDepth.xyz + N * (side * (1e-3 + 1e-5 * surf.posAndDepth.w));
-                bool visible = !traceShadowRay(p.tlasIndex, origin, t.wi, 1e-4, t.maxDist,
+                float3 origin = surf.posAndDepth.xyz +
+                                N * (side * (1e-3 * kUnitsPerMetre + 1e-5 * surf.posAndDepth.w));
+                bool visible = !traceShadowRay(p.tlasIndex, origin, t.wi, 1e-4 * kUnitsPerMetre, t.maxDist,
                                                p.rtMeshes, p.rtInstances, p.materials);
                 if (visible) {
                     indirectRad = t.contrib * W;

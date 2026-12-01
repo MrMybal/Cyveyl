@@ -1101,9 +1101,11 @@ Result<TextureAssetHandle> TextureManager::createProceduralHdrEnvironment(
     const f32 sunLen = std::max(
         1e-5f, cyskalyr::sqrt(sunDirIn[0] * sunDirIn[0] + sunDirIn[1] * sunDirIn[1] +
                          sunDirIn[2] * sunDirIn[2]));
-    const f32 sx = sunDirIn[0] / sunLen;
-    const f32 sy = sunDirIn[1] / sunLen;
-    const f32 sz = sunDirIn[2] / sunLen;
+    // The image is a standard latitude-longitude map (+Y up in image space): a Cyngine direction
+    // (forward, right, up) is (right, up, -forward) there.
+    const f32 sx = sunDirIn[1] / sunLen;
+    const f32 sy = sunDirIn[2] / sunLen;
+    const f32 sz = -sunDirIn[0] / sunLen;
 
     HdrImageData hdr{};
     hdr.width = std::max(16u, width);

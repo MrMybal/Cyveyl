@@ -48,11 +48,12 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
-            const float sy = cyskalyr::cos(phi);
-            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
-            m.positions.push_back({sx * radius, sy * radius, sz * radius});
-            m.normals.push_back({sx, sy, sz});
+            // Poles along +Z; theta = 90 deg faces -X (towards a camera looking down +X).
+            const float nx = -cyskalyr::sin(phi) * cyskalyr::sin(theta);
+            const float ny = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float nz = cyskalyr::cos(phi);
+            m.positions.push_back({nx * radius, ny * radius, nz * radius});
+            m.normals.push_back({nx, ny, nz});
             m.uv0.push_back({u, v});
         }
     }
@@ -63,12 +64,13 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
             const cyprisme::u32 b = static_cast<cyprisme::u32>((i + 1) * ring + j);
             const cyprisme::u32 c = static_cast<cyprisme::u32>((i + 1) * ring + j + 1);
             const cyprisme::u32 d = static_cast<cyprisme::u32>(i * ring + j + 1);
+            // Clockwise seen from outside: cross(b - a, c - a) points outward.
             m.indices.push_back(a);
-            m.indices.push_back(c);
             m.indices.push_back(b);
-            m.indices.push_back(a);
-            m.indices.push_back(d);
             m.indices.push_back(c);
+            m.indices.push_back(a);
+            m.indices.push_back(c);
+            m.indices.push_back(d);
         }
     }
     m.materials.push_back({"PbrDefault", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
@@ -76,17 +78,18 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
     return m;
 }
 
+// Horizontal plane (z = 0) facing +Z.
 cyprisme::RawMesh makePlane(float halfExtent) {
     cyprisme::RawMesh m;
     m.positions = {
-        {-halfExtent, 0.0f, -halfExtent},
-        {halfExtent, 0.0f, -halfExtent},
-        {halfExtent, 0.0f, halfExtent},
-        {-halfExtent, 0.0f, halfExtent},
+        {-halfExtent, -halfExtent, 0.0f},
+        {halfExtent, -halfExtent, 0.0f},
+        {halfExtent, halfExtent, 0.0f},
+        {-halfExtent, halfExtent, 0.0f},
     };
-    m.normals = {{0, 1, 0}, {0, 1, 0}, {0, 1, 0}, {0, 1, 0}};
+    m.normals = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
     m.uv0 = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
-    m.indices = {0, 2, 1, 0, 3, 2};
+    m.indices = {0, 1, 2, 0, 2, 3}; // clockwise seen from above: cross(b - a, c - a) = +Z
     m.materials.push_back({"Floor", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
     m.submeshes.push_back({0u, 0u, 6u});
     return m;
@@ -318,10 +321,9 @@ int main() {
     }
 
     cyprisme::CookSettings cookCfg{};
-    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = true;
-    auto sphereAsset = cyprisme::cookMesh(makeSphere(0.85f, 20, 28), cookCfg).takeValue().asset;
-    auto floorAsset = cyprisme::cookMesh(makePlane(8.0f), cookCfg).takeValue().asset;
+    auto sphereAsset = cyprisme::cookMesh(makeSphere(85.0f, 20, 28), cookCfg).takeValue().asset;
+    auto floorAsset = cyprisme::cookMesh(makePlane(800.0f), cookCfg).takeValue().asset;
 
     scene::GpuScene gpuScene(*device);
     auto mSphere = gpuScene.uploadAsset(sphereAsset, "PbrSphere").takeValue();
@@ -346,39 +348,39 @@ int main() {
                                                      .emission(6.0f, 5.0f, 3.0f)
                                                      .build());
 
-    CYVEYL_CHECK(gpuScene.addInstance({mFloor, {0.0, -1.0, 0.0}, cyskalyr::Quat::identity(),
+    CYVEYL_CHECK(gpuScene.addInstance({mFloor, {0.0, 0.0, -100.0}, cyskalyr::Quat::identity(),
                                        {1, 1, 1}, matFloor})
                      .hasValue());
-    CYVEYL_CHECK(gpuScene.addInstance({mSphere, {-1.6, 0.0, 0.0}, cyskalyr::Quat::identity(),
+    CYVEYL_CHECK(gpuScene.addInstance({mSphere, {0.0, -160.0, 0.0}, cyskalyr::Quat::identity(),
                                        {1, 1, 1}, matGold})
                      .hasValue());
     CYVEYL_CHECK(gpuScene.addInstance({mSphere, {0.0, 0.0, 0.0}, cyskalyr::Quat::identity(),
                                        {1, 1, 1}, matCoatedRed})
                      .hasValue());
-    CYVEYL_CHECK(gpuScene.addInstance({mSphere, {1.6, 0.0, 0.0}, cyskalyr::Quat::identity(),
+    CYVEYL_CHECK(gpuScene.addInstance({mSphere, {0.0, 160.0, 0.0}, cyskalyr::Quat::identity(),
                                        {1, 1, 1}, matEmissive})
                      .hasValue());
 
     scene::LightDesc sun{};
     sun.type = scene::LightType::Directional;
-    sun.direction = {0.45f, 0.85f, 0.35f};
+    sun.direction = {-0.35f, 0.45f, 0.85f};
     sun.color = {1.0f, 0.96f, 0.90f};
     sun.intensity = 4.0f;
     gpuScene.addLight(sun);
 
     scene::LightDesc fill{};
     fill.type = scene::LightType::Point;
-    fill.worldPos = {-2.0, 2.5, 2.5};
+    fill.worldPos = {-250.0, -200.0, 250.0};
     fill.color = {0.7f, 0.85f, 1.0f};
     fill.intensity = 8.0f;
-    fill.range = 15.0f;
+    fill.range = 1500.0f;
     gpuScene.addLight(fill);
 
     constexpr u32 kW = 256u;
     constexpr u32 kH = 256u;
     scene::Camera cam;
-    cam.setPerspective(1.04719755f, kW, kH, 0.1f);
-    cam.lookAt({0.0, 1.2, 5.2}, {0.0, -0.1, 0.0});
+    cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+    cam.lookAt({-520.0, 0.0, 120.0}, {0.0, 0.0, -10.0});
 
     rhi::TextureDesc outDesc{};
     outDesc.extent = {kW, kH, 1u};

@@ -2,23 +2,26 @@ module SkyAndMultiScale;
 
 import cyveyl.common.Bindless;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 
 // Matches cyveyl::scene::GpuSkyParams (112 bytes)
 public struct GpuSkyParams {
     public float4 sunDirAndIntensity;    // xyz = normalized dir to sun, w = sun radiance
     public float4 zenithColorAndScale;   // rgb = zenith tint, w = sky intensity scale
     public float4 horizonColorAndGround; // rgb = horizon tint, w = ground albedo
-    public float4 planetCenterAndRadius; // xyz = cam-rel planet center (m), w = planet radius (m)
-    public float4 atmosphereParams;      // x = atm thickness, y = rayleighH, z = mieH, w = mieG
+    public float4 planetCenterAndRadius; // xyz = cam-rel planet center (cm), w = planet radius (cm)
+    public float4 atmosphereParams;      // x = atm thickness, y = rayleighH, z = mieH (cm), w = mieG
     public uint iblEnvSampledIndex;      // equirectangular HDR environment (0xFFFFFFFF = procedural sky)
     public uint iblIrradianceSampledIndex;
     public uint iblSpecularSampledIndex;
     public uint iblSamplerIndex;
-    public float4 iblParams; // x = intensity, y = maxSpecularMip, z = rotationRad, w = pad
+    public float4 iblParams; // x = intensity, y = maxSpecularMip, z = rotationRad (about up), w = pad
 };
 
+// Lat-long environment images are authored Y-up: the Cyngine direction is converted to the
+// image frame first, then rotated about the image's vertical axis (= world up) by rotRad.
 float2 skyDirToEquirectUv(float3 dir, float rotRad) {
-    float3 d = normalize(dir);
+    float3 d = cyngineToYUp(normalize(dir));
     float c = cos(rotRad);
     float s = sin(rotRad);
     float3 dr = float3(d.x * c - d.z * s, d.y, d.x * s + d.z * c);
@@ -91,7 +94,7 @@ public float fbm3D(float3 p) {
 // Returns float4(inscatteredRadiance.rgb, transmittance)
 public float4 evaluateVolumetricClouds(float3 rayDir, GpuSkyParams sky, float coverage) {
     float3 dir = normalize(rayDir);
-    if (dir.y <= 0.025 || coverage <= 0.01) {
+    if (dir.z <= 0.025 || coverage <= 0.01) {
         return float4(0.0, 0.0, 0.0, 1.0);
     }
 
@@ -102,8 +105,8 @@ public float4 evaluateVolumetricClouds(float3 rayDir, GpuSkyParams sky, float co
 
     const float cloudBottomKm = 1.5;
     const float cloudTopKm = 3.8;
-    float tStart = cloudBottomKm / dir.y;
-    float tEnd = min(cloudTopKm / dir.y, 45.0);
+    float tStart = cloudBottomKm / dir.z;
+    float tEnd = min(cloudTopKm / dir.z, 45.0);
     if (tEnd <= tStart) {
         return float4(0.0, 0.0, 0.0, 1.0);
     }
@@ -119,14 +122,15 @@ public float4 evaluateVolumetricClouds(float3 rayDir, GpuSkyParams sky, float co
     for (int i = 0; i < kSteps; ++i) {
         float t = tStart + (float(i) + 0.5) * dt;
         float3 pKm = dir * t;
-        float hNorm = saturate((pKm.y - cloudBottomKm) / (cloudTopKm - cloudBottomKm));
+        float hNorm = saturate((pKm.z - cloudBottomKm) / (cloudTopKm - cloudBottomKm));
         float heightProfile = smoothstep(0.0, 0.22, hNorm) * (1.0 - smoothstep(0.68, 1.0, hNorm));
-        float n = fbm3D(pKm * 0.35 + float3(0.7, 0.0, 1.3));
+        // Noise field sampled in the former Y-up axes: identical cloud shapes after the frame switch
+        float n = fbm3D(cyngineToYUp(pKm) * 0.35 + float3(0.7, 0.0, 1.3));
         float density = saturate((n - (1.0 - clamp(coverage, 0.0, 0.95))) * 3.2) * heightProfile;
         if (density > 1e-4) {
             // Coarse shadow step toward sun for self-shadowing & Beer-Powder silver lining
             float3 sunSampleP = pKm + sunDir * 0.75;
-            float sunN = fbm3D(sunSampleP * 0.35 + float3(0.7, 0.0, 1.3));
+            float sunN = fbm3D(cyngineToYUp(sunSampleP) * 0.35 + float3(0.7, 0.0, 1.3));
             float sunDens = saturate((sunN - (1.0 - clamp(coverage, 0.0, 0.95))) * 3.2);
             float opticalSun = sunDens * 2.2;
             float beerPowder = exp(-opticalSun) * (1.0 - 0.65 * exp(-opticalSun * 2.0));
@@ -145,7 +149,7 @@ public float4 evaluateVolumetricClouds(float3 rayDir, GpuSkyParams sky, float co
     }
 
     // Smooth horizon aerial fade
-    float horizonFade = smoothstep(0.025, 0.14, dir.y);
+    float horizonFade = smoothstep(0.025, 0.14, dir.z);
     return float4(accumLight * horizonFade, lerp(1.0, transmittance, horizonFade));
 }
 
@@ -165,7 +169,7 @@ public float3 evaluatePhysicalSkyEx(float3 rayDir, GpuSkyParams sky, bool multiS
 
     if (!multiScaleSpace) {
         // Fast local-scale analytical physical sky + sun disk + horizon scattering
-        float elev = clamp(dir.y, -1.0, 1.0);
+        float elev = clamp(dir.z, -1.0, 1.0);
         float t = pow(1.0 - max(elev, 0.0), 3.0);
         float3 skyCol = lerp(sky.zenithColorAndScale.rgb, sky.horizonColorAndGround.rgb, t);
         if (elev < 0.0) {
@@ -181,10 +185,11 @@ public float3 evaluatePhysicalSkyEx(float3 rayDir, GpuSkyParams sky, bool multiS
     }
 
     // Multi-Scale LWC Planetary & Orbital Atmosphere Rendering
-    // Convert meters -> kilometers inside ray-sphere math to prevent float32 overflow at orbital distances!
-    float3 planetCenterKm = sky.planetCenterAndRadius.xyz * 1e-3;
-    float planetRKm = max(sky.planetCenterAndRadius.w * 1e-3, 1.0);
-    float atmHKm = max(sky.atmosphereParams.x * 1e-3, 1.0);
+    // Convert world units (cm) -> kilometers inside ray-sphere math to prevent float32 overflow at
+    // orbital distances! Scattering coefficients stay per metre (dtMeters below).
+    float3 planetCenterKm = sky.planetCenterAndRadius.xyz * kKilometresPerUnit;
+    float planetRKm = max(sky.planetCenterAndRadius.w * kKilometresPerUnit, 1.0);
+    float atmHKm = max(sky.atmosphereParams.x * kKilometresPerUnit, 1.0);
     float atmRKm = planetRKm + atmHKm;
 
     float2 atmHitKm = intersectSphere(float3(0.0), dir, planetCenterKm, atmRKm);
@@ -212,8 +217,8 @@ public float3 evaluatePhysicalSkyEx(float3 rayDir, GpuSkyParams sky, bool multiS
     const int kSteps = 12;
     float dtKm = (tEndKm - tStartKm) / float(kSteps);
     float dtMeters = dtKm * 1000.0;
-    float rayleighHKm = max(sky.atmosphereParams.y * 1e-3, 0.5);
-    float mieHKm = max(sky.atmosphereParams.z * 1e-3, 0.2);
+    float rayleighHKm = max(sky.atmosphereParams.y * kKilometresPerUnit, 0.5);
+    float mieHKm = max(sky.atmosphereParams.z * kKilometresPerUnit, 0.2);
     float3 betaR = float3(5.8e-6, 13.5e-6, 33.1e-6);
     float3 betaM = float3(21e-6, 21e-6, 21e-6);
 
@@ -258,9 +263,11 @@ public float3 evaluatePhysicalSkyEx(float3 rayDir, GpuSkyParams sky, bool multiS
         float3 hitPKm = dir * groundHitKm.x;
         float3 hitN = normalize(hitPKm - planetCenterKm);
         float ndotl = max(dot(hitN, sunDir), 0.0);
-        // Procedural planetary continents, oceans & polar caps
-        float band = 0.5 + 0.5 * sin(hitN.y * 8.0 + hitN.x * 5.0) * cos(hitN.z * 6.0);
-        float polar = smoothstep(0.78, 0.92, abs(hitN.y));
+        // Procedural planetary continents, oceans & polar caps (pattern defined in the former
+        // Y-up axes so it is unchanged; the poles are along the vertical axis)
+        float3 hitNY = cyngineToYUp(hitN);
+        float band = 0.5 + 0.5 * sin(hitNY.y * 8.0 + hitNY.x * 5.0) * cos(hitNY.z * 6.0);
+        float polar = smoothstep(0.78, 0.92, abs(hitN.z));
         float3 landOcean = lerp(float3(0.05, 0.16, 0.38), float3(0.22, 0.34, 0.18), band);
         float3 planetAlbedo = lerp(landOcean, float3(0.85, 0.88, 0.92), polar);
         surfaceCol = planetAlbedo * (ndotl * max(sky.sunDirAndIntensity.w, 0.0) * kInvPi + 0.02);
@@ -304,7 +311,7 @@ public float3 evaluateSkyAmbientIrradiance(float3 N, GpuSkyParams sky) {
                          .rgb;
         return max(float3(0.0), irr * max(sky.iblParams.x, 0.0));
     }
-    float up = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
+    float up = clamp(N.z * 0.5 + 0.5, 0.0, 1.0);
     float3 skyTop = sky.zenithColorAndScale.rgb * sky.zenithColorAndScale.w;
     float3 skyHor = sky.horizonColorAndGround.rgb * sky.zenithColorAndScale.w;
     float3 ground = float3(sky.horizonColorAndGround.w) * sky.zenithColorAndScale.w;

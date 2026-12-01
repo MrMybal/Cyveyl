@@ -1,4 +1,5 @@
 import cyveyl.common.Bindless;
+import cyveyl.common.Units;
 
 struct SvgfTemporalPush {
     uint noisyHdrSampledIndex;
@@ -79,7 +80,7 @@ void csSvgfTemporal(uint3 tid : SV_DispatchThreadID) {
             prevPx.y < int(tpc.height)) {
             float4 prevND = gSampledTextures[NonUniformResourceIndex(tpc.prevNormalDepthSampledIndex)]
                                 .Load(int3(prevPx, 0));
-            float depthErr = abs(prevND.w - depth) / max(depth, 0.1);
+            float depthErr = abs(prevND.w - depth) / max(depth, 0.1 * kUnitsPerMetre);
             float normDot = dot(prevND.xyz, normRough.xyz);
             if (prevND.w > 0.0 && depthErr < 0.08 && normDot > 0.90) {
                 float3 prevCol =
@@ -248,7 +249,8 @@ void csSvgfAtrous(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID,
                 continue; // sky or outside the image
             }
 
-            float wZ = exp(-abs(centerDepth - qDepth) / max(centerDepth * 0.08 * float(step), 0.02));
+            float wZ = exp(-abs(centerDepth - qDepth) /
+                           max(centerDepth * 0.08 * float(step), 0.02 * kUnitsPerMetre));
             float wN = pow(max(0.0, dot(centerN, qN)), 32.0);
             float wL = exp(-abs(centerLum - luma709(qColVar.rgb)) / sigmaL);
             float k = kKernel[abs(dx)] * kKernel[abs(dy)];

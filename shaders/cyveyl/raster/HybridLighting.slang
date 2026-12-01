@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 import cyveyl.common.Lights;
 import cyveyl.material.SlabInterface;
 import cyveyl.material.OpenPbrBsdf;
@@ -106,8 +107,8 @@ void csHybridLighting(uint3 tid : SV_DispatchThreadID) {
         }
         float3 so = offsetRayOrigin(hit.posCamRel, Ng, ls.wi);
         float maxDist = (ls.dist >= kLightInfiniteDistance) ? kLightInfiniteDistance : ls.dist * (1.0 - 1e-4);
-        if (!traceShadowRay(p.tlasIndex, so, ls.wi, 1e-4, maxDist, p.rtMeshes, p.rtInstances,
-                            p.materials)) {
+        if (!traceShadowRay(p.tlasIndex, so, ls.wi, 1e-4 * kUnitsPerMetre, maxDist, p.rtMeshes,
+                            p.rtInstances, p.materials)) {
             BsdfEval e = bsdf.evalWithSide(V, ls.wi, N, hit.tangent, hit.bitangent, hit.frontFace);
             radiance += e.f * ls.Li * (NdotL / ls.pdf);
         }
@@ -135,7 +136,8 @@ void csHybridLighting(uint3 tid : SV_DispatchThreadID) {
         if (smp.isTransmission) {
             // Refract through the glass volume with Beer-Lambert attenuation, exit refraction
             float3 sigmaA = computeBeerLambertSigmaA(mat);
-            RtSurfaceHit exitHit = traceClosestHit(p.tlasIndex, bRayOrigin, bRayDir, 1e-4, 1e5,
+            RtSurfaceHit exitHit = traceClosestHit(p.tlasIndex, bRayOrigin, bRayDir,
+                                                   1e-4 * kUnitsPerMetre, 1e5 * kUnitsPerMetre,
                                                    p.rtMeshes, p.rtInstances, p.materials);
             if (!exitHit.hit) {
                 indirectAccum += pathW * evaluatePhysicalSkyEx(bRayDir, sky, multiScale,
@@ -153,8 +155,9 @@ void csHybridLighting(uint3 tid : SV_DispatchThreadID) {
             bRayOrigin = offsetRayOrigin(exitHit.posCamRel, exitHit.geomNormal, bRayDir);
             viaDelta = true; // light reached through the glass is not covered by step 1
         }
-        RtSurfaceHit bHit = traceClosestHit(p.tlasIndex, bRayOrigin, bRayDir, 1e-4, 1e5, p.rtMeshes,
-                                            p.rtInstances, p.materials);
+        RtSurfaceHit bHit = traceClosestHit(p.tlasIndex, bRayOrigin, bRayDir, 1e-4 * kUnitsPerMetre,
+                                            1e5 * kUnitsPerMetre, p.rtMeshes, p.rtInstances,
+                                            p.materials);
         if (viaDelta) {
             // Analytic area lights seen through a delta lobe (not reachable by step 1 NEE)
             float tGeom = bHit.hit ? bHit.t : 1e30;
@@ -194,7 +197,7 @@ void csHybridLighting(uint3 tid : SV_DispatchThreadID) {
             if (ls.valid && bNdotL > 1e-4) {
                 float3 so = offsetRayOrigin(bHit.posCamRel, bHit.geomNormal, ls.wi);
                 float maxDist = (ls.dist >= kLightInfiniteDistance) ? kLightInfiniteDistance : ls.dist * (1.0 - 1e-4);
-                if (!traceShadowRay(p.tlasIndex, so, ls.wi, 1e-4, maxDist, p.rtMeshes,
+                if (!traceShadowRay(p.tlasIndex, so, ls.wi, 1e-4 * kUnitsPerMetre, maxDist, p.rtMeshes,
                                     p.rtInstances, p.materials)) {
                     BsdfEval be = bBsdf.evalWithSide(-bRayDir, ls.wi, bRm.normal, bRm.tangent,
                                                      bRm.bitangent, bHit.frontFace);

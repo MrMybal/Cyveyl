@@ -37,7 +37,7 @@ struct CameraUniformsSnapshot {
     cyskalyr::Frustum frustum{};
     cyskalyr::Vec2 jitterNdc{0.0f, 0.0f};
     cyskalyr::Vec2 prevJitterNdc{0.0f, 0.0f};
-    f32 nearPlane = 0.05f;
+    f32 nearPlane = 5.0f; // centimetres
     f32 fovYRadians = 1.04719755f;
     f32 deltaTime = 1.0f / 60.0f;
     u32 frameIndex = 0u;

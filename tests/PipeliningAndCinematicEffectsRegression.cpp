@@ -26,6 +26,7 @@ void check(bool condition, const char* expr, int line) {
 
 #define CYVEYL_CHECK(expr) check((expr), #expr, __LINE__)
 
+// UV sphere (radius in centimetres), poles along +Z. Front faces: cross(b - a, c - a) outward.
 cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
     cyprisme::RawMesh m;
     const float kPi = 3.14159265358979323846f;
@@ -35,9 +36,9 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
-            const float sy = cyskalyr::cos(phi);
-            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
+            const float sx = -cyskalyr::sin(phi) * cyskalyr::sin(theta);
+            const float sy = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float sz = cyskalyr::cos(phi);
             m.positions.push_back({sx * radius, sy * radius, sz * radius});
             m.normals.push_back({sx, sy, sz});
             m.uv0.push_back({u, v});
@@ -51,11 +52,11 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
             const cyprisme::u32 c = static_cast<cyprisme::u32>((i + 1) * ring + j + 1);
             const cyprisme::u32 d = static_cast<cyprisme::u32>(i * ring + j + 1);
             m.indices.push_back(a);
-            m.indices.push_back(c);
             m.indices.push_back(b);
-            m.indices.push_back(a);
-            m.indices.push_back(d);
             m.indices.push_back(c);
+            m.indices.push_back(a);
+            m.indices.push_back(c);
+            m.indices.push_back(d);
         }
     }
     m.materials.push_back({"SphereMat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
@@ -63,19 +64,21 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
     return m;
 }
 
+// Axis-aligned box centred on the origin, half extents in centimetres along X (forward),
+// Y (right) and Z (up). Front faces: cross(b - a, c - a) points out of the box.
 cyprisme::RawMesh makeBox(float hx, float hy, float hz) {
     cyprisme::RawMesh m;
     const float v[8][3] = {
-        {-hx, -hy, -hz}, {hx, -hy, -hz}, {hx, hy, -hz}, {-hx, hy, -hz},
-        {-hx, -hy, hz},  {hx, -hy, hz},  {hx, hy, hz},  {-hx, hy, hz},
+        {hx, -hy, -hz},  {hx, hy, -hz},  {hx, hy, hz},  {hx, -hy, hz},
+        {-hx, -hy, -hz}, {-hx, hy, -hz}, {-hx, hy, hz}, {-hx, -hy, hz},
     };
     const int faces[6][4] = {
         {0, 1, 2, 3}, {5, 4, 7, 6}, {4, 0, 3, 7},
         {1, 5, 6, 2}, {3, 2, 6, 7}, {4, 5, 1, 0},
     };
     const float normals[6][3] = {
-        {0, 0, -1}, {0, 0, 1}, {-1, 0, 0},
-        {1, 0, 0},  {0, 1, 0}, {0, -1, 0},
+        {1, 0, 0},  {-1, 0, 0}, {0, -1, 0},
+        {0, 1, 0},  {0, 0, 1},  {0, 0, -1},
     };
     for (int f = 0; f < 6; ++f) {
         const cyprisme::u32 base = static_cast<cyprisme::u32>(m.positions.size());
@@ -86,26 +89,27 @@ cyprisme::RawMesh makeBox(float hx, float hy, float hz) {
             m.uv0.push_back({(k == 1 || k == 2) ? 1.0f : 0.0f, (k >= 2) ? 1.0f : 0.0f});
         }
         m.indices.push_back(base + 0u);
-        m.indices.push_back(base + 2u);
         m.indices.push_back(base + 1u);
-        m.indices.push_back(base + 0u);
-        m.indices.push_back(base + 3u);
         m.indices.push_back(base + 2u);
+        m.indices.push_back(base + 0u);
+        m.indices.push_back(base + 2u);
+        m.indices.push_back(base + 3u);
     }
     m.materials.push_back({"BoxMat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
     m.submeshes.push_back({0u, 0u, static_cast<cyprisme::u32>(m.indices.size())});
     return m;
 }
 
+// Horizontal square at Z = 0 (half size in centimetres), facing +Z.
 cyprisme::RawMesh makeFloor(float halfSize) {
     cyprisme::RawMesh m;
-    m.positions = {{-halfSize, 0.0f, -halfSize},
-                   {halfSize, 0.0f, -halfSize},
-                   {halfSize, 0.0f, halfSize},
-                   {-halfSize, 0.0f, halfSize}};
-    m.normals = {{0, 1, 0}, {0, 1, 0}, {0, 1, 0}, {0, 1, 0}};
+    m.positions = {{halfSize, -halfSize, 0.0f},
+                   {halfSize, halfSize, 0.0f},
+                   {-halfSize, halfSize, 0.0f},
+                   {-halfSize, -halfSize, 0.0f}};
+    m.normals = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
     m.uv0 = {{0, 0}, {4, 0}, {4, 4}, {0, 4}};
-    m.indices = {0, 2, 1, 0, 3, 2};
+    m.indices = {0, 1, 2, 0, 2, 3};
     m.materials.push_back({"FloorMat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
     m.submeshes.push_back({0u, 0u, 6u});
     return m;
@@ -210,12 +214,11 @@ int main() {
     };
 
     cyprisme::CookSettings cookCfg{};
-    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = true;
     cookCfg.buildRtMetadata = true;
-    auto sphereAsset = cyprisme::cookMesh(makeSphere(0.75f, 20, 32), cookCfg).takeValue().asset;
-    auto floorAsset = cyprisme::cookMesh(makeFloor(12.0f), cookCfg).takeValue().asset;
-    auto pillarAsset = cyprisme::cookMesh(makeBox(0.35f, 1.5f, 0.35f), cookCfg).takeValue().asset;
+    auto sphereAsset = cyprisme::cookMesh(makeSphere(75.0f, 20, 32), cookCfg).takeValue().asset;
+    auto floorAsset = cyprisme::cookMesh(makeFloor(1200.0f), cookCfg).takeValue().asset;
+    auto pillarAsset = cyprisme::cookMesh(makeBox(35.0f, 35.0f, 150.0f), cookCfg).takeValue().asset;
 
     scene::GpuScene scene(*device);
     auto mSphere = scene.uploadAsset(sphereAsset, "Sphere").takeValue();
@@ -234,21 +237,21 @@ int main() {
     const u32 matBlue = scene.addMaterial(
         scene::MaterialBuilder{}.baseColor(0.14f, 0.38f, 0.88f).roughness(0.40f).build());
 
-    (void)scene.addInstance({mFloor, {0.0, -0.8, 0.0}, {}, {1, 1, 1}, matFloor});
+    (void)scene.addInstance({mFloor, {0.0, 0.0, -80.0}, {}, {1, 1, 1}, matFloor});
     (void)scene.addInstance({mSphere, {0.0, 0.0, 0.0}, {}, {1, 1, 1}, matChrome});
-    (void)scene.addInstance({mSphere, {-2.2, 0.0, -3.5}, {}, {1, 1, 1}, matRed});
-    (void)scene.addInstance({mSphere, {+2.2, 0.0, -3.5}, {}, {1, 1, 1}, matBlue});
-    (void)scene.addInstance({mPillar, {-0.8, 0.7, 1.2}, {}, {1, 1, 1}, matRed});
+    (void)scene.addInstance({mSphere, {350.0, -220.0, 0.0}, {}, {1, 1, 1}, matRed});
+    (void)scene.addInstance({mSphere, {350.0, +220.0, 0.0}, {}, {1, 1, 1}, matBlue});
+    (void)scene.addInstance({mPillar, {-120.0, -80.0, 70.0}, {}, {1, 1, 1}, matRed});
 
     scene::LightDesc sun{};
     sun.type = scene::LightType::Directional;
-    sun.direction = {0.4f, 0.85f, 0.35f};
+    sun.direction = {-0.35f, 0.4f, 0.85f};
     sun.color = {1.0f, 0.96f, 0.90f};
     sun.intensity = 2.8f;
     scene.addLight(sun);
 
     scene::Camera cam;
-    cam.setPerspective(1.04719755f, kW, kH, 0.1f);
+    cam.setPerspective(1.04719755f, kW, kH, 10.0f);
 
     // =========================================================================
     // TEST 1: CPU/GPU Pipelining — 3 Frames-in-Flight vs 1 Frame Synchronous
@@ -265,7 +268,8 @@ int main() {
         const auto tSync0 = std::chrono::steady_clock::now();
         for (u32 f = 0u; f < kFrames; ++f) {
             const f64 a = static_cast<f64>(f) * 0.12;
-            cam.lookAt({cyskalyr::sin(a) * 4.5, 1.8, cyskalyr::cos(a) * 4.5}, {0.0, 0.0, 0.0});
+            cam.lookAt({-cyskalyr::cos(a) * 450.0, cyskalyr::sin(a) * 450.0, 180.0},
+                       {0.0, 0.0, 0.0});
             CYVEYL_CHECK(renderer.renderFrame(scene, cam, makeRt(targets[f % 3u]), rs).isOk());
         }
         const auto tSync1 = std::chrono::steady_clock::now();
@@ -277,7 +281,8 @@ int main() {
         const auto tPipe0 = std::chrono::steady_clock::now();
         for (u32 f = 0u; f < kFrames; ++f) {
             const f64 a = static_cast<f64>(f) * 0.12;
-            cam.lookAt({cyskalyr::sin(a) * 4.5, 1.8, cyskalyr::cos(a) * 4.5}, {0.0, 0.0, 0.0});
+            cam.lookAt({-cyskalyr::cos(a) * 450.0, cyskalyr::sin(a) * 450.0, 180.0},
+                       {0.0, 0.0, 0.0});
             CYVEYL_CHECK(renderer.renderFrame(scene, cam, makeRt(targets[f % 3u]), rs).isOk());
             CYVEYL_CHECK(renderer.lastFrameGraphStats().framesInFlightConfigured == 3u);
         }
@@ -298,7 +303,7 @@ int main() {
     // TEST 2: HDRI Radiance .hdr + GPU IBL Prefiltering (Irradiance + 5-mip GGX)
     // =========================================================================
     {
-        cam.lookAt({0.0, 1.2, 4.2}, {0.0, 0.0, 0.0});
+        cam.lookAt({-420.0, 0.0, 120.0}, {0.0, 0.0, 0.0});
         renderer::RenderSettings rs{};
         rs.mode = renderer::RenderMode::RasterPure;
         rs.enableTaa = false;
@@ -314,7 +319,7 @@ int main() {
 
         // Generate Radiance .hdr environment (warm golden sunset), round-trip RGBE parse/write
         auto hdrTexRes = texMgr.createProceduralHdrEnvironment(
-            256u, 128u, {-0.6f, 0.35f, 0.7f}, {22.0f, 11.0f, 3.5f}, {1.8f, 0.85f, 0.35f},
+            256u, 128u, {-0.7f, -0.6f, 0.35f}, {22.0f, 11.0f, 3.5f}, {1.8f, 0.85f, 0.35f},
             {0.25f, 0.12f, 0.08f});
         CYVEYL_CHECK(hdrTexRes.hasValue());
         const u32 envBindless = texMgr.bindlessIndex(hdrTexRes.value());
@@ -348,17 +353,17 @@ int main() {
             scene::LightDesc pl{};
             pl.type = scene::LightType::Point;
             const f32 ang = static_cast<f32>(i) * 0.31f;
-            const f32 rad = 1.5f + static_cast<f32>(i % 7u) * 0.65f;
-            pl.worldPos = {cyskalyr::cos(ang) * rad, 0.5 + static_cast<f64>(i % 3u) * 0.6,
-                           cyskalyr::sin(ang) * rad - 1.5};
+            const f32 rad = 150.0f + static_cast<f32>(i % 7u) * 65.0f;
+            pl.worldPos = {150.0 - cyskalyr::sin(ang) * rad, cyskalyr::cos(ang) * rad,
+                           50.0 + static_cast<f64>(i % 3u) * 60.0};
             pl.color = {(i % 3u == 0u) ? 1.0f : 0.3f, (i % 3u == 1u) ? 1.0f : 0.3f,
                         (i % 3u == 2u) ? 1.0f : 0.3f};
             pl.intensity = 1.4f;
-            pl.range = 4.5f;
+            pl.range = 450.0f;
             scene.addLight(pl);
         }
 
-        cam.lookAt({0.0, 2.2, 5.0}, {0.0, 0.0, 0.0});
+        cam.lookAt({-500.0, 0.0, 220.0}, {0.0, 0.0, 0.0});
         renderer::RenderSettings rs{};
         rs.mode = renderer::RenderMode::RasterPure;
         rs.enableTaa = false;
@@ -383,17 +388,17 @@ int main() {
         scene.clearLights();
         scene::LightDesc spot{};
         spot.type = scene::LightType::Spot;
-        spot.worldPos = {-2.6, 2.8, 2.4};
-        spot.direction = {0.72f, -0.58f, -0.38f};
+        spot.worldPos = {-240.0, -260.0, 280.0};
+        spot.direction = {0.38f, 0.72f, -0.58f};
         spot.color = {1.0f, 0.95f, 0.85f};
         spot.intensity = 45.0f;
-        spot.range = 18.0f;
+        spot.range = 1800.0f;
         spot.spotInnerConeRad = 0.55f;
         spot.spotOuterConeRad = 0.85f;
         spot.castShadows = true;
         scene.addLight(spot);
 
-        cam.lookAt({2.0, 3.6, 4.2}, {0.0, -0.4, 0.5});
+        cam.lookAt({-420.0, 200.0, 360.0}, {-50.0, 0.0, -40.0});
         rs.enableShadows = true;
         rs.enableLocalShadows = false;
         CYVEYL_CHECK(renderer.renderFrame(scene, cam, makeRt(targets[0]), rs).isOk());
@@ -418,7 +423,7 @@ int main() {
         scene.addLight(sun);
         scene.clearDecals();
 
-        cam.lookAt({0.0, 2.4, 4.4}, {0.0, -0.3, 0.0});
+        cam.lookAt({-440.0, 0.0, 240.0}, {0.0, 0.0, -30.0});
         renderer::RenderSettings rs{};
         rs.mode = renderer::RenderMode::RasterPure;
         rs.enableTaa = false;
@@ -434,8 +439,9 @@ int main() {
                                                           {20, 220, 255, 255}, false)
                               .takeValue();
         scene::DecalDesc dec{};
-        dec.worldPos = {0.0, -0.8, 0.0};
-        dec.size = {6.0f, 2.0f, 6.0f};
+        dec.worldPos = {0.0, 0.0, -80.0};
+        // Decals project along their local +Z (up): this one lies on the floor.
+        dec.size = {600.0f, 600.0f, 200.0f};
         dec.baseColorAndOpacity = {1.0f, 1.0f, 1.0f, 0.95f};
         dec.albedoTexIndex = texMgr.bindlessIndex(checkerTex);
         dec.samplerIndex = texMgr.defaultPbrSamplerIndex();
@@ -449,7 +455,7 @@ int main() {
 
         // 4B. Physical Depth of Field (focus near, blur far spheres)
         rs.enableDepthOfField = true;
-        rs.dofFocusDistance = 2.0f;
+        rs.dofFocusDistance = 200.0f;
         rs.dofApertureFStop = 1.4f;
         rs.dofFocalLengthMm = 85.0f;
         rs.dofMaxBlurPixels = 14.0f;
@@ -460,17 +466,17 @@ int main() {
         rs.enableDepthOfField = false;
 
         // 4C. Velocity Motion Blur (pan camera between frames)
-        cam.lookAt({0.0, 2.4, 4.4}, {0.0, -0.3, 0.0});
+        cam.lookAt({-440.0, 0.0, 240.0}, {0.0, 0.0, -30.0});
         CYVEYL_CHECK(renderer.renderFrame(scene, cam, makeRt(targets[0]), rs).isOk());
-        cam.lookAt({0.95, 2.4, 4.4}, {0.4, -0.3, 0.0});
+        cam.lookAt({-440.0, 95.0, 240.0}, {0.0, 40.0, -30.0});
         rs.enableMotionBlur = false;
         CYVEYL_CHECK(renderer.renderFrame(scene, cam, makeRt(targets[0]), rs).isOk());
         const auto imgNoMb = readback(targets[0]);
 
         // Repeat exact same pan with Motion Blur enabled
-        cam.lookAt({0.0, 2.4, 4.4}, {0.0, -0.3, 0.0});
+        cam.lookAt({-440.0, 0.0, 240.0}, {0.0, 0.0, -30.0});
         CYVEYL_CHECK(renderer.renderFrame(scene, cam, makeRt(targets[0]), rs).isOk());
-        cam.lookAt({0.95, 2.4, 4.4}, {0.4, -0.3, 0.0});
+        cam.lookAt({-440.0, 95.0, 240.0}, {0.0, 40.0, -30.0});
         rs.enableMotionBlur = true;
         rs.motionBlurStrength = 2.0f;
         rs.motionBlurMaxPixels = 28.0f;

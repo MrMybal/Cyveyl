@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 import cyveyl.common.Lights;
 import cyveyl.material.SlabInterface;
 import cyveyl.material.OpenPbrBsdf;
@@ -202,15 +203,15 @@ void rgHardwareRtPathTrace() {
         RayDesc ray;
         ray.Origin = rayOrigin;
         ray.Direction = rayDir;
-        ray.TMin = 1e-4;
-        ray.TMax = 1e5;
+        ray.TMin = 1e-4 * kUnitsPerMetre;
+        ray.TMax = 1e5 * kUnitsPerMetre;
 
         PrimaryHitPayload pl;
         pl.hit = 0u;
         pl.instanceIdx = 0u;
         pl.geomIdx = 0u;
         pl.primIdx = 0u;
-        pl.t = 1e5;
+        pl.t = 1e5 * kUnitsPerMetre;
         pl.bary = float2(0.0, 0.0);
         pl.frontFace = 1u;
         tracePrimaryRay(tlas, ray, p, useSer, pl);
@@ -281,7 +282,7 @@ void rgHardwareRtPathTrace() {
                         float3 so = offsetRayOrigin(P, hit.geomNormal, ls.wi);
                         float maxDist = (ls.dist >= kLightInfiniteDistance) ? kLightInfiniteDistance
                                                                             : ls.dist * (1.0 - 1e-4);
-                        if (!traceHardwareShadowRay(tlas, so, ls.wi, 1e-4, maxDist)) {
+                        if (!traceHardwareShadowRay(tlas, so, ls.wi, 1e-4 * kUnitsPerMetre, maxDist)) {
                             float w = ls.isDelta ? 1.0 : powerHeuristic(pmf * ls.pdf, e.pdf);
                             radiance += throughput * e.f * ls.Li * (abs(cosL) * w / (pmf * ls.pdf));
                         }

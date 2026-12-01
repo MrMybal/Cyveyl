@@ -20,9 +20,10 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
+            // phi runs from the north pole (+Z) down, theta turns from +X toward +Y.
             const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
-            const float sy = cyskalyr::cos(phi);
-            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
+            const float sy = cyskalyr::sin(phi) * cyskalyr::sin(theta);
+            const float sz = cyskalyr::cos(phi);
             m.positions.push_back({sx * radius, sy * radius, sz * radius});
             m.normals.push_back({sx, sy, sz});
             m.uv0.push_back({u, v});
@@ -35,12 +36,13 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
             const cyprisme::u32 b = static_cast<cyprisme::u32>((i + 1) * ring + j);
             const cyprisme::u32 c = static_cast<cyprisme::u32>((i + 1) * ring + j + 1);
             const cyprisme::u32 d = static_cast<cyprisme::u32>(i * ring + j + 1);
+            // cross(b - a, c - a) points out of the sphere.
             m.indices.push_back(a);
-            m.indices.push_back(c);
             m.indices.push_back(b);
-            m.indices.push_back(a);
-            m.indices.push_back(d);
             m.indices.push_back(c);
+            m.indices.push_back(a);
+            m.indices.push_back(c);
+            m.indices.push_back(d);
         }
     }
     m.materials.push_back({"Mat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
@@ -83,9 +85,8 @@ int main(int argc, char** argv) {
     }
 
     cyprisme::CookSettings cook{};
-    cook.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cook.buildRtMetadata = true;
-    auto sphere = cyprisme::cookMesh(makeSphere(0.85f, 20, 32), cook).takeValue().asset;
+    auto sphere = cyprisme::cookMesh(makeSphere(85.0f, 20, 32), cook).takeValue().asset;
 
     scene::GpuScene scene(*device);
     auto mSphere = scene.uploadAsset(sphere, "PtSphere").takeValue();
@@ -94,20 +95,20 @@ int main(int argc, char** argv) {
     const u32 matCeramic = scene.addMaterial(
         scene::MaterialBuilder{}.baseColor(0.82f, 0.16f, 0.14f).roughness(0.35f).coat(1.0f, 0.06f).build());
 
-    (void)scene.addInstance({mSphere, {-1.05, 0.0, 0.0}, {}, {1, 1, 1}, matGold});
-    (void)scene.addInstance({mSphere, {+1.05, 0.0, 0.0}, {}, {1, 1, 1}, matCeramic});
+    (void)scene.addInstance({mSphere, {0.0, -105.0, 0.0}, {}, {1, 1, 1}, matGold});
+    (void)scene.addInstance({mSphere, {0.0, +105.0, 0.0}, {}, {1, 1, 1}, matCeramic});
 
     scene::LightDesc sun{};
     sun.type = scene::LightType::Directional;
-    sun.direction = {0.45f, 0.85f, 0.35f};
+    sun.direction = {-0.35f, 0.45f, 0.85f};
     sun.intensity = 3.5f;
     scene.addLight(sun);
 
     constexpr u32 kW = 320u;
     constexpr u32 kH = 180u;
     scene::Camera cam;
-    cam.setPerspective(1.04719755f, kW, kH, 0.1f);
-    cam.lookAt({0.0, 0.6, 4.2}, {0.0, 0.0, 0.0});
+    cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+    cam.lookAt({-420.0, 0.0, 60.0}, {0.0, 0.0, 0.0});
 
     rhi::TextureDesc td{};
     td.extent = {kW, kH, 1u};

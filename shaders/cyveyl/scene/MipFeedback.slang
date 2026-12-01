@@ -1,5 +1,6 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
+import cyveyl.common.Units;
 import cyveyl.material.OpenPbrBsdf;
 #include "cyveyl/material/MaterialEval.slang"
 
@@ -54,8 +55,8 @@ void csTextureMipFeedback(uint3 tid : SV_DispatchThreadID) {
         decodeVisibilitySurface(rawVis, uv, cam, p.meshes, p.instances, p.visibleClusters);
     GpuMaterial mat = p.materials[hit.materialIndex];
 
-    // Estimate required mip level from camera distance & projection scale
-    float dist = max(length(hit.posCamRel), 0.1);
+    // Estimate required mip level from camera distance (in metres) & projection scale
+    float dist = max(length(hit.posCamRel) * kMetresPerUnit, 0.1);
     float mipFloat = max(0.0, log2(dist * 0.35));
     uint desiredMip = min(uint(floor(mipFloat)), 12u);
 

@@ -95,7 +95,7 @@ Status flattenAsset(const cyprisme::CyprismeAsset& asset, FlattenedMesh& out) {
         if (!page.attributes.empty()) {
             out.attribs.insert(out.attribs.end(), page.attributes.begin(), page.attributes.end());
         } else {
-            const auto enc = cyprisme::encodeOctahedralNormal({0.0f, 1.0f, 0.0f});
+            const auto enc = cyprisme::encodeOctahedralNormal(cyskalyr::Vec3::up());
             cyprisme::gpu::GpuVertexAttribQuantized def{};
             def.normalOctPacked = static_cast<u32>(static_cast<u16>(enc.x)) |
                                   (static_cast<u32>(static_cast<u16>(enc.y)) << 16u);
@@ -1041,7 +1041,7 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
         GpuLight gl{};
         if (l.type == LightType::Directional) {
             const cyskalyr::Vec3 d =
-                cyskalyr::normalizeOr(l.direction, cyskalyr::Vec3{0.0f, 1.0f, 0.0f}, kMinNormalizeLength);
+                cyskalyr::normalizeOr(l.direction, cyskalyr::Vec3::up(), kMinNormalizeLength);
             gl.posOrDirAndType = {d.x, d.y, d.z, 0.0f};
         } else {
             const cyskalyr::Vec3 rel = cyskalyr::toCameraRelative(l.worldPos, camera.worldPosition());
@@ -1049,14 +1049,17 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
         }
         gl.colorAndIntensity = {l.color.x, l.color.y, l.color.z, l.intensity};
         if (l.type == LightType::AreaRect) {
-            gl.radiusAndRange = {std::max(0.05f, l.rectHalfWidth), std::max(0.5f, l.range),
-                                 std::max(0.05f, l.rectHalfHeight), l.rectRollRad};
+            // Lengths in centimetres: at least 5 cm half sizes and a 50 cm range.
+            gl.radiusAndRange = {std::max(5.0f, l.rectHalfWidth), std::max(50.0f, l.range),
+                                 std::max(5.0f, l.rectHalfHeight), l.rectRollRad};
         } else {
             // Clamp the inner cone first so the outer clamp bounds are always ordered
             // (std::clamp with lo > hi is UB): inner <= 1.55 -> inner + 0.01 <= 1.56.
             const f32 innerRad = std::clamp(l.spotInnerConeRad, 0.01f, 1.55f);
             const f32 outerRad = std::clamp(l.spotOuterConeRad, innerRad + 0.01f, 1.56f);
-            gl.radiusAndRange = {l.radius, l.range, cyskalyr::cos(innerRad), cyskalyr::cos(outerRad)};
+            // A directional light's x is the tangent of its angular radius, not a length.
+            const f32 radius = (l.type == LightType::Directional) ? l.angularRadius : l.radius;
+            gl.radiusAndRange = {radius, l.range, cyskalyr::cos(innerRad), cyskalyr::cos(outerRad)};
         }
         gl.flags = l.castShadows ? 1u : 0u;
         if (l.castShadows && l.type != LightType::Directional && l.type != LightType::AreaRect &&
@@ -1066,7 +1069,7 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
             gl.shadowSlot = 0xFFFFFFFFu;
         }
         const cyskalyr::Vec3 sd =
-            cyskalyr::normalizeOr(l.direction, cyskalyr::Vec3{0.0f, -1.0f, 0.0f}, kMinNormalizeLength);
+            cyskalyr::normalizeOr(l.direction, -cyskalyr::Vec3::up(), kMinNormalizeLength);
         gl.spotDirXY = cyskalyr::packHalf2x16(sd.x, sd.y);
         gl.spotDirZ = cyskalyr::packHalf2x16(sd.z, 0.0f);
         gpuLights.push_back(gl);
@@ -1120,9 +1123,9 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
         const cyskalyr::Vec3 pRel =
             cyskalyr::toCameraRelative(planetaryBody_.worldPos, camera.worldPosition());
         effectiveSky.planetCenterAndRadius = {
-            pRel.x, pRel.y, pRel.z, static_cast<f32>(planetaryBody_.radiusMeters)};
+            pRel.x, pRel.y, pRel.z, static_cast<f32>(planetaryBody_.radius)};
         effectiveSky.atmosphereParams = {
-            planetaryBody_.atmosphereHeightMeters,
+            planetaryBody_.atmosphereHeight,
             planetaryBody_.rayleighScaleHeight,
             planetaryBody_.mieScaleHeight,
             planetaryBody_.mieG,

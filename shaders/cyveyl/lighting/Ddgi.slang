@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 import cyveyl.common.Lights;
 import cyveyl.material.OpenPbrBsdf;
 import cyveyl.material.MaterialSampling;
@@ -68,11 +69,12 @@ void csDdgiTraceProbes(uint3 tid : SV_DispatchThreadID) {
     float3 rayDir = sphericalFibonacciDir(rayIdx, raysPerProbe, p.frameIndex);
 
     GpuSkyParams sky = p.sky[0];
-    RtSurfaceHit hit = traceClosestHit(p.tlasIndex, probePos, rayDir, 0.02, 200.0, p.rtMeshes,
-                                       p.rtInstances, p.materials);
+    RtSurfaceHit hit = traceClosestHit(p.tlasIndex, probePos, rayDir, 0.02 * kUnitsPerMetre,
+                                       200.0 * kUnitsPerMetre, p.rtMeshes, p.rtInstances,
+                                       p.materials);
     if (!hit.hit) {
         float3 skyRad = evaluatePhysicalSkyWithClouds(rayDir, sky, (p.flags & 1u) != 0u, 0.0);
-        p.rayBuffer[globalIdx] = float4(min(skyRad, float3(16.0)), 200.0);
+        p.rayBuffer[globalIdx] = float4(min(skyRad, float3(16.0)), 200.0 * kUnitsPerMetre);
         return;
     }
 
@@ -100,9 +102,10 @@ void csDdgiTraceProbes(uint3 tid : SV_DispatchThreadID) {
             continue;
         }
         float3 so = offsetRayOrigin(hit.posCamRel, hit.geomNormal, ls.wi);
-        float maxDist = (ls.dist >= kLightInfiniteDistance) ? 200.0 : ls.dist * (1.0 - 1e-3);
-        if (!traceShadowRay(p.tlasIndex, so, ls.wi, 1e-3, maxDist, p.rtMeshes, p.rtInstances,
-                            p.materials)) {
+        float maxDist =
+            (ls.dist >= kLightInfiniteDistance) ? 200.0 * kUnitsPerMetre : ls.dist * (1.0 - 1e-3);
+        if (!traceShadowRay(p.tlasIndex, so, ls.wi, 1e-3 * kUnitsPerMetre, maxDist, p.rtMeshes,
+                            p.rtInstances, p.materials)) {
             radiance += albedo * kInvPi * ls.Li * (NdotL / ls.pdf);
         }
     }
@@ -236,7 +239,7 @@ void csDdgiUpdateVisibility(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
 
     uint raysPerProbe = p.volume.gridCountsAndRays.w;
     uint rayBase = probeIdx * raysPerProbe;
-    float maxDist = max(p.volume.originCamRelAndSpacing.w * 1.5, 2.0);
+    float maxDist = max(p.volume.originCamRelAndSpacing.w * 1.5, 2.0 * kUnitsPerMetre);
     float hyst = ((p.volume.flags & 2u) != 0u) ? clamp(p.volume.biasAndStrength.w, 0.0, 0.97) : 0.0;
     cacheProbeRays(p, rayBase, raysPerProbe, gi);
     RWTexture2D<float4> outVis = gStorageTextures[NonUniformResourceIndex(p.visStorageIndex)];
@@ -258,7 +261,9 @@ void csDdgiUpdateVisibility(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
                 float3 rayDir;
                 float4 rayVal;
                 fetchProbeRay(p, rayBase, raysPerProbe, r, rayDir, rayVal);
-                float d = min(abs(rayVal.w), maxDist);
+                // Moments are stored in METRES: the atlas is RG16F, whose range (65504) a squared
+                // distance in cm (d^2 > 65504 beyond 2.56 m) would overflow.
+                float d = min(abs(rayVal.w), maxDist) * kMetresPerUnit;
                 float w = pow(max(dot(texelDir, rayDir), 0.0), 16.0);
                 if (w > 1e-5) {
                     sumD += d * w;
@@ -266,8 +271,9 @@ void csDdgiUpdateVisibility(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadI
                     sumW += w;
                 }
             }
+            const float maxDistMetres = maxDist * kMetresPerUnit;
             float2 moments = (sumW > 1e-5) ? float2(sumD / sumW, sumD2 / sumW)
-                                           : float2(maxDist, maxDist * maxDist);
+                                           : float2(maxDistMetres, maxDistMetres * maxDistMetres);
             uint2 dstPx = uint2(col * 16u + localPx.x, row * 16u + localPx.y);
             float2 prev = (hyst > 0.0) ? outVis[dstPx].xy : moments;
             outVis[dstPx] = float4(lerp(moments, prev, hyst), 0.0, 1.0);

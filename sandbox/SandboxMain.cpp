@@ -35,9 +35,10 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
+            // phi runs from the north pole (+Z) down, theta turns from +X toward +Y.
             const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
-            const float sy = cyskalyr::cos(phi);
-            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
+            const float sy = cyskalyr::sin(phi) * cyskalyr::sin(theta);
+            const float sz = cyskalyr::cos(phi);
             m.positions.push_back({sx * radius, sy * radius, sz * radius});
             m.normals.push_back({sx, sy, sz});
             m.uv0.push_back({u * 2.0f, v * 2.0f});
@@ -50,12 +51,13 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
             const cyprisme::u32 b = static_cast<cyprisme::u32>((i + 1) * ring + j);
             const cyprisme::u32 c = static_cast<cyprisme::u32>((i + 1) * ring + j + 1);
             const cyprisme::u32 d = static_cast<cyprisme::u32>(i * ring + j + 1);
+            // cross(b - a, c - a) points out of the sphere.
             m.indices.push_back(a);
-            m.indices.push_back(c);
             m.indices.push_back(b);
-            m.indices.push_back(a);
-            m.indices.push_back(d);
             m.indices.push_back(c);
+            m.indices.push_back(a);
+            m.indices.push_back(c);
+            m.indices.push_back(d);
         }
     }
     m.materials.push_back({"Mat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
@@ -63,25 +65,29 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
     return m;
 }
 
+// Horizontal square in the XY plane, facing up (+Z).
 cyprisme::RawMesh makeFloor(float halfSize) {
     cyprisme::RawMesh m;
-    m.positions = {{-halfSize, 0.0f, -halfSize},
-                   {halfSize, 0.0f, -halfSize},
-                   {halfSize, 0.0f, halfSize},
-                   {-halfSize, 0.0f, halfSize}};
-    m.normals = {{0, 1, 0}, {0, 1, 0}, {0, 1, 0}, {0, 1, 0}};
+    m.positions = {{-halfSize, -halfSize, 0.0f},
+                   {halfSize, -halfSize, 0.0f},
+                   {halfSize, halfSize, 0.0f},
+                   {-halfSize, halfSize, 0.0f}};
+    m.normals = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
     m.uv0 = {{0, 0}, {4, 0}, {4, 4}, {0, 4}};
-    m.indices = {0, 2, 1, 0, 3, 2};
+    m.indices = {0, 1, 2, 0, 2, 3};
     m.materials.push_back({"Floor", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
     m.submeshes.push_back({0u, 0u, 6u});
     return m;
 }
 
+// Orbit camera around targetPos (centimetres, +X forward, +Y right, +Z up). The eye sits orbitDist
+// behind the target along the direction given by yaw and pitch: yaw turns about +Z (a positive yaw
+// turns the camera right), a negative pitch looks down.
 struct SandboxState {
     cyveyl::renderer::RenderSettings settings{};
     cyveyl::f32 yaw = 0.0f;
     cyveyl::f32 pitch = -0.25f;
-    cyveyl::f32 orbitDist = 6.5f;
+    cyveyl::f32 orbitDist = 650.0f;
     cyskalyr::DVec3 targetPos{0.0, 0.0, 0.0};
     bool reloadRequested = false;
     bool resetRequested = false;
@@ -216,20 +222,20 @@ LRESULT CALLBACK sandboxWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case 'R':
             st->reloadRequested = true;
             break;
-        case 'A':
-            st->yaw -= 0.08f;
-            st->resetRequested = true;
-            break;
-        case 'D':
+        case 'A': // orbit left around the target: the camera turns right to keep facing it
             st->yaw += 0.08f;
             st->resetRequested = true;
             break;
-        case 'W':
-            st->orbitDist = std::max(0.5f, st->orbitDist * 0.92f);
+        case 'D': // orbit right around the target: the camera turns left
+            st->yaw -= 0.08f;
             st->resetRequested = true;
             break;
-        case 'S':
-            st->orbitDist = std::min(500.0f, st->orbitDist * 1.09f);
+        case 'W': // move closer (50 cm minimum)
+            st->orbitDist = std::max(50.0f, st->orbitDist * 0.92f);
+            st->resetRequested = true;
+            break;
+        case 'S': // move away (500 m maximum)
+            st->orbitDist = std::min(50000.0f, st->orbitDist * 1.09f);
             st->resetRequested = true;
             break;
         default:
@@ -299,7 +305,7 @@ int main(int argc, char** argv) {
                 static_cast<int>(caps.hasDedicatedTransferQueue),
                 static_cast<int>(device->pipelineCacheLoadedFromDisk()));
     std::printf("[CyveylSandbox] Controls: [1]Raster [2]Hybrid [3]RT-PT [4]GroundTruth | "
-                "[F1-F6]DebugViews | [LMB]GPU Pick | [WASD]Camera | [V]VSM [G]DDGI [O]WBOIT "
+                "[F1-F6]DebugViews | [LMB]GPU Pick | [WASD]Orbit/Zoom | [V]VSM [G]DDGI [O]WBOIT "
                 "[N]SSR [L]Shafts [H]2PassHiZ [X]FXAA [F]Fog [C]Clouds [K]DoF [B]MotionBlur "
                 "[Q]AsyncComp [M]MultiScale | [P]Capture | [R]HotReload | [ESC]Quit\n");
 
@@ -338,10 +344,10 @@ int main(int argc, char** argv) {
         }
         const auto& loaded = gltfRes.value();
         state.targetPos = loaded.boundsCenter;
-        state.orbitDist = static_cast<f32>(std::max(1.5, loaded.boundsRadius * 2.6));
+        state.orbitDist = static_cast<f32>(std::max(150.0, loaded.boundsRadius * 2.6));
         loadedCustomGltf = true;
         std::printf("[CyveylSandbox] Loaded glTF '%s': %zu meshes, %zu instances, %u tris, "
-                    "%u meshlets (radius=%.2f m)\n",
+                    "%u meshlets (radius=%.1f cm)\n",
                     gltfPath.string().c_str(), loaded.meshes.size(), loaded.instances.size(),
                     loaded.totalTriangles, loaded.totalMeshlets, loaded.boundsRadius);
     }
@@ -350,11 +356,10 @@ int main(int argc, char** argv) {
     if (!loadedCustomGltf) {
         // Cook showcase textured OpenPBR scene via Cyprisme::Cook + TextureManager
         cyprisme::CookSettings cookCfg{};
-        cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
         cookCfg.buildClusterDag = true;
         cookCfg.buildRtMetadata = true;
-        auto sphereAsset = cyprisme::cookMesh(makeSphere(0.85f, 24, 36), cookCfg).takeValue().asset;
-        auto floorAsset = cyprisme::cookMesh(makeFloor(8.0f), cookCfg).takeValue().asset;
+        auto sphereAsset = cyprisme::cookMesh(makeSphere(85.0f, 24, 36), cookCfg).takeValue().asset;
+        auto floorAsset = cyprisme::cookMesh(makeFloor(800.0f), cookCfg).takeValue().asset;
 
         auto mSphere = scene.uploadAsset(sphereAsset, "SandboxSphere").takeValue();
         auto mFloor = scene.uploadAsset(floorAsset, "SandboxFloor").takeValue();
@@ -394,28 +399,30 @@ int main(int argc, char** argv) {
                 .thinFilm(1.0f, 480.0f, 1.45f)
                 .build());
 
-        (void)scene.addInstance({mFloor, {0.0, -0.85, 0.0}, {}, {1, 1, 1}, matFloor});
-        (void)scene.addInstance({mSphere, {-2.1, 0.0, 0.0}, {}, {1, 1, 1}, matGold});
+        // Three spheres in a row from left (-Y) to right (+Y), resting on the floor.
+        (void)scene.addInstance({mFloor, {0.0, 0.0, -85.0}, {}, {1, 1, 1}, matFloor});
+        (void)scene.addInstance({mSphere, {0.0, -210.0, 0.0}, {}, {1, 1, 1}, matGold});
         (void)scene.addInstance({mSphere, {0.0, 0.0, 0.0}, {}, {1, 1, 1}, matCoatRed});
-        (void)scene.addInstance({mSphere, {+2.1, 0.0, 0.0}, {}, {1, 1, 1}, matIridescent});
+        (void)scene.addInstance({mSphere, {0.0, +210.0, 0.0}, {}, {1, 1, 1}, matIridescent});
     }
 
     scene::LightDesc sun{};
     sun.type = scene::LightType::Directional;
-    sun.direction = {0.5f, 0.82f, 0.45f};
+    sun.direction = {-0.45f, 0.5f, 0.82f};
     sun.color = {1.0f, 0.96f, 0.90f};
     sun.intensity = 3.6f;
     scene.addLight(sun);
 
     scene::PlanetaryBodyDesc planet{};
     planet.enabled = true;
-    planet.worldPos = {0.0, -(6371000.0 + 350000.0), -2500000.0};
-    planet.radiusMeters = 6371000.0;
-    planet.atmosphereHeightMeters = 100000.0f;
+    planet.radius = 637100000.0;           // 6371 km
+    planet.atmosphereHeight = 10000000.0f; // 100 km
+    // The scene sits 350 km above the surface; the planet centre is also 2500 km ahead (+X).
+    planet.worldPos = {250000000.0, 0.0, -(planet.radius + 35000000.0)};
     scene.setPlanetaryBody(planet);
 
     scene::Camera cam;
-    cam.setPerspective(1.04719755f, kWidth, kHeight, 0.1f);
+    cam.setPerspective(1.04719755f, kWidth, kHeight, 10.0f);
 
     if (headless) {
         // Non-interactive smoke test cycling through all 4 RenderModes + GPU Picking at screen center
@@ -443,9 +450,11 @@ int main(int argc, char** argv) {
             state.settings.enablePick = (f == 0u);
             state.settings.pickPixelX = kWidth / 2u;
             state.settings.pickPixelY = kHeight / 2u;
-            cam.lookAt({state.targetPos.x + cyskalyr::sin(f * 0.2f) * state.orbitDist,
-                        state.targetPos.y + state.orbitDist * 0.28,
-                        state.targetPos.z + cyskalyr::cos(f * 0.2f) * state.orbitDist},
+            // Start behind the target (-X) and circle it toward +Y, slightly above.
+            const f32 orbitAngle = static_cast<f32>(f) * 0.2f;
+            cam.lookAt({state.targetPos.x - cyskalyr::cos(orbitAngle) * state.orbitDist,
+                        state.targetPos.y + cyskalyr::sin(orbitAngle) * state.orbitDist,
+                        state.targetPos.z + state.orbitDist * 0.28},
                        state.targetPos);
             Status st = renderer.renderFrame(scene, cam, rt, state.settings);
             if (!st.isOk()) {
@@ -455,7 +464,7 @@ int main(int argc, char** argv) {
             if (f == 0u) {
                 const auto& pk = renderer.lastPickResult();
                 std::printf("[CyveylSandbox] Center Pick: hit=%d inst=%u meshlet=%u tri=%u mat=%u "
-                            "depth=%.2f m\n",
+                            "depth=%.1f cm\n",
                             static_cast<int>(pk.hit), pk.instanceIndex, pk.meshletIndex,
                             pk.triangleIndex, pk.materialIndex, pk.linearDepth);
             }
@@ -558,12 +567,12 @@ int main(int argc, char** argv) {
         }
         const auto& img = acq.value();
 
-        const f64 ex =
-            state.targetPos.x + cyskalyr::sin(state.yaw) * cyskalyr::cos(state.pitch) * state.orbitDist;
-        const f64 ey = state.targetPos.y - cyskalyr::sin(state.pitch) * state.orbitDist + 0.6;
-        const f64 ez =
-            state.targetPos.z + cyskalyr::cos(state.yaw) * cyskalyr::cos(state.pitch) * state.orbitDist;
-        cam.setPerspective(1.04719755f, swapchain->extent().width, swapchain->extent().height, 0.1f);
+        // The eye sits orbitDist behind the target along the viewing direction, raised by 60 cm.
+        const f64 cosPitch = cyskalyr::cos(state.pitch);
+        const f64 ex = state.targetPos.x - cosPitch * cyskalyr::cos(state.yaw) * state.orbitDist;
+        const f64 ey = state.targetPos.y - cosPitch * cyskalyr::sin(state.yaw) * state.orbitDist;
+        const f64 ez = state.targetPos.z - cyskalyr::sin(state.pitch) * state.orbitDist + 60.0;
+        cam.setPerspective(1.04719755f, swapchain->extent().width, swapchain->extent().height, 10.0f);
         cam.lookAt({ex, ey, ez}, state.targetPos);
 
         state.settings.enablePick = state.pickPending;
@@ -586,7 +595,7 @@ int main(int argc, char** argv) {
             const auto& pk = renderer.lastPickResult();
             if (pk.hit) {
                 std::printf("[CyveylSandbox] Pick (%u,%u): HIT inst=%u mesh=%u meshlet=%u tri=%u "
-                            "mat=%u world=(%.3f, %.3f, %.3f) depth=%.3f m\n",
+                            "mat=%u world=(%.1f, %.1f, %.1f) cm depth=%.1f cm\n",
                             state.pickX, state.pickY, pk.instanceIndex, pk.meshIndex,
                             pk.meshletIndex, pk.triangleIndex, pk.materialIndex, pk.worldPos.x,
                             pk.worldPos.y, pk.worldPos.z, pk.linearDepth);

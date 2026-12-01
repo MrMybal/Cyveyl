@@ -35,9 +35,10 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices,
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
-            const float sy = cyskalyr::cos(phi);
-            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
+            // Poles along +Z (v = 0 at the top pole).
+            const float sx = -cyskalyr::sin(phi) * cyskalyr::sin(theta);
+            const float sy = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float sz = cyskalyr::cos(phi);
             m.positions.push_back({sx * radius, sy * radius, sz * radius});
             m.normals.push_back({sx, sy, sz});
             m.uv0.push_back({u * 2.0f, v * 2.0f});
@@ -51,11 +52,11 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices,
             const cyprisme::u32 c = static_cast<cyprisme::u32>((i + 1) * ring + j + 1);
             const cyprisme::u32 d = static_cast<cyprisme::u32>(i * ring + j + 1);
             m.indices.push_back(a);
-            m.indices.push_back(c);
             m.indices.push_back(b);
-            m.indices.push_back(a);
-            m.indices.push_back(d);
             m.indices.push_back(c);
+            m.indices.push_back(a);
+            m.indices.push_back(c);
+            m.indices.push_back(d);
         }
     }
     m.materials.push_back({"Sphere", flags, 0.5f, 0u});
@@ -63,33 +64,37 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices,
     return m;
 }
 
-cyprisme::RawMesh makeQuadXY(float halfW, float halfH, cyprisme::SurfaceFlags flags) {
+// Vertical quad in the YZ plane facing -X (towards a camera looking down +X): half width along
+// Y (right), half height along Z (up), in centimetres; u runs along +Y, v along +Z.
+cyprisme::RawMesh makeQuadYZ(float halfW, float halfH, cyprisme::SurfaceFlags flags) {
     cyprisme::RawMesh m;
     m.positions = {
-        {-halfW, -halfH, 0.0f},
-        {+halfW, -halfH, 0.0f},
-        {+halfW, +halfH, 0.0f},
-        {-halfW, +halfH, 0.0f},
+        {0.0f, -halfW, -halfH},
+        {0.0f, +halfW, -halfH},
+        {0.0f, +halfW, +halfH},
+        {0.0f, -halfW, +halfH},
     };
-    m.normals = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
+    m.normals = {{-1, 0, 0}, {-1, 0, 0}, {-1, 0, 0}, {-1, 0, 0}};
     m.uv0 = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
-    m.indices = {0, 1, 2, 0, 2, 3};
+    m.indices = {0, 2, 1, 0, 3, 2};
     m.materials.push_back({"Quad", flags, 0.5f, 0u});
     m.submeshes.push_back({0u, 0u, 6u});
     return m;
 }
 
-cyprisme::RawMesh makeFloor(float halfW, float halfD) {
+// Horizontal floor at Z = 0 facing +Z: half extents along X (forward) and Y (right), in
+// centimetres; u runs along +Y, v along -X.
+cyprisme::RawMesh makeFloor(float halfX, float halfY) {
     cyprisme::RawMesh m;
     m.positions = {
-        {-halfW, 0.0f, -halfD},
-        {+halfW, 0.0f, -halfD},
-        {+halfW, 0.0f, +halfD},
-        {-halfW, 0.0f, +halfD},
+        {+halfX, -halfY, 0.0f},
+        {+halfX, +halfY, 0.0f},
+        {-halfX, +halfY, 0.0f},
+        {-halfX, -halfY, 0.0f},
     };
-    m.normals = {{0, 1, 0}, {0, 1, 0}, {0, 1, 0}, {0, 1, 0}};
+    m.normals = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
     m.uv0 = {{0, 0}, {8, 0}, {8, 8}, {0, 8}};
-    m.indices = {0, 2, 1, 0, 3, 2};
+    m.indices = {0, 1, 2, 0, 2, 3};
     m.materials.push_back({"Floor", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
     m.submeshes.push_back({0u, 0u, 6u});
     return m;
@@ -215,18 +220,17 @@ int main() {
     rt.finalLayout = rhi::TextureLayout::General;
 
     cyprisme::CookSettings cookCfg{};
-    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = true;
     cookCfg.buildRtMetadata = true;
 
-    auto sphereAsset = cyprisme::cookMesh(makeSphere(0.78f, 24, 36), cookCfg).takeValue().asset;
+    auto sphereAsset = cyprisme::cookMesh(makeSphere(78.0f, 24, 36), cookCfg).takeValue().asset;
     auto wallAsset =
-        cyprisme::cookMesh(makeQuadXY(2.8f, 2.2f, cyprisme::SurfaceFlags::DefaultOpaque), cookCfg)
+        cyprisme::cookMesh(makeQuadYZ(280.0f, 220.0f, cyprisme::SurfaceFlags::DefaultOpaque), cookCfg)
             .takeValue()
             .asset;
 
     // Cook alpha-tested foliage quad + real Cyprisme Opacity Micromap (OMM) data!
-    const auto rawFoliage = makeQuadXY(0.85f, 0.85f, cyprisme::SurfaceFlags::AlphaMasked);
+    const auto rawFoliage = makeQuadYZ(85.0f, 85.0f, cyprisme::SurfaceFlags::AlphaMasked);
     auto foliageAsset = cyprisme::cookMesh(rawFoliage, cookCfg).takeValue().asset;
     {
         // Build a 64x64 circular leaf alpha mask (opaque center disc r<0.32, transparent corners)
@@ -289,14 +293,14 @@ int main() {
                 .baseColor(1.0f, 1.0f, 1.0f)
                 .roughness(0.06f)
                 .ior(1.52f)
-                .transmission(1.0f, 0.18f, 0.90f, 0.65f, 1.1f)
+                .transmission(1.0f, 0.18f, 0.90f, 0.65f, 110.0f)
                 .flags(cyprisme::SurfaceFlags::Translucent)
                 .build());
         const u32 matSssWax = advScene.addMaterial(
             scene::MaterialBuilder{}
                 .baseColor(0.92f, 0.80f, 0.68f)
                 .roughness(0.42f)
-                .subsurface(0.85f, 0.85f, 1.0f, 0.32f, 0.18f)
+                .subsurface(0.85f, 85.0f, 1.0f, 0.32f, 0.18f)
                 .build());
         const u32 matFoliage = advScene.addMaterial(
             scene::MaterialBuilder{}
@@ -307,21 +311,21 @@ int main() {
                 .albedoTexture(texMgr.bindlessIndex(leafTex), samp)
                 .build());
 
-        (void)advScene.addInstance({mWall, {0.0, 0.0, -1.5}, {}, {1, 1, 1}, matWall});
-        (void)advScene.addInstance({mSphere, {-1.1, 0.0, 0.85}, {}, {1.25f, 1.25f, 1.25f}, matEmeraldGlass});
-        (void)advScene.addInstance({mSphere, {0.15, 0.0, 0.25}, {}, {1, 1, 1}, matSssWax});
-        (void)advScene.addInstance({mFoliage, {+1.35, 0.0, 0.35}, {}, {1, 1, 1}, matFoliage});
+        (void)advScene.addInstance({mWall, {150.0, 0.0, 0.0}, {}, {1, 1, 1}, matWall});
+        (void)advScene.addInstance({mSphere, {-85.0, -110.0, 0.0}, {}, {1.25f, 1.25f, 1.25f}, matEmeraldGlass});
+        (void)advScene.addInstance({mSphere, {-25.0, 15.0, 0.0}, {}, {1, 1, 1}, matSssWax});
+        (void)advScene.addInstance({mFoliage, {-35.0, +135.0, 0.0}, {}, {1, 1, 1}, matFoliage});
 
         scene::LightDesc sun{};
         sun.type = scene::LightType::Directional;
-        sun.direction = {0.35f, 0.65f, 0.75f};
+        sun.direction = {-0.75f, 0.35f, 0.65f};
         sun.color = {1.0f, 0.97f, 0.92f};
         sun.intensity = 3.4f;
         advScene.addLight(sun);
 
         scene::Camera cam;
-        cam.setPerspective(0.95f, kW, kH, 0.1f);
-        cam.lookAt({0.0, 0.1, 4.0}, {0.0, 0.0, 0.0});
+        cam.setPerspective(0.95f, kW, kH, 10.0f);
+        cam.lookAt({-400.0, 0.0, 10.0}, {0.0, 0.0, 0.0});
 
         renderer::RenderSettings rs{};
         rs.enableTaa = false;
@@ -382,7 +386,7 @@ int main() {
                     .baseColor(1.0f, 1.0f, 1.0f)
                     .roughness(0.06f)
                     .ior(1.52f)
-                    .transmission(1.0f, 0.98f, 0.98f, 0.98f, 1.1f)
+                    .transmission(1.0f, 0.98f, 0.98f, 0.98f, 110.0f)
                     .flags(cyprisme::SurfaceFlags::Translucent)
                     .build());
             renderer.resetTemporalHistory();
@@ -405,8 +409,8 @@ int main() {
     // PART C: 4-Cascade CSM Shadows + Froxel Volumetric Fog + Volumetric Clouds
     // =========================================================================
     {
-        auto floorAsset = cyprisme::cookMesh(makeFloor(60.0f, 60.0f), cookCfg).takeValue().asset;
-        auto bigSphereAsset = cyprisme::cookMesh(makeSphere(1.5f, 16, 24), cookCfg).takeValue().asset;
+        auto floorAsset = cyprisme::cookMesh(makeFloor(6000.0f, 6000.0f), cookCfg).takeValue().asset;
+        auto bigSphereAsset = cyprisme::cookMesh(makeSphere(150.0f, 16, 24), cookCfg).takeValue().asset;
 
         scene::GpuScene outScene(*device);
         auto mFloor = outScene.uploadAsset(floorAsset, "OutdoorFloor").takeValue();
@@ -418,20 +422,21 @@ int main() {
             scene::MaterialBuilder{}.baseColor(0.38f, 0.42f, 0.48f).roughness(0.55f).build());
 
         (void)outScene.addInstance({mFloor, {0.0, 0.0, 0.0}, {}, {1, 1, 1}, matGround});
-        // Tall side-lit pillars in Cascade 0 (~6 m) and Cascade 1 (~18 m) casting long shadows across open floor
-        (void)outScene.addInstance({mOccl, {+3.5, 2.2, -5.0}, {}, {0.8f, 2.2f, 1.8f}, matPillar});
-        (void)outScene.addInstance({mOccl, {+6.5, 3.5, -16.0}, {}, {1.2f, 3.5f, 2.5f}, matPillar});
+        // Tall side-lit pillars in Cascade 0 (~600 cm) and Cascade 1 (~1800 cm) casting long shadows across
+        // open floor. Non-uniform scales are per local axis (X forward, Y right, Z up).
+        (void)outScene.addInstance({mOccl, {500.0, +350.0, 220.0}, {}, {1.8f, 0.8f, 2.2f}, matPillar});
+        (void)outScene.addInstance({mOccl, {1600.0, +650.0, 350.0}, {}, {2.5f, 1.2f, 3.5f}, matPillar});
 
         scene::LightDesc sun{};
         sun.type = scene::LightType::Directional;
-        sun.direction = {0.85f, 0.42f, 0.12f};
+        sun.direction = {-0.12f, 0.85f, 0.42f};
         sun.color = {1.0f, 0.95f, 0.86f};
         sun.intensity = 4.5f;
         outScene.addLight(sun);
 
         scene::Camera cam;
-        cam.setPerspective(1.04719755f, kW, kH, 0.1f);
-        cam.lookAt({-1.5, 5.0, 3.5}, {-1.0, 0.0, -8.0});
+        cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+        cam.lookAt({-350.0, -150.0, 500.0}, {800.0, -100.0, 0.0});
 
         renderer::RenderSettings rs{};
         rs.mode = renderer::RenderMode::RasterPure;
@@ -454,8 +459,8 @@ int main() {
         // 2. Froxel Volumetric Fog (Raster CSM-shadowed + Hybrid RT-shadowed)
         rs.enableShadows = true;
         rs.enableVolumetricFog = true;
-        rs.fogDensity = 0.045f;
-        rs.fogHeightFalloff = 0.08f;
+        rs.fogDensity = 0.00045f;
+        rs.fogHeightFalloff = 0.0008f;
         CYVEYL_CHECK(renderer.renderFrame(outScene, cam, rt, rs).isOk());
         const auto imgFogRaster = readbackRgba8(*device, outTex, {kW, kH});
         const double fogDiffPsnr = computePsnr(imgCsmOn, imgFogRaster);
@@ -469,7 +474,7 @@ int main() {
         }
 
         // 3. Volumetric Clouds coupled to SkyAndMultiScale.slang (looking upward toward sky)
-        cam.lookAt({0.0, 2.0, 0.0}, {0.0, 8.0, -15.0});
+        cam.lookAt({0.0, 0.0, 200.0}, {1500.0, 0.0, 800.0});
         rs.mode = renderer::RenderMode::RasterPure;
         rs.enableVolumetricFog = false;
         rs.enableVolumetricClouds = false;

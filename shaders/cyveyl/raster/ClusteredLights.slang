@@ -1,5 +1,6 @@
 import cyveyl.common.Camera;
 import cyveyl.common.Lights;
+import cyveyl.common.Units;
 
 struct ClusterLightGridHeader {
     uint offset;
@@ -16,8 +17,8 @@ struct ClusterCullParams {
     uint gridY; // 9
     uint gridZ; // 24
     uint maxLightsPerCluster; // 64
-    float nearZ;
-    float farZ;
+    float nearZ; // view depth (cm)
+    float farZ;  // view depth (cm)
     uint pad0;
 };
 
@@ -30,14 +31,15 @@ ConstantBuffer<ClusterCullPush> pc;
 
 float sliceToDepth(uint slice, uint gridZ, float nearZ, float farZ) {
     float t = float(slice) / float(max(gridZ, 1u));
-    return nearZ * pow(max(farZ / max(nearZ, 0.01), 1.01), t);
+    return nearZ * pow(max(farZ / max(nearZ, 0.01 * kUnitsPerMetre), 1.01), t);
 }
 
 float3 rayAtNdc(float2 ndc, GpuCameraData cam) {
     float3 farPt = reconstructCameraRelativePos(ndc * 0.5 + 0.5, 0.0001, cam);
-    // Transform into view space (forward = -Z in viewMatrix, or use linear view depth)
+    // Transform into view space (+X forward = linear view depth, +Y right, +Z up) and normalize
+    // to unit view depth. The cluster AABBs below live in these view axes.
     float4 viewPt = mulMat4(cam.view, float4(farPt, 1.0));
-    float z = abs(viewPt.z);
+    float z = viewPt.x;
     return viewPt.xyz / max(z, 1e-5);
 }
 
@@ -96,9 +98,9 @@ void csClusterLightCull(uint3 tid : SV_DispatchThreadID) {
             continue;
         }
         float3 lightView = mulMat4(cam.view, float4(l.posOrDirAndType.xyz, 1.0)).xyz;
-        // lightRangeWindow() is exactly 0 beyond max(range, 0.1) from the light centre (all
+        // lightRangeWindow() is exactly 0 beyond max(range, 10 cm) from the light centre (all
         // types, rect included) -> conservative bound
-        float range = max(l.radiusAndRange.y, 0.25);
+        float range = max(l.radiusAndRange.y, 0.25 * kUnitsPerMetre);
         if (sphereIntersectsAabb(lightView, range, aabbMin, aabbMax)) {
             p.clusterLightIndices[baseOffset + count] = li;
             ++count;

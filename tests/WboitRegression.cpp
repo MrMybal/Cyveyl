@@ -12,22 +12,24 @@ using namespace cyveyl;
 
 namespace {
 
+// Quad in the YZ plane facing -X (towards a camera looking down +X): halfW along Y (right),
+// halfH along Z (up).
 cyprisme::RawMesh makeQuad(float halfW, float halfH) {
     cyprisme::RawMesh m;
     m.positions = {
-        {-halfW, -halfH, 0.0f},
-        {halfW, -halfH, 0.0f},
-        {halfW, halfH, 0.0f},
-        {-halfW, halfH, 0.0f},
+        {0.0f, -halfW, -halfH},
+        {0.0f, halfW, -halfH},
+        {0.0f, halfW, halfH},
+        {0.0f, -halfW, halfH},
     };
     m.normals = {
-        {0.0f, 0.0f, 1.0f},
-        {0.0f, 0.0f, 1.0f},
-        {0.0f, 0.0f, 1.0f},
-        {0.0f, 0.0f, 1.0f},
+        {-1.0f, 0.0f, 0.0f},
+        {-1.0f, 0.0f, 0.0f},
+        {-1.0f, 0.0f, 0.0f},
+        {-1.0f, 0.0f, 0.0f},
     };
     m.uv0 = {{0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}};
-    m.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+    m.indices = {0u, 2u, 1u, 0u, 3u, 2u}; // clockwise seen from -X: cross(b - a, c - a) = -X
     m.materials.push_back({"QuadMat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
     m.submeshes.push_back({0u, 0u, 6u});
     return m;
@@ -158,15 +160,14 @@ int main() {
 
     // Cook shared quad geometry once
     cyprisme::CookSettings cookCfg{};
-    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = false;
     cookCfg.buildRtMetadata = true;
-    auto wallAsset = cyprisme::cookMesh(makeQuad(3.0f, 3.0f), cookCfg).takeValue().asset;
-    auto paneAsset = cyprisme::cookMesh(makeQuad(1.35f, 1.35f), cookCfg).takeValue().asset;
+    auto wallAsset = cyprisme::cookMesh(makeQuad(300.0f, 300.0f), cookCfg).takeValue().asset;
+    auto paneAsset = cyprisme::cookMesh(makeQuad(135.0f, 135.0f), cookCfg).takeValue().asset;
 
     scene::Camera cam;
-    cam.setPerspective(1.04719755f, kW, kH, 0.1f);
-    cam.lookAt({0.0, 0.0, 1.0}, {0.0, 0.0, -4.0});
+    cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+    cam.lookAt({-100.0, 0.0, 0.0}, {400.0, 0.0, 0.0});
 
     renderer::RenderSettings baseSettings{};
     baseSettings.mode = renderer::RenderMode::RasterPure;
@@ -231,31 +232,31 @@ int main() {
                                                           .opacity(0.85f)
                                                           .build());
 
-        // Opaque backdrop wall at z = -5.0
-        (void)scene.addInstance({wallMesh, {0.0, 0.0, -5.0}, {}, {1.0f, 1.0f, 1.0f}, matWall});
+        // Opaque backdrop wall at x = 500
+        (void)scene.addInstance({wallMesh, {500.0, 0.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, matWall});
 
         // 3 overlapping translucent panes at distinct depths in front of the wall:
-        //   0 = Red   at z = -1.6 (closest to camera, x offset -0.22)
-        //   1 = Green at z = -2.8 (middle, x offset  0.00)
-        //   2 = Blue  at z = -4.0 (farthest, x offset +0.22)
-        const double paneZ[3] = {-1.6, -2.8, -4.0};
-        const double paneX[3] = {-0.22, 0.0, 0.22};
+        //   0 = Red   at x = 160 (closest to camera, y offset -22)
+        //   1 = Green at x = 280 (middle, y offset   0)
+        //   2 = Blue  at x = 400 (farthest, y offset +22)
+        const double paneX[3] = {160.0, 280.0, 400.0};
+        const double paneY[3] = {-22.0, 0.0, 22.0};
         const u32 paneMat[3] = {matRed, matGreen, matBlue};
 
         for (int id : paneOrder) {
             (void)scene.addInstance(
-                {paneMesh, {paneX[id], 0.0, paneZ[id]}, {}, {1.0f, 1.0f, 1.0f}, paneMat[id]});
+                {paneMesh, {paneX[id], paneY[id], 0.0}, {}, {1.0f, 1.0f, 1.0f}, paneMat[id]});
         }
 
         if (addHiddenBehindWall) {
             // Bright emissive translucent pane placed BEHIND the opaque wall (must be 100% occluded!)
             (void)scene.addInstance(
-                {paneMesh, {0.0, 0.0, -6.2}, {}, {1.0f, 1.0f, 1.0f}, matHiddenYellow});
+                {paneMesh, {620.0, 0.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, matHiddenYellow});
         }
 
         scene::LightDesc sun{};
         sun.type = scene::LightType::Directional;
-        sun.direction = {0.55f, 0.68f, 0.48f};
+        sun.direction = {-0.48f, 0.55f, 0.68f};
         sun.color = {1.0f, 1.0f, 1.0f};
         sun.intensity = 2.0f;
         scene.addLight(sun);

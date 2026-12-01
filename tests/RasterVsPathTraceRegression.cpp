@@ -21,6 +21,8 @@ void check(bool condition, const char* expr, int line) {
 
 #define CYVEYL_CHECK(expr) check((expr), #expr, __LINE__)
 
+// Axis-aligned box centred on the origin, half extents in centimetres along X (forward),
+// Y (right) and Z (up).
 cyprisme::RawMesh makeBox(float hx, float hy, float hz,
                           cyprisme::SurfaceFlags flags = cyprisme::SurfaceFlags::DefaultOpaque) {
     cyprisme::RawMesh m;
@@ -28,11 +30,13 @@ cyprisme::RawMesh makeBox(float hx, float hy, float hz,
         {-hx, -hy, -hz}, {hx, -hy, -hz}, {hx, hy, -hz}, {-hx, hy, -hz},
         {-hx, -hy, hz},  {hx, -hy, hz},  {hx, hy, hz},  {-hx, hy, hz},
     };
+    // Face corners k = 0..3 get uv (0,0), (1,0), (1,1), (0,1); the triangles (0, 1, 2) and
+    // (0, 2, 3) have cross(b - a, c - a) along the outward normal.
     const int faces[6][4] = {
-        {0, 1, 2, 3}, {5, 4, 7, 6}, {4, 0, 3, 7}, {1, 5, 6, 2}, {3, 2, 6, 7}, {4, 5, 1, 0},
+        {1, 2, 6, 5}, {3, 0, 4, 7}, {0, 1, 5, 4}, {2, 3, 7, 6}, {5, 6, 7, 4}, {0, 3, 2, 1},
     };
     const cyskalyr::Vec3 norms[6] = {
-        {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0},
+        {1, 0, 0}, {-1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, 1}, {0, 0, -1},
     };
     for (int f = 0; f < 6; ++f) {
         const cyprisme::u32 base = static_cast<cyprisme::u32>(m.positions.size());
@@ -42,11 +46,11 @@ cyprisme::RawMesh makeBox(float hx, float hy, float hz,
             m.uv0.push_back({(k == 1 || k == 2) ? 1.0f : 0.0f, (k >= 2) ? 1.0f : 0.0f});
         }
         m.indices.push_back(base + 0);
-        m.indices.push_back(base + 2);
         m.indices.push_back(base + 1);
-        m.indices.push_back(base + 0);
-        m.indices.push_back(base + 3);
         m.indices.push_back(base + 2);
+        m.indices.push_back(base + 0);
+        m.indices.push_back(base + 2);
+        m.indices.push_back(base + 3);
     }
     m.materials.push_back({"BoxMat", flags, 0.5f, 0u});
     m.submeshes.push_back({0u, 0u, static_cast<cyprisme::u32>(m.indices.size())});
@@ -62,9 +66,10 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
-            const float sy = cyskalyr::cos(phi);
-            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
+            // Poles along +Z (v = 0 at the top pole).
+            const float sx = -cyskalyr::sin(phi) * cyskalyr::sin(theta);
+            const float sy = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float sz = cyskalyr::cos(phi);
             m.positions.push_back({sx * radius, sy * radius, sz * radius});
             m.normals.push_back({sx, sy, sz});
             m.uv0.push_back({u, v});
@@ -78,11 +83,11 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
             const cyprisme::u32 c = static_cast<cyprisme::u32>((i + 1) * ring + j + 1);
             const cyprisme::u32 d = static_cast<cyprisme::u32>(i * ring + j + 1);
             m.indices.push_back(a);
-            m.indices.push_back(c);
             m.indices.push_back(b);
-            m.indices.push_back(a);
-            m.indices.push_back(d);
             m.indices.push_back(c);
+            m.indices.push_back(a);
+            m.indices.push_back(c);
+            m.indices.push_back(d);
         }
     }
     m.materials.push_back({"SphereMat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
@@ -160,15 +165,14 @@ int main() {
 
     // Build a Cornell-Box-style PBR room cooked with Cyprisme::Cook (with RT metadata & DAG)
     cyprisme::CookSettings cookCfg{};
-    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = true;
     cookCfg.buildRtMetadata = true;
 
-    auto slabWallAsset = cyprisme::cookMesh(makeBox(2.5f, 0.1f, 2.5f), cookCfg).takeValue().asset;
-    auto sideWallAsset = cyprisme::cookMesh(makeBox(0.1f, 2.5f, 2.5f), cookCfg).takeValue().asset;
-    auto backWallAsset = cyprisme::cookMesh(makeBox(2.5f, 2.5f, 0.1f), cookCfg).takeValue().asset;
-    auto lightBoxAsset = cyprisme::cookMesh(makeBox(0.8f, 0.05f, 0.8f), cookCfg).takeValue().asset;
-    auto sphereAsset = cyprisme::cookMesh(makeSphere(0.75f, 16, 24), cookCfg).takeValue().asset;
+    auto slabWallAsset = cyprisme::cookMesh(makeBox(250.0f, 250.0f, 10.0f), cookCfg).takeValue().asset;
+    auto sideWallAsset = cyprisme::cookMesh(makeBox(250.0f, 10.0f, 250.0f), cookCfg).takeValue().asset;
+    auto backWallAsset = cyprisme::cookMesh(makeBox(10.0f, 250.0f, 250.0f), cookCfg).takeValue().asset;
+    auto lightBoxAsset = cyprisme::cookMesh(makeBox(80.0f, 80.0f, 5.0f), cookCfg).takeValue().asset;
+    auto sphereAsset = cyprisme::cookMesh(makeSphere(75.0f, 16, 24), cookCfg).takeValue().asset;
 
     scene::GpuScene gpuScene(*device);
     auto mSlab = gpuScene.uploadAsset(slabWallAsset, "CornellFloorCeil").takeValue();
@@ -194,29 +198,29 @@ int main() {
                                                      .build());
 
     // Cornell Box walls + spheres
-    (void)gpuScene.addInstance({mSlab, {0.0, -2.0, 0.0}, {}, {1, 1, 1}, matWhite});   // Floor
-    (void)gpuScene.addInstance({mSlab, {0.0, +2.0, 0.0}, {}, {1, 1, 1}, matWhite});   // Ceiling
-    (void)gpuScene.addInstance({mBack, {0.0, 0.0, -2.5}, {}, {1, 1, 1}, matWhite});   // Back
-    (void)gpuScene.addInstance({mSide, {-2.5, 0.0, 0.0}, {}, {1, 1, 1}, matRed});     // Left Red
-    (void)gpuScene.addInstance({mSide, {+2.5, 0.0, 0.0}, {}, {1, 1, 1}, matGreen});   // Right Green
-    (void)gpuScene.addInstance({mLight, {0.0, +1.88, 0.0}, {}, {1, 1, 1}, matEmissive});
-    (void)gpuScene.addInstance({mSphere, {-0.85, -1.15, -0.35}, {}, {1, 1, 1}, matWhite});
-    (void)gpuScene.addInstance({mSphere, {+0.90, -1.15, +0.25}, {}, {1, 1, 1}, matGold});
+    (void)gpuScene.addInstance({mSlab, {0.0, 0.0, -200.0}, {}, {1, 1, 1}, matWhite});   // Floor
+    (void)gpuScene.addInstance({mSlab, {0.0, 0.0, +200.0}, {}, {1, 1, 1}, matWhite});   // Ceiling
+    (void)gpuScene.addInstance({mBack, {250.0, 0.0, 0.0}, {}, {1, 1, 1}, matWhite});   // Back
+    (void)gpuScene.addInstance({mSide, {0.0, -250.0, 0.0}, {}, {1, 1, 1}, matRed});     // Left Red
+    (void)gpuScene.addInstance({mSide, {0.0, +250.0, 0.0}, {}, {1, 1, 1}, matGreen});   // Right Green
+    (void)gpuScene.addInstance({mLight, {0.0, 0.0, +188.0}, {}, {1, 1, 1}, matEmissive});
+    (void)gpuScene.addInstance({mSphere, {35.0, -85.0, -115.0}, {}, {1, 1, 1}, matWhite});
+    (void)gpuScene.addInstance({mSphere, {-25.0, +90.0, -115.0}, {}, {1, 1, 1}, matGold});
 
     // Ceiling point light matching emissive panel position
     scene::LightDesc ceilingLight{};
     ceilingLight.type = scene::LightType::Point;
-    ceilingLight.worldPos = {0.0, 1.65, 0.0};
+    ceilingLight.worldPos = {0.0, 0.0, 165.0};
     ceilingLight.color = {1.0f, 0.96f, 0.88f};
     ceilingLight.intensity = 14.0f;
-    ceilingLight.range = 16.0f;
+    ceilingLight.range = 1600.0f;
     gpuScene.addLight(ceilingLight);
 
     constexpr u32 kW = 192u;
     constexpr u32 kH = 192u;
     scene::Camera cam;
-    cam.setPerspective(1.04719755f, kW, kH, 0.1f);
-    cam.lookAt({0.0, 0.0, 4.6}, {0.0, -0.1, 0.0});
+    cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+    cam.lookAt({-460.0, 0.0, 0.0}, {0.0, 0.0, -10.0});
 
     rhi::TextureDesc outDesc{};
     outDesc.extent = {kW, kH, 1u};

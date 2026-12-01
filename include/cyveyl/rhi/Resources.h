@@ -405,7 +405,9 @@ struct GraphicsPipelineDesc {
     Format depthFormat = Format::Undefined;
     PrimitiveTopology topology = PrimitiveTopology::TriangleList;
     CullMode cullMode = CullMode::None;
-    FrontFace frontFace = FrontFace::CounterClockwise;
+    // Cyngine: a front face shows its vertices clockwise (cross(b - a, c - a) points out of the
+    // surface), with Vulkan's native clip space (+Y down).
+    FrontFace frontFace = FrontFace::Clockwise;
     bool depthTestEnable = false;
     bool depthWriteEnable = false;
     CompareOp depthCompareOp = CompareOp::GreaterOrEqual; // Reversed-Z default

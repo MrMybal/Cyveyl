@@ -1,5 +1,6 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
+import cyveyl.common.Units;
 
 struct ExtParticleState {
     float4 posCamRelAndHalfSize; // xyz = camera-relative center, w = half size (meters)
@@ -29,7 +30,7 @@ void csExtParticleSim(uint3 tid : SV_DispatchThreadID) {
     }
     // Validate we can read Cyveyl's shared GpuCameraData over BDA
     GpuCameraData cam = pcSim.camera[0];
-    float nearCheck = max(cam.cameraDeltaAndNear.w, 0.001);
+    float nearCheck = max(cam.cameraDeltaAndNear.w, 0.001 * kUnitsPerMetre);
     float dtScale = (pcSim.deltaTime > 0.0 && nearCheck > 0.0) ? 1.0 : 0.0;
 
     ExtParticleState st;
@@ -65,7 +66,8 @@ ExtQuadVsOut vsExtParticleQuad(uint vertexId : SV_VertexID) {
     GpuCameraData cam = pcQuad.camera[0];
     ExtParticleState st = pcQuad.particle[0];
     float2 c = kCorners[vertexId % 6u] * st.posCamRelAndHalfSize.w;
-    float3 worldPos = st.posCamRelAndHalfSize.xyz + float3(c.x, c.y, 0.0);
+    // Quad in the world (right, up) = (Y, Z) plane: faces a camera looking along +X
+    float3 worldPos = st.posCamRelAndHalfSize.xyz + float3(0.0, c.x, c.y);
 
     ExtQuadVsOut o;
     o.position = mulMat4(cam.viewProj, float4(worldPos, 1.0));

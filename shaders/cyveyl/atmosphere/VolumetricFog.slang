@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
+import cyveyl.common.Units;
 import cyveyl.material.OpenPbrBsdf;
 import cyveyl.atmosphere.SkyAndMultiScale;
 import cyveyl.pathtracing.RayQueryCommon;
@@ -8,9 +9,9 @@ import cyveyl.pathtracing.RayQueryCommon;
 struct VolumetricFogParams {
     Mat4Col cascadeViewProj[4];
     float4 cascadeSplits;
-    float4 fogParams; // x = density, y = heightFalloff, z = anisotropy(g),
-                      // w = fog base height RELATIVE TO THE CAMERA (worldBaseHeight - cameraWorldY)
-    float4 rangeParams; // x = nearZ, y = farZ, z = shadowAtlasRes, w = unused
+    float4 fogParams; // x = density (per cm), y = heightFalloff (per cm), z = anisotropy(g),
+                      // w = fog base height RELATIVE TO THE CAMERA (worldBaseHeight - cameraWorldZ, cm)
+    float4 rangeParams; // x = nearZ, y = farZ (view depth, cm), z = shadowAtlasRes, w = unused
     GpuCameraData* camera;
     GpuSkyParams* sky;
     GpuRtMeshData* rtMeshes;
@@ -49,19 +50,20 @@ struct VolumetricFogPush {
 ConstantBuffer<VolumetricFogPush> pc;
 
 float sliceToDepth(float sliceNorm, float nearZ, float farZ) {
-    return nearZ * pow(farZ / max(nearZ, 1e-3), saturate(sliceNorm));
+    return nearZ * pow(farZ / max(nearZ, 1e-3 * kUnitsPerMetre), saturate(sliceNorm));
 }
 
 float depthToSlice(float depth, float nearZ, float farZ) {
     float d = clamp(depth, nearZ, farZ);
-    return log(d / max(nearZ, 1e-3)) / max(log(farZ / max(nearZ, 1e-3)), 1e-4);
+    return log(d / max(nearZ, 1e-3 * kUnitsPerMetre)) /
+           max(log(farZ / max(nearZ, 1e-3 * kUnitsPerMetre)), 1e-4);
 }
 
 // Froxel slices are distributed in VIEW-SPACE depth (same quantity as the composite pass, which
 // linearizes the reversed-Z depth buffer). For a froxel ray of unit direction viewDir, the
-// view-space depth grows by viewZPerUnit per unit of ray length.
+// view-space depth (view +X, forward) grows by viewZPerUnit per unit of ray length.
 float viewZPerUnitLength(GpuCameraData cam, float3 viewDir) {
-    return max(-mulMat4Dir(cam.view, viewDir).z, 1e-3);
+    return max(mulMat4Dir(cam.view, viewDir).x, 1e-3);
 }
 
 float sampleFroxelCsmShadow(float3 posCamRel, float linearDepth, VolumetricFogParams p) {
@@ -150,15 +152,21 @@ void csVolumetricInject(uint3 tid : SV_DispatchThreadID) {
     float baseDensity = max(p.fogParams.x, 0.0);
     float heightFalloff = max(p.fogParams.y, 0.0);
     float baseH = p.fogParams.w;
-    float hDelta = max(0.0, posCamRel.y - baseH); // both camera-relative
-    float noiseMod = 0.75 + 0.5 * fbm3D(posCamRel * 0.12 + float3(1.7, 0.4, 2.3));
-    float sigmaT = baseDensity * exp(-hDelta * heightFalloff) * noiseMod;
+    float hDelta = max(0.0, posCamRel.z - baseH); // both camera-relative, along up (+Z)
+    // Noise frequency 0.12 per metre, sampled in the former Y-up axes (same noise field as before)
+    float noiseMod =
+        0.75 + 0.5 * fbm3D(cyngineToYUp(posCamRel) * (0.12 * kMetresPerUnit) + float3(1.7, 0.4, 2.3));
+    // fogParams densities are per cm (hDelta * heightFalloff is unitless); the froxel grid stores
+    // sigmaT and the inscattering per METRE (RGBA16F precision, same values as before the switch
+    // to centimetres) and the accumulation pass integrates over ray lengths in metres.
+    float sigmaT = baseDensity * exp(-hDelta * heightFalloff) * noiseMod * kUnitsPerMetre;
 
     float3 sunDir = normalize(sky.sunDirAndIntensity.xyz);
     float sunVis = 1.0;
     if (sigmaT > 1e-5 && (p.flags & 1u) != 0u) {
         if (p.tlasIndex != 0xFFFFFFFFu) {
-            sunVis = traceShadowRay(p.tlasIndex, posCamRel, sunDir, 0.05, 500.0, p.rtMeshes,
+            sunVis = traceShadowRay(p.tlasIndex, posCamRel, sunDir, 0.05 * kUnitsPerMetre,
+                                    500.0 * kUnitsPerMetre, p.rtMeshes,
                                     p.rtInstances, p.materials)
                          ? 0.0
                          : 1.0;
@@ -171,7 +179,7 @@ void csVolumetricInject(uint3 tid : SV_DispatchThreadID) {
 
     float phase = henyeyGreensteinPhase(dot(viewDir, sunDir), clamp(p.fogParams.z, -0.8, 0.92));
     float3 sunRad = float3(1.0, 0.95, 0.86) * max(sky.sunDirAndIntensity.w, 0.0) * 2.4;
-    float3 ambSky = evaluateSkyAmbientIrradiance(float3(0.0, 1.0, 0.0), sky) * 0.25;
+    float3 ambSky = evaluateSkyAmbientIrradiance(kWorldUp, sky) * 0.25;
     float3 inscatter = sigmaT * (sunRad * sunVis * phase + ambSky * (1.0 / (4.0 * kPi)));
 
     RWTexture2D<float4> outScatter =
@@ -206,7 +214,8 @@ void csVolumetricAccumulate(uint3 tid : SV_DispatchThreadID) {
     for (uint s = 0u; s < p.froxelSlices; ++s) {
         float z0 = sliceToDepth(float(s) / float(p.froxelSlices), nearZ, farZ);
         float z1 = sliceToDepth(float(s + 1u) / float(p.froxelSlices), nearZ, farZ);
-        float ds = max((z1 - z0) * invCos, 1e-4); // ray length through the slice
+        // Ray length through the slice, in metres (sigmaT is stored per metre)
+        float ds = max((z1 - z0) * invCos * kMetresPerUnit, 1e-4);
 
         uint2 coord = uint2(tid.x, s * p.froxelH + tid.y);
         float4 val = scatterTex.Load(int3(int(coord.x), int(coord.y), 0));
