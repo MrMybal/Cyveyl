@@ -5,16 +5,16 @@ description: Keep double-precision world positions, budget geometry pages and co
 section: Rendering
 parent: rendering
 order: 6
-revision: 1
+revision: 2
 previous: render-graph
 next: integration
 ---
 
 ## Keep world positions in double precision {#coordinates}
 
-Use Cyprisme `WorldPos` and `SectorCoord` for the scene and camera. Instances, lights and planetary bodies retain double-precision world coordinates. During scene synchronization, the CPU subtracts the camera position before uploading floating-point camera-relative positions. Avoid converting absolute world positions to float in application code.
+Cyveyl works in Cyngine's frame: +X forward, +Y right, +Z up, left-handed, and one unit is one centimetre. Use CySkalyr's `DVec3` and `SectorCoord` for the scene and camera. Instances, lights and planetary bodies retain double-precision world coordinates. During scene synchronization, the CPU subtracts the camera position before uploading floating-point camera-relative positions. Avoid converting absolute world positions to float in application code.
 
-The camera uses an infinite reversed-Z projection. Keep the same coordinate and projection conventions when supplying transforms or composing another viewport. Reset history after teleporting the camera.
+The camera's view space is its own frame (depth along +X) with an infinite reversed-Z projection, and front faces are clockwise. Keep the same coordinate and projection conventions when supplying transforms or composing another viewport. Reset history after teleporting the camera.
 
 ## Budget virtualized geometry {#streaming}
 

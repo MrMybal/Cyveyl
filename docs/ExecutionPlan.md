@@ -50,7 +50,7 @@
 * Consomme les headers partagés `cyprisme/shared/*.h` et `shaders/cyprisme/CyprismeShared.slang` (`GpuMeshlet`, `GpuClusterGroup`, `GpuDagNode`, `GpuPositionQuantized`, `GpuVertexAttribQuantized`, `GpuSkinWeights`, `GpuMeshletSkinInfo`).
 * Consomme `cyprisme::PageStreamer` pour streamer les pages DAG compressées vers des pools VRAM bindless.
 * Consomme `cyprisme::rt::BlasBuildDesc`, `ClusterGroupBlasDesc`, `ClusterAccelerationDesc` (CLAS) et `DynamicBlasRefitDesc` pour piloter la construction et le refit des structures d'accélération Vulkan.
-* Consomme `cyprisme::WorldPos` / `SectorCoord` / `toCameraRelative` pour garantir la cohérence LWC entre géométrie, rendu et physique.
+* Utilise `cyskalyr::DVec3` / `SectorCoord` / `toCameraRelative` (CySkalyr) pour garantir la cohérence LWC entre géométrie, rendu et physique ; repère et unité de Cyngine (+X avant, +Y droite, +Z haut, main gauche, centimètres), voir `docs/CyngineFrameMigration.md`.
 
 ---
 
@@ -107,7 +107,7 @@ Cyveyl/
 │       ├── shader/
 │       │   └── ShaderSystem.h         # Chargement SPIR-V + Hot-Reload Slang optionnel
 │       ├── scene/
-│       │   ├── Camera.h               # WorldPos LWC, Reversed-Z, jitter TAA/PT, frustum
+│       │   ├── Camera.h               # Position LWC (DVec3), Reversed-Z, jitter TAA/PT, frustum
 │       │   ├── GpuScene.h             # Instances, transforms camera-relative, streaming Cyprisme
 │       │   ├── Lights.h               # Ponctuelles, directionnelles, émissifs, envmap/sky
 │       │   └── Material.h             # OpenPBRParams + descripteurs Slabs / Layered materials
@@ -229,7 +229,7 @@ Cyveyl/
 | **Post-Process** | Auto-Exposure + Bloom + **AgX** | Auto-Exposure + Bloom + **AgX** | Auto-Exposure + Bloom + **AgX** |
 
 ### 5.5 Grands Mondes (LWC) & Rendu Multi-Échelle
-* **Camera-Relative Rendering** : la caméra GPU est toujours à `(0, 0, 0)`. Toutes les matrices d'instances envoyées aux buffers GPU et au TLAS sont calculées sur CPU en `double` (`WorldPos - CameraPos`) puis converties en `float`.
+* **Camera-Relative Rendering** : la caméra GPU est toujours à `(0, 0, 0)`. Toutes les matrices d'instances envoyées aux buffers GPU et au TLAS sont calculées sur CPU en `double` (position monde − position caméra, `cyskalyr::toCameraRelative`) puis converties en `float`.
 * **Reversed-Z** (`near = 1.0`, `far = 0.0` avec projection infinie) sur toutes les passes raster et le Hi-Z.
 * **Rendu Multi-Échelle** :
   1. **Couche Spatiale / Planétaire** *(50 km → millions de km)* : rendu des planètes, anneaux, étoiles et atmosphères volumétriques physiques (Hillaire sky-atmosphere) à échelle réduite (ex. `1:10 000`) ou analytique.
@@ -264,7 +264,7 @@ Afin de conserver le cœur de **Cyveyl** strictement agnostique (aucun code VFX,
 ### Jalon 1 — Intégration `Cyprisme::Runtime` & Visibility Buffer (Mode Raster Base)
 * *(Prérequis : `Cyprisme` Jalon 2+ disponible.)*
 * [x] Brancher `find_package(Cyprisme CONFIG REQUIRED)` et `shaders/cyprisme/CyprismeShared.slang`.
-* [x] Implémenter `scene/Camera.h` (LWC `WorldPos` + Reversed-Z + Motion Vectors) et `scene/GpuScene.h` (upload meshlets & pages `Cyprisme`, matrices camera-relative).
+* [x] Implémenter `scene/Camera.h` (position LWC + Reversed-Z + Motion Vectors) et `scene/GpuScene.h` (upload meshlets & pages `Cyprisme`, matrices camera-relative).
 * [x] Implémenter le pipeline Visibility Buffer clusterisé : `ClusterCull.slang` (Frustum + Normal Cone + Hi-Z 2-pass occlusion culling) + `VisibilityBuffer.slang` (Mesh Shaders + fallback Compute/Indirect) + vues debug (couleurs Meshlets, niveaux DAG).
 * **Validation** : rendu headless de scènes `Cyprisme` + vérification visuelle des meshlets et du culling (`VisibilityBufferRegression.cpp`).
 

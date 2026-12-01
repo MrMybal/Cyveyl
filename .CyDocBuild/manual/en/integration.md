@@ -4,14 +4,14 @@ title: Embed Cyveyl in an application
 description: Link the SDK, initialize a renderer and manage an offscreen or swapchain target.
 section: Integration
 order: 7
-revision: 1
+revision: 2
 previous: large-worlds
 next: api
 ---
 
 ## Link the installed package {#cmake}
 
-Configure your application with `CMAKE_PREFIX_PATH` containing the installed Cyprisme and Cyveyl prefixes. Both packages must match your compiler, architecture and configuration.
+Configure your application with `CMAKE_PREFIX_PATH` containing the installed CySokl, CySkalyr, Cyprisme and Cyveyl prefixes. All of them must match your compiler, architecture and configuration, and CySkalyr and CySokl must be the same flavour (both static or both shared).
 
 ```cmake
 find_package(Cyveyl CONFIG REQUIRED)

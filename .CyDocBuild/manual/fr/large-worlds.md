@@ -5,16 +5,16 @@ description: Conserver les positions en double précision, budgéter les pages e
 section: Rendu
 parent: rendering
 order: 6
-sourceRevision: 1
+sourceRevision: 2
 previous: render-graph
 next: integration
 ---
 
 ## Conserver les positions en double précision {#coordinates}
 
-Utilisez `WorldPos` et `SectorCoord` de Cyprisme pour la scène et la caméra. Les instances, les lumières et les corps planétaires conservent leurs coordonnées du monde en double précision. Lors de la synchronisation, le CPU soustrait la position de la caméra avant d'envoyer des positions flottantes relatives à celle-ci. Évitez de convertir les positions absolues du monde en float dans le code de l'application.
+Cyveyl travaille dans le repère de Cyngine : +X devant, +Y à droite, +Z en haut, main gauche, et une unité vaut un centimètre. Utilisez `DVec3` et `SectorCoord` de CySkalyr pour la scène et la caméra. Les instances, les lumières et les corps planétaires conservent leurs coordonnées du monde en double précision. Lors de la synchronisation, le CPU soustrait la position de la caméra avant d'envoyer des positions flottantes relatives à celle-ci. Évitez de convertir les positions absolues du monde en float dans le code de l'application.
 
-La caméra utilise une projection reversed-Z infinie. Conservez les mêmes conventions de coordonnées et de projection pour fournir des transformations ou composer une autre vue. Réinitialisez l'historique après une téléportation de la caméra.
+L'espace de vue de la caméra est son propre repère (profondeur selon +X), avec une projection reversed-Z infinie, et les faces avant sont dans le sens horaire. Conservez les mêmes conventions de coordonnées et de projection pour fournir des transformations ou composer une autre vue. Réinitialisez l'historique après une téléportation de la caméra.
 
 ## Budgéter la géométrie virtualisée {#streaming}
 

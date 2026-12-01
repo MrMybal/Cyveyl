@@ -4,7 +4,7 @@ title: Cyveyl
 description: Un moteur Vulkan modulaire pour applications C++ et vues intégrées.
 section: Guides
 order: 0
-sourceRevision: 1
+sourceRevision: 2
 next: quickstart
 ---
 
@@ -12,7 +12,7 @@ next: quickstart
 
 Cyveyl est un moteur de rendu C++20 pour les applications qui ont besoin d'une vue hors écran ou d'une swapchain Vulkan. Il associe une interface de rendu indépendante du backend, un graphe de rendu, la géométrie virtualisée Cyprisme et un modèle de matériau OpenPBR partagé. Vous pouvez afficher une scène en rastérisation, en éclairage hybride, en path tracing temps réel ou en path tracing progressif hors ligne.
 
-Cette distribution des sources porte la version **0.1.0**, sous licence MIT. Elle ne contient pas d'installateur autonome. Compilez les bibliothèques et le sandbox facultatif avec votre compilateur local, une installation Cyprisme et les outils Slang.
+Cette distribution des sources porte la version **2.0.0**, sous licence MIT. Elle ne contient pas d'installateur autonome. Compilez les bibliothèques et le sandbox facultatif avec votre compilateur local, des installations de CySokl 0.2, CySkalyr 0.10 et Cyprisme 0.5, et les outils Slang.
 
 ## Commencer {#getting-started}
 

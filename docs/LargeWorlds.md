@@ -1,14 +1,15 @@
 # Cyveyl Large World Coordinates (LWC), Multi-Scale Rendering & Virtualized Streaming
 
-## 1. Camera-Relative Large World Coordinates (`10^8 km` / `1e11 m`)
-- All scene transforms (`InstanceDesc::worldPos`, `LightDesc::worldPos`, `PlanetaryBodyDesc::worldPos`) and camera coordinates (`Camera::worldPosition()` / `cyprisme::SectorCoord`) are maintained in `double` precision (`f64`).
-- On every frame (`GpuScene::syncToGpu` & `RtScene::syncFromScene`), positions are converted to camera-relative `float3` via `cyprisme::toCameraRelative(entityPos, cameraPos)`.
+## 1. Camera-Relative Large World Coordinates (`10^8 km` / `1e13 cm`)
+- Cyngine's frame and unit: +X forward, +Y right, +Z up, left-handed, 1 unit = 1 cm (see [`CyngineFrameMigration.md`](CyngineFrameMigration.md)).
+- All scene transforms (`InstanceDesc::worldPos`, `LightDesc::worldPos`, `PlanetaryBodyDesc::worldPos`) and camera coordinates (`Camera::worldPosition()` / `cyskalyr::SectorCoord`) are `cyskalyr::DVec3` (`f64`).
+- On every frame (`GpuScene::syncToGpu` & `RtScene::syncFromScene`), positions are converted to camera-relative `float3` via `cyskalyr::toCameraRelative(entityPos, cameraPos)` (subtracted in `f64`, rounded once to `f32`).
 - The GPU camera always resides at `(0, 0, 0)` with an infinite **Reversed-Z** projection (`near -> 1.0`, `far -> 0.0`).
-- Validated by `StreamingAndLwcRegression.cpp`: rendering at `10^8 km` (`{1e11, -5e10, 8e10}` m) matches origin `(0, 0, 0)` at **72.79 dB PSNR** (zero visible jitter).
+- Validated by `StreamingAndLwcRegression.cpp`: rendering at `10^8 km` (`1e13` cm) matches the same scene at the origin (raster 71.37 dB PSNR, hybrid ray-traced 35.13 dB: stochastic lighting; zero visible jitter).
 
 ## 2. Multi-Scale Planetary & Orbital Composition (`SkyAndMultiScale.slang`)
 - `GpuScene::setPlanetaryBody(PlanetaryBodyDesc)` tracks Earth-sized or larger planetary bodies in `double` precision.
-- Inside `SkyAndMultiScale.slang`, orbital ray-sphere intersections and 12-step Rayleigh + Mie atmospheric scattering operate in **kilometers** (`* 1e-3`) so planets millions of kilometers wide compose seamlessly behind 1:1 local scenes without float32 overflow or Z-fighting.
+- Inside `SkyAndMultiScale.slang`, orbital ray-sphere intersections and 12-step Rayleigh + Mie atmospheric scattering operate in **kilometers** (`kKilometresPerUnit`, `common/Units.slang`) so planets millions of kilometers wide compose seamlessly behind 1:1 local scenes without float32 overflow or Z-fighting.
 
 ## 3. Virtualized DAG Streaming (`StreamingManager` + `DagCutGpu.slang`)
 - Connects directly to `cyprisme::selectDagCut` (zero-allocation scratch buffers) and `cyprisme::PageStreamer` under a strict VRAM byte budget.

@@ -4,14 +4,14 @@ title: Intégrer Cyveyl à une application
 description: Lier le SDK, initialiser le moteur et gérer une cible hors écran ou une swapchain.
 section: Intégration
 order: 7
-sourceRevision: 1
+sourceRevision: 2
 previous: large-worlds
 next: api
 ---
 
 ## Lier le paquet installé {#cmake}
 
-Configurez votre application avec un `CMAKE_PREFIX_PATH` contenant les préfixes d'installation de Cyprisme et Cyveyl. Les deux paquets doivent correspondre à votre compilateur, votre architecture et votre configuration.
+Configurez votre application avec un `CMAKE_PREFIX_PATH` contenant les préfixes d'installation de CySokl, CySkalyr, Cyprisme et Cyveyl. Tous doivent correspondre à votre compilateur, votre architecture et votre configuration, et CySkalyr et CySokl doivent être de la même variante (statiques ou partagés tous les deux).
 
 ```cmake
 find_package(Cyveyl CONFIG REQUIRED)

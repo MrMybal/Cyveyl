@@ -31,4 +31,4 @@ The Vulkan backend requires only the Vulkan 1.3 baseline (`Dynamic Rendering`, `
 - `VK_EXT_descriptor_buffer` → capability probe only (the extension is not enabled; the bindless heap uses descriptor sets with UPDATE_AFTER_BIND where supported).
 
 ## 4. Zero-Duplication `Cyprisme::Runtime` Contract
-Cyveyl consumes `Cyprisme::Runtime` directly for meshlets, quantized vertex streams, Cluster DAG streaming (`PageStreamer` + `selectDagCut`), skeletal skinning (`GpuSkinWeights`), RT acceleration descriptors (`buildBlasBuildDesc`, `buildClusterGroupBlasDescs`, `buildClusterAccelerationDescs`, `buildDynamicBlasRefitDesc`), and LWC math (`WorldPos`, `SectorCoord`, `toCameraRelative`).
+Cyveyl consumes `Cyprisme::Runtime` directly for meshlets, quantized vertex streams, Cluster DAG streaming (`PageStreamer` + `selectDagCut`), skeletal skinning (`GpuSkinWeights`), RT acceleration descriptors (`buildBlasBuildDesc`, `buildClusterGroupBlasDescs`, `buildClusterAccelerationDescs`, `buildDynamicBlasRefitDesc`), Every vector, matrix and large-world type (`DVec3`, `SectorCoord`, `toCameraRelative`) comes from CySkalyr; base types from CySokl.

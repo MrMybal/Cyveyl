@@ -8,7 +8,6 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace {
@@ -482,13 +481,20 @@ int main() {
                          initHot.status().message.c_str());
         }
 
-        // Advance file write time & modify shader source
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        // Modify the shader source, then move its write time two seconds past the registered one:
+        // a short sleep alone left the same time stamp now and then (1 failure in 61 Linux runs).
+        std::error_code timeEc;
+        const auto registeredTime = std::filesystem::last_write_time(tmpShader, timeEc);
         {
             std::ofstream ofs(tmpShader, std::ios::binary);
             ofs << "[shader(\"compute\")][numthreads(4,1,1)] void csHot(uint3 id : "
                    "SV_DispatchThreadID) {}\n";
         }
+        if (!timeEc) {
+            std::filesystem::last_write_time(tmpShader, registeredTime + std::chrono::seconds(2),
+                                             timeEc);
+        }
+        CYVEYL_CHECK(!timeEc);
         auto pollRes = shaderSys.pollHotReload();
         CYVEYL_CHECK(pollRes.hasValue() && pollRes.value() == 1u);
         CYVEYL_CHECK(reloadCallbackFired && reloadedHandle.valid());
