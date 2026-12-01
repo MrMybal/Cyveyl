@@ -14,6 +14,9 @@ if(NOT ANDROID_NDK OR NOT EXISTS "${ANDROID_NDK}/build/cmake/android.toolchain.c
         "Cyveyl Android toolchain requires ANDROID_NDK_HOME (or -DANDROID_NDK=...) pointing to a local Android NDK.")
 endif()
 
+# try_compile projects re-read this file without the -D cache: forward the NDK path to them.
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES ANDROID_NDK)
+
 set(ANDROID_ABI "arm64-v8a" CACHE STRING "Android ABI")
 set(ANDROID_PLATFORM "android-33" CACHE STRING "Android API level (Vulkan 1.3+)")
 set(ANDROID_STL "c++_static" CACHE STRING "Android C++ STL")

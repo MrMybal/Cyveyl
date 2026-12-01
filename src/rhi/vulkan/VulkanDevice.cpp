@@ -2762,7 +2762,7 @@ Result<u64> VulkanDevice::ensureAsScratchLocked(u64 sizeBytes) {
             asScratchBuffer_ = {};
             asScratchCapacity_ = 0ull;
         }
-        const u64 capacity = alignUp(std::max(needed, 1024ull * 1024ull), 64ull * 1024ull);
+        const u64 capacity = alignUp(std::max<u64>(needed, 1024ull * 1024ull), 64ull * 1024ull);
         BufferDesc desc{};
         desc.size = capacity;
         desc.usage = BufferUsage::Storage | BufferUsage::ShaderDeviceAddress;
