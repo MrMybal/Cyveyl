@@ -12,7 +12,7 @@ struct VisBufferPushConstants {
     GpuVisibleCluster* visibleClusters;
     GpuMaterial* materials;
     uint passMode; // 0 = all, 1 = opaque only, 2 = translucent/transmissive only
-    uint pad0;
+    uint opaqueDepthSampledIndex; // passMode 2: opaque reversed-Z depth (bindless sampled index)
 };
 
 [[vk::push_constant]]
@@ -107,6 +107,19 @@ void msVisBuffer(
     }
 }
 
+// Translucent pass: its own depth buffer keeps the nearest translucent fragment; fragments behind
+// the opaque surface (reversed Z: a smaller depth is farther) are rejected here.
+void discardIfBehindOpaque(float4 fragPos) {
+    if (pc.passMode != 2u) {
+        return;
+    }
+    Texture2D<float4> opaqueDepth = gSampledTextures[NonUniformResourceIndex(pc.opaqueDepthSampledIndex)];
+    float opaqueZ = opaqueDepth.Load(int3(int(fragPos.x), int(fragPos.y), 0)).x;
+    if (fragPos.z < opaqueZ) {
+        discard;
+    }
+}
+
 void discardIfAlphaMasked(uint materialIndex, float2 uv) {
     GpuMaterial mat = pc.materials[materialIndex];
     bool isTransmissive = (mat.diffuseAndSubsurface.y > 0.01) || ((mat.surfaceFlags & 4u) != 0u);
@@ -124,12 +137,14 @@ void discardIfAlphaMasked(uint materialIndex, float2 uv) {
 
 [shader("fragment")]
 uint fsVisBuffer(VisVsOut input) : SV_Target0 {
+    discardIfBehindOpaque(input.position);
     discardIfAlphaMasked(input.materialIndex, input.uv);
     return input.visId;
 }
 
 [shader("fragment")]
 uint fsVisBufferMesh(VisMeshVertOut vIn, uint primId : SV_PrimitiveID) : SV_Target0 {
+    discardIfBehindOpaque(vIn.position);
     discardIfAlphaMasked(vIn.materialIndex, vIn.uv);
     return ((vIn.clusterIdx << 8u) | (primId & 0xFFu)) + 1u;
 }

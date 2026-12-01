@@ -346,6 +346,130 @@ int main() {
         CYVEYL_CHECK(meshNoHiz.distinctMeshletColors == indirectNoHiz.distinctMeshletColors);
     }
 
+    // The translucent visibility pass keeps the NEAREST translucent fragment whatever the drawing
+    // order. Two glass spheres on the view axis, added in both orders: no pixel may show the far
+    // sphere (the near one covers it entirely on screen), and every pixel of the near sphere must
+    // come from its hemisphere facing the camera. Both used to fail: the fragment drawn last won.
+    for (u32 pass = 0u; pass < 4u; ++pass) {
+        const bool useMesh = (pass & 1u) != 0u;
+        const bool farFirst = (pass & 2u) != 0u;
+        if (useMesh && !visPipeline.supportsMeshShaders()) {
+            continue;
+        }
+        scene::GpuScene glassScene(*device);
+        auto glassMesh = glassScene.uploadAsset(sphereCooked.value().asset, "GlassSphere");
+        CYVEYL_CHECK(glassMesh.hasValue());
+        const u32 glass = glassScene.addMaterial(
+            scene::MaterialBuilder{}.baseColor(0.2f, 0.8f, 0.9f).transmission(1.0f).build());
+        // Camera at x = -500 (relative to kLwcOffset) looking down +X: the near sphere is 350 cm
+        // away, the far one 600 cm away (same radius, so it projects inside the near one).
+        const f64 centreX[2] = {farFirst ? 100.0 : -150.0, farFirst ? -150.0 : 100.0};
+        const u32 nearInstance = farFirst ? 1u : 0u;
+        for (const f64 x : centreX) {
+            scene::InstanceDesc glassDesc{};
+            glassDesc.mesh = glassMesh.value();
+            glassDesc.worldPos = {-kLwcOffset + x, kLwcOffset, 0.0};
+            glassDesc.materialIndex = glass;
+            CYVEYL_CHECK(glassScene.addInstance(glassDesc).hasValue());
+        }
+
+        cam.beginFrame(10u + pass);
+        CYVEYL_CHECK(glassScene.syncToGpu(cam, visPipeline.hizMipCount()).isOk());
+        renderer::VisibilityBufferSettings vs{};
+        vs.enableFrustumCull = true;
+        vs.enableNormalConeCull = false; // far hemispheres are drawn too
+        vs.enableHizOcclusionCull = false;
+        vs.preferMeshShaders = useMesh;
+        vs.passMode = 1u; // opaque only, as the renderer does with screen-space refraction
+        visPipeline.invalidateHizHistory();
+
+        graph::RenderGraph rg;
+        renderer::VisibilityPassOutputs vo{};
+        CYVEYL_CHECK(visPipeline.addPasses(rg, glassScene, {kWidth, kHeight}, vs, vo).isOk());
+        graph::RgTextureHandle transVis{};
+        visPipeline.addTranslucentPass(rg, glassScene, vo, {kWidth, kHeight}, transVis);
+
+        const u64 clusterBytes =
+            static_cast<u64>(glassScene.totalClusterTasks()) * sizeof(scene::GpuVisibleCluster);
+        rhi::BufferDesc rbClDesc = rbCntDesc;
+        rbClDesc.size = clusterBytes;
+        auto rbClBuf = device->createBuffer(rbClDesc).takeValue();
+        const auto rgRbVis = rg.importBuffer("RbTransVis", rbVisBuf, rbVisDesc);
+        const auto rgRbCl = rg.importBuffer("RbClusters", rbClBuf, rbClDesc);
+        rg.addPass(
+            "ReadbackTranslucentVis", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                b.readTransferTexture(transVis);
+                b.readBuffer(vo.visibleClusters, rhi::PipelineStage::Transfer,
+                             rhi::AccessFlags::TransferRead);
+                b.writeBuffer(rgRbVis, rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite);
+                b.writeBuffer(rgRbCl, rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite);
+            },
+            [&](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+                rhi::BufferTextureCopyRegion reg{};
+                reg.textureExtent = {kWidth, kHeight, 1u};
+                cmd.copyTextureToBuffer(ctx.texture(transVis), rhi::TextureLayout::TransferSrc,
+                                        ctx.buffer(rgRbVis), reg);
+                cmd.copyBuffer(ctx.buffer(vo.visibleClusters), ctx.buffer(rgRbCl), clusterBytes);
+            });
+        CYVEYL_CHECK(rg.compile(device.get()).isOk());
+        auto cmdRes = device->beginCommandList(rhi::QueueType::Graphics);
+        auto allocs = rg.execute(*device, *cmdRes.value());
+        CYVEYL_CHECK(allocs.hasValue());
+        CYVEYL_CHECK(device->submitAndWait(cmdRes.takeValue()).isOk());
+        if (allocs) {
+            allocs.value().release(*device);
+        }
+
+        // Flattened meshlet order of the uploaded mesh: asset pages in order.
+        const auto& asset = sphereCooked.value().asset;
+        std::vector<std::pair<usize, u32>> meshletOf;
+        for (usize ps = 0u; ps < asset.pages.size(); ++ps) {
+            for (u32 lm = 0u; lm < static_cast<u32>(asset.pages[ps].meshlets.size()); ++lm) {
+                meshletOf.push_back({ps, lm});
+            }
+        }
+        const auto* vis = static_cast<const u32*>(device->bufferInfo(rbVisBuf).value().mappedData);
+        const auto* clusters = static_cast<const scene::GpuVisibleCluster*>(
+            device->bufferInfo(rbClBuf).value().mappedData);
+        const cyskalyr::Vec3 camLocal{-350.0f, 0.0f, 0.0f}; // camera - near sphere centre
+        u32 covered = 0u;
+        u32 farSphere = 0u;
+        u32 farSide = 0u;
+        for (u32 i = 0u; i < kWidth * kHeight; ++i) {
+            if (vis[i] == 0u) {
+                continue;
+            }
+            ++covered;
+            const u32 packed = vis[i] - 1u;
+            const auto& vc = clusters[packed >> 8u];
+            if (vc.instanceIndex != nearInstance || vc.meshletIndex >= meshletOf.size()) {
+                ++farSphere;
+                continue;
+            }
+            const auto& page = asset.pages[meshletOf[vc.meshletIndex].first];
+            const auto& m = page.meshlets[meshletOf[vc.meshletIndex].second];
+            cyskalyr::Vec3 p[3];
+            for (u32 c = 0u; c < 3u; ++c) {
+                const u8 local = page.meshletTriangles[m.triangleOffset + (packed & 0xFFu) * 3u + c];
+                p[c] = asset.decodePosition(page, page.meshletVertices[m.vertexOffset + local]);
+            }
+            // Front faces: cross(b - a, c - a) points out of the surface.
+            if (cyskalyr::dot(cyskalyr::cross(p[1] - p[0], p[2] - p[0]), camLocal - p[0]) <= 0.0f) {
+                ++farSide;
+            }
+        }
+        std::printf("[INFO] Translucent visibility (%s, %s first): covered=%u far-sphere=%u "
+                    "far-side=%u\n",
+                    useMesh ? "mesh shaders" : "indirect", farFirst ? "far" : "near", covered,
+                    farSphere, farSide);
+        CYVEYL_CHECK(covered > 1000u);
+        CYVEYL_CHECK(farSphere == 0u);
+        CYVEYL_CHECK(farSide == 0u);
+        device->destroyBuffer(rbClBuf);
+        glassScene.clear();
+    }
+
     // Cleanup & assert 0 Vulkan Validation Layer errors/warnings
     device->destroyTexture(debugOutTex);
     device->destroyBuffer(rbImgBuf);

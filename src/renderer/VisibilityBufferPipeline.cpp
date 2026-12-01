@@ -90,7 +90,9 @@ struct VisBufferPushConstants {
     u64 visibleClustersAddr = 0ull;
     u64 materialsAddr = 0ull;
     u32 passMode = 0u;
-    u32 pad0 = 0u;
+    // Translucent pass (passMode 2): bindless index of the opaque depth, tested in the fragment
+    // shader so that the pass can keep the NEAREST translucent fragment in its own depth buffer.
+    u32 opaqueDepthSampledIndex = 0u;
 };
 
 struct alignas(16) GpuPickResultData {
@@ -280,8 +282,10 @@ Status VisibilityBufferPipeline::initialize(rhi::Device& device, shader::ShaderS
     }
     indirectVisPipeline_ = gpInd.value();
 
+    // Translucent pipelines write their own depth buffer: the nearest translucent fragment wins,
+    // whatever the drawing order (the opaque depth is tested in the fragment shader).
     rhi::GraphicsPipelineDesc transDesc = gfxDesc;
-    transDesc.depthWriteEnable = false;
+    transDesc.depthWriteEnable = true;
     transDesc.debugName = "Cyveyl.Pipeline.VisBufferTranslucentIndirect";
     auto gpTransInd = device_->createGraphicsPipeline(transDesc);
     if (!gpTransInd) {
@@ -309,7 +313,7 @@ Status VisibilityBufferPipeline::initialize(rhi::Device& device, shader::ShaderS
                 meshPipeline_ = meshVisPipeline_;
             }
             rhi::GraphicsPipelineDesc transMeshDesc = meshDesc;
-            transMeshDesc.depthWriteEnable = false;
+            transMeshDesc.depthWriteEnable = true;
             transMeshDesc.debugName = "Cyveyl.Pipeline.VisBufferTranslucentMesh";
             if (auto gpTransMesh = device_->createGraphicsPipeline(transMeshDesc)) {
                 translucentMeshVisPipeline_ = gpTransMesh.value();
@@ -344,7 +348,7 @@ Status VisibilityBufferPipeline::initialize(rhi::Device& device, shader::ShaderS
 
     auto bVis = makeBuf(static_cast<u64>(maxClusters_) * sizeof(scene::GpuVisibleCluster),
                         rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
-                            rhi::BufferUsage::TransferDst,
+                            rhi::BufferUsage::TransferDst | rhi::BufferUsage::TransferSrc,
                         rhi::MemoryUsage::GpuOnly, "Cyveyl.VisibleClusters");
     auto bDraw = makeBuf(static_cast<u64>(maxClusters_) * 16ull,
                          rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect |
@@ -1278,8 +1282,14 @@ void VisibilityBufferPipeline::addTranslucentPass(graph::RenderGraph& rg,
     rhi::TextureDesc visDesc{};
     visDesc.extent = {viewport.width, viewport.height, 1u};
     visDesc.format = rhi::Format::R32_UINT;
-    visDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
+    visDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled |
+                    rhi::TextureUsage::TransferSrc;
     outTranslucentVisBuffer = rg.createTexture("TranslucentVisibilityBuffer", visDesc);
+    rhi::TextureDesc transDepthDesc{};
+    transDepthDesc.extent = {viewport.width, viewport.height, 1u};
+    transDepthDesc.format = rhi::Format::D32_FLOAT;
+    transDepthDesc.usage = rhi::TextureUsage::DepthStencilAttachment;
+    const auto rgTransDepth = rg.createTexture("TranslucentDepthReversedZ", transDepthDesc);
 
     // Reuse the handles imported by addCullAndRasterPasses(): importing the same buffers again
     // under another name would hide the two-pass re-test writes from the dependency tracker.
@@ -1307,16 +1317,13 @@ void VisibilityBufferPipeline::addTranslucentPass(graph::RenderGraph& rg,
                          rhi::AccessFlags::IndirectCommandRead);
             b.readBuffer(rgMeshArgs, rhi::PipelineStage::DrawIndirect,
                          rhi::AccessFlags::IndirectCommandRead);
-            b.readTexture(opaqueVisOut.depthBuffer,
-                          rhi::PipelineStage::EarlyFragmentTests |
-                              rhi::PipelineStage::LateFragmentTests,
-                          rhi::AccessFlags::DepthStencilRead,
-                          rhi::TextureLayout::DepthStencilReadOnly);
+            b.readSampledTexture(opaqueVisOut.depthBuffer, rhi::PipelineStage::FragmentShader);
+            b.writeDepthAttachment(rgTransDepth);
             b.writeColorAttachment(outTranslucentVisBuffer);
         },
         [this, sceneBufs, viewport, useMesh, transVisHandle = outTranslucentVisBuffer,
-         depthHandle = opaqueVisOut.depthBuffer](const graph::RenderGraphContext& ctx,
-                                                 rhi::CommandList& cmd) {
+         opaqueDepthHandle = opaqueVisOut.depthBuffer,
+         depthHandle = rgTransDepth](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
             rhi::RenderingAttachment colorAtt{};
             colorAtt.texture = ctx.texture(transVisHandle);
             colorAtt.layout = rhi::TextureLayout::ColorAttachment;
@@ -1326,9 +1333,10 @@ void VisibilityBufferPipeline::addTranslucentPass(graph::RenderGraph& rg,
 
             rhi::RenderingAttachment depthAtt{};
             depthAtt.texture = ctx.texture(depthHandle);
-            depthAtt.layout = rhi::TextureLayout::DepthStencilReadOnly;
-            depthAtt.loadOp = rhi::LoadOp::Load;
-            depthAtt.storeOp = rhi::StoreOp::Store;
+            depthAtt.layout = rhi::TextureLayout::DepthStencilAttachment;
+            depthAtt.loadOp = rhi::LoadOp::Clear;
+            depthAtt.storeOp = rhi::StoreOp::DontCare;
+            depthAtt.clearDepthStencil = {0.0f, 0u}; // reversed Z: far
 
             rhi::RenderingInfo ri{};
             ri.renderArea = {{0, 0}, viewport};
@@ -1348,6 +1356,8 @@ void VisibilityBufferPipeline::addTranslucentPass(graph::RenderGraph& rg,
             pc.visibleClustersAddr = device_->getBufferDeviceAddress(visibleClustersBuf_);
             pc.materialsAddr = sceneBufs.materialsAddr;
             pc.passMode = 2u; // translucent/transmissive only
+            pc.opaqueDepthSampledIndex =
+                device_->textureInfo(ctx.texture(opaqueDepthHandle)).value().bindlessSampledIndex;
 
             if (useMesh) {
                 cmd.bindGraphicsPipeline(translucentMeshVisPipeline_);

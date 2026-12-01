@@ -158,8 +158,9 @@ public:
                      const VisibilityPassOutputs& visOut, Extent2D viewport, u32 pixelX,
                      u32 pixelY);
 
-    // Adds an ordered translucent/transmissive VisibilityBuffer pass (depth-tested against opaque
-    // depth without depth writes) for Screen-Space Refraction in Pure Raster mode.
+    // Adds the translucent/transmissive VisibilityBuffer pass for Screen-Space Refraction in Pure
+    // Raster mode: it keeps the NEAREST translucent fragment in front of the opaque depth, whatever
+    // the drawing order (its own depth buffer; the opaque depth is tested in the fragment shader).
     void addTranslucentPass(graph::RenderGraph& rg, const scene::GpuScene& scene,
                             const VisibilityPassOutputs& opaqueVisOut, Extent2D viewport,
                             graph::RgTextureHandle& outTranslucentVisBuffer);
