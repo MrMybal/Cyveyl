@@ -196,7 +196,8 @@ public float3 evaluatePhysicalSkyEx(float3 rayDir, GpuSkyParams sky, bool multiS
     float2 groundHitKm = intersectSphere(float3(0.0), dir, planetCenterKm, planetRKm);
 
     // Deep space starfield + sun disk when looking into space
-    float3 starCell = floor(dir * 240.0);
+    // Hashed in the former axes: the same star field as before.
+    float3 starCell = floor(cyngineToYUp(dir) * 240.0);
     float starHash = frac(sin(dot(starCell, float3(12.9898, 78.233, 37.719))) * 43758.5453);
     float starBright = smoothstep(0.996, 1.0, starHash) * 0.85;
     float3 spaceRadiance = float3(0.002, 0.003, 0.006) + float3(starBright);
