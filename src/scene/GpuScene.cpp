@@ -1,5 +1,7 @@
 #include "cyveyl/scene/GpuScene.h"
 
+#include "MeshletLod.h"
+
 #include <cyskalyr/extra/Half.h>
 
 #include <algorithm>
@@ -65,8 +67,10 @@ Status flattenAsset(const cyprisme::CyprismeAsset& asset, FlattenedMesh& out) {
     }
     const auto posMode = asset.quantization.positionMode;
     u32 minResidentLod = 0xFFFFFFFFu;
+    const auto lodLevels = detail::meshletLodLevels(asset);
 
-    for (const auto& page : asset.pages) {
+    for (usize pageSlot = 0u; pageSlot < asset.pages.size(); ++pageSlot) {
+        const auto& page = asset.pages[pageSlot];
         out.pageMeshletBase[page.pageIndex] = static_cast<u32>(out.meshlets.size());
         const u32 baseVertex =
             (posMode == cyprisme::PositionQuantizationMode::Float32)
@@ -103,13 +107,11 @@ Status flattenAsset(const cyprisme::CyprismeAsset& asset, FlattenedMesh& out) {
             out.attribs.resize(out.attribs.size() + page.vertexCount, def);
         }
 
-        for (auto m : page.meshlets) {
+        for (usize mi = 0u; mi < page.meshlets.size(); ++mi) {
+            auto m = page.meshlets[mi];
             m.vertexOffset += baseMeshletVertex;
             m.triangleOffset += baseMeshletTriangle;
-            u32 lod = page.lodMin;
-            if (m.groupIndex < asset.dagGroups.size()) {
-                lod = asset.dagGroups[m.groupIndex].lodLevel;
-            }
+            const u32 lod = lodLevels[pageSlot][mi];
             minResidentLod = std::min(minResidentLod, lod);
             out.meshlets.push_back(m);
             out.meshletLodLevels.push_back(lod);

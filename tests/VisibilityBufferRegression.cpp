@@ -304,6 +304,25 @@ int main() {
         indirectWithHiz.coveredPixels, indirectWithHiz.distinctMeshletColors);
 
     CYVEYL_CHECK(gpuScene.totalClusterTasks() > 0u);
+    // Without a DAG cut every instance draws exactly its LOD 0 meshlets, read from the DAG nodes as
+    // Cyprisme defines them: a coarser meshlet drawn with them would overlap the LOD 0 surface.
+    {
+        auto lod0Meshlets = [](const cyprisme::CyprismeAsset& a) {
+            u32 n = 0u;
+            for (const auto& node : a.dagNodes) {
+                n += node.lodLevel == 0u ? 1u : 0u;
+            }
+            return n;
+        };
+        const u32 sphereLod0 = lod0Meshlets(sphereCooked.value().asset);
+        const u32 wallLod0 = lod0Meshlets(wallCooked.value().asset);
+        std::printf("[INFO] LOD 0 meshlets: sphere=%u (of %llu), wall=%u\n", sphereLod0,
+                    static_cast<unsigned long long>(sphereCooked.value().asset.totalResidentMeshlets()),
+                    wallLod0);
+        CYVEYL_CHECK(sphereLod0 > 0u &&
+                     sphereLod0 < sphereCooked.value().asset.totalResidentMeshlets());
+        CYVEYL_CHECK(gpuScene.totalClusterTasks() == 3u * sphereLod0 + wallLod0);
+    }
     // Frustum + Normal Cone culling must cull at least the offscreen sphere + backfaces
     CYVEYL_CHECK(indirectNoHiz.visibleClusters > 0u &&
                  indirectNoHiz.visibleClusters < gpuScene.totalClusterTasks());

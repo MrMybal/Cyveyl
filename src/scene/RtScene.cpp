@@ -1,5 +1,7 @@
 #include "cyveyl/scene/RtScene.h"
 
+#include "MeshletLod.h"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -400,6 +402,7 @@ Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshI
         std::vector<u32> clasGlobalIdx32;
         std::vector<u32> clusterTriOffsets;
         std::vector<rhi::ClasClusterInput> clasInputs;
+        const auto lodLevels = detail::meshletLodLevels(asset);
 
         for (const auto& cd : clasDescs) {
             const auto* page = asset.findResidentPage(cd.pageIndex);
@@ -407,9 +410,8 @@ Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshI
                 continue;
             }
             const auto& m = page->meshlets[cd.localMeshletIndex];
-            const u32 mLod = (m.groupIndex < asset.dagGroups.size())
-                                 ? asset.dagGroups[m.groupIndex].lodLevel
-                                 : page->lodMin;
+            const u32 mLod =
+                lodLevels[static_cast<usize>(page - asset.pages.data())][cd.localMeshletIndex];
             if (mLod != 0u || m.vertexCount == 0u || m.triangleCount == 0u) {
                 continue;
             }
