@@ -16,7 +16,7 @@ option(CYVEYL_ENABLE_NEURAL "Build the experimental Cyveyl::Neural inference run
 include(cmake/SlangShaders.cmake)
 
 # Consume Cyprisme::Runtime as the single geometry source of truth (zero duplication)
-find_package(Cyprisme CONFIG REQUIRED)
+find_package(Cyprisme 0.4 CONFIG REQUIRED)
 if(NOT DEFINED Cyprisme_SHADERS_DIR)
     get_filename_component(_cyprisme_prefix "${Cyprisme_DIR}/../../.." ABSOLUTE)
     set(Cyprisme_SHADERS_DIR "${_cyprisme_prefix}/share/Cyprisme/shaders")

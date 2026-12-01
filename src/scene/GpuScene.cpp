@@ -1,5 +1,7 @@
 #include "cyveyl/scene/GpuScene.h"
 
+#include <cyskalyr/extra/Half.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -16,39 +18,24 @@ u64 nextGlobalGeometryVersion() noexcept {
     return sCounter.fetch_add(1ull, std::memory_order_relaxed);
 }
 
-cyprisme::Mat4 invertRigidScaleMat4(const cyprisme::Vec3& t, const cyprisme::Quat& qIn,
-                                    const cyprisme::Vec3& s) noexcept {
-    // Inverse of T * R * S is S^-1 * R^T * T^-1
-    const cyprisme::Quat q = cyprisme::normalizeQuat(qIn);
-    const cyprisme::Quat qInv{-q.x, -q.y, -q.z, q.w};
-    const cyprisme::Vec3 invS{
+// The former normalizeSafe() / normalizeQuat() fell back below a squared length of 1e-20.
+constexpr f32 kMinNormalizeLength = 1e-10f;
+
+cyskalyr::Quat unitRotation(const cyskalyr::Quat& q) noexcept {
+    return cyskalyr::normalizeOr(q, cyskalyr::Quat::identity(), kMinNormalizeLength);
+}
+
+// Inverse of T * R * S is S^-1 * R^-1 * T^-1. A (near) zero scale axis keeps 1 instead of
+// dividing by zero, as before: such an instance is degenerate, its inverse only has to be finite.
+cyskalyr::Mat4 invertRigidScaleMat4(const cyskalyr::Vec3& t, const cyskalyr::Quat& q,
+                                    const cyskalyr::Vec3& s) noexcept {
+    const cyskalyr::Vec3 invS{
         std::abs(s.x) > 1e-8f ? 1.0f / s.x : 1.0f,
         std::abs(s.y) > 1e-8f ? 1.0f / s.y : 1.0f,
         std::abs(s.z) > 1e-8f ? 1.0f / s.z : 1.0f,
     };
-    const cyprisme::Mat4 rotInv = cyprisme::mat4FromTrs({0.0f, 0.0f, 0.0f}, qInv, {1.0f, 1.0f, 1.0f});
-    const cyprisme::Mat4 scaleInv = cyprisme::Mat4::scale(invS);
-    const cyprisme::Mat4 transInv = cyprisme::Mat4::translation({-t.x, -t.y, -t.z});
-    return cyprisme::multiply(cyprisme::multiply(scaleInv, rotInv), transInv);
-}
-
-u16 floatToHalfBits(f32 value) noexcept {
-    u32 f = 0u;
-    std::memcpy(&f, &value, sizeof(f));
-    const u32 sign = (f >> 16u) & 0x8000u;
-    const i32 exp = static_cast<i32>((f >> 23u) & 0xFFu) - 127 + 15;
-    const u32 mant = f & 0x7FFFFFu;
-    if (exp <= 0) {
-        return static_cast<u16>(sign);
-    }
-    if (exp >= 31) {
-        return static_cast<u16>(sign | 0x7C00u);
-    }
-    return static_cast<u16>(sign | (static_cast<u32>(exp) << 10u) | (mant >> 13u));
-}
-
-u32 packHalf2x16(f32 x, f32 y) noexcept {
-    return static_cast<u32>(floatToHalfBits(x)) | (static_cast<u32>(floatToHalfBits(y)) << 16u);
+    return cyskalyr::Mat4::fromScale(invS) * cyskalyr::Mat4::fromQuat(cyskalyr::conjugate(unitRotation(q))) *
+           cyskalyr::Mat4::fromTranslation(-t);
 }
 
 // CPU flattening of all resident Cyprisme pages into contiguous GPU streams (shared by the sync
@@ -645,9 +632,9 @@ Result<InstanceHandle> GpuScene::addInstance(const InstanceDesc& desc) {
     return InstanceHandle{idx, 1u};
 }
 
-void GpuScene::updateInstanceTransform(InstanceHandle handle, const cyprisme::WorldPos& worldPos,
-                                       const cyprisme::Quat& rotation,
-                                       const cyprisme::Vec3& scale) {
+void GpuScene::updateInstanceTransform(InstanceHandle handle, const cyskalyr::DVec3& worldPos,
+                                       const cyskalyr::Quat& rotation,
+                                       const cyskalyr::Vec3& scale) {
     if (!handle.valid() || handle.index >= instances_.size()) {
         return;
     }
@@ -911,7 +898,7 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
         rebuildClusterTasks();
     }
 
-    // 3a. Camera-relative instance transforms (double -> float via cyprisme::toCameraRelative)
+    // 3a. Camera-relative instance transforms (double -> float via cyskalyr::toCameraRelative)
     std::vector<GpuInstanceData> gpuInstances;
     gpuInstances.reserve(std::max<usize>(1u, instances_.size()));
 
@@ -919,22 +906,22 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
         const auto& inst = instances_[i];
         const auto& mesh = meshes_[inst.desc.mesh.index];
 
-        const cyprisme::Vec3 relPos =
-            cyprisme::toCameraRelative(inst.desc.worldPos, camera.worldPosition());
-        const cyprisme::Vec3 prevRelPos =
-            cyprisme::toCameraRelative(inst.hasPrev ? inst.prevWorldPos : inst.desc.worldPos,
+        const cyskalyr::Vec3 relPos =
+            cyskalyr::toCameraRelative(inst.desc.worldPos, camera.worldPosition());
+        const cyskalyr::Vec3 prevRelPos =
+            cyskalyr::toCameraRelative(inst.hasPrev ? inst.prevWorldPos : inst.desc.worldPos,
                                        camera.prevWorldPosition());
 
-        const cyprisme::Mat4 model =
-            cyprisme::mat4FromTrs(relPos, inst.desc.rotation, inst.desc.scale);
-        const cyprisme::Mat4 prevModel =
-            cyprisme::mat4FromTrs(prevRelPos, inst.hasPrev ? inst.prevRotation : inst.desc.rotation,
-                                  inst.hasPrev ? inst.prevScale : inst.desc.scale);
-        const cyprisme::Mat4 invModel =
+        const cyskalyr::Mat4 model =
+            cyskalyr::Mat4::fromTRS(relPos, unitRotation(inst.desc.rotation), inst.desc.scale);
+        const cyskalyr::Mat4 prevModel = cyskalyr::Mat4::fromTRS(
+            prevRelPos, unitRotation(inst.hasPrev ? inst.prevRotation : inst.desc.rotation),
+            inst.hasPrev ? inst.prevScale : inst.desc.scale);
+        const cyskalyr::Mat4 invModel =
             invertRigidScaleMat4(relPos, inst.desc.rotation, inst.desc.scale);
 
-        const cyprisme::Vec3 sphereCenter =
-            cyprisme::transformPoint(model, mesh.localSphere.center);
+        const cyskalyr::Vec3 sphereCenter =
+            cyskalyr::transformPoint(model, mesh.localSphere.center);
         const f32 maxScale =
             std::max({std::abs(inst.desc.scale.x), std::abs(inst.desc.scale.y),
                       std::abs(inst.desc.scale.z)});
@@ -976,10 +963,10 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
         batchHeaders.reserve(massiveBatches_.size());
         for (const auto& mb : massiveBatches_) {
             const auto& mesh = meshes_[mb.desc.mesh.index];
-            const cyprisme::Vec3 originCamRel =
-                cyprisme::toCameraRelative(mb.desc.batchOrigin, camera.worldPosition());
-            const cyprisme::Vec3 prevOriginCamRel =
-                cyprisme::toCameraRelative(mb.desc.batchOrigin, camera.prevWorldPosition());
+            const cyskalyr::Vec3 originCamRel =
+                cyskalyr::toCameraRelative(mb.desc.batchOrigin, camera.worldPosition());
+            const cyskalyr::Vec3 prevOriginCamRel =
+                cyskalyr::toCameraRelative(mb.desc.batchOrigin, camera.prevWorldPosition());
             GpuMassiveBatchHeader hdr{};
             hdr.instancesAddr = device_.getBufferDeviceAddress(mb.compactInstancesBuf);
             hdr.instanceCount = mb.instanceCount;
@@ -1053,10 +1040,11 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
     for (const auto& l : lights_) {
         GpuLight gl{};
         if (l.type == LightType::Directional) {
-            const cyprisme::Vec3 d = cyprisme::normalizeSafe(l.direction, {0.0f, 1.0f, 0.0f});
+            const cyskalyr::Vec3 d =
+                cyskalyr::normalizeOr(l.direction, cyskalyr::Vec3{0.0f, 1.0f, 0.0f}, kMinNormalizeLength);
             gl.posOrDirAndType = {d.x, d.y, d.z, 0.0f};
         } else {
-            const cyprisme::Vec3 rel = cyprisme::toCameraRelative(l.worldPos, camera.worldPosition());
+            const cyskalyr::Vec3 rel = cyskalyr::toCameraRelative(l.worldPos, camera.worldPosition());
             gl.posOrDirAndType = {rel.x, rel.y, rel.z, static_cast<f32>(l.type)};
         }
         gl.colorAndIntensity = {l.color.x, l.color.y, l.color.z, l.intensity};
@@ -1068,7 +1056,7 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
             // (std::clamp with lo > hi is UB): inner <= 1.55 -> inner + 0.01 <= 1.56.
             const f32 innerRad = std::clamp(l.spotInnerConeRad, 0.01f, 1.55f);
             const f32 outerRad = std::clamp(l.spotOuterConeRad, innerRad + 0.01f, 1.56f);
-            gl.radiusAndRange = {l.radius, l.range, std::cos(innerRad), std::cos(outerRad)};
+            gl.radiusAndRange = {l.radius, l.range, cyskalyr::cos(innerRad), cyskalyr::cos(outerRad)};
         }
         gl.flags = l.castShadows ? 1u : 0u;
         if (l.castShadows && l.type != LightType::Directional && l.type != LightType::AreaRect &&
@@ -1077,9 +1065,10 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
         } else {
             gl.shadowSlot = 0xFFFFFFFFu;
         }
-        const cyprisme::Vec3 sd = cyprisme::normalizeSafe(l.direction, {0.0f, -1.0f, 0.0f});
-        gl.spotDirXY = packHalf2x16(sd.x, sd.y);
-        gl.spotDirZ = packHalf2x16(sd.z, 0.0f);
+        const cyskalyr::Vec3 sd =
+            cyskalyr::normalizeOr(l.direction, cyskalyr::Vec3{0.0f, -1.0f, 0.0f}, kMinNormalizeLength);
+        gl.spotDirXY = cyskalyr::packHalf2x16(sd.x, sd.y);
+        gl.spotDirZ = cyskalyr::packHalf2x16(sd.z, 0.0f);
         gpuLights.push_back(gl);
     }
     if (gpuLights.empty()) {
@@ -1101,8 +1090,8 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
     gpuDecals.reserve(std::max<usize>(1u, decals_.size()));
     for (const auto& d : decals_) {
         GpuDecal gd{};
-        const cyprisme::Vec3 relPos =
-            cyprisme::toCameraRelative(d.worldPos, camera.worldPosition());
+        const cyskalyr::Vec3 relPos =
+            cyskalyr::toCameraRelative(d.worldPos, camera.worldPosition());
         gd.invModelMatrix = invertRigidScaleMat4(relPos, d.rotation, d.size);
         gd.baseColorAndOpacity = d.baseColorAndOpacity;
         gd.albedoTexIndex = d.albedoTexIndex;
@@ -1128,8 +1117,8 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
     // 7. Sky / HDRI IBL / Multi-Scale LWC Planetary Atmosphere parameters
     GpuSkyParams effectiveSky = skyParams_;
     if (planetaryBody_.enabled) {
-        const cyprisme::Vec3 pRel =
-            cyprisme::toCameraRelative(planetaryBody_.worldPos, camera.worldPosition());
+        const cyskalyr::Vec3 pRel =
+            cyskalyr::toCameraRelative(planetaryBody_.worldPos, camera.worldPosition());
         effectiveSky.planetCenterAndRadius = {
             pRel.x, pRel.y, pRel.z, static_cast<f32>(planetaryBody_.radiusMeters)};
         effectiveSky.atmosphereParams = {

@@ -11,25 +11,32 @@
 #include "cyveyl/scene/RtScene.h"
 #include "cyveyl/shader/ShaderSystem.h"
 
-#include <cyprisme/math/Bounds.h>
-#include <cyprisme/math/Lwc.h>
-#include <cyprisme/math/Vectors.h>
+#include <cyskalyr/geom/Aabb.h>
+#include <cyskalyr/geom/Frustum.h>
+#include <cyskalyr/geom/Sphere.h>
+#include <cyskalyr/linear/Mat4.h>
+#include <cyskalyr/linear/Quat.h>
+#include <cyskalyr/linear/Vec2.h>
+#include <cyskalyr/linear/Vec3.h>
+#include <cyskalyr/linear/Vec4.h>
+#include <cyskalyr/lwc/Sectors.h>
+#include <cyskalyr/lwc/WorldCoords.h>
 
 namespace cyveyl::renderer {
 
 // Per-frame LWC camera snapshot exposed to external render extensions.
 // All GPU-space matrices are strictly camera-relative (camera at origin, Reversed-Z infinite).
 struct CameraUniformsSnapshot {
-    cyprisme::WorldPos worldPosition{0.0, 0.0, 0.0};
-    cyprisme::WorldPos prevWorldPosition{0.0, 0.0, 0.0};
-    cyprisme::Mat4 view{};
-    cyprisme::Mat4 proj{};
-    cyprisme::Mat4 viewProj{};
-    cyprisme::Mat4 invViewProj{};
-    cyprisme::Mat4 prevViewProj{};
-    cyprisme::FrustumPlanes frustum{};
-    cyprisme::Vec2 jitterNdc{0.0f, 0.0f};
-    cyprisme::Vec2 prevJitterNdc{0.0f, 0.0f};
+    cyskalyr::DVec3 worldPosition{0.0, 0.0, 0.0};
+    cyskalyr::DVec3 prevWorldPosition{0.0, 0.0, 0.0};
+    cyskalyr::Mat4 view{};
+    cyskalyr::Mat4 proj{};
+    cyskalyr::Mat4 viewProj{};
+    cyskalyr::Mat4 invViewProj{};
+    cyskalyr::Mat4 prevViewProj{};
+    cyskalyr::Frustum frustum{};
+    cyskalyr::Vec2 jitterNdc{0.0f, 0.0f};
+    cyskalyr::Vec2 prevJitterNdc{0.0f, 0.0f};
     f32 nearPlane = 0.05f;
     f32 fovYRadians = 1.04719755f;
     f32 deltaTime = 1.0f / 60.0f;

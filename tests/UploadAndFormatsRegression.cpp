@@ -183,7 +183,7 @@ double agxCurve(double x) {
 }
 
 double srgbEncode(double lin) {
-    return (lin <= 0.0031308) ? lin * 12.92 : 1.055 * std::pow(lin, 1.0 / 2.4) - 0.055;
+    return (lin <= 0.0031308) ? lin * 12.92 : 1.055 * cyskalyr::pow(lin, 1.0 / 2.4) - 0.055;
 }
 
 // Reference AgX for a grey input (inset/outset rows of a grey value are ~identity)
@@ -192,11 +192,11 @@ void agxReferenceGrey(double v, double& correct, double& doubleGamma) {
     const double outsetRow = 1.19687900512017 - 0.0980208811401368 - 0.0990297440797205;
     const double minEv = -12.47393;
     const double maxEv = 4.026069;
-    double lg = std::log2(std::max(v * insetRow, 1e-10));
+    double lg = cyskalyr::log2(std::max(v * insetRow, 1e-10));
     lg = std::clamp(lg, minEv, maxEv);
     lg = (lg - minEv) / (maxEv - minEv);
     const double outset = std::clamp(agxCurve(lg) * outsetRow, 0.0, 1.0);
-    correct = srgbEncode(std::clamp(std::pow(outset, 2.2), 0.0, 1.0));
+    correct = srgbEncode(std::clamp(cyskalyr::pow(outset, 2.2), 0.0, 1.0));
     doubleGamma = srgbEncode(outset);
 }
 

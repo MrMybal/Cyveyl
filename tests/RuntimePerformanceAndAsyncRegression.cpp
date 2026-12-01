@@ -38,9 +38,9 @@ cyprisme::RawMesh makeHiResSphere(float radius, int stacks, int slices) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = std::sin(phi) * std::cos(theta);
-            const float sy = std::cos(phi);
-            const float sz = std::sin(phi) * std::sin(theta);
+            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float sy = cyskalyr::cos(phi);
+            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
             m.positions.push_back({sx * radius, sy * radius, sz * radius});
             m.normals.push_back({sx, sy, sz});
             m.uv0.push_back({u, v});
@@ -91,7 +91,7 @@ double computePsnr(const std::vector<cyveyl::u8>& a, const std::vector<cyveyl::u
         }
     }
     mse /= static_cast<double>(pxCount * 3u);
-    return (mse <= 1e-12) ? 99.0 : (10.0 * std::log10(1.0 / mse));
+    return (mse <= 1e-12) ? 99.0 : (10.0 * cyskalyr::log10(1.0 / mse));
 }
 
 } // namespace
@@ -207,6 +207,7 @@ int main() {
         // ---------------------------------------------------------------------
         {
             cyprisme::CookSettings cookCfg{};
+            cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
             cookCfg.buildClusterDag = true;
             cookCfg.targetPageSizeBytes = 12u * 1024u;
             cookCfg.buildRtMetadata = true;

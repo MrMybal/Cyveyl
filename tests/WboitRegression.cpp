@@ -50,7 +50,7 @@ double computePsnr(const std::vector<u8>& a, const std::vector<u8>& b) {
     if (mse < 1e-9) {
         return 99.0;
     }
-    return 10.0 * std::log10((255.0 * 255.0) / mse);
+    return 10.0 * cyskalyr::log10((255.0 * 255.0) / mse);
 }
 
 std::vector<u8> readbackTarget(rhi::Device& device, rhi::TextureHandle tex, u32 w, u32 h) {
@@ -158,6 +158,7 @@ int main() {
 
     // Cook shared quad geometry once
     cyprisme::CookSettings cookCfg{};
+    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = false;
     cookCfg.buildRtMetadata = true;
     auto wallAsset = cyprisme::cookMesh(makeQuad(3.0f, 3.0f), cookCfg).takeValue().asset;

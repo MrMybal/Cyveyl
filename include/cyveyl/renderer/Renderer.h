@@ -298,10 +298,10 @@ private:
     [[nodiscard]] Status ensureTaskDrawArgs(u32 taskCount);
     [[nodiscard]] Status ensureVsmPool();
     void releaseRealtimePtResources(bool immediate) noexcept;
-    void computeCsmCascades(const scene::GpuScene& scene, std::array<cyprisme::Mat4, 4>& outViewProj,
-                            cyprisme::Vec4& outSplits) const noexcept;
+    void computeCsmCascades(const scene::GpuScene& scene, std::array<cyskalyr::Mat4, 4>& outViewProj,
+                            cyskalyr::Vec4& outSplits) const noexcept;
     u32 computeLocalShadowMatrices(const scene::GpuScene& scene, const scene::Camera& camera,
-                                   std::array<cyprisme::Mat4, 4>& outViewProj) const noexcept;
+                                   std::array<cyskalyr::Mat4, 4>& outViewProj) const noexcept;
 
     // --- Frame slots / synchronization -------------------------------------------------------
     [[nodiscard]] Status reclaimFrameSlot(u32 slot);
@@ -377,8 +377,8 @@ private:
 
     // Inputs that, when changed, restart the PathTraceOffline progressive accumulation
     struct PtAccumKey {
-        cyprisme::Mat4 viewProj{};
-        cyprisme::WorldPos cameraPos{0.0, 0.0, 0.0};
+        cyskalyr::Mat4 viewProj{};
+        cyskalyr::DVec3 cameraPos{0.0, 0.0, 0.0};
         u64 sceneVersion = 0ull;   // GpuScene::contentVersion()
         u64 rtSceneVersion = 0ull; // RtScene::contentVersion()
         u32 maxBounces = 0u;

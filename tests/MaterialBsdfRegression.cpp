@@ -48,9 +48,9 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = std::sin(phi) * std::cos(theta);
-            const float sy = std::cos(phi);
-            const float sz = std::sin(phi) * std::sin(theta);
+            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float sy = cyskalyr::cos(phi);
+            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
             m.positions.push_back({sx * radius, sy * radius, sz * radius});
             m.normals.push_back({sx, sy, sz});
             m.uv0.push_back({u, v});
@@ -255,7 +255,7 @@ int main() {
     CYVEYL_CHECK(device->uploadBuffer(caseBuf, cases.data(), caseBufDesc.size).isOk());
 
     rhi::BufferDesc outBufDesc{};
-    outBufDesc.size = cases.size() * sizeof(cyprisme::Vec4);
+    outBufDesc.size = cases.size() * sizeof(cyskalyr::Vec4);
     outBufDesc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
                        rhi::BufferUsage::TransferSrc;
     outBufDesc.memory = rhi::MemoryUsage::GpuToCpu;
@@ -275,7 +275,7 @@ int main() {
     }
 
     const auto* furnaceResults =
-        static_cast<const cyprisme::Vec4*>(device->bufferInfo(outBuf).value().mappedData);
+        static_cast<const cyskalyr::Vec4*>(device->bufferInfo(outBuf).value().mappedData);
     f32 maxFurnaceErr = 0.0f;
     for (usize i = 0; i < cases.size(); ++i) {
         const f32 rgb[3] = {furnaceResults[i].x, furnaceResults[i].y, furnaceResults[i].z};
@@ -318,6 +318,7 @@ int main() {
     }
 
     cyprisme::CookSettings cookCfg{};
+    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = true;
     auto sphereAsset = cyprisme::cookMesh(makeSphere(0.85f, 20, 28), cookCfg).takeValue().asset;
     auto floorAsset = cyprisme::cookMesh(makePlane(8.0f), cookCfg).takeValue().asset;
@@ -345,16 +346,16 @@ int main() {
                                                      .emission(6.0f, 5.0f, 3.0f)
                                                      .build());
 
-    CYVEYL_CHECK(gpuScene.addInstance({mFloor, {0.0, -1.0, 0.0}, cyprisme::Quat::identity(),
+    CYVEYL_CHECK(gpuScene.addInstance({mFloor, {0.0, -1.0, 0.0}, cyskalyr::Quat::identity(),
                                        {1, 1, 1}, matFloor})
                      .hasValue());
-    CYVEYL_CHECK(gpuScene.addInstance({mSphere, {-1.6, 0.0, 0.0}, cyprisme::Quat::identity(),
+    CYVEYL_CHECK(gpuScene.addInstance({mSphere, {-1.6, 0.0, 0.0}, cyskalyr::Quat::identity(),
                                        {1, 1, 1}, matGold})
                      .hasValue());
-    CYVEYL_CHECK(gpuScene.addInstance({mSphere, {0.0, 0.0, 0.0}, cyprisme::Quat::identity(),
+    CYVEYL_CHECK(gpuScene.addInstance({mSphere, {0.0, 0.0, 0.0}, cyskalyr::Quat::identity(),
                                        {1, 1, 1}, matCoatedRed})
                      .hasValue());
-    CYVEYL_CHECK(gpuScene.addInstance({mSphere, {1.6, 0.0, 0.0}, cyprisme::Quat::identity(),
+    CYVEYL_CHECK(gpuScene.addInstance({mSphere, {1.6, 0.0, 0.0}, cyskalyr::Quat::identity(),
                                        {1, 1, 1}, matEmissive})
                      .hasValue());
 

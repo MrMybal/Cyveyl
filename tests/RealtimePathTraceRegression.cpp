@@ -24,14 +24,14 @@ void check(bool condition, const char* expr, int line) {
 
 cyprisme::RawMesh makeBox(float hx, float hy, float hz) {
     cyprisme::RawMesh m;
-    const cyprisme::Vec3 verts[8] = {
+    const cyskalyr::Vec3 verts[8] = {
         {-hx, -hy, -hz}, {hx, -hy, -hz}, {hx, hy, -hz}, {-hx, hy, -hz},
         {-hx, -hy, hz},  {hx, -hy, hz},  {hx, hy, hz},  {-hx, hy, hz},
     };
     const int faces[6][4] = {
         {0, 1, 2, 3}, {5, 4, 7, 6}, {4, 0, 3, 7}, {1, 5, 6, 2}, {3, 2, 6, 7}, {4, 5, 1, 0},
     };
-    const cyprisme::Vec3 norms[6] = {
+    const cyskalyr::Vec3 norms[6] = {
         {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0},
     };
     for (int f = 0; f < 6; ++f) {
@@ -62,9 +62,9 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = std::sin(phi) * std::cos(theta);
-            const float sy = std::cos(phi);
-            const float sz = std::sin(phi) * std::sin(theta);
+            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float sy = cyskalyr::cos(phi);
+            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
             m.positions.push_back({sx * radius, sy * radius, sz * radius});
             m.normals.push_back({sx, sy, sz});
             m.uv0.push_back({u, v});
@@ -101,7 +101,7 @@ double computePsnr(const std::vector<cyveyl::u8>& a, const std::vector<cyveyl::u
         }
     }
     mse /= static_cast<double>(pxCount * 3u);
-    return (mse <= 1e-12) ? 99.0 : (10.0 * std::log10(1.0 / mse));
+    return (mse <= 1e-12) ? 99.0 : (10.0 * cyskalyr::log10(1.0 / mse));
 }
 
 // Measures high-frequency spatial noise (average absolute neighbor luminance gradient)
@@ -210,6 +210,7 @@ int main() {
     CYVEYL_CHECK(renderer.initialize(*device, shaderSys, rDesc).isOk());
 
     cyprisme::CookSettings cookCfg{};
+    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = true;
     cookCfg.buildRtMetadata = true;
 

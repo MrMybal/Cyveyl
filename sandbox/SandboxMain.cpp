@@ -35,9 +35,9 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = std::sin(phi) * std::cos(theta);
-            const float sy = std::cos(phi);
-            const float sz = std::sin(phi) * std::sin(theta);
+            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float sy = cyskalyr::cos(phi);
+            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
             m.positions.push_back({sx * radius, sy * radius, sz * radius});
             m.normals.push_back({sx, sy, sz});
             m.uv0.push_back({u * 2.0f, v * 2.0f});
@@ -82,7 +82,7 @@ struct SandboxState {
     cyveyl::f32 yaw = 0.0f;
     cyveyl::f32 pitch = -0.25f;
     cyveyl::f32 orbitDist = 6.5f;
-    cyprisme::WorldPos targetPos{0.0, 0.0, 0.0};
+    cyskalyr::DVec3 targetPos{0.0, 0.0, 0.0};
     bool reloadRequested = false;
     bool resetRequested = false;
     bool captureRequested = false;
@@ -350,6 +350,7 @@ int main(int argc, char** argv) {
     if (!loadedCustomGltf) {
         // Cook showcase textured OpenPBR scene via Cyprisme::Cook + TextureManager
         cyprisme::CookSettings cookCfg{};
+        cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
         cookCfg.buildClusterDag = true;
         cookCfg.buildRtMetadata = true;
         auto sphereAsset = cyprisme::cookMesh(makeSphere(0.85f, 24, 36), cookCfg).takeValue().asset;
@@ -442,9 +443,9 @@ int main(int argc, char** argv) {
             state.settings.enablePick = (f == 0u);
             state.settings.pickPixelX = kWidth / 2u;
             state.settings.pickPixelY = kHeight / 2u;
-            cam.lookAt({state.targetPos.x + std::sin(f * 0.2f) * state.orbitDist,
+            cam.lookAt({state.targetPos.x + cyskalyr::sin(f * 0.2f) * state.orbitDist,
                         state.targetPos.y + state.orbitDist * 0.28,
-                        state.targetPos.z + std::cos(f * 0.2f) * state.orbitDist},
+                        state.targetPos.z + cyskalyr::cos(f * 0.2f) * state.orbitDist},
                        state.targetPos);
             Status st = renderer.renderFrame(scene, cam, rt, state.settings);
             if (!st.isOk()) {
@@ -558,10 +559,10 @@ int main(int argc, char** argv) {
         const auto& img = acq.value();
 
         const f64 ex =
-            state.targetPos.x + std::sin(state.yaw) * std::cos(state.pitch) * state.orbitDist;
-        const f64 ey = state.targetPos.y - std::sin(state.pitch) * state.orbitDist + 0.6;
+            state.targetPos.x + cyskalyr::sin(state.yaw) * cyskalyr::cos(state.pitch) * state.orbitDist;
+        const f64 ey = state.targetPos.y - cyskalyr::sin(state.pitch) * state.orbitDist + 0.6;
         const f64 ez =
-            state.targetPos.z + std::cos(state.yaw) * std::cos(state.pitch) * state.orbitDist;
+            state.targetPos.z + cyskalyr::cos(state.yaw) * cyskalyr::cos(state.pitch) * state.orbitDist;
         cam.setPerspective(1.04719755f, swapchain->extent().width, swapchain->extent().height, 0.1f);
         cam.lookAt({ex, ey, ez}, state.targetPos);
 

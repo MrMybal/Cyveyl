@@ -3,6 +3,8 @@
 #include <cyprisme/cook/Cooker.h>
 #include <cyprisme/io/GltfImporter.h>
 
+#include <cyskalyr/linear/Decomposition.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -19,70 +21,6 @@
 namespace cyveyl::scene {
 
 namespace {
-
-void decomposeMat4d(const cyprisme::Mat4d& m, cyprisme::WorldPos& outPos,
-                    cyprisme::Quat& outRot, cyprisme::Vec3& outScale) noexcept {
-    outPos = {m.m[12], m.m[13], m.m[14]};
-
-    cyprisme::Vec3d cx{m.m[0], m.m[1], m.m[2]};
-    cyprisme::Vec3d cy{m.m[4], m.m[5], m.m[6]};
-    cyprisme::Vec3d cz{m.m[8], m.m[9], m.m[10]};
-
-    const f64 sx = cyprisme::length(cx);
-    const f64 sy = cyprisme::length(cy);
-    f64 sz = cyprisme::length(cz);
-
-    const f64 det = cyprisme::dot(cyprisme::cross(cx, cy), cz);
-    if (det < 0.0) {
-        sz = -sz;
-    }
-
-    outScale = {
-        static_cast<f32>(sx > 1e-12 ? sx : 1.0),
-        static_cast<f32>(sy > 1e-12 ? sy : 1.0),
-        static_cast<f32>(std::abs(sz) > 1e-12 ? sz : 1.0),
-    };
-
-    const cyprisme::Vec3d r0 = sx > 1e-12 ? cx / sx : cyprisme::Vec3d{1.0, 0.0, 0.0};
-    const cyprisme::Vec3d r1 = sy > 1e-12 ? cy / sy : cyprisme::Vec3d{0.0, 1.0, 0.0};
-    const cyprisme::Vec3d r2 = std::abs(sz) > 1e-12 ? cz / sz : cyprisme::Vec3d{0.0, 0.0, 1.0};
-
-    // Convert 3x3 column-major rotation matrix [r0 r1 r2] to quaternion
-    const f64 m00 = r0.x, m01 = r1.x, m02 = r2.x;
-    const f64 m10 = r0.y, m11 = r1.y, m12 = r2.y;
-    const f64 m20 = r0.z, m21 = r1.z, m22 = r2.z;
-    const f64 trace = m00 + m11 + m22;
-
-    f64 qw = 1.0, qx = 0.0, qy = 0.0, qz = 0.0;
-    if (trace > 0.0) {
-        const f64 s = 0.5 / std::sqrt(trace + 1.0);
-        qw = 0.25 / s;
-        qx = (m21 - m12) * s;
-        qy = (m02 - m20) * s;
-        qz = (m10 - m01) * s;
-    } else if (m00 > m11 && m00 > m22) {
-        const f64 s = 2.0 * std::sqrt(std::max(1e-12, 1.0 + m00 - m11 - m22));
-        qw = (m21 - m12) / s;
-        qx = 0.25 * s;
-        qy = (m01 + m10) / s;
-        qz = (m02 + m20) / s;
-    } else if (m11 > m22) {
-        const f64 s = 2.0 * std::sqrt(std::max(1e-12, 1.0 + m11 - m00 - m22));
-        qw = (m02 - m20) / s;
-        qx = (m01 + m10) / s;
-        qy = 0.25 * s;
-        qz = (m12 + m21) / s;
-    } else {
-        const f64 s = 2.0 * std::sqrt(std::max(1e-12, 1.0 + m22 - m00 - m11));
-        qw = (m10 - m01) / s;
-        qx = (m02 + m20) / s;
-        qy = (m12 + m21) / s;
-        qz = 0.25 * s;
-    }
-
-    outRot = cyprisme::normalizeQuat({static_cast<f32>(qx), static_cast<f32>(qy),
-                                      static_cast<f32>(qz), static_cast<f32>(qw)});
-}
 
 // ---------------------------------------------------------------------------------------------
 // Minimal JSON reader (glTF material factors only; Cyprisme's importer exposes no PBR data).
@@ -386,15 +324,15 @@ Result<LoadedGltfScene> cookAndUploadGltf(const cyprisme::GltfImportResult& impo
     std::unordered_map<u32, u32> gltfToSceneMaterial;
 
     LoadedGltfScene out{};
-    cyprisme::WorldPos bMin{std::numeric_limits<f64>::max(), std::numeric_limits<f64>::max(),
+    cyskalyr::DVec3 bMin{std::numeric_limits<f64>::max(), std::numeric_limits<f64>::max(),
                             std::numeric_limits<f64>::max()};
-    cyprisme::WorldPos bMax{-std::numeric_limits<f64>::max(), -std::numeric_limits<f64>::max(),
+    cyskalyr::DVec3 bMax{-std::numeric_limits<f64>::max(), -std::numeric_limits<f64>::max(),
                             -std::numeric_limits<f64>::max()};
     bool hasBounds = false;
 
-    auto expandBounds = [&](const cyprisme::RawMesh& rm, const cyprisme::Mat4d& xf) {
+    auto expandBounds = [&](const cyprisme::RawMesh& rm, const cyskalyr::DMat4& xf) {
         for (const auto& p : rm.positions) {
-            const cyprisme::Vec3d wp = cyprisme::transformPoint(xf, p);
+            const cyskalyr::DVec3 wp = cyskalyr::transformPoint(xf, cyskalyr::DVec3(p));
             const f64 wx = options.worldOrigin.x + wp.x;
             const f64 wy = options.worldOrigin.y + wp.y;
             const f64 wz = options.worldOrigin.z + wp.z;
@@ -490,11 +428,11 @@ Result<LoadedGltfScene> cookAndUploadGltf(const cyprisme::GltfImportResult& impo
         }
         const u32 matIdx = pickMaterialIndex(imported.mergedMesh, 0u);
         auto instRes = scene.addInstance(
-            {meshRes.value(), options.worldOrigin, cyprisme::Quat::identity(), {1, 1, 1}, matIdx});
+            {meshRes.value(), options.worldOrigin, cyskalyr::Quat::identity(), {1, 1, 1}, matIdx});
         if (!instRes) {
             return fail(instRes.status());
         }
-        expandBounds(imported.mergedMesh, cyprisme::Mat4d::identity());
+        expandBounds(imported.mergedMesh, cyskalyr::DMat4::identity());
         out.meshes.push_back(meshRes.value());
         out.instances.push_back(instRes.value());
         out.totalTriangles += static_cast<u32>(imported.mergedMesh.indices.size() / 3u);
@@ -520,11 +458,13 @@ Result<LoadedGltfScene> cookAndUploadGltf(const cyprisme::GltfImportResult& impo
                 return fail(meshRes.status());
             }
 
-            cyprisme::WorldPos localPos{};
-            cyprisme::Quat rot{};
-            cyprisme::Vec3 scale{1.0f, 1.0f, 1.0f};
-            decomposeMat4d(gm.worldTransform, localPos, rot, scale);
-            const cyprisme::WorldPos finalPos{
+            // A mirrored node comes back with a negative X scale; a node with shear gets the
+            // closest translation-rotation-scale transform.
+            const cyskalyr::DDecomposition parts = cyskalyr::decompose(gm.worldTransform);
+            const cyskalyr::DVec3 localPos = parts.transform.translation;
+            const cyskalyr::Quat rot(parts.transform.rotation);
+            const cyskalyr::Vec3 scale(parts.transform.scale);
+            const cyskalyr::DVec3 finalPos{
                 options.worldOrigin.x + localPos.x,
                 options.worldOrigin.y + localPos.y,
                 options.worldOrigin.z + localPos.z,
@@ -559,12 +499,12 @@ Result<LoadedGltfScene> cookAndUploadGltf(const cyprisme::GltfImportResult& impo
             0.5 * (bMin.y + bMax.y),
             0.5 * (bMin.z + bMax.z),
         };
-        const cyprisme::Vec3d half{
+        const cyskalyr::DVec3 half{
             0.5 * (bMax.x - bMin.x),
             0.5 * (bMax.y - bMin.y),
             0.5 * (bMax.z - bMin.z),
         };
-        out.boundsRadius = std::max(0.1, cyprisme::length(half));
+        out.boundsRadius = std::max(0.1, cyskalyr::length(half));
     }
     return out;
 }

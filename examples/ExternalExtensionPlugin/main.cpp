@@ -12,8 +12,8 @@ namespace {
 cyprisme::RawMesh makeCube(float h) {
     cyprisme::RawMesh m;
     struct Face {
-        cyprisme::Vec3 n;
-        cyprisme::Vec3 p[4];
+        cyskalyr::Vec3 n;
+        cyskalyr::Vec3 p[4];
     };
     const Face faces[6] = {
         {{0, 0, 1}, {{-h, -h, h}, {h, -h, h}, {h, h, h}, {-h, h, h}}},
@@ -25,7 +25,7 @@ cyprisme::RawMesh makeCube(float h) {
     };
     for (const auto& f : faces) {
         const u32 b = static_cast<u32>(m.positions.size());
-        const cyprisme::Vec2 uvs[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        const cyskalyr::Vec2 uvs[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
         for (int i = 0; i < 4; ++i) {
             m.positions.push_back(f.p[i]);
             m.normals.push_back(f.n);
@@ -167,6 +167,7 @@ int main() {
     auto targetTex = device->createTexture(td).takeValue();
 
     cyprisme::CookSettings cookCfg{};
+    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = false;
     cookCfg.buildRtMetadata = true;
     auto cubeAsset = cyprisme::cookMesh(makeCube(0.85f), cookCfg).takeValue().asset;

@@ -35,8 +35,8 @@ static_assert(sizeof(GpuRtMeshData) == 64, "GpuRtMeshData must be 64 bytes");
 
 // GPU RT instance record indexed by RayQuery CommittedInstanceID() (144 bytes; RayQueryCommon.slang)
 struct alignas(16) GpuRtInstanceData {
-    cyprisme::Mat4 modelMatrix{};
-    cyprisme::Mat4 invModelMatrix{};
+    cyskalyr::Mat4 modelMatrix{};
+    cyskalyr::Mat4 invModelMatrix{};
     u32 rtMeshIndex = 0u;
     u32 materialIndex = 0u;
     u32 surfaceFlags = 0u;

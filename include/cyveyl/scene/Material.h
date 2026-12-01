@@ -3,22 +3,26 @@
 #include "cyveyl/core/Types.h"
 
 #include <cyprisme/core/Types.h>
-#include <cyprisme/math/Vectors.h>
+#include <cyskalyr/linear/Mat4.h>
+#include <cyskalyr/linear/Quat.h>
+#include <cyskalyr/linear/Vec2.h>
+#include <cyskalyr/linear/Vec3.h>
+#include <cyskalyr/linear/Vec4.h>
 
 namespace cyveyl::scene {
 
 // OpenPBR Surface GPU material descriptor (176 bytes, 16-byte aligned).
 // Shared identically across Raster Pure, Hybrid, Wavefront PT, ReSTIR, and Offline PT.
 struct alignas(16) GpuMaterial {
-    cyprisme::Vec4 baseColorWeight{0.8f, 0.8f, 0.8f, 1.0f};       // rgb = baseColor, w = baseWeight
-    cyprisme::Vec4 specularColorWeight{1.0f, 1.0f, 1.0f, 1.0f};   // rgb = F82/spec tint, w = specWeight
-    cyprisme::Vec4 baseParams{0.0f, 0.4f, 1.5f, 0.0f};            // x = metallic, y = roughness, z = ior, w = anisotropy
-    cyprisme::Vec4 diffuseAndSubsurface{0.0f, 0.0f, 0.0f, 0.0f};  // x = baseDiffuseRoughness(EON), y = transmissionWeight, z = sssWeight, w = sssRadius
-    cyprisme::Vec4 absorptionAndThinFilm{1.0f, 1.0f, 1.0f, 0.0f}; // rgb = transmissionColor/absorption, w = thinFilmWeight
-    cyprisme::Vec4 thinFilmParams{400.0f, 1.5f, 0.0f, 0.0f};      // x = thicknessNm, y = thinFilmIor, z = coatWeight, w = coatRoughness
-    cyprisme::Vec4 coatColorIor{1.0f, 1.0f, 1.0f, 1.5f};          // rgb = coatColor, w = coatIor
-    cyprisme::Vec4 fuzzColorWeight{1.0f, 1.0f, 1.0f, 0.0f};       // rgb = fuzzColor, w = fuzzWeight
-    cyprisme::Vec4 emissionAndFuzzRough{0.0f, 0.0f, 0.0f, 0.5f};  // rgb = emissionRadiance, w = fuzzRoughness
+    cyskalyr::Vec4 baseColorWeight{0.8f, 0.8f, 0.8f, 1.0f};       // rgb = baseColor, w = baseWeight
+    cyskalyr::Vec4 specularColorWeight{1.0f, 1.0f, 1.0f, 1.0f};   // rgb = F82/spec tint, w = specWeight
+    cyskalyr::Vec4 baseParams{0.0f, 0.4f, 1.5f, 0.0f};            // x = metallic, y = roughness, z = ior, w = anisotropy
+    cyskalyr::Vec4 diffuseAndSubsurface{0.0f, 0.0f, 0.0f, 0.0f};  // x = baseDiffuseRoughness(EON), y = transmissionWeight, z = sssWeight, w = sssRadius
+    cyskalyr::Vec4 absorptionAndThinFilm{1.0f, 1.0f, 1.0f, 0.0f}; // rgb = transmissionColor/absorption, w = thinFilmWeight
+    cyskalyr::Vec4 thinFilmParams{400.0f, 1.5f, 0.0f, 0.0f};      // x = thicknessNm, y = thinFilmIor, z = coatWeight, w = coatRoughness
+    cyskalyr::Vec4 coatColorIor{1.0f, 1.0f, 1.0f, 1.5f};          // rgb = coatColor, w = coatIor
+    cyskalyr::Vec4 fuzzColorWeight{1.0f, 1.0f, 1.0f, 0.0f};       // rgb = fuzzColor, w = fuzzWeight
+    cyskalyr::Vec4 emissionAndFuzzRough{0.0f, 0.0f, 0.0f, 0.5f};  // rgb = emissionRadiance, w = fuzzRoughness
     u32 albedoTexIndex = kInvalidBindlessIndex;
     u32 normalTexIndex = kInvalidBindlessIndex;
     u32 ormTexIndex = kInvalidBindlessIndex;

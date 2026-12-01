@@ -18,9 +18,9 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = std::sin(phi) * std::cos(theta);
-            const float sy = std::cos(phi);
-            const float sz = std::sin(phi) * std::sin(theta);
+            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float sy = cyskalyr::cos(phi);
+            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
             m.positions.push_back({sx * radius, sy * radius, sz * radius});
             m.normals.push_back({sx, sy, sz});
             m.uv0.push_back({u, v});
@@ -80,6 +80,7 @@ int main() {
     }
 
     cyprisme::CookSettings cookCfg{};
+    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = true;
     cookCfg.buildRtMetadata = true;
     auto sphereAsset = cyprisme::cookMesh(makeSphere(0.75f, 32, 48), cookCfg).takeValue().asset;
@@ -109,7 +110,7 @@ int main() {
         scene::LightDesc pt{};
         pt.type = scene::LightType::Point;
         const f32 ang = static_cast<f32>(i) * (6.2831853f / 16.0f);
-        pt.worldPos = {std::cos(ang) * 4.0, 2.2, std::sin(ang) * 4.0};
+        pt.worldPos = {cyskalyr::cos(ang) * 4.0, 2.2, cyskalyr::sin(ang) * 4.0};
         pt.color = {1.0f, 0.85f, 0.7f};
         pt.intensity = 2.0f;
         pt.range = 12.0f;

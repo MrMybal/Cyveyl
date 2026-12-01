@@ -8,9 +8,16 @@
 #include "cyveyl/scene/Lights.h"
 #include "cyveyl/scene/Material.h"
 
-#include <cyprisme/math/Bounds.h>
-#include <cyprisme/math/Lwc.h>
-#include <cyprisme/math/Vectors.h>
+#include <cyskalyr/geom/Aabb.h>
+#include <cyskalyr/geom/Frustum.h>
+#include <cyskalyr/geom/Sphere.h>
+#include <cyskalyr/linear/Mat4.h>
+#include <cyskalyr/linear/Quat.h>
+#include <cyskalyr/linear/Vec2.h>
+#include <cyskalyr/linear/Vec3.h>
+#include <cyskalyr/linear/Vec4.h>
+#include <cyskalyr/lwc/Sectors.h>
+#include <cyskalyr/lwc/WorldCoords.h>
 #include <cyprisme/runtime/Asset.h>
 #include <cyprisme/runtime/DagSelector.h>
 #include <cyprisme/shared/GpuMeshlet.h>
@@ -37,8 +44,8 @@ struct alignas(16) GpuMeshHeader {
     u64 positionsAddr = 0ull;        // Float4 / Q16 / Q21 depending on positionMode
     u64 attributesAddr = 0ull;       // cyprisme::gpu::GpuVertexAttribQuantized*
     u64 dagNodesAddr = 0ull;         // cyprisme::gpu::GpuDagNode*
-    cyprisme::Vec4 quantOriginPad{}; // xyz = quantization origin, w = positionMode (0=F32,1=Q16,2=Q21)
-    cyprisme::Vec4 quantScalePad{};  // xyz = quantization scale, w = boundingSphere.radius
+    cyskalyr::Vec4 quantOriginPad{}; // xyz = quantization origin, w = positionMode (0=F32,1=Q16,2=Q21)
+    cyskalyr::Vec4 quantScalePad{};  // xyz = quantization scale, w = boundingSphere.radius
     u32 meshletCount = 0u;
     u32 vertexCount = 0u;
     u32 dagNodeCount = 0u;
@@ -49,10 +56,10 @@ static_assert(offsetof(GpuMeshHeader, quantOriginPad) == 48, "GpuMeshHeader::qua
 static_assert(offsetof(GpuMeshHeader, meshletCount) == 80, "GpuMeshHeader::meshletCount offset");
 
 struct alignas(16) GpuInstanceData {
-    cyprisme::Mat4 modelMatrix{};
-    cyprisme::Mat4 prevModelMatrix{};
-    cyprisme::Mat4 invModelMatrix{};
-    cyprisme::Vec4 boundingSphere{}; // camera-relative xyz + world radius
+    cyskalyr::Mat4 modelMatrix{};
+    cyskalyr::Mat4 prevModelMatrix{};
+    cyskalyr::Mat4 invModelMatrix{};
+    cyskalyr::Vec4 boundingSphere{}; // camera-relative xyz + world radius
     u32 meshIndex = 0u;
     u32 materialIndex = 0u;
     u32 flags = 0u;
@@ -84,7 +91,7 @@ struct GpuVisibleCluster {
 
 // 32-byte compact GPU instance for massive indirect instancing (100k instances = 3.2 MB GPU-only)
 struct alignas(16) CompactInstanceData {
-    cyprisme::Vec3 posOffset{0.0f, 0.0f, 0.0f}; // offset relative to batch WorldPos origin
+    cyskalyr::Vec3 posOffset{0.0f, 0.0f, 0.0f}; // offset relative to batch WorldPos origin
     f32 scale = 1.0f;
     f32 yawRad = 0.0f;
     f32 pitchRad = 0.0f;
@@ -95,7 +102,7 @@ static_assert(sizeof(CompactInstanceData) == 32, "CompactInstanceData must be 32
 
 struct MassiveInstanceBatchDesc {
     MeshHandle mesh{};
-    cyprisme::WorldPos batchOrigin{0.0, 0.0, 0.0}; // double-precision LWC origin
+    cyskalyr::DVec3 batchOrigin{0.0, 0.0, 0.0}; // double-precision LWC origin
     u32 materialIndex = 0u;
     f32 maxDrawDistance = 250.0f;
     f32 lod1Distance = 45.0f;
@@ -108,9 +115,9 @@ struct alignas(16) GpuMassiveBatchHeader {
     u64 instancesAddr = 0ull;
     u32 instanceCount = 0u;
     u32 meshIndex = 0u;
-    cyprisme::Vec4 batchOriginCamRelAndRadius{};
-    cyprisme::Vec4 prevBatchOriginCamRelAndLod1{};
-    cyprisme::Vec4 windAndDist{};
+    cyskalyr::Vec4 batchOriginCamRelAndRadius{};
+    cyskalyr::Vec4 prevBatchOriginCamRelAndLod1{};
+    cyskalyr::Vec4 windAndDist{};
     u32 defaultMaterialIndex = 0u;
     u32 lod0FirstMeshlet = 0u;
     u32 lod0MeshletCount = 0u;
@@ -124,9 +131,9 @@ static_assert(sizeof(GpuMassiveBatchHeader) == 96, "GpuMassiveBatchHeader must b
 
 struct InstanceDesc {
     MeshHandle mesh{};
-    cyprisme::WorldPos worldPos{0.0, 0.0, 0.0};
-    cyprisme::Quat rotation = cyprisme::Quat::identity();
-    cyprisme::Vec3 scale{1.0f, 1.0f, 1.0f};
+    cyskalyr::DVec3 worldPos{0.0, 0.0, 0.0};
+    cyskalyr::Quat rotation = cyskalyr::Quat::identity();
+    cyskalyr::Vec3 scale{1.0f, 1.0f, 1.0f};
     u32 materialIndex = 0u;
     u32 flags = 0u;
     // Optional: filter to a specific LOD level (kInvalidIndex = all resident meshlets or DAG cut)
@@ -164,7 +171,7 @@ struct GpuSceneCheckpoint {
 
 struct PlanetaryBodyDesc {
     bool enabled = false;
-    cyprisme::WorldPos worldPos{0.0, -6371000.0, 0.0};
+    cyskalyr::DVec3 worldPos{0.0, -6371000.0, 0.0};
     f64 radiusMeters = 6371000.0;
     f32 atmosphereHeightMeters = 100000.0f;
     f32 rayleighScaleHeight = 8000.0f;
@@ -225,8 +232,8 @@ public:
     // Sets the current transform. The previous-frame transform used for motion vectors is the one
     // uploaded by the last syncToGpu() (refreshed once per frame), so several updates within a
     // frame keep the true previous-frame transform and stopped objects get zero motion.
-    void updateInstanceTransform(InstanceHandle handle, const cyprisme::WorldPos& worldPos,
-                                 const cyprisme::Quat& rotation, const cyprisme::Vec3& scale);
+    void updateInstanceTransform(InstanceHandle handle, const cyskalyr::DVec3& worldPos,
+                                 const cyskalyr::Quat& rotation, const cyskalyr::Vec3& scale);
     void setInstanceMaterial(InstanceHandle handle, u32 materialIndex);
 
     // Massive GPU Indirect Instancing (v0.6): uploads up to 100k+ compact instances ONCE to GPU VRAM;
@@ -307,7 +314,7 @@ public:
 
     static constexpr u32 kMaxFrameSlots = 3u;
 
-    // Recomputes camera-relative transforms in double precision via cyprisme::toCameraRelative
+    // Recomputes camera-relative transforms in double precision via cyskalyr::toCameraRelative
     // and uploads GpuCameraData, GpuMeshHeader[], GpuInstanceData[], GpuClusterTask[], Lights & Decals
     // into `frameSlot % kMaxFrameSlots` (safe for 2-3 pipelined Frames-in-Flight).
     [[nodiscard]] Status syncToGpu(const Camera& camera, u32 hizMipCount = 1u, u32 frameSlot = 0u);
@@ -362,7 +369,7 @@ private:
     struct UploadedMesh {
         GpuMeshHeader header{};
         GpuMeshHeader bindPoseHeader{};
-        cyprisme::BoundingSphere localSphere{};
+        cyskalyr::Sphere localSphere{};
         std::vector<u32> meshletLodLevels;
         std::unordered_map<u32, u32> pageMeshletBase;
         // Flat meshlet indices of the active cut, resolved against THIS mesh's page layout.
@@ -408,9 +415,9 @@ private:
     struct SceneInstance {
         InstanceDesc desc{};
         // Transform uploaded by the previous syncToGpu() (refreshed once per frame).
-        cyprisme::WorldPos prevWorldPos{0.0, 0.0, 0.0};
-        cyprisme::Quat prevRotation = cyprisme::Quat::identity();
-        cyprisme::Vec3 prevScale{1.0f, 1.0f, 1.0f};
+        cyskalyr::DVec3 prevWorldPos{0.0, 0.0, 0.0};
+        cyskalyr::Quat prevRotation = cyskalyr::Quat::identity();
+        cyskalyr::Vec3 prevScale{1.0f, 1.0f, 1.0f};
         bool hasPrev = false;
         u32 firstClusterTask = 0u;
         u32 clusterTaskCount = 0u;

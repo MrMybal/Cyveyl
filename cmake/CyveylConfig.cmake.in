@@ -6,7 +6,7 @@ include(CMakeFindDependencyMacro)
 # Cyveyl::Core links CySkalyr::CySkalyr (which finds CySokl itself): use the flavour Cyveyl was
 # built with (@CYVEYL_CYSKALYR_TYPE@).
 find_dependency(CySkalyr 0.8 CONFIG)
-find_dependency(Cyprisme CONFIG COMPONENTS @CYVEYL_CONFIG_CYPRISME_COMPONENTS@)
+find_dependency(Cyprisme 0.4 CONFIG COMPONENTS @CYVEYL_CONFIG_CYPRISME_COMPONENTS@)
 include("${CMAKE_CURRENT_LIST_DIR}/CyveylTargets.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/SlangShaders.cmake")
 

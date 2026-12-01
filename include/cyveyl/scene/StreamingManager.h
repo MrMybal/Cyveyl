@@ -72,14 +72,14 @@ public:
     // gpuSelectedGroups statistic is one dispatch late) and the mesh upload is swapped in by
     // GpuScene::pollAsyncMeshUploads() once the Transfer queue finished it.
     [[nodiscard]] Status updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
-                                             const cyprisme::WorldPos& instanceWorldPos,
+                                             const cyskalyr::DVec3& instanceWorldPos,
                                              const Camera& camera, u64 frameIndex,
                                              f32 maxErrorPixels = 1.5f);
 
     // 100% asynchronous frame streaming (v0.4): polls background cyprisme::AsyncPageLoader worker
     // and dedicated Transfer queue staging ring-buffer uploads with ZERO device waitIdle()!
     [[nodiscard]] Status updateMeshStreamingAsync(GpuScene& scene, MeshHandle mesh,
-                                                  const cyprisme::WorldPos& instanceWorldPos,
+                                                  const cyskalyr::DVec3& instanceWorldPos,
                                                   const Camera& camera, u64 frameIndex,
                                                   f32 maxErrorPixels = 1.5f);
 

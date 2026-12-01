@@ -18,7 +18,7 @@ namespace cyveyl::renderer {
 namespace {
 
 struct ShadowPushConstants {
-    cyprisme::Mat4 lightViewProj{};
+    cyskalyr::Mat4 lightViewProj{};
     u64 meshesAddr = 0ull;
     u64 instancesAddr = 0ull;
     u64 tasksAddr = 0ull;
@@ -39,12 +39,12 @@ struct GtaoPushConstants {
 };
 
 struct GpuDdgiVolume {
-    cyprisme::Vec4 originCamRelAndSpacing{0.0f, 0.0f, 0.0f, 2.0f};
+    cyskalyr::Vec4 originCamRelAndSpacing{0.0f, 0.0f, 0.0f, 2.0f};
     u32 gridDimX = 8u;
     u32 gridDimY = 4u;
     u32 gridDimZ = 8u;
     u32 raysPerProbe = 64u;
-    cyprisme::Vec4 biasAndStrength{0.18f, 0.12f, 1.0f, 0.88f};
+    cyskalyr::Vec4 biasAndStrength{0.18f, 0.12f, 1.0f, 0.88f};
     u32 irradianceSampledIndex = kInvalidBindlessIndex;
     u32 visibilitySampledIndex = kInvalidBindlessIndex;
     u32 samplerIndex = kInvalidBindlessIndex;
@@ -65,10 +65,10 @@ struct ResolveScenePointers {
     u64 clusterLightIndicesAddr = 0ull;
     u64 vsmPageTableAddr = 0ull;
     u64 padVsmPtr = 0ull;
-    cyprisme::Mat4 cascadeViewProj[4]{};
-    cyprisme::Mat4 localShadowViewProj[4]{};
-    cyprisme::Vec4 cascadeSplits{8.0f, 24.0f, 72.0f, 220.0f};
-    cyprisme::Vec4 clusterDepthParams{0.1f, 200.0f, 16.0f, 9.0f};
+    cyskalyr::Mat4 cascadeViewProj[4]{};
+    cyskalyr::Mat4 localShadowViewProj[4]{};
+    cyskalyr::Vec4 cascadeSplits{8.0f, 24.0f, 72.0f, 220.0f};
+    cyskalyr::Vec4 clusterDepthParams{0.1f, 200.0f, 16.0f, 9.0f};
     GpuDdgiVolume ddgiVolume{};
     u32 lightCount = 0u;
     u32 decalCount = 0u;
@@ -105,8 +105,8 @@ struct VsmParamsGpu {
     u64 drawCountAddr = 0ull;
     u64 vsmStatsAddr = 0ull;
     u64 padPtr = 0ull;
-    cyprisme::Mat4 clipmapViewProj[4]{};
-    cyprisme::Vec4 clipmapSplits{10.0f, 28.0f, 75.0f, 220.0f};
+    cyskalyr::Mat4 clipmapViewProj[4]{};
+    cyskalyr::Vec4 clipmapSplits{10.0f, 28.0f, 75.0f, 220.0f};
     u32 depthSampledIndex = 0u;
     u32 width = 0u;
     u32 height = 0u;
@@ -246,7 +246,7 @@ struct StereoMultiviewParamsGpu {
     u64 lightsAddr = 0ull;
     u64 skyAddr = 0ull;
     u64 padPtrAlign = 0ull;
-    cyprisme::Vec4 eyeOffsetFromRef[2]{};
+    cyskalyr::Vec4 eyeOffsetFromRef[2]{};
     u32 taskCount = 0u;
     u32 lightCount = 0u;
     u32 eyeWidth = 0u;
@@ -349,16 +349,18 @@ struct ScreenSpaceRefractionParamsGpu {
     u32 flags = 0u;
 };
 
+// Members from the most aligned to the least: Mat4 / Vec4 (16) first, so that the C++ layout and
+// Slang's scalar layout agree without padding.
 struct VolumetricFogParamsGpu {
+    cyskalyr::Mat4 cascadeViewProj[4]{};
+    cyskalyr::Vec4 cascadeSplits{8.0f, 24.0f, 72.0f, 220.0f};
+    cyskalyr::Vec4 fogParams{0.025f, 0.15f, 0.65f, -1.0f};
+    cyskalyr::Vec4 rangeParams{0.25f, 120.0f, 2048.0f, 0.0f};
     u64 cameraAddr = 0ull;
     u64 skyAddr = 0ull;
     u64 rtMeshesAddr = 0ull;
     u64 rtInstancesAddr = 0ull;
     u64 materialsAddr = 0ull;
-    cyprisme::Mat4 cascadeViewProj[4]{};
-    cyprisme::Vec4 cascadeSplits{8.0f, 24.0f, 72.0f, 220.0f};
-    cyprisme::Vec4 fogParams{0.025f, 0.15f, 0.65f, -1.0f};
-    cyprisme::Vec4 rangeParams{0.25f, 120.0f, 2048.0f, 0.0f};
     u32 froxelW = 64u;
     u32 froxelH = 36u;
     u32 froxelSlices = 32u;
@@ -606,27 +608,29 @@ struct ToneMapPushConstants {
     f32 lutStrength = 1.0f;
 };
 
-cyprisme::Mat4 makePerspectiveReversedZ(f32 fovYRad, f32 zNear, f32 zFar) noexcept {
-    cyprisme::Mat4 p{};
-    for (int i = 0; i < 16; ++i) {
-        p.m[i] = 0.0f;
-    }
-    const f32 f = 1.0f / std::max(std::tan(fovYRad * 0.5f), 1e-4f);
+// The former normalizeSafe() fell back below a squared length of 1e-20.
+constexpr f32 kMinNormalizeLength = 1e-10f;
+
+cyskalyr::Vec3 normalizedOr(const cyskalyr::Vec3& v, const cyskalyr::Vec3& fallback) noexcept {
+    return cyskalyr::normalizeOr(v, fallback, kMinNormalizeLength);
+}
+
+// Shadow projections of the view space used until migration phase 2b (right-handed, looking down
+// -Z, Vulkan Y down). Elements are written at(row, column).
+cyskalyr::Mat4 makePerspectiveReversedZ(f32 fovYRad, f32 zNear, f32 zFar) noexcept {
+    const f32 f = 1.0f / std::max(cyskalyr::tan(fovYRad * 0.5f), 1e-4f);
     const f32 invRange = 1.0f / std::max(zFar - zNear, 0.1f);
+    cyskalyr::Mat4 p = cyskalyr::Mat4::zero();
     p.at(0, 0) = f;
     p.at(1, 1) = -f; // Vulkan Y down
     p.at(2, 2) = zNear * invRange;
-    p.at(2, 3) = -1.0f;
-    p.at(3, 2) = (zFar * zNear) * invRange;
-    p.at(3, 3) = 0.0f;
+    p.at(3, 2) = -1.0f;
+    p.at(2, 3) = (zFar * zNear) * invRange;
     return p;
 }
 
-cyprisme::Mat4 makeOrthoReversedZ(f32 halfExtent, f32 zNear, f32 zFar) noexcept {
-    cyprisme::Mat4 p{};
-    for (int i = 0; i < 16; ++i) {
-        p.m[i] = 0.0f;
-    }
+cyskalyr::Mat4 makeOrthoReversedZ(f32 halfExtent, f32 zNear, f32 zFar) noexcept {
+    cyskalyr::Mat4 p = cyskalyr::Mat4::zero();
     const f32 invExtent = 1.0f / std::max(halfExtent, 0.1f);
     const f32 invDepth = 1.0f / std::max(zFar - zNear, 0.1f);
     // Maps x,y in [-halfExtent, halfExtent] -> [-1, 1] (Vulkan Y down),
@@ -634,39 +638,20 @@ cyprisme::Mat4 makeOrthoReversedZ(f32 halfExtent, f32 zNear, f32 zFar) noexcept 
     p.at(0, 0) = invExtent;
     p.at(1, 1) = -invExtent;
     p.at(2, 2) = invDepth;
-    p.at(3, 2) = zFar * invDepth;
+    p.at(2, 3) = zFar * invDepth;
     p.at(3, 3) = 1.0f;
     return p;
 }
 
-cyprisme::Mat4 makeLookAtView(const cyprisme::Vec3& eye, const cyprisme::Vec3& target) noexcept {
-    const cyprisme::Vec3 fwd = cyprisme::normalizeSafe(target - eye, {0.0f, -1.0f, 0.0f});
-    cyprisme::Vec3 upRef = (std::abs(fwd.y) < 0.95f) ? cyprisme::Vec3{0.0f, 1.0f, 0.0f}
-                                                     : cyprisme::Vec3{1.0f, 0.0f, 0.0f};
-    const cyprisme::Vec3 right = cyprisme::normalizeSafe(cyprisme::cross(fwd, upRef));
-    const cyprisme::Vec3 up = cyprisme::normalizeSafe(cyprisme::cross(right, fwd));
-
-    cyprisme::Mat4 v{};
-    v.at(0, 0) = right.x;
-    v.at(1, 0) = right.y;
-    v.at(2, 0) = right.z;
-    v.at(3, 0) = -cyprisme::dot(right, eye);
-
-    v.at(0, 1) = up.x;
-    v.at(1, 1) = up.y;
-    v.at(2, 1) = up.z;
-    v.at(3, 1) = -cyprisme::dot(up, eye);
-
-    v.at(0, 2) = -fwd.x;
-    v.at(1, 2) = -fwd.y;
-    v.at(2, 2) = -fwd.z;
-    v.at(3, 2) = cyprisme::dot(fwd, eye);
-
-    v.at(0, 3) = 0.0f;
-    v.at(1, 3) = 0.0f;
-    v.at(2, 3) = 0.0f;
-    v.at(3, 3) = 1.0f;
-    return v;
+cyskalyr::Mat4 makeLookAtView(const cyskalyr::Vec3& eye, const cyskalyr::Vec3& target) noexcept {
+    const cyskalyr::Vec3 fwd = normalizedOr(target - eye, {0.0f, -1.0f, 0.0f});
+    cyskalyr::Vec3 upRef = (std::abs(fwd.y) < 0.95f) ? cyskalyr::Vec3{0.0f, 1.0f, 0.0f}
+                                                     : cyskalyr::Vec3{1.0f, 0.0f, 0.0f};
+    const cyskalyr::Vec3 right = normalizedOr(cyskalyr::cross(fwd, upRef), {0.0f, 1.0f, 0.0f});
+    const cyskalyr::Vec3 up = normalizedOr(cyskalyr::cross(right, fwd), {0.0f, 1.0f, 0.0f});
+    // Rows: right, up, -forward, each with its translation.
+    return cyskalyr::Mat4::fromRows({right, -cyskalyr::dot(right, eye)}, {up, -cyskalyr::dot(up, eye)},
+                                    {-fwd, cyskalyr::dot(fwd, eye)}, {0.0f, 0.0f, 0.0f, 1.0f});
 }
 
 
@@ -698,7 +683,9 @@ CYVEYL_ASSERT_GPU_LAYOUT(FxaaLensPushGpu, pad1, 48);
 CYVEYL_ASSERT_GPU_LAYOUT(DepthOfFieldParamsGpu, pad1, 56);
 CYVEYL_ASSERT_GPU_LAYOUT(ScreenSpaceRefractionParamsGpu, flags, 88);
 CYVEYL_ASSERT_GPU_LAYOUT(VolumetricFogParamsGpu, pad0, 424);
-static_assert(offsetof(VolumetricFogParamsGpu, fogParams) == 312, "VolumetricFogParams::fogParams");
+static_assert(offsetof(VolumetricFogParamsGpu, fogParams) == 272, "VolumetricFogParams::fogParams");
+static_assert(offsetof(VolumetricFogParamsGpu, cameraAddr) == 304, "VolumetricFogParams::camera");
+static_assert(offsetof(VolumetricFogParamsGpu, froxelW) == 344, "VolumetricFogParams::froxelW");
 static_assert(offsetof(VolumetricFogParamsGpu, vsmPageTableAddr) == 408,
               "VolumetricFogParams::vsmPageTableAddr");
 static_assert(offsetof(VolumetricFogParamsGpu, vsmPhysicalPoolSampledIndex) == 416,
@@ -2705,12 +2692,12 @@ Status Renderer::ensureVsmPool() {
 }
 
 void Renderer::computeCsmCascades(const scene::GpuScene& scene,
-                                  std::array<cyprisme::Mat4, 4>& outViewProj,
-                                  cyprisme::Vec4& outSplits) const noexcept {
-    cyprisme::Vec3 sunDir = {0.4f, 0.85f, 0.35f};
+                                  std::array<cyskalyr::Mat4, 4>& outViewProj,
+                                  cyskalyr::Vec4& outSplits) const noexcept {
+    cyskalyr::Vec3 sunDir = {0.4f, 0.85f, 0.35f};
     for (const auto& l : scene.lights()) {
         if (l.type == scene::LightType::Directional) {
-            sunDir = cyprisme::normalizeSafe(l.direction, sunDir);
+            sunDir = normalizedOr(l.direction, sunDir);
             break;
         }
     }
@@ -2721,30 +2708,30 @@ void Renderer::computeCsmCascades(const scene::GpuScene& scene,
 
     for (u32 c = 0u; c < 4u; ++c) {
         const f32 dist = kDepthRanges[c] * 0.45f;
-        const cyprisme::Vec3 lightEye = sunDir * dist;
-        const cyprisme::Mat4 view = makeLookAtView(lightEye, {0.0f, 0.0f, 0.0f});
-        const cyprisme::Mat4 proj =
+        const cyskalyr::Vec3 lightEye = sunDir * dist;
+        const cyskalyr::Mat4 view = makeLookAtView(lightEye, {0.0f, 0.0f, 0.0f});
+        const cyskalyr::Mat4 proj =
             makeOrthoReversedZ(kHalfExtents[c], 0.5f, kDepthRanges[c]);
-        outViewProj[c] = cyprisme::multiply(proj, view);
+        outViewProj[c] = proj * view;
     }
 }
 
 u32 Renderer::computeLocalShadowMatrices(const scene::GpuScene& scene, const scene::Camera& camera,
-                                         std::array<cyprisme::Mat4, 4>& outViewProj) const noexcept {
+                                         std::array<cyskalyr::Mat4, 4>& outViewProj) const noexcept {
     u32 count = 0u;
     for (const auto& l : scene.lights()) {
         if (!l.castShadows || l.type == scene::LightType::Directional || count >= 4u) {
             continue;
         }
-        const cyprisme::Vec3 eye = cyprisme::toCameraRelative(l.worldPos, camera.worldPosition());
-        const cyprisme::Vec3 dir = cyprisme::normalizeSafe(l.direction, {0.0f, -1.0f, 0.0f});
+        const cyskalyr::Vec3 eye = cyskalyr::toCameraRelative(l.worldPos, camera.worldPosition());
+        const cyskalyr::Vec3 dir = normalizedOr(l.direction, {0.0f, -1.0f, 0.0f});
         const f32 fovY = (l.type == scene::LightType::Spot)
                              ? std::clamp(l.spotOuterConeRad * 2.2f, 0.45f, 2.35f)
                              : 1.75f;
         const f32 zFar = std::max(l.range, 4.0f);
-        const cyprisme::Mat4 view = makeLookAtView(eye, eye + dir);
-        const cyprisme::Mat4 proj = makePerspectiveReversedZ(fovY, 0.15f, zFar);
-        outViewProj[count++] = cyprisme::multiply(proj, view);
+        const cyskalyr::Mat4 view = makeLookAtView(eye, eye + dir);
+        const cyskalyr::Mat4 proj = makePerspectiveReversedZ(fovY, 0.15f, zFar);
+        outViewProj[count++] = proj * view;
     }
     return count;
 }
@@ -2776,9 +2763,9 @@ struct Renderer::FrameContext {
     Extent2D vp{0u, 0u};
     scene::GpuSceneBuffers sceneBufs{};
     scene::GpuCameraData camGpu{};
-    std::array<cyprisme::Mat4, 4> csmViewProj{};
-    cyprisme::Vec4 csmSplits{10.0f, 28.0f, 75.0f, 220.0f};
-    std::array<cyprisme::Mat4, 4> localShadowViewProj{};
+    std::array<cyskalyr::Mat4, 4> csmViewProj{};
+    cyskalyr::Vec4 csmSplits{10.0f, 28.0f, 75.0f, 220.0f};
+    std::array<cyskalyr::Mat4, 4> localShadowViewProj{};
     u32 localShadowCount = 0u;
 
     graph::RenderGraph rg;
@@ -2846,8 +2833,8 @@ namespace {
     return m != RenderMode::RasterPure;
 }
 
-[[nodiscard]] bool sameMatrix(const cyprisme::Mat4& a, const cyprisme::Mat4& b) noexcept {
-    return std::memcmp(a.m, b.m, sizeof(a.m)) == 0;
+[[nodiscard]] bool sameMatrix(const cyskalyr::Mat4& a, const cyskalyr::Mat4& b) noexcept {
+    return std::memcmp(&a, &b, sizeof(cyskalyr::Mat4)) == 0;
 }
 
 [[nodiscard]] Extent2D computeRenderExtent(Extent2D display, f32 renderScale,
@@ -2856,8 +2843,8 @@ namespace {
         return display;
     }
     const f32 rScale = std::clamp(renderScale, 0.35f, 1.0f);
-    return {std::max(16u, static_cast<u32>(std::round(static_cast<f32>(display.width) * rScale))),
-            std::max(16u, static_cast<u32>(std::round(static_cast<f32>(display.height) * rScale)))};
+    return {std::max(16u, static_cast<u32>(cyskalyr::roundToInt(static_cast<f32>(display.width) * rScale))),
+            std::max(16u, static_cast<u32>(cyskalyr::roundToInt(static_cast<f32>(display.height) * rScale)))};
 }
 
 } // namespace
@@ -2958,7 +2945,7 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
     camera.beginFrame(frameCounter_);
     // Snapshot built with the RENDER viewport, exactly what the GPU camera buffer receives
     fc.camGpu = camera.buildGpuData(visPipeline_.hizMipCount());
-    const cyprisme::FrustumPlanes frustum = camera.extractFrustumPlanes();
+    const cyskalyr::Frustum frustum = camera.extractFrustumPlanes();
     st = scene.syncToGpu(camera, visPipeline_.hizMipCount(), fc.frameSlot);
     if (cameraResized) {
         camera.setPerspective(camera.fovYRadians(), savedCamW, savedCamH, camera.nearPlane());
@@ -3287,7 +3274,7 @@ Status Renderer::recordPathTraceOffline(FrameContext& fc) {
             tpc.width = displayVp.width;
             tpc.height = displayVp.height;
             tpc.toneMapOp = static_cast<u32>(cfg->toneMapper);
-            tpc.manualExposure = std::exp2(cfg->exposureBias);
+            tpc.manualExposure = cyskalyr::exp2(cfg->exposureBias);
             tpc.useAutoExposure = 0u;
             tpc.lutSampledIndex = cfg->colorGradingLutIndex;
             tpc.lutSamplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
@@ -3512,8 +3499,8 @@ void Renderer::recordDdgi(FrameContext& fc) {
     constexpr u32 kDdgiRays = 64u;
 
     GpuDdgiVolume& ddgiVol = fc.ddgiVol;
-    const cyprisme::Vec3 ddgiOriginCamRel = cyprisme::toCameraRelative(
-        cyprisme::WorldPos{cfg->ddgiOriginX, cfg->ddgiOriginY, cfg->ddgiOriginZ},
+    const cyskalyr::Vec3 ddgiOriginCamRel = cyskalyr::toCameraRelative(
+        cyskalyr::DVec3{cfg->ddgiOriginX, cfg->ddgiOriginY, cfg->ddgiOriginZ},
         fc.camera->worldPosition());
     ddgiVol.originCamRelAndSpacing = {ddgiOriginCamRel.x, ddgiOriginCamRel.y, ddgiOriginCamRel.z,
                                       std::max(0.25f, cfg->ddgiProbeSpacing)};
@@ -5114,22 +5101,16 @@ void Renderer::recordScreenSpaceEffects(FrameContext& fc) {
     // Optional Volumetric Screen-Space Light Shafts / God Rays
     fc.useLightShafts = cfg->enableLightShafts && lightShaftsPipeline_.valid();
     if (fc.useLightShafts) {
-        cyprisme::Vec3 sunDir{0.4f, 0.85f, 0.35f};
+        cyskalyr::Vec3 sunDir{0.4f, 0.85f, 0.35f};
         for (const auto& l : fc.scene->lights()) {
             if (l.type == scene::LightType::Directional) {
-                sunDir = cyprisme::normalizeSafe(l.direction, sunDir);
+                sunDir = normalizedOr(l.direction, sunDir);
                 break;
             }
         }
-        const cyprisme::Vec4 sunFar = {sunDir.x * 1000.0f, sunDir.y * 1000.0f, sunDir.z * 1000.0f,
+        const cyskalyr::Vec4 sunFar = {sunDir.x * 1000.0f, sunDir.y * 1000.0f, sunDir.z * 1000.0f,
                                        1.0f};
-        const auto& vpM = fc.camGpu.viewProj;
-        const cyprisme::Vec4 sunClip = {
-            vpM.at(0, 0) * sunFar.x + vpM.at(1, 0) * sunFar.y + vpM.at(2, 0) * sunFar.z + vpM.at(3, 0),
-            vpM.at(0, 1) * sunFar.x + vpM.at(1, 1) * sunFar.y + vpM.at(2, 1) * sunFar.z + vpM.at(3, 1),
-            vpM.at(0, 2) * sunFar.x + vpM.at(1, 2) * sunFar.y + vpM.at(2, 2) * sunFar.z + vpM.at(3, 2),
-            vpM.at(0, 3) * sunFar.x + vpM.at(1, 3) * sunFar.y + vpM.at(2, 3) * sunFar.z + vpM.at(3, 3),
-        };
+        const cyskalyr::Vec4 sunClip = fc.camGpu.viewProj * sunFar;
         const f32 sunVis = (sunClip.w > 1e-4f) ? 1.0f : 0.0f;
         const f32 sunUvX = (sunClip.w > 1e-4f) ? ((sunClip.x / sunClip.w) * 0.5f + 0.5f) : 0.5f;
         const f32 sunUvY = (sunClip.w > 1e-4f) ? ((sunClip.y / sunClip.w) * 0.5f + 0.5f) : 0.5f;
@@ -5575,7 +5556,7 @@ void Renderer::recordToneMapAndLens(FrameContext& fc) {
             tpc.width = postVp.width;
             tpc.height = postVp.height;
             tpc.toneMapOp = static_cast<u32>(cfg->toneMapper);
-            tpc.manualExposure = std::exp2(cfg->exposureBias);
+            tpc.manualExposure = cyskalyr::exp2(cfg->exposureBias);
             tpc.useAutoExposure = cfg->enableAutoExposure ? 1u : 0u;
             tpc.lutSampledIndex = cfg->colorGradingLutIndex;
             tpc.lutSamplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
@@ -5856,8 +5837,8 @@ Status Renderer::renderStereoFrame(scene::GpuScene& scene, scene::Camera& leftEy
     (void)device_->uploadBuffer(stereoCamerasBuf_[frameSlot], eyeCams.data(), sizeof(eyeCams));
 
     // Exact LWC double-precision offset from reference (left) eye to each eye
-    const cyprisme::Vec3 rightShift =
-        cyprisme::toCameraRelative(leftEye.worldPosition(), rightEye.worldPosition());
+    const cyskalyr::Vec3 rightShift =
+        cyskalyr::toCameraRelative(leftEye.worldPosition(), rightEye.worldPosition());
 
     const Extent2D eyeVp = target.eyeExtent;
     graph::RenderGraph& rg = fc.rg;
@@ -6035,7 +6016,7 @@ Status Renderer::renderStereoFrame(scene::GpuScene& scene, scene::Camera& leftEy
                 device_->textureInfo(ctx.texture(rgOutArray)).value().bindlessStorageIndex;
             tm.eyeWidth = eyeVp.width;
             tm.eyeHeight = eyeVp.height;
-            tm.exposure = std::exp2(cfg->exposureBias);
+            tm.exposure = cyskalyr::exp2(cfg->exposureBias);
             tm.flags = (cfg->enableMultiScaleAtmosphere ? 1u : 0u) |
                        ((static_cast<u32>(cfg->toneMapper) & 0x3u) << 8u);
             cmd.bindComputePipeline(stereoToneMapPipeline_);

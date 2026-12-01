@@ -29,8 +29,8 @@ void checkStatus(bool condition, const char* expr, int line) {
 cyprisme::RawMesh makeBox(float hx, float hy, float hz) {
     cyprisme::RawMesh m;
     struct Face {
-        cyprisme::Vec3 n;
-        cyprisme::Vec3 p[4];
+        cyskalyr::Vec3 n;
+        cyskalyr::Vec3 p[4];
     };
     const Face faces[6] = {
         {{0, 0, 1}, {{-hx, -hy, hz}, {hx, -hy, hz}, {hx, hy, hz}, {-hx, hy, hz}}},
@@ -42,7 +42,7 @@ cyprisme::RawMesh makeBox(float hx, float hy, float hz) {
     };
     for (const auto& f : faces) {
         const u32 base = static_cast<u32>(m.positions.size());
-        const cyprisme::Vec2 uvs[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        const cyskalyr::Vec2 uvs[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
         for (int i = 0; i < 4; ++i) {
             m.positions.push_back(f.p[i]);
             m.normals.push_back(f.n);
@@ -72,7 +72,7 @@ double computePsnr(const std::vector<u8>& a, const std::vector<u8>& b) {
     }
     mse /= static_cast<double>(n * 3u);
     if (mse <= 1e-9) return 99.0;
-    return 10.0 * std::log10((255.0 * 255.0) / mse);
+    return 10.0 * cyskalyr::log10((255.0 * 255.0) / mse);
 }
 
 double computeStdDev(const std::vector<u8>& img) {
@@ -86,7 +86,7 @@ double computeStdDev(const std::vector<u8>& img) {
         sumSq += l * l;
     }
     const double mean = sum / n;
-    return std::sqrt(std::max(0.0, sumSq / n - mean * mean));
+    return cyskalyr::sqrt(std::max(0.0, sumSq / n - mean * mean));
 }
 
 std::vector<u8> readbackLayer(rhi::Device& device, rhi::TextureHandle tex, u32 w, u32 h,
@@ -164,6 +164,7 @@ int main() {
     }
 
     cyprisme::CookSettings cookCfg{};
+    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = false;
     cookCfg.buildRtMetadata = false;
     auto boxAsset = cyprisme::cookMesh(makeBox(0.75f, 0.75f, 0.75f), cookCfg).takeValue().asset;

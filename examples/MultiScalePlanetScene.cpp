@@ -19,9 +19,9 @@ cyprisme::RawMesh makeOrbitalCraft(float radius) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = std::sin(phi) * std::cos(theta);
-            const float sy = std::cos(phi);
-            const float sz = std::sin(phi) * std::sin(theta);
+            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float sy = cyskalyr::cos(phi);
+            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
             m.positions.push_back({sx * radius, sy * radius * 0.6f, sz * radius});
             m.normals.push_back({sx, sy, sz});
             m.uv0.push_back({u, v});
@@ -72,6 +72,7 @@ int main() {
     }
 
     cyprisme::CookSettings cook{};
+    cook.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cook.buildRtMetadata = true;
     auto craft = cyprisme::cookMesh(makeOrbitalCraft(1.2f), cook).takeValue().asset;
 
@@ -81,7 +82,7 @@ int main() {
         scene::MaterialBuilder{}.baseColor(0.95f, 0.78f, 0.30f).metallic(1.0f).roughness(0.22f).build());
 
     // Place orbital station and Earth-sized planet 10^8 km (1e11 m) from world origin
-    const cyprisme::WorldPos sectorPos{1.0e11, 2.5e10, -7.5e10};
+    const cyskalyr::DVec3 sectorPos{1.0e11, 2.5e10, -7.5e10};
     (void)scene.addInstance({mCraft, sectorPos, {}, {1, 1, 1}, matGoldFoil});
 
     scene::PlanetaryBodyDesc planet{};

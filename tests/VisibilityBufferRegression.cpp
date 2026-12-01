@@ -31,9 +31,9 @@ cyprisme::RawMesh makeUvSphere(float radius, int stacks, int slices) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = std::sin(phi) * std::cos(theta);
-            const float sy = std::cos(phi);
-            const float sz = std::sin(phi) * std::sin(theta);
+            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float sy = cyskalyr::cos(phi);
+            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
             m.positions.push_back({sx * radius, sy * radius, sz * radius});
             m.normals.push_back({sx, sy, sz});
             m.uv0.push_back({u, v});
@@ -61,14 +61,14 @@ cyprisme::RawMesh makeUvSphere(float radius, int stacks, int slices) {
 
 cyprisme::RawMesh makeBox(float hx, float hy, float hz) {
     cyprisme::RawMesh m;
-    const cyprisme::Vec3 verts[8] = {
+    const cyskalyr::Vec3 verts[8] = {
         {-hx, -hy, -hz}, {hx, -hy, -hz}, {hx, hy, -hz}, {-hx, hy, -hz},
         {-hx, -hy, hz},  {hx, -hy, hz},  {hx, hy, hz},  {-hx, hy, hz},
     };
     const int faces[6][4] = {
         {0, 1, 2, 3}, {5, 4, 7, 6}, {4, 0, 3, 7}, {1, 5, 6, 2}, {3, 2, 6, 7}, {4, 5, 1, 0},
     };
-    const cyprisme::Vec3 norms[6] = {
+    const cyskalyr::Vec3 norms[6] = {
         {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0},
     };
     for (int f = 0; f < 6; ++f) {
@@ -98,6 +98,7 @@ int main() {
 
     // 1. Cook real Cyprisme meshlet + Cluster DAG assets (zero duplicated mesh format!)
     cyprisme::CookSettings cookCfg{};
+    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.positionQuantization = cyprisme::PositionQuantizationMode::Unorm16;
     cookCfg.buildClusterDag = true;
     cookCfg.buildRtMetadata = true;
@@ -163,19 +164,19 @@ int main() {
 
     // Instance 0: Foreground visible sphere on the left (unobstructed, many meshlets!)
     CYVEYL_CHECK(gpuScene.addInstance({sphereMesh.value(), {kLwcOffset - 1.4, 0.0, kLwcOffset},
-                                       cyprisme::Quat::identity(), {1.0f, 1.0f, 1.0f}})
+                                       cyskalyr::Quat::identity(), {1.0f, 1.0f, 1.0f}})
                      .hasValue());
     // Instance 1: Large occluder wall strictly on the right half
     CYVEYL_CHECK(gpuScene.addInstance({wallMesh.value(), {kLwcOffset + 1.6, 0.0, kLwcOffset + 1.2},
-                                       cyprisme::Quat::identity(), {1.0f, 1.0f, 1.0f}})
+                                       cyskalyr::Quat::identity(), {1.0f, 1.0f, 1.0f}})
                      .hasValue());
     // Instance 2: Occluded sphere hidden strictly behind the right wall!
     CYVEYL_CHECK(gpuScene.addInstance({sphereMesh.value(), {kLwcOffset + 1.6, 0.0, kLwcOffset - 2.5},
-                                       cyprisme::Quat::identity(), {0.65f, 0.65f, 0.65f}})
+                                       cyskalyr::Quat::identity(), {0.65f, 0.65f, 0.65f}})
                      .hasValue());
     // Instance 3: Completely off-screen sphere behind camera (must be 100% frustum-culled!)
     CYVEYL_CHECK(gpuScene.addInstance({sphereMesh.value(), {kLwcOffset, 0.0, kLwcOffset + 25.0},
-                                       cyprisme::Quat::identity(), {1.0f, 1.0f, 1.0f}})
+                                       cyskalyr::Quat::identity(), {1.0f, 1.0f, 1.0f}})
                      .hasValue());
 
     // Readback resources

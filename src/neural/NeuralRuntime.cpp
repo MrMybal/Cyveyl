@@ -1,6 +1,6 @@
 #include "cyveyl/neural/NeuralRuntime.h"
 
-#include "cyveyl/neural/Half.h"
+#include <cyskalyr/extra/Half.h>
 #include "cyveyl/shader/ShaderSystem.h"
 
 #include <algorithm>
@@ -381,7 +381,7 @@ Status NeuralRuntime::uploadRaw(rhi::BufferHandle buffer, std::span<const f32> v
     }
     std::vector<u16> halves(values.size());
     for (usize i = 0u; i < values.size(); ++i) {
-        halves[i] = floatToHalf(values[i]);
+        halves[i] = cyskalyr::floatToHalfBits(values[i]);
     }
     return device_->uploadBuffer(buffer, halves.data(), halves.size() * sizeof(u16));
 }
@@ -439,7 +439,7 @@ Result<std::vector<f32>> NeuralRuntime::download(const GpuTensor& tensor) {
         std::vector<u16> halves(count);
         rst = device_->readBuffer(rb.value(), halves.data(), count * sizeof(u16));
         for (usize i = 0u; i < count; ++i) {
-            out[i] = halfToFloat(halves[i]);
+            out[i] = cyskalyr::halfBitsToFloat(halves[i]);
         }
     }
     device_->destroyBuffer(rb.value());

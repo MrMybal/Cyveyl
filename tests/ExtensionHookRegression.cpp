@@ -51,7 +51,7 @@ double computePsnr(const std::vector<u8>& a, const std::vector<u8>& b) {
     if (mse < 1e-9) {
         return 99.0;
     }
-    return 10.0 * std::log10((255.0 * 255.0) / mse);
+    return 10.0 * cyskalyr::log10((255.0 * 255.0) / mse);
 }
 
 std::vector<u8> readbackTarget(rhi::Device& device, rhi::TextureHandle tex, u32 w, u32 h) {
@@ -130,7 +130,7 @@ private:
 //  - TransparentAndVolumetric (Graphics): renders depth-tested alpha-blended quad into hdrColorTarget
 class TestVfxExtension final : public renderer::IRenderExtension {
 public:
-    cyprisme::Vec3 particleCamRelPos{0.0f, 0.0f, -2.2f};
+    cyskalyr::Vec3 particleCamRelPos{0.0f, 0.0f, -2.2f};
     f32 particleHalfSize = 1.25f;
     bool sawValidPreCullBlackboard = false;
     bool sawValidTransparentBlackboard = false;
@@ -229,7 +229,7 @@ public:
             const u64 camAddr = bb.cameraUniforms.gpuCameraBufferAddr;
             const f32 dt = bb.cameraUniforms.deltaTime;
             const u32 frameIdx = bb.cameraUniforms.frameIndex;
-            const cyprisme::Vec3 pos = particleCamRelPos;
+            const cyskalyr::Vec3 pos = particleCamRelPos;
             const f32 halfSz = particleHalfSize;
 
             rg.addPass(
@@ -387,6 +387,7 @@ int main() {
     rt.finalLayout = rhi::TextureLayout::TransferSrc;
 
     cyprisme::CookSettings cookCfg{};
+    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = false;
     cookCfg.buildRtMetadata = true;
     auto wallAsset = cyprisme::cookMesh(makeWallQuad(3.0f, 3.0f), cookCfg).takeValue().asset;

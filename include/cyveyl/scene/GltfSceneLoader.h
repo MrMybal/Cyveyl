@@ -19,7 +19,7 @@ struct GltfLoadOptions {
     bool mergeMeshes = false;
     bool buildClusterDag = true;
     bool buildRtMetadata = true;
-    cyprisme::WorldPos worldOrigin{0.0, 0.0, 0.0};
+    cyskalyr::DVec3 worldOrigin{0.0, 0.0, 0.0};
     // If set to a valid material index (< scene.materials().size()), all loaded instances use it;
     // otherwise one OpenPBR material is created per glTF material (shared by every instance using
     // it) from its metallic-roughness factors (baseColorFactor, metallicFactor, roughnessFactor,
@@ -35,9 +35,9 @@ struct LoadedGltfScene {
     std::vector<MeshHandle> meshes;
     std::vector<InstanceHandle> instances;
     std::vector<u32> materials;
-    cyprisme::WorldPos boundsMin{0.0, 0.0, 0.0};
-    cyprisme::WorldPos boundsMax{0.0, 0.0, 0.0};
-    cyprisme::WorldPos boundsCenter{0.0, 0.0, 0.0};
+    cyskalyr::DVec3 boundsMin{0.0, 0.0, 0.0};
+    cyskalyr::DVec3 boundsMax{0.0, 0.0, 0.0};
+    cyskalyr::DVec3 boundsCenter{0.0, 0.0, 0.0};
     f64 boundsRadius = 1.0;
     u32 totalTriangles = 0u;
     u32 totalMeshlets = 0u;

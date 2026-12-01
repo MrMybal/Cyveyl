@@ -19,7 +19,7 @@ struct DagCutParamsGpu {
     u64 outSelectedGroupIdsAddr = 0ull;
     u64 outSelectedCountAddr = 0ull;
     u64 outRequestedPageFlagsAddr = 0ull;
-    cyprisme::Vec4 cameraLocalAndScale{};
+    cyskalyr::Vec4 cameraLocalAndScale{};
     f32 maxErrorPixels = 1.5f;
     f32 nearDistance = 0.05f;
     u32 dagNodeCount = 0u;
@@ -318,7 +318,7 @@ Status StreamingManager::registerStreamedMeshFromFile(GpuScene& scene, MeshHandl
 }
 
 Status StreamingManager::updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
-                                             const cyprisme::WorldPos& instanceWorldPos,
+                                             const cyskalyr::DVec3& instanceWorldPos,
                                              const Camera& camera, u64 frameIndex,
                                              f32 maxErrorPixels) {
     auto* entry = findEntry(mesh);
@@ -327,8 +327,8 @@ Status StreamingManager::updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
     }
 
     // Camera position in mesh-local space via double-precision LWC subtraction
-    const cyprisme::Vec3 camLocal =
-        cyprisme::toCameraRelative(camera.worldPosition(), instanceWorldPos);
+    const cyskalyr::Vec3 camLocal =
+        cyskalyr::toCameraRelative(camera.worldPosition(), instanceWorldPos);
 
     // 1. GPU DagCutGpu.slang compute selection (validates the GPU DAG cut + feedback path).
     //    Never waited on: the previous dispatch is polled and a new one is only issued once its
@@ -485,7 +485,7 @@ Status StreamingManager::updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
 }
 
 Status StreamingManager::updateMeshStreamingAsync(GpuScene& scene, MeshHandle mesh,
-                                                  const cyprisme::WorldPos& instanceWorldPos,
+                                                  const cyskalyr::DVec3& instanceWorldPos,
                                                   const Camera& camera, u64 frameIndex,
                                                   f32 maxErrorPixels) {
     auto* entry = findEntry(mesh);
@@ -503,8 +503,8 @@ Status StreamingManager::updateMeshStreamingAsync(GpuScene& scene, MeshHandle me
     entry->lastStats.totalLoads += newlyInstalled;
 
     // 3. Evaluate crack-free DAG cut in mesh-local space via double-precision LWC subtraction
-    const cyprisme::Vec3 camLocal =
-        cyprisme::toCameraRelative(camera.worldPosition(), instanceWorldPos);
+    const cyskalyr::Vec3 camLocal =
+        cyskalyr::toCameraRelative(camera.worldPosition(), instanceWorldPos);
 
     cyprisme::DagViewParams view{};
     view.cameraLocalPos = camLocal;

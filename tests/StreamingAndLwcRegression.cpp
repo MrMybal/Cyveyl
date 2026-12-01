@@ -34,9 +34,9 @@ cyprisme::RawMesh makeHiResSphere(float radius, int stacks, int slices) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = std::sin(phi) * std::cos(theta);
-            const float sy = std::cos(phi);
-            const float sz = std::sin(phi) * std::sin(theta);
+            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float sy = cyskalyr::cos(phi);
+            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
             m.positions.push_back({sx * radius, sy * radius, sz * radius});
             m.normals.push_back({sx, sy, sz});
             m.uv0.push_back({u, v});
@@ -84,8 +84,8 @@ cyprisme::RawMesh makeSkinnedCylinder(float radius, float halfHeight, int rings,
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float cx = std::cos(theta);
-            const float sz = std::sin(theta);
+            const float cx = cyskalyr::cos(theta);
+            const float sz = cyskalyr::sin(theta);
             m.positions.push_back({cx * radius, y, sz * radius});
             m.normals.push_back({cx, 0.0f, sz});
             m.uv0.push_back({u, t});
@@ -124,7 +124,7 @@ double computePsnr(const std::vector<cyveyl::u8>& a, const std::vector<cyveyl::u
         }
     }
     mse /= static_cast<double>(pxCount * 3u);
-    return (mse <= 1e-12) ? 99.0 : (10.0 * std::log10(1.0 / mse));
+    return (mse <= 1e-12) ? 99.0 : (10.0 * cyskalyr::log10(1.0 / mse));
 }
 
 double computeMeanLum(const std::vector<cyveyl::u8>& img) {
@@ -209,6 +209,7 @@ int main() {
     // =========================================================================
     {
         cyprisme::CookSettings cookCfg{};
+        cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
         cookCfg.buildClusterDag = true;
         cookCfg.targetPageSizeBytes = 12u * 1024u; // force multiple streaming pages
         cookCfg.buildRtMetadata = true;
@@ -240,7 +241,7 @@ int main() {
         auto meshH = streamScene.uploadAsset(rootAsset, "StreamedHiResSphere").takeValue();
         const u32 matIdx = streamScene.addMaterial(
             scene::MaterialBuilder{}.baseColor(0.35f, 0.65f, 0.90f).roughness(0.35f).build());
-        const cyprisme::WorldPos meshPos{0.0, 0.0, 0.0};
+        const cyskalyr::DVec3 meshPos{0.0, 0.0, 0.0};
         (void)streamScene.addInstance({meshH, meshPos, {}, {1, 1, 1}, matIdx});
 
         scene::LightDesc sun{};
@@ -297,6 +298,7 @@ int main() {
     // =========================================================================
     {
         cyprisme::CookSettings skinCook{};
+        skinCook.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
         skinCook.dynamicPositions = true;
         skinCook.buildClusterDag = false;
         skinCook.buildRtMetadata = true;
@@ -338,11 +340,10 @@ int main() {
         u32 boundsViolations = 0u;
         for (int step = 1; step <= 4; ++step) {
             const f32 angle = static_cast<f32>(step) * 0.22f; // up to ~50 deg bend
-            const cyprisme::Quat qBend =
-                cyprisme::normalizeQuat({0.0f, 0.0f, std::sin(angle * 0.5f), std::cos(angle * 0.5f)});
-            const cyprisme::Mat4 bones[2] = {
-                cyprisme::Mat4::identity(),
-                cyprisme::mat4FromTrs({0.35f * std::sin(angle), 0.0f, 0.0f}, qBend, {1, 1, 1}),
+            const cyskalyr::Quat qBend = cyskalyr::Quat::fromAxisAngle({0.0f, 0.0f, 1.0f}, angle);
+            const cyskalyr::Mat4 bones[2] = {
+                cyskalyr::Mat4::identity(),
+                cyskalyr::Mat4::fromTRS({0.35f * cyskalyr::sin(angle), 0.0f, 0.0f}, qBend, {1.0f, 1.0f, 1.0f}),
             };
 
             CYVEYL_CHECK(
@@ -353,13 +354,13 @@ int main() {
                 imgPoseFinal = readback();
                 // Cross-check GPU deformed vertices against Cyprisme CPU evaluatePageSkinning
                 auto gpuPos = skinRefit.readbackDeformedPositions(meshH).takeValue();
-                std::vector<cyprisme::Vec3> cpuPos(skinAsset.pages[0].vertexCount);
+                std::vector<cyskalyr::Vec3> cpuPos(skinAsset.pages[0].vertexCount);
                 cyprisme::evaluatePageSkinning(skinAsset, skinAsset.pages[0], bones, cpuPos);
                 for (usize i = 0; i < cpuPos.size() && i < gpuPos.size(); ++i) {
                     const f32 dx = gpuPos[i].x - cpuPos[i].x;
                     const f32 dy = gpuPos[i].y - cpuPos[i].y;
                     const f32 dz = gpuPos[i].z - cpuPos[i].z;
-                    maxGpuVsCpuErr = std::max(maxGpuVsCpuErr, std::sqrt(dx * dx + dy * dy + dz * dz));
+                    maxGpuVsCpuErr = std::max(maxGpuVsCpuErr, cyskalyr::sqrt(dx * dx + dy * dy + dz * dz));
                 }
 
                 // Verify GPU refitted bounding spheres tightly enclose all deformed vertices
@@ -373,7 +374,7 @@ int main() {
                         const f32 dx = gpuPos[vi].x - bs.x;
                         const f32 dy = gpuPos[vi].y - bs.y;
                         const f32 dz = gpuPos[vi].z - bs.z;
-                        if (std::sqrt(dx * dx + dy * dy + dz * dz) > bs.w + 1e-3f) {
+                        if (cyskalyr::sqrt(dx * dx + dy * dy + dz * dz) > bs.w + 1e-3f) {
                             ++boundsViolations;
                         }
                     }
@@ -401,6 +402,7 @@ int main() {
     // =========================================================================
     {
         cyprisme::CookSettings cookCfg{};
+        cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
         cookCfg.buildRtMetadata = true;
         auto craftAsset = cyprisme::cookMesh(makeHiResSphere(1.0f, 16, 24), cookCfg).takeValue().asset;
 
@@ -432,14 +434,14 @@ int main() {
         auto rsDet = rs;
         rsDet.mode = renderer::RenderMode::RasterPure;
         renderer.resetTemporalHistory();
-        lwcScene.updateInstanceTransform(instH, {0.0, 0.0, 0.0}, cyprisme::Quat::identity(), {1, 1, 1});
+        lwcScene.updateInstanceTransform(instH, {0.0, 0.0, 0.0}, cyskalyr::Quat::identity(), {1, 1, 1});
         cam.lookAt({0.0, 0.4, 4.2}, {0.0, 0.0, 0.0});
         CYVEYL_CHECK(renderer.renderFrame(lwcScene, cam, rt, rsDet).isOk());
         const auto imgDetOrigin = readback();
 
-        const cyprisme::WorldPos deepSpaceOrigin{1.0e11, -5.0e10, 8.0e10};
+        const cyskalyr::DVec3 deepSpaceOrigin{1.0e11, -5.0e10, 8.0e10};
         renderer.resetTemporalHistory();
-        lwcScene.updateInstanceTransform(instH, deepSpaceOrigin, cyprisme::Quat::identity(), {1, 1, 1});
+        lwcScene.updateInstanceTransform(instH, deepSpaceOrigin, cyskalyr::Quat::identity(), {1, 1, 1});
         cam.lookAt({deepSpaceOrigin.x, deepSpaceOrigin.y + 0.4, deepSpaceOrigin.z + 4.2},
                    deepSpaceOrigin);
         CYVEYL_CHECK(renderer.renderFrame(lwcScene, cam, rt, rsDet).isOk());
@@ -448,13 +450,13 @@ int main() {
 
         // 2. Hybrid RT TLAS camera-relative parity: Origin vs 10^8 km (1e11 m)
         renderer.resetTemporalHistory();
-        lwcScene.updateInstanceTransform(instH, {0.0, 0.0, 0.0}, cyprisme::Quat::identity(), {1, 1, 1});
+        lwcScene.updateInstanceTransform(instH, {0.0, 0.0, 0.0}, cyskalyr::Quat::identity(), {1, 1, 1});
         cam.lookAt({0.0, 0.4, 4.2}, {0.0, 0.0, 0.0});
         CYVEYL_CHECK(renderer.renderFrame(lwcScene, cam, rt, rs).isOk());
         const auto imgAtOrigin = readback();
 
         renderer.resetTemporalHistory();
-        lwcScene.updateInstanceTransform(instH, deepSpaceOrigin, cyprisme::Quat::identity(), {1, 1, 1});
+        lwcScene.updateInstanceTransform(instH, deepSpaceOrigin, cyskalyr::Quat::identity(), {1, 1, 1});
         cam.lookAt({deepSpaceOrigin.x, deepSpaceOrigin.y + 0.4, deepSpaceOrigin.z + 4.2},
                    deepSpaceOrigin);
         CYVEYL_CHECK(renderer.renderFrame(lwcScene, cam, rt, rs).isOk());

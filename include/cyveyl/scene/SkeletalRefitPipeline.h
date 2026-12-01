@@ -7,7 +7,11 @@
 #include "cyveyl/scene/RtScene.h"
 #include "cyveyl/shader/ShaderSystem.h"
 
-#include <cyprisme/math/Vectors.h>
+#include <cyskalyr/linear/Mat4.h>
+#include <cyskalyr/linear/Quat.h>
+#include <cyskalyr/linear/Vec2.h>
+#include <cyskalyr/linear/Vec3.h>
+#include <cyskalyr/linear/Vec4.h>
 #include <cyprisme/runtime/Asset.h>
 
 #include <array>
@@ -51,11 +55,11 @@ public:
     // optionally executes a fast BLAS refit on `rtScene` (when non-null and the mesh BLAS was built
     // with allowUpdate).
     [[nodiscard]] Status evaluateAndRefit(GpuScene& scene, RtScene* rtScene, MeshHandle mesh,
-                                          std::span<const cyprisme::Mat4> boneSkinMatrices);
+                                          std::span<const cyskalyr::Mat4> boneSkinMatrices);
 
     // Readback helpers for validation tests (verify GPU skinning vs CPU evaluatePageSkinning).
     // Both wait for the latest evaluation of `mesh` to complete on the GPU.
-    [[nodiscard]] Result<std::vector<cyprisme::Vec4>> readbackDeformedPositions(
+    [[nodiscard]] Result<std::vector<cyskalyr::Vec4>> readbackDeformedPositions(
         MeshHandle mesh) const;
     [[nodiscard]] Result<std::vector<cyprisme::gpu::GpuMeshletBounds>> readbackRefittedBounds(
         MeshHandle mesh) const;

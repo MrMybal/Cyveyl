@@ -35,9 +35,9 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices,
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = std::sin(phi) * std::cos(theta);
-            const float sy = std::cos(phi);
-            const float sz = std::sin(phi) * std::sin(theta);
+            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float sy = cyskalyr::cos(phi);
+            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
             m.positions.push_back({sx * radius, sy * radius, sz * radius});
             m.normals.push_back({sx, sy, sz});
             m.uv0.push_back({u * 2.0f, v * 2.0f});
@@ -149,7 +149,7 @@ double computePsnr(const std::vector<cyveyl::u8>& a, const std::vector<cyveyl::u
     }
     mse /= static_cast<double>(n * 3u);
     if (mse < 1e-6) return 99.0;
-    return 10.0 * std::log10((255.0 * 255.0) / mse);
+    return 10.0 * cyskalyr::log10((255.0 * 255.0) / mse);
 }
 
 double computeStdDev(const std::vector<cyveyl::u8>& img) {
@@ -161,7 +161,7 @@ double computeStdDev(const std::vector<cyveyl::u8>& img) {
         sumSq += l * l;
     }
     const double mean = sum / std::max<double>(1.0, static_cast<double>(n));
-    return std::sqrt(std::max(0.0, sumSq / std::max<double>(1.0, static_cast<double>(n)) - mean * mean));
+    return cyskalyr::sqrt(std::max(0.0, sumSq / std::max<double>(1.0, static_cast<double>(n)) - mean * mean));
 }
 
 } // namespace
@@ -215,6 +215,7 @@ int main() {
     rt.finalLayout = rhi::TextureLayout::General;
 
     cyprisme::CookSettings cookCfg{};
+    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = true;
     cookCfg.buildRtMetadata = true;
 

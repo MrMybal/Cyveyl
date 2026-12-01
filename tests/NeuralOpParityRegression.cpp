@@ -1,6 +1,6 @@
 // Cyveyl Neural — GPU op parity (Jalon N0, label gpu):
 //  * every op x every loaded kernel variant vs the CPU ReferenceExecutor, reproducible random
-//    inputs (std::mt19937), documented tolerances:
+//    inputs (cysokl::Pcg32), documented tolerances:
 //      ScalarF32               |gpu - ref| <= 1e-4 + 1e-4 * |ref|
 //                              (f32 accumulation order, GPU exp/tanh precision)
 //      ScalarF16, CoopMatF16   |gpu - ref| <= 1 ulp_f16(ref) + 1e-6
@@ -16,10 +16,13 @@
 // ScalarF16 | ScalarF32 loads and tests only that variant.
 
 #include "cyveyl/Cyveyl.h"
-#include "cyveyl/neural/Half.h"
 #include "cyveyl/neural/NeuralRuntime.h"
 #include "cyveyl/neural/ReferenceExecutor.h"
 #include "TestSupport.h"
+
+#include <cyskalyr/extra/Half.h>
+#include <cyskalyr/random/Distributions.h>
+#include <cysokl/types/Random.h>
 
 #include <algorithm>
 #include <cmath>
@@ -27,7 +30,6 @@
 #include <cstdlib>
 #include <filesystem>
 #include <optional>
-#include <random>
 #include <string>
 #include <vector>
 
@@ -67,11 +69,10 @@ constexpr KernelVariant kVariants[] = {KernelVariant::CoopMatF16, KernelVariant:
                                        KernelVariant::ScalarF32};
 
 std::vector<f32> randomValues(usize count, u32 seed, f32 lo, f32 hi) {
-    std::mt19937 rng(seed);
-    std::uniform_real_distribution<f32> dist(lo, hi);
+    cysokl::Pcg32 rng(seed);
     std::vector<f32> v(count);
     for (auto& x : v) {
-        x = dist(rng);
+        x = cyskalyr::uniform(rng, lo, hi);
     }
     return v;
 }
@@ -103,7 +104,7 @@ CompareStats compare(const std::vector<f32>& gpu, const std::vector<f32>& ref, T
                 ++s.violations;
             }
         } else {
-            const f64 ulp = halfUlp(ref[i]);
+            const f64 ulp = cyskalyr::halfUlp(ref[i]);
             s.maxUlp = std::max(s.maxUlp, d / ulp);
             if (d > ulpBudget * ulp + 1e-6) {
                 ++s.violations;
@@ -188,7 +189,7 @@ std::optional<std::vector<f32>> runConvCase(Harness& h, NeuralRuntime& runtime, 
     d.activation = cc.act;
     d.leakySlope = 0.1f;
 
-    const f32 wScale = 1.5f / std::sqrt(static_cast<f32>(d.kTotal()));
+    const f32 wScale = 1.5f / cyskalyr::sqrt(static_cast<f32>(d.kTotal()));
     const auto input = randomValues(static_cast<usize>(cc.in.elementCount()), 100u + caseIndex,
                                     -1.0f, 1.0f);
     const auto weights =
@@ -447,7 +448,7 @@ void measureConv1080p(rhi::Device& device, NeuralRuntime& runtime, KernelVariant
             const f32 expected = ref.store(acc);
             const f32 got = out.value()[static_cast<usize>(
                 TensorShape{kH, kW, kC}.index(500u, 900u, c))];
-            const f32 tol = type == TensorType::F16 ? halfUlp(expected) + 1e-6f : 1e-4f;
+            const f32 tol = type == TensorType::F16 ? cyskalyr::halfUlp(expected) + 1e-6f : 1e-4f;
             if (std::fabs(got - expected) > tol) {
                 ++mismatches;
             }

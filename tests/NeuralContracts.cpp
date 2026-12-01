@@ -1,20 +1,23 @@
 // Cyveyl Neural — CPU contracts (Jalon N0, label cpu):
-//  1. binary16 conversion: exact special values, ties-to-even, subnormals, exhaustive round trip,
-//     nearest-value property on random floats.
+//  1. binary16 conversion the runtime relies on (cyskalyr/extra/Half.h): exact special values,
+//     ties-to-even, subnormals, exhaustive round trip, nearest-value property on random floats.
 //  2. Shapes: Conv2d output shapes, element-wise shape rules and rejections.
 //  3. Reference executor: hand-computed Conv2d / activations / element-wise results, f16
 //     storage emulation.
 //  4. Kernel variant selection from synthetic DeviceCapabilities.
 
-#include "cyveyl/neural/Half.h"
 #include "cyveyl/neural/NeuralRuntime.h"
 #include "cyveyl/neural/Ops.h"
 #include "cyveyl/neural/ReferenceExecutor.h"
 #include "cyveyl/neural/Tensor.h"
 
+#include <cyskalyr/core/Math.h>
+#include <cyskalyr/extra/Half.h>
+#include <cyskalyr/random/Distributions.h>
+#include <cysokl/types/Random.h>
+
 #include <cmath>
 #include <cstdio>
-#include <random>
 #include <vector>
 
 using namespace cyveyl;
@@ -33,74 +36,79 @@ void check(bool condition, const char* expr, int line) {
 
 #define CYVEYL_CHECK(expr) check((expr), #expr, __LINE__)
 
+// Nearest binary16 value, as an f32.
+f32 toHalfPrecision(f32 v) {
+    return cyskalyr::halfBitsToFloat(cyskalyr::floatToHalfBits(v));
+}
+
 bool near(f32 a, f32 b, f32 eps = 1e-5f) {
     return std::fabs(a - b) <= eps;
 }
 
 // ---------------------------------------------------------------------------------------------
 void testHalf() {
-    CYVEYL_CHECK(floatToHalf(0.0f) == 0x0000u);
-    CYVEYL_CHECK(floatToHalf(-0.0f) == 0x8000u);
-    CYVEYL_CHECK(floatToHalf(1.0f) == 0x3C00u);
-    CYVEYL_CHECK(floatToHalf(-2.0f) == 0xC000u);
-    CYVEYL_CHECK(floatToHalf(65504.0f) == 0x7BFFu);              // largest finite
-    CYVEYL_CHECK(floatToHalf(65519.0f) == 0x7BFFu);              // below the halfway point
-    CYVEYL_CHECK(floatToHalf(65520.0f) == 0x7C00u);              // halfway -> even -> Inf
-    CYVEYL_CHECK(floatToHalf(INFINITY) == 0x7C00u);
-    CYVEYL_CHECK(floatToHalf(-INFINITY) == 0xFC00u);
-    CYVEYL_CHECK(std::isnan(halfToFloat(floatToHalf(NAN))));
-    CYVEYL_CHECK(floatToHalf(std::ldexp(1.0f, -14)) == 0x0400u); // smallest normal
-    CYVEYL_CHECK(floatToHalf(std::ldexp(1.0f, -24)) == 0x0001u); // smallest subnormal
-    CYVEYL_CHECK(floatToHalf(std::ldexp(1.0f, -25)) == 0x0000u); // tie -> even (zero)
-    CYVEYL_CHECK(floatToHalf(std::ldexp(3.0f, -26)) == 0x0001u); // above the tie
-    CYVEYL_CHECK(floatToHalf(std::ldexp(3.0f, -25)) == 0x0002u); // 1.5 ulp tie -> even (2)
-    CYVEYL_CHECK(floatToHalf(1.0f + std::ldexp(1.0f, -11)) == 0x3C00u);         // tie -> even
-    CYVEYL_CHECK(floatToHalf(1.0f + 3.0f * std::ldexp(1.0f, -11)) == 0x3C02u);  // tie -> even
-    CYVEYL_CHECK(floatToHalf(std::ldexp(1023.5f, -24)) == 0x0400u); // subnormal carry -> normal
-    CYVEYL_CHECK(halfToFloat(0x0001u) == std::ldexp(1.0f, -24));
-    CYVEYL_CHECK(halfToFloat(0x03FFu) == std::ldexp(1023.0f, -24));
-    CYVEYL_CHECK(halfToFloat(0x7BFFu) == 65504.0f);
-    CYVEYL_CHECK(near(halfUlp(1.0f), std::ldexp(1.0f, -10), 0.0f));
+    CYVEYL_CHECK(cyskalyr::floatToHalfBits(0.0f) == 0x0000u);
+    CYVEYL_CHECK(cyskalyr::floatToHalfBits(-0.0f) == 0x8000u);
+    CYVEYL_CHECK(cyskalyr::floatToHalfBits(1.0f) == 0x3C00u);
+    CYVEYL_CHECK(cyskalyr::floatToHalfBits(-2.0f) == 0xC000u);
+    CYVEYL_CHECK(cyskalyr::floatToHalfBits(65504.0f) == 0x7BFFu);              // largest finite
+    CYVEYL_CHECK(cyskalyr::floatToHalfBits(65519.0f) == 0x7BFFu);              // below the halfway point
+    CYVEYL_CHECK(cyskalyr::floatToHalfBits(65520.0f) == 0x7C00u);              // halfway -> even -> Inf
+    CYVEYL_CHECK(cyskalyr::floatToHalfBits(INFINITY) == 0x7C00u);
+    CYVEYL_CHECK(cyskalyr::floatToHalfBits(-INFINITY) == 0xFC00u);
+    CYVEYL_CHECK(std::isnan(cyskalyr::halfBitsToFloat(cyskalyr::floatToHalfBits(NAN))));
+    CYVEYL_CHECK(cyskalyr::floatToHalfBits(cyskalyr::ldexp(1.0f, -14)) == 0x0400u); // smallest normal
+    CYVEYL_CHECK(cyskalyr::floatToHalfBits(cyskalyr::ldexp(1.0f, -24)) == 0x0001u); // smallest subnormal
+    CYVEYL_CHECK(cyskalyr::floatToHalfBits(cyskalyr::ldexp(1.0f, -25)) == 0x0000u); // tie -> even (zero)
+    CYVEYL_CHECK(cyskalyr::floatToHalfBits(cyskalyr::ldexp(3.0f, -26)) == 0x0001u); // above the tie
+    CYVEYL_CHECK(cyskalyr::floatToHalfBits(cyskalyr::ldexp(3.0f, -25)) == 0x0002u); // 1.5 ulp tie -> even (2)
+    CYVEYL_CHECK(cyskalyr::floatToHalfBits(1.0f + cyskalyr::ldexp(1.0f, -11)) == 0x3C00u);         // tie -> even
+    CYVEYL_CHECK(cyskalyr::floatToHalfBits(1.0f + 3.0f * cyskalyr::ldexp(1.0f, -11)) == 0x3C02u);  // tie -> even
+    CYVEYL_CHECK(cyskalyr::floatToHalfBits(cyskalyr::ldexp(1023.5f, -24)) == 0x0400u); // subnormal carry -> normal
+    CYVEYL_CHECK(cyskalyr::halfBitsToFloat(0x0001u) == cyskalyr::ldexp(1.0f, -24));
+    CYVEYL_CHECK(cyskalyr::halfBitsToFloat(0x03FFu) == cyskalyr::ldexp(1023.0f, -24));
+    CYVEYL_CHECK(cyskalyr::halfBitsToFloat(0x7BFFu) == 65504.0f);
+    CYVEYL_CHECK(near(cyskalyr::halfUlp(1.0f), cyskalyr::ldexp(1.0f, -10), 0.0f));
 
     // Exhaustive round trip of every non-NaN binary16 value
     u32 roundTripErrors = 0u;
     for (u32 h = 0u; h < 0x10000u; ++h) {
         const u16 half = static_cast<u16>(h);
-        const f32 f = halfToFloat(half);
+        const f32 f = cyskalyr::halfBitsToFloat(half);
         if (std::isnan(f)) {
             continue;
         }
-        if (floatToHalf(f) != half) {
+        if (cyskalyr::floatToHalfBits(f) != half) {
             ++roundTripErrors;
         }
     }
     CYVEYL_CHECK(roundTripErrors == 0u);
 
     // Nearest-value property on random finite floats inside the half range
-    std::mt19937 rng(1234u);
-    std::uniform_real_distribution<f32> expDist(-26.0f, 15.9f);
-    std::uniform_real_distribution<f32> mantDist(1.0f, 2.0f);
+    cysokl::Pcg32 rng(1234u);
     u32 nearestErrors = 0u;
     for (u32 i = 0u; i < 200000u; ++i) {
-        const f32 f = std::ldexp(mantDist(rng), static_cast<int>(std::floor(expDist(rng)))) *
+        const f32 mantissa = cyskalyr::uniform(rng, 1.0f, 2.0f);
+        const f32 exponent = cyskalyr::uniform(rng, -26.0f, 15.9f);
+        const f32 f = cyskalyr::ldexp(mantissa, static_cast<int>(cyskalyr::floor(exponent))) *
                       ((i & 1u) != 0u ? -1.0f : 1.0f);
         if (std::fabs(f) >= 65504.0f) {
             continue;
         }
-        const u16 h = floatToHalf(f);
-        const f64 r = halfToFloat(h);
+        const u16 h = cyskalyr::floatToHalfBits(f);
+        const f64 r = cyskalyr::halfBitsToFloat(h);
         const f64 err = std::fabs(static_cast<f64>(f) - r);
         // Neighbours (same sign, magnitude +/- one step) must not be strictly closer.
         const u16 mag = static_cast<u16>(h & 0x7FFFu);
         const u16 sign = static_cast<u16>(h & 0x8000u);
         if (mag < 0x7BFFu) {
-            const f64 up = halfToFloat(static_cast<u16>(sign | (mag + 1u)));
+            const f64 up = cyskalyr::halfBitsToFloat(static_cast<u16>(sign | (mag + 1u)));
             if (std::fabs(static_cast<f64>(f) - up) < err) {
                 ++nearestErrors;
             }
         }
         if (mag > 0u) {
-            const f64 down = halfToFloat(static_cast<u16>(sign | (mag - 1u)));
+            const f64 down = cyskalyr::halfBitsToFloat(static_cast<u16>(sign | (mag - 1u)));
             if (std::fabs(static_cast<f64>(f) - down) < err) {
                 ++nearestErrors;
             }
@@ -278,7 +286,7 @@ void testReference() {
     HostTensor tenth({1u, 1u, 1u}, 0.1f);
     auto sum = ref16.eltwise(EltwiseOp::Add, tenth, &tenth);
     CYVEYL_CHECK(sum.hasValue() &&
-                 sum.value().data[0] == roundToHalf(roundToHalf(0.1f) + roundToHalf(0.1f)));
+                 sum.value().data[0] == toHalfPrecision(toHalfPrecision(0.1f) + toHalfPrecision(0.1f)));
     CYVEYL_CHECK(sum.hasValue() && sum.value().data[0] != 0.2f);
 }
 

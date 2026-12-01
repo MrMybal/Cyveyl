@@ -10,11 +10,11 @@ namespace {
 
 cyprisme::RawMesh makeCube(float h) {
     cyprisme::RawMesh m;
-    const cyprisme::Vec3 v[8] = {{-h, -h, -h}, {h, -h, -h}, {h, h, -h}, {-h, h, -h},
+    const cyskalyr::Vec3 v[8] = {{-h, -h, -h}, {h, -h, -h}, {h, h, -h}, {-h, h, -h},
                                  {-h, -h, h},  {h, -h, h},  {h, h, h},  {-h, h, h}};
     const int f[6][4] = {{0, 1, 2, 3}, {5, 4, 7, 6}, {4, 0, 3, 7},
                          {1, 5, 6, 2}, {3, 2, 6, 7}, {4, 5, 1, 0}};
-    const cyprisme::Vec3 n[6] = {{0, 0, -1}, {0, 0, 1}, {-1, 0, 0},
+    const cyskalyr::Vec3 n[6] = {{0, 0, -1}, {0, 0, 1}, {-1, 0, 0},
                                  {1, 0, 0},  {0, 1, 0}, {0, -1, 0}};
     for (int i = 0; i < 6; ++i) {
         const cyprisme::u32 b = static_cast<cyprisme::u32>(m.positions.size());
@@ -64,6 +64,7 @@ int main() {
     (void)profiler.initialize(*device, 128u);
 
     cyprisme::CookSettings cook{};
+    cook.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cook.buildRtMetadata = true;
     auto cube = cyprisme::cookMesh(makeCube(0.9f), cook).takeValue().asset;
 

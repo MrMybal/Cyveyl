@@ -215,15 +215,15 @@ Status SkeletalRefitPipeline::registerSkinnedMesh(const GpuScene& scene, MeshHan
     const u64 meshletBytes =
         static_cast<u64>(std::max(1u, e.meshletCount)) * sizeof(cyprisme::gpu::GpuMeshlet);
     for (auto& slot : e.slots) {
-        st = makeBuf(static_cast<u64>(e.maxBones) * sizeof(cyprisme::Mat4), rhi::BufferUsage::None,
+        st = makeBuf(static_cast<u64>(e.maxBones) * sizeof(cyskalyr::Mat4), rhi::BufferUsage::None,
                      rhi::MemoryUsage::CpuToGpu, "Cyveyl.BoneMatrices", slot.boneMatricesBuf);
         if (!st.isOk()) return fail(st);
         // Deformed positions are a BLAS build input so RtScene::refitMeshBlas reads them directly.
-        st = makeBuf(static_cast<u64>(e.vertexCount) * sizeof(cyprisme::Vec4),
+        st = makeBuf(static_cast<u64>(e.vertexCount) * sizeof(cyskalyr::Vec4),
                      rhi::BufferUsage::AccelerationStructureBuildInput, rhi::MemoryUsage::GpuOnly,
                      "Cyveyl.DeformedPositions", slot.deformedPositionsBuf);
         if (!st.isOk()) return fail(st);
-        st = makeBuf(static_cast<u64>(e.vertexCount) * sizeof(cyprisme::Vec4),
+        st = makeBuf(static_cast<u64>(e.vertexCount) * sizeof(cyskalyr::Vec4),
                      rhi::BufferUsage::None, rhi::MemoryUsage::GpuOnly, "Cyveyl.DeformedNormals",
                      slot.deformedNormalsBuf);
         if (!st.isOk()) return fail(st);
@@ -263,7 +263,7 @@ Status SkeletalRefitPipeline::registerSkinnedMesh(const GpuScene& scene, MeshHan
 }
 
 Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene, MeshHandle mesh,
-                                               std::span<const cyprisme::Mat4> boneSkinMatrices) {
+                                               std::span<const cyskalyr::Mat4> boneSkinMatrices) {
     auto* entry = findEntry(mesh);
     if (entry == nullptr || device_ == nullptr) {
         return Status::error(StatusCode::NotFound, "Skinned mesh not registered");
@@ -301,7 +301,7 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
         static_cast<u32>(std::min<usize>(boneSkinMatrices.size(), entry->maxBones));
     if (boneCount > 0u) {
         Status up = device_->uploadBuffer(slot.boneMatricesBuf, boneSkinMatrices.data(),
-                                          static_cast<u64>(boneCount) * sizeof(cyprisme::Mat4));
+                                          static_cast<u64>(boneCount) * sizeof(cyskalyr::Mat4));
         if (!up.isOk()) return up;
     }
 
@@ -403,7 +403,7 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
         st = waitSlotWrites(slot);
         if (!st.isOk()) return st;
         st = rtScene->refitMeshBlas(mesh.index, slot.deformedPositionsBuf, entry->vertexCount,
-                                    sizeof(cyprisme::Vec4), slot.deformedNormalsBuf);
+                                    sizeof(cyskalyr::Vec4), slot.deformedNormalsBuf);
         if (!st.isOk()) {
             return st;
         }
@@ -411,18 +411,18 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
     return Status::ok();
 }
 
-Result<std::vector<cyprisme::Vec4>> SkeletalRefitPipeline::readbackDeformedPositions(
+Result<std::vector<cyskalyr::Vec4>> SkeletalRefitPipeline::readbackDeformedPositions(
     MeshHandle mesh) const {
     const auto* entry = findEntry(mesh);
     if (entry == nullptr || device_ == nullptr || entry->latestSlot == kInvalidIndex) {
-        return Result<std::vector<cyprisme::Vec4>>::error(
+        return Result<std::vector<cyskalyr::Vec4>>::error(
             StatusCode::NotFound, "Skinned mesh not registered or never evaluated");
     }
     const auto& slot = entry->slots[entry->latestSlot];
     Status wst = waitSlotWrites(slot);
     if (!wst.isOk()) return wst;
 
-    const u64 bytes = static_cast<u64>(entry->vertexCount) * sizeof(cyprisme::Vec4);
+    const u64 bytes = static_cast<u64>(entry->vertexCount) * sizeof(cyskalyr::Vec4);
     rhi::BufferDesc rbDesc{};
     rbDesc.size = alignUp(bytes, 16ull);
     rbDesc.usage = rhi::BufferUsage::TransferDst;
@@ -438,7 +438,7 @@ Result<std::vector<cyprisme::Vec4>> SkeletalRefitPipeline::readbackDeformedPosit
     }
     cmdRes.value()->copyBuffer(slot.deformedPositionsBuf, rbRes.value(), bytes);
     Status st = device_->submitAndWait(cmdRes.takeValue());
-    std::vector<cyprisme::Vec4> out(entry->vertexCount);
+    std::vector<cyskalyr::Vec4> out(entry->vertexCount);
     if (st.isOk()) {
         Status rd = device_->readBuffer(rbRes.value(), out.data(), bytes);
         if (!rd.isOk()) {

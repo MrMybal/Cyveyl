@@ -11,28 +11,31 @@ namespace cyveyl::scene {
 
 namespace {
 
-std::array<f32, 12> mat4ToRowMajor3x4(const cyprisme::Mat4& m) noexcept {
-    // cyprisme::Mat4 is column-major: m.at(col, row)
-    return {
-        m.at(0, 0), m.at(1, 0), m.at(2, 0), m.at(3, 0),
-        m.at(0, 1), m.at(1, 1), m.at(2, 1), m.at(3, 1),
-        m.at(0, 2), m.at(1, 2), m.at(2, 2), m.at(3, 2),
-    };
+// The former normalizeSafe() / normalizeQuat() fell back below a squared length of 1e-20.
+constexpr f32 kMinNormalizeLength = 1e-10f;
+
+cyskalyr::Quat unitRotation(const cyskalyr::Quat& q) noexcept {
+    return cyskalyr::normalizeOr(q, cyskalyr::Quat::identity(), kMinNormalizeLength);
 }
 
-cyprisme::Mat4 invertRigidScale(const cyprisme::Vec3& t, const cyprisme::Quat& qIn,
-                                const cyprisme::Vec3& s) noexcept {
-    const cyprisme::Quat q = cyprisme::normalizeQuat(qIn);
-    const cyprisme::Quat qInv{-q.x, -q.y, -q.z, q.w};
-    const cyprisme::Vec3 invS{
+// VkTransformMatrixKHR: the top three rows of the affine matrix, row by row.
+std::array<f32, 12> mat4ToRowMajor3x4(const cyskalyr::Mat4& m) noexcept {
+    const cyskalyr::Vec4 r0 = m.row(0);
+    const cyskalyr::Vec4 r1 = m.row(1);
+    const cyskalyr::Vec4 r2 = m.row(2);
+    return {r0.x, r0.y, r0.z, r0.w, r1.x, r1.y, r1.z, r1.w, r2.x, r2.y, r2.z, r2.w};
+}
+
+// Inverse of T * R * S is S^-1 * R^-1 * T^-1; a (near) zero scale axis keeps 1, as before.
+cyskalyr::Mat4 invertRigidScale(const cyskalyr::Vec3& t, const cyskalyr::Quat& q,
+                                const cyskalyr::Vec3& s) noexcept {
+    const cyskalyr::Vec3 invS{
         std::abs(s.x) > 1e-8f ? 1.0f / s.x : 1.0f,
         std::abs(s.y) > 1e-8f ? 1.0f / s.y : 1.0f,
         std::abs(s.z) > 1e-8f ? 1.0f / s.z : 1.0f,
     };
-    const cyprisme::Mat4 rotInv =
-        cyprisme::mat4FromTrs({0.0f, 0.0f, 0.0f}, qInv, {1.0f, 1.0f, 1.0f});
-    return cyprisme::multiply(cyprisme::multiply(cyprisme::Mat4::scale(invS), rotInv),
-                              cyprisme::Mat4::translation({-t.x, -t.y, -t.z}));
+    return cyskalyr::Mat4::fromScale(invS) * cyskalyr::Mat4::fromQuat(cyskalyr::conjugate(unitRotation(q))) *
+           cyskalyr::Mat4::fromTranslation(-t);
 }
 
 bool sameTlasInstance(const rhi::TlasInstanceDesc& a, const rhi::TlasInstanceDesc& b) noexcept {
@@ -67,9 +70,9 @@ u32 gpuScenePageVertexCount(const cyprisme::CyprismeAsset& asset,
 // per-triangle indices stay valid, but vertices are shared and indexed exactly like the deformed
 // positions written by SkeletalRefitPipeline (vertexCount = sum of page vertex counts).
 struct GpuSceneOrderGeometry {
-    std::vector<cyprisme::Vec4> positions;
-    std::vector<cyprisme::Vec4> normals;
-    std::vector<cyprisme::Vec2> uvs;
+    std::vector<cyskalyr::Vec4> positions;
+    std::vector<cyskalyr::Vec4> normals;
+    std::vector<cyskalyr::Vec2> uvs;
     std::vector<u32> indices;
 };
 
@@ -165,7 +168,7 @@ GpuSceneOrderGeometry buildGpuSceneOrderGeometry(const cyprisme::CyprismeAsset& 
         }
     }
     if (needFaceNormals) {
-        std::vector<cyprisme::Vec3> acc(total, {0.0f, 0.0f, 0.0f});
+        std::vector<cyskalyr::Vec3> acc(total, {0.0f, 0.0f, 0.0f});
         for (usize t = 0u; t + 2u < g.indices.size(); t += 3u) {
             const u32 i0 = g.indices[t];
             const u32 i1 = g.indices[t + 1u];
@@ -173,17 +176,18 @@ GpuSceneOrderGeometry buildGpuSceneOrderGeometry(const cyprisme::CyprismeAsset& 
             if (i0 >= total || i1 >= total || i2 >= total) {
                 continue;
             }
-            const cyprisme::Vec3 p0{g.positions[i0].x, g.positions[i0].y, g.positions[i0].z};
-            const cyprisme::Vec3 p1{g.positions[i1].x, g.positions[i1].y, g.positions[i1].z};
-            const cyprisme::Vec3 p2{g.positions[i2].x, g.positions[i2].y, g.positions[i2].z};
-            const auto fn = cyprisme::cross(p1 - p0, p2 - p0);
+            const cyskalyr::Vec3 p0{g.positions[i0].x, g.positions[i0].y, g.positions[i0].z};
+            const cyskalyr::Vec3 p1{g.positions[i1].x, g.positions[i1].y, g.positions[i1].z};
+            const cyskalyr::Vec3 p2{g.positions[i2].x, g.positions[i2].y, g.positions[i2].z};
+            const auto fn = cyskalyr::cross(p1 - p0, p2 - p0);
             acc[i0] += fn;
             acc[i1] += fn;
             acc[i2] += fn;
         }
         for (u32 v = 0u; v < total; ++v) {
             if (hasAttribs[v] == 0u) {
-                const auto n = cyprisme::normalizeSafe(acc[v], {0.0f, 1.0f, 0.0f});
+                const auto n =
+                    cyskalyr::normalizeOr(acc[v], cyskalyr::Vec3{0.0f, 1.0f, 0.0f}, kMinNormalizeLength);
                 g.normals[v] = {n.x, n.y, n.z, 0.0f};
             }
         }
@@ -389,9 +393,9 @@ Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshI
     if (!ommInput.enabled && !allowDynamicUpdate &&
         device_.capabilities().hasClusterAccelerationStructure && !clasDescs.empty() &&
         !asset.pages.empty()) {
-        std::vector<cyprisme::Vec4> clasPos4;
-        std::vector<cyprisme::Vec4> clasNorm4;
-        std::vector<cyprisme::Vec2> clasUv2;
+        std::vector<cyskalyr::Vec4> clasPos4;
+        std::vector<cyskalyr::Vec4> clasNorm4;
+        std::vector<cyskalyr::Vec2> clasUv2;
         std::vector<u8> clasIdx8;
         std::vector<u32> clasGlobalIdx32;
         std::vector<u32> clusterTriOffsets;
@@ -441,13 +445,13 @@ Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshI
 
         if (!clasInputs.empty() &&
             clasInputs.size() - 1u <= device_.capabilities().maxClusterGeometryIndex) {
-            auto bPos = makeRtBuf(clasPos4.data(), clasPos4.size() * sizeof(cyprisme::Vec4),
+            auto bPos = makeRtBuf(clasPos4.data(), clasPos4.size() * sizeof(cyskalyr::Vec4),
                                   rhi::BufferUsage::AccelerationStructureBuildInput,
                                   "Cyveyl.ClasPos." + std::to_string(meshIndex));
-            auto bNorm = makeRtBuf(clasNorm4.data(), clasNorm4.size() * sizeof(cyprisme::Vec4),
+            auto bNorm = makeRtBuf(clasNorm4.data(), clasNorm4.size() * sizeof(cyskalyr::Vec4),
                                    rhi::BufferUsage::None,
                                    "Cyveyl.ClasNorm." + std::to_string(meshIndex));
-            auto bUv = makeRtBuf(clasUv2.data(), clasUv2.size() * sizeof(cyprisme::Vec2),
+            auto bUv = makeRtBuf(clasUv2.data(), clasUv2.size() * sizeof(cyskalyr::Vec2),
                                  rhi::BufferUsage::None,
                                  "Cyveyl.ClasUv." + std::to_string(meshIndex));
             auto bIdx32 =
@@ -465,7 +469,7 @@ Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshI
             if (bPos && bNorm && bUv && bIdx32 && bIdx8 && bTriOff) {
                 rhi::ClasBlasDesc clasDesc{};
                 clasDesc.vertexBuffer = bPos.value();
-                clasDesc.vertexStride = sizeof(cyprisme::Vec4);
+                clasDesc.vertexStride = sizeof(cyskalyr::Vec4);
                 clasDesc.indexBuffer = bIdx8.value();
                 clasDesc.indexStrideBytes = 1u;
                 clasDesc.clusters = std::move(clasInputs);
@@ -514,13 +518,13 @@ Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshI
     }
 
     if (!builtWithHardwareClas) {
-        auto bPos = makeRtBuf(geo.positions.data(), geo.positions.size() * sizeof(cyprisme::Vec4),
+        auto bPos = makeRtBuf(geo.positions.data(), geo.positions.size() * sizeof(cyskalyr::Vec4),
                               rhi::BufferUsage::AccelerationStructureBuildInput,
                               "Cyveyl.RtPos." + std::to_string(meshIndex));
-        auto bNorm = makeRtBuf(geo.normals.data(), geo.normals.size() * sizeof(cyprisme::Vec4),
+        auto bNorm = makeRtBuf(geo.normals.data(), geo.normals.size() * sizeof(cyskalyr::Vec4),
                                rhi::BufferUsage::None,
                                "Cyveyl.RtNorm." + std::to_string(meshIndex));
-        auto bUv = makeRtBuf(geo.uvs.data(), geo.uvs.size() * sizeof(cyprisme::Vec2),
+        auto bUv = makeRtBuf(geo.uvs.data(), geo.uvs.size() * sizeof(cyskalyr::Vec2),
                              rhi::BufferUsage::None, "Cyveyl.RtUv." + std::to_string(meshIndex));
         auto bIdx = makeRtBuf(geo.indices.data(), geo.indices.size() * sizeof(u32),
                               rhi::BufferUsage::AccelerationStructureBuildInput,
@@ -548,7 +552,7 @@ Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshI
         rhi::BlasGeometryInput geom{};
         geom.vertexBuffer = entry.positionsBuf;
         geom.vertexCount = static_cast<u32>(vCount);
-        geom.vertexStride = sizeof(cyprisme::Vec4);
+        geom.vertexStride = sizeof(cyskalyr::Vec4);
         geom.indexBuffer = entry.indicesBuf;
         geom.triangleCount = static_cast<u32>(triCount);
         geom.opaque = entry.opaque;
@@ -670,10 +674,11 @@ Status RtScene::syncFromScene(const GpuScene& scene, const Camera& camera) {
             continue;
         }
 
-        const cyprisme::Vec3 relPos =
-            cyprisme::toCameraRelative(desc->worldPos, camera.worldPosition());
-        const cyprisme::Mat4 model = cyprisme::mat4FromTrs(relPos, desc->rotation, desc->scale);
-        const cyprisme::Mat4 invModel = invertRigidScale(relPos, desc->rotation, desc->scale);
+        const cyskalyr::Vec3 relPos =
+            cyskalyr::toCameraRelative(desc->worldPos, camera.worldPosition());
+        const cyskalyr::Mat4 model =
+            cyskalyr::Mat4::fromTRS(relPos, unitRotation(desc->rotation), desc->scale);
+        const cyskalyr::Mat4 invModel = invertRigidScale(relPos, desc->rotation, desc->scale);
 
         const u32 rtIdx = static_cast<u32>(tlasInstances.size());
         rhi::TlasInstanceDesc ti{};
@@ -757,7 +762,7 @@ Status RtScene::refitMeshBlas(u32 meshIndex, rhi::BufferHandle deformedPositions
                                  std::to_string(entry.buildVertexCount) +
                                  "): deformed positions must follow the GpuScene vertex order");
     }
-    if (!deformedPositionsBuf.valid() || vertexStride != sizeof(cyprisme::Vec4)) {
+    if (!deformedPositionsBuf.valid() || vertexStride != sizeof(cyskalyr::Vec4)) {
         // Build layout: float4 positions (stride 16, offset 0); refit must use the same layout.
         return Status::error(StatusCode::InvalidArgument,
                              "Invalid deformed positions buffer (expected float4, stride 16)");

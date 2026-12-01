@@ -61,8 +61,8 @@ struct PickResult {
     u32 meshletIndex = 0xFFFFFFFFu;
     u32 triangleIndex = 0xFFFFFFFFu;
     u32 materialIndex = 0xFFFFFFFFu;
-    cyprisme::Vec3 posCamRel{0.0f, 0.0f, 0.0f};
-    cyprisme::WorldPos worldPos{0.0, 0.0, 0.0};
+    cyskalyr::Vec3 posCamRel{0.0f, 0.0f, 0.0f};
+    cyskalyr::DVec3 worldPos{0.0, 0.0, 0.0};
     f32 linearDepth = 0.0f;
 };
 
@@ -165,7 +165,7 @@ public:
                             graph::RgTextureHandle& outTranslucentVisBuffer);
 
     // Reads back the last GPU pick result after frame submission completes.
-    [[nodiscard]] PickResult readPickResult(const cyprisme::WorldPos& cameraWorldPos) const;
+    [[nodiscard]] PickResult readPickResult(const cyskalyr::DVec3& cameraWorldPos) const;
 
     // Reads back GPU Massive Indirect Instancing culling telemetry from the readback slot written
     // by addTelemetryReadbackPass(). The caller must ensure that frame's GPU work has completed

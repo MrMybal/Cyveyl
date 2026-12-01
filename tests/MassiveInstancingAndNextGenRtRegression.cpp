@@ -25,8 +25,8 @@ int gFailures = 0;
 cyprisme::RawMesh makeBox(float hx, float hy, float hz) {
     cyprisme::RawMesh m;
     struct Face {
-        cyprisme::Vec3 n;
-        cyprisme::Vec3 p[4];
+        cyskalyr::Vec3 n;
+        cyskalyr::Vec3 p[4];
     };
     const Face faces[6] = {
         {{0, 0, 1}, {{-hx, -hy, hz}, {hx, -hy, hz}, {hx, hy, hz}, {-hx, hy, hz}}},
@@ -38,7 +38,7 @@ cyprisme::RawMesh makeBox(float hx, float hy, float hz) {
     };
     for (const auto& f : faces) {
         const cyveyl::u32 base = static_cast<cyveyl::u32>(m.positions.size());
-        const cyprisme::Vec2 uvs[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+        const cyskalyr::Vec2 uvs[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
         for (int i = 0; i < 4; ++i) {
             m.positions.push_back(f.p[i]);
             m.normals.push_back(f.n);
@@ -65,8 +65,8 @@ cyprisme::RawMesh makeSphere(float r, cyveyl::u32 stacks, cyveyl::u32 slices) {
         for (cyveyl::u32 x = 0; x <= slices; ++x) {
             const float u = static_cast<float>(x) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const cyprisme::Vec3 n{std::sin(phi) * std::cos(theta), std::cos(phi),
-                                   std::sin(phi) * std::sin(theta)};
+            const cyskalyr::Vec3 n{cyskalyr::sin(phi) * cyskalyr::cos(theta), cyskalyr::cos(phi),
+                                   cyskalyr::sin(phi) * cyskalyr::sin(theta)};
             m.positions.push_back(n * r);
             m.normals.push_back(n);
             m.uv0.push_back({u, v});
@@ -126,7 +126,7 @@ double computePsnr(const std::vector<cyveyl::u8>& a, const std::vector<cyveyl::u
     }
     mse /= static_cast<double>((a.size() / 4) * 3);
     if (mse <= 1e-9) return 99.0;
-    return 10.0 * std::log10((255.0 * 255.0) / mse);
+    return 10.0 * cyskalyr::log10((255.0 * 255.0) / mse);
 }
 
 double computeStdDev(const std::vector<cyveyl::u8>& img) {
@@ -140,7 +140,7 @@ double computeStdDev(const std::vector<cyveyl::u8>& img) {
         sumSq += lum * lum;
     }
     const double mean = sum / n;
-    return std::sqrt(std::max(0.0, sumSq / n - mean * mean));
+    return cyskalyr::sqrt(std::max(0.0, sumSq / n - mean * mean));
 }
 
 } // namespace
@@ -200,6 +200,7 @@ int main() {
     rt.finalLayout = rhi::TextureLayout::TransferSrc;
 
     cyprisme::CookSettings cookCfg{};
+    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = true;
     cookCfg.buildRtMetadata = true;
     auto floorAsset = cyprisme::cookMesh(makeBox(40.0f, 0.25f, 40.0f), cookCfg).takeValue().asset;

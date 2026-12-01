@@ -6,16 +6,16 @@ import cyveyl.atmosphere.SkyAndMultiScale;
 import cyveyl.pathtracing.RayQueryCommon;
 
 struct VolumetricFogParams {
-    GpuCameraData* camera;
-    GpuSkyParams* sky;
-    GpuRtMeshData* rtMeshes;
-    GpuRtInstanceData* rtInstances;
-    GpuMaterial* materials;
     Mat4Col cascadeViewProj[4];
     float4 cascadeSplits;
     float4 fogParams; // x = density, y = heightFalloff, z = anisotropy(g),
                       // w = fog base height RELATIVE TO THE CAMERA (worldBaseHeight - cameraWorldY)
     float4 rangeParams; // x = nearZ, y = farZ, z = shadowAtlasRes, w = unused
+    GpuCameraData* camera;
+    GpuSkyParams* sky;
+    GpuRtMeshData* rtMeshes;
+    GpuRtInstanceData* rtInstances;
+    GpuMaterial* materials;
     uint froxelW;
     uint froxelH;
     uint froxelSlices;
@@ -37,9 +37,9 @@ struct VolumetricFogParams {
     uint vsmPhysicalPoolSampledIndex; // 2048x2048 physical pool (8x8 tiles of 256 px)
     uint pad0;
 };
-// Scalar layout: 5 pointers (0..39), cascadeViewProj[4] @40, cascadeSplits @296, fogParams @312,
-// rangeParams @328, froxelW..flags (16 x u32) @344..407, vsmPageTableAddr @408,
-// vsmPhysicalPoolSampledIndex @416, pad0 @420 -> 424 bytes.
+// Scalar layout (most aligned first, as the C++ side): cascadeViewProj[4] @0, cascadeSplits @256,
+// fogParams @272, rangeParams @288, 5 pointers @304..343, froxelW..flags (16 x u32) @344..407,
+// vsmPageTableAddr @408, vsmPhysicalPoolSampledIndex @416, pad0 @420 -> 424 bytes.
 
 struct VolumetricFogPush {
     VolumetricFogParams* params;

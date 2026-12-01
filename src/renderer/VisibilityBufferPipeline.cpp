@@ -1243,7 +1243,7 @@ void VisibilityBufferPipeline::addPickPass(graph::RenderGraph& rg, const scene::
 }
 
 PickResult VisibilityBufferPipeline::readPickResult(
-    const cyprisme::WorldPos& cameraWorldPos) const {
+    const cyskalyr::DVec3& cameraWorldPos) const {
     PickResult out{};
     if (device_ == nullptr || !pickResultBuf_.valid()) {
         return out;

@@ -36,9 +36,9 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = std::sin(phi) * std::cos(theta);
-            const float sy = std::cos(phi);
-            const float sz = std::sin(phi) * std::sin(theta);
+            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float sy = cyskalyr::cos(phi);
+            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
             m.positions.push_back({sx * radius, sy * radius, sz * radius});
             m.normals.push_back({sx, sy, sz});
             m.uv0.push_back({u * 2.0f, v * 2.0f});
@@ -138,7 +138,7 @@ double computePsnr(const std::vector<cyveyl::u8>& a, const std::vector<cyveyl::u
     }
     mse /= static_cast<double>(pxCount * 3u);
     if (mse < 1e-6) return 99.0;
-    return 10.0 * std::log10((255.0 * 255.0) / mse);
+    return 10.0 * cyskalyr::log10((255.0 * 255.0) / mse);
 }
 
 double computeStdDev(const std::vector<cyveyl::u8>& img) {
@@ -154,7 +154,7 @@ double computeStdDev(const std::vector<cyveyl::u8>& img) {
     const double mean = sum / std::max<double>(1.0, static_cast<double>(pxCount));
     const double var = std::max(0.0, sumSq / std::max<double>(1.0, static_cast<double>(pxCount)) -
                                          mean * mean);
-    return std::sqrt(var);
+    return cyskalyr::sqrt(var);
 }
 
 #if defined(CYVEYL_HAS_GLTF) && CYVEYL_HAS_GLTF
@@ -418,6 +418,7 @@ int main() {
     rt.finalLayout = rhi::TextureLayout::General;
 
     cyprisme::CookSettings cookCfg{};
+    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = true;
     cookCfg.buildRtMetadata = true;
     auto sphereAsset = cyprisme::cookMesh(makeSphere(0.75f, 20, 32), cookCfg).takeValue().asset;
@@ -604,7 +605,7 @@ int main() {
         CYVEYL_CHECK(pkLeft.hit);
         CYVEYL_CHECK(pkLeft.instanceIndex == 0u);
         CYVEYL_CHECK(pkLeft.materialIndex == matA);
-        const double errLeft = std::sqrt((pkLeft.worldPos.x - (-1.35)) * (pkLeft.worldPos.x - (-1.35)) +
+        const double errLeft = cyskalyr::sqrt((pkLeft.worldPos.x - (-1.35)) * (pkLeft.worldPos.x - (-1.35)) +
                                          pkLeft.worldPos.y * pkLeft.worldPos.y +
                                          (pkLeft.worldPos.z - 0.75) * (pkLeft.worldPos.z - 0.75));
         CYVEYL_CHECK(errLeft < 0.12);
@@ -617,7 +618,7 @@ int main() {
         CYVEYL_CHECK(pkRight.hit);
         CYVEYL_CHECK(pkRight.instanceIndex == 1u);
         CYVEYL_CHECK(pkRight.materialIndex == matB);
-        const double errRight = std::sqrt((pkRight.worldPos.x - 1.35) * (pkRight.worldPos.x - 1.35) +
+        const double errRight = cyskalyr::sqrt((pkRight.worldPos.x - 1.35) * (pkRight.worldPos.x - 1.35) +
                                           pkRight.worldPos.y * pkRight.worldPos.y +
                                           (pkRight.worldPos.z - 0.75) * (pkRight.worldPos.z - 0.75));
         CYVEYL_CHECK(errRight < 0.12);
@@ -661,9 +662,13 @@ int main() {
             sun.intensity = 3.0f;
             gltfScene.addLight(sun);
 
+            // Cyprisme 0.4 imports glTF into Cyngine's frame (+X forward, +Z up, centimetres): the
+            // cards face +X and are 150 units wide. Until migration phase 2b moves the renderer to
+            // that frame, look at them from +X with +Z up, from the same relative distance.
             scene::Camera cam;
             cam.setPerspective(1.04719755f, kW, kH, 0.1f);
-            cam.lookAt({0.0, 0.0, 4.0}, loaded.boundsCenter);
+            const cyskalyr::DVec3 c = loaded.boundsCenter;
+            cam.lookAt({c.x + 400.0, c.y, c.z}, c, {0.0f, 0.0f, 1.0f});
 
             renderer::RenderSettings rs{};
             rs.mode = renderer::RenderMode::RasterPure;

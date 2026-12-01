@@ -35,9 +35,9 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
         for (int j = 0; j <= slices; ++j) {
             const float u = static_cast<float>(j) / static_cast<float>(slices);
             const float theta = u * 2.0f * kPi;
-            const float sx = std::sin(phi) * std::cos(theta);
-            const float sy = std::cos(phi);
-            const float sz = std::sin(phi) * std::sin(theta);
+            const float sx = cyskalyr::sin(phi) * cyskalyr::cos(theta);
+            const float sy = cyskalyr::cos(phi);
+            const float sz = cyskalyr::sin(phi) * cyskalyr::sin(theta);
             m.positions.push_back({sx * radius, sy * radius, sz * radius});
             m.normals.push_back({sx, sy, sz});
             m.uv0.push_back({u, v});
@@ -122,7 +122,7 @@ double computePsnr(const std::vector<cyveyl::u8>& a, const std::vector<cyveyl::u
         }
     }
     mse /= static_cast<double>(pxCount * 3u);
-    return (mse <= 1e-12) ? 99.0 : (10.0 * std::log10(1.0 / mse));
+    return (mse <= 1e-12) ? 99.0 : (10.0 * cyskalyr::log10(1.0 / mse));
 }
 
 double computeMeanLum(const std::vector<cyveyl::u8>& img) {
@@ -210,6 +210,7 @@ int main() {
     };
 
     cyprisme::CookSettings cookCfg{};
+    cookCfg.clean.degenerateAreaEpsilon = 1e-12f; // metre data until migration phase 2b (1e-4 cm^4)
     cookCfg.buildClusterDag = true;
     cookCfg.buildRtMetadata = true;
     auto sphereAsset = cyprisme::cookMesh(makeSphere(0.75f, 20, 32), cookCfg).takeValue().asset;
@@ -264,7 +265,7 @@ int main() {
         const auto tSync0 = std::chrono::steady_clock::now();
         for (u32 f = 0u; f < kFrames; ++f) {
             const f64 a = static_cast<f64>(f) * 0.12;
-            cam.lookAt({std::sin(a) * 4.5, 1.8, std::cos(a) * 4.5}, {0.0, 0.0, 0.0});
+            cam.lookAt({cyskalyr::sin(a) * 4.5, 1.8, cyskalyr::cos(a) * 4.5}, {0.0, 0.0, 0.0});
             CYVEYL_CHECK(renderer.renderFrame(scene, cam, makeRt(targets[f % 3u]), rs).isOk());
         }
         const auto tSync1 = std::chrono::steady_clock::now();
@@ -276,7 +277,7 @@ int main() {
         const auto tPipe0 = std::chrono::steady_clock::now();
         for (u32 f = 0u; f < kFrames; ++f) {
             const f64 a = static_cast<f64>(f) * 0.12;
-            cam.lookAt({std::sin(a) * 4.5, 1.8, std::cos(a) * 4.5}, {0.0, 0.0, 0.0});
+            cam.lookAt({cyskalyr::sin(a) * 4.5, 1.8, cyskalyr::cos(a) * 4.5}, {0.0, 0.0, 0.0});
             CYVEYL_CHECK(renderer.renderFrame(scene, cam, makeRt(targets[f % 3u]), rs).isOk());
             CYVEYL_CHECK(renderer.lastFrameGraphStats().framesInFlightConfigured == 3u);
         }
@@ -348,8 +349,8 @@ int main() {
             pl.type = scene::LightType::Point;
             const f32 ang = static_cast<f32>(i) * 0.31f;
             const f32 rad = 1.5f + static_cast<f32>(i % 7u) * 0.65f;
-            pl.worldPos = {std::cos(ang) * rad, 0.5 + static_cast<f64>(i % 3u) * 0.6,
-                           std::sin(ang) * rad - 1.5};
+            pl.worldPos = {cyskalyr::cos(ang) * rad, 0.5 + static_cast<f64>(i % 3u) * 0.6,
+                           cyskalyr::sin(ang) * rad - 1.5};
             pl.color = {(i % 3u == 0u) ? 1.0f : 0.3f, (i % 3u == 1u) ? 1.0f : 0.3f,
                         (i % 3u == 2u) ? 1.0f : 0.3f};
             pl.intensity = 1.4f;

@@ -1,5 +1,8 @@
 #include "cyveyl/scene/TextureManager.h"
 
+#include <cyskalyr/core/Math.h>
+#include <cyskalyr/extra/Half.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -785,9 +788,9 @@ Result<TextureAssetHandle> TextureManager::createProceduralNormalMap(u32 size, f
         for (u32 x = 0u; x < size; ++x) {
             const f32 u = static_cast<f32>(x) / static_cast<f32>(size);
             // Smooth procedural tiled hemisphere dimples -> tangent-space normal
-            const f32 dhdu = std::cos(u * 4.0f * kTwoPi) * std::sin(v * 4.0f * kTwoPi) * bumpStrength;
-            const f32 dhdv = std::sin(u * 4.0f * kTwoPi) * std::cos(v * 4.0f * kTwoPi) * bumpStrength;
-            const f32 invLen = 1.0f / std::sqrt(dhdu * dhdu + dhdv * dhdv + 1.0f);
+            const f32 dhdu = cyskalyr::cos(u * 4.0f * kTwoPi) * cyskalyr::sin(v * 4.0f * kTwoPi) * bumpStrength;
+            const f32 dhdv = cyskalyr::sin(u * 4.0f * kTwoPi) * cyskalyr::cos(v * 4.0f * kTwoPi) * bumpStrength;
+            const f32 invLen = 1.0f / cyskalyr::sqrt(dhdu * dhdu + dhdv * dhdv + 1.0f);
             const f32 nx = -dhdu * invLen;
             const f32 ny = -dhdv * invLen;
             const f32 nz = invLen;
@@ -810,7 +813,7 @@ Result<TextureAssetHandle> TextureManager::createProceduralOrmMap(u32 size, f32 
         const f32 v = static_cast<f32>(y) / static_cast<f32>(size);
         for (u32 x = 0u; x < size; ++x) {
             const f32 u = static_cast<f32>(x) / static_cast<f32>(size);
-            const f32 pat = 0.5f + 0.5f * std::sin(u * 4.0f * kTwoPi) * std::sin(v * 4.0f * kTwoPi);
+            const f32 pat = 0.5f + 0.5f * cyskalyr::sin(u * 4.0f * kTwoPi) * cyskalyr::sin(v * 4.0f * kTwoPi);
             const f32 ao = 0.70f + 0.30f * pat;
             const f32 rough = std::clamp(baseRoughness * (0.65f + 0.70f * pat), 0.05f, 1.0f);
             const f32 metal = std::clamp(baseMetallic, 0.0f, 1.0f);
@@ -845,19 +848,10 @@ Result<TextureAssetHandle> TextureManager::createAlphaCutoutMask(u32 size,
 
 namespace {
 
+// RGBA16F export: rounded to the nearest half, saturated to the largest finite half instead of
+// overflowing to infinity (cyskalyr::clamp sends a NaN to the low bound).
 u16 f32ToF16(f32 val) noexcept {
-    u32 bits = 0u;
-    std::memcpy(&bits, &val, sizeof(bits));
-    const u32 sign = (bits >> 16u) & 0x8000u;
-    const i32 exp = static_cast<i32>((bits >> 23u) & 0xFFu) - 127 + 15;
-    const u32 mant = bits & 0x7FFFFFu;
-    if (exp <= 0) {
-        return static_cast<u16>(sign);
-    }
-    if (exp >= 31) {
-        return static_cast<u16>(sign | 0x7BFFu); // clamp to max finite half
-    }
-    return static_cast<u16>(sign | (static_cast<u32>(exp) << 10u) | (mant >> 13u));
+    return cyskalyr::floatToHalfBits(cyskalyr::clamp(val, -65504.0f, 65504.0f));
 }
 
 void rgbeToRgb(u8 r, u8 g, u8 b, u8 e, f32& outR, f32& outG, f32& outB) noexcept {
@@ -865,7 +859,7 @@ void rgbeToRgb(u8 r, u8 g, u8 b, u8 e, f32& outR, f32& outG, f32& outB) noexcept
         outR = outG = outB = 0.0f;
         return;
     }
-    const f32 f = std::ldexp(1.0f, static_cast<int>(e) - (128 + 8));
+    const f32 f = cyskalyr::ldexp(1.0f, static_cast<int>(e) - (128 + 8));
     outR = (static_cast<f32>(r) + 0.5f) * f;
     outG = (static_cast<f32>(g) + 0.5f) * f;
     outB = (static_cast<f32>(b) + 0.5f) * f;
@@ -877,8 +871,9 @@ void rgbToRgbe(f32 r, f32 g, f32 b, u8 out[4]) noexcept {
         out[0] = out[1] = out[2] = out[3] = 0u;
         return;
     }
-    int e = 0;
-    const f32 scale = std::frexp(v, &e) * 256.0f / v;
+    const cyskalyr::FrexpResult<f32> parts = cyskalyr::frexp(v);
+    const int e = parts.exponent;
+    const f32 scale = parts.mantissa * 256.0f / v;
     out[0] = static_cast<u8>(std::clamp(r * scale, 0.0f, 255.0f));
     out[1] = static_cast<u8>(std::clamp(g * scale, 0.0f, 255.0f));
     out[2] = static_cast<u8>(std::clamp(b * scale, 0.0f, 255.0f));
@@ -1104,7 +1099,7 @@ Result<TextureAssetHandle> TextureManager::createProceduralHdrEnvironment(
     std::array<f32, 3> skyColor, std::array<f32, 3> groundColor) {
     const f32 kPi = 3.14159265358979323846f;
     const f32 sunLen = std::max(
-        1e-5f, std::sqrt(sunDirIn[0] * sunDirIn[0] + sunDirIn[1] * sunDirIn[1] +
+        1e-5f, cyskalyr::sqrt(sunDirIn[0] * sunDirIn[0] + sunDirIn[1] * sunDirIn[1] +
                          sunDirIn[2] * sunDirIn[2]));
     const f32 sx = sunDirIn[0] / sunLen;
     const f32 sy = sunDirIn[1] / sunLen;
@@ -1118,19 +1113,19 @@ Result<TextureAssetHandle> TextureManager::createProceduralHdrEnvironment(
     for (u32 y = 0u; y < hdr.height; ++y) {
         const f32 v = (static_cast<f32>(y) + 0.5f) / static_cast<f32>(hdr.height);
         const f32 theta = v * kPi;
-        const f32 sinT = std::sin(theta);
-        const f32 cosT = std::cos(theta);
+        const f32 sinT = cyskalyr::sin(theta);
+        const f32 cosT = cyskalyr::cos(theta);
         for (u32 x = 0u; x < hdr.width; ++x) {
             const f32 u = (static_cast<f32>(x) + 0.5f) / static_cast<f32>(hdr.width);
             const f32 phi = (u - 0.5f) * 2.0f * kPi;
-            const f32 dx = sinT * std::cos(phi);
+            const f32 dx = sinT * cyskalyr::cos(phi);
             const f32 dy = cosT;
-            const f32 dz = sinT * std::sin(phi);
+            const f32 dz = sinT * cyskalyr::sin(phi);
 
             const f32 sunDot = std::max(0.0f, dx * sx + dy * sy + dz * sz);
-            const f32 sunLobe = std::pow(sunDot, 48.0f) + 0.25f * std::pow(sunDot, 6.0f);
+            const f32 sunLobe = cyskalyr::pow(sunDot, 48.0f) + 0.25f * cyskalyr::pow(sunDot, 6.0f);
             const f32 upT = std::clamp(dy, 0.0f, 1.0f);
-            const f32 horiz = std::pow(1.0f - upT, 2.5f);
+            const f32 horiz = cyskalyr::pow(1.0f - upT, 2.5f);
 
             f32 r = 0.0f;
             f32 g = 0.0f;
@@ -1176,9 +1171,9 @@ Result<TextureAssetHandle> TextureManager::createColorGradingLut(u32 lutSize,
                 f32 og = gf;
                 f32 ob = bf;
                 if (preset == ColorGradingPreset::WarmFilmic) {
-                    or_ = std::clamp(std::pow(rf, 0.90f) * 1.12f, 0.0f, 1.0f);
-                    og = std::clamp(std::pow(gf, 0.98f) * 1.02f, 0.0f, 1.0f);
-                    ob = std::clamp(std::pow(bf, 1.18f) * 0.82f, 0.0f, 1.0f);
+                    or_ = std::clamp(cyskalyr::pow(rf, 0.90f) * 1.12f, 0.0f, 1.0f);
+                    og = std::clamp(cyskalyr::pow(gf, 0.98f) * 1.02f, 0.0f, 1.0f);
+                    ob = std::clamp(cyskalyr::pow(bf, 1.18f) * 0.82f, 0.0f, 1.0f);
                 } else if (preset == ColorGradingPreset::CoolTealOrange) {
                     const f32 lum = 0.2126f * rf + 0.7152f * gf + 0.0722f * bf;
                     or_ = std::clamp(rf * (0.85f + 0.35f * lum), 0.0f, 1.0f);

@@ -1,6 +1,6 @@
 #include "cyveyl/neural/ReferenceExecutor.h"
 
-#include "cyveyl/neural/Half.h"
+#include <cyskalyr/extra/Half.h>
 
 #include <algorithm>
 #include <cmath>
@@ -14,9 +14,9 @@ f32 ReferenceExecutor::activate(f32 value, Activation activation, f32 leakySlope
     case Activation::LeakyReLU:
         return value >= 0.0f ? value : value * leakySlope;
     case Activation::Sigmoid:
-        return 1.0f / (1.0f + std::exp(-value));
+        return 1.0f / (1.0f + cyskalyr::exp(-value));
     case Activation::Tanh:
-        return std::tanh(value);
+        return cyskalyr::tanh(value);
     case Activation::None:
         break;
     }
@@ -25,11 +25,11 @@ f32 ReferenceExecutor::activate(f32 value, Activation activation, f32 leakySlope
 
 f32 ReferenceExecutor::store(f64 value) const noexcept {
     const f32 v = static_cast<f32>(value);
-    return precision_ == ReferencePrecision::F16 ? roundToHalf(v) : v;
+    return precision_ == ReferencePrecision::F16 ? cyskalyr::halfBitsToFloat(cyskalyr::floatToHalfBits(v)) : v;
 }
 
 f32 ReferenceExecutor::load(f32 value) const noexcept {
-    return precision_ == ReferencePrecision::F16 ? roundToHalf(value) : value;
+    return precision_ == ReferencePrecision::F16 ? cyskalyr::halfBitsToFloat(cyskalyr::floatToHalfBits(value)) : value;
 }
 
 Result<HostTensor> ReferenceExecutor::conv2d(const HostTensor& input, const Conv2dDesc& desc,
