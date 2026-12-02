@@ -117,3 +117,4 @@ Retain the complete notices for redistributed components. See [licensing details
 - [Version notes and limitations](VERSION.md)
 - [Repository](https://github.com/MrMybal/Cyveyl) · [Issues](https://github.com/MrMybal/Cyveyl/issues)
 - [Architecture](docs/Architecture.md) · [Consumer integration](docs/ConsumerHandoff.md)
+- [Debugging traces](Documentation/Documentation.html#/en/tracing) · [CyInsightLib / CMake](docs/Tracing.md)

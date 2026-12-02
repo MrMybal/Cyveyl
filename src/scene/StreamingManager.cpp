@@ -1,3 +1,4 @@
+#include "debug/Trace.h"
 #include "cyveyl/scene/StreamingManager.h"
 
 #include "cyveyl/graph/RenderGraph.h"
@@ -39,6 +40,7 @@ StreamingManager::~StreamingManager() {
 Status StreamingManager::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys,
                                     const std::filesystem::path& shaderSourceRoot,
                                     const std::filesystem::path& precompiledSpvDir) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.StreamingManager.initialize");
     shutdown();
     device_ = &device;
 
@@ -321,6 +323,7 @@ Status StreamingManager::updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
                                              const cyskalyr::DVec3& instanceWorldPos,
                                              const Camera& camera, u64 frameIndex,
                                              f32 maxErrorPixels) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.StreamingManager.updateMeshStreaming");
     auto* entry = findEntry(mesh);
     if (entry == nullptr || device_ == nullptr) {
         return Status::error(StatusCode::NotFound, "Streamed mesh not registered");
@@ -488,6 +491,7 @@ Status StreamingManager::updateMeshStreamingAsync(GpuScene& scene, MeshHandle me
                                                   const cyskalyr::DVec3& instanceWorldPos,
                                                   const Camera& camera, u64 frameIndex,
                                                   f32 maxErrorPixels) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.StreamingManager.updateMeshStreamingAsync");
     auto* entry = findEntry(mesh);
     if (entry == nullptr || device_ == nullptr) {
         return Status::error(StatusCode::NotFound, "Streamed mesh not registered");
@@ -588,6 +592,7 @@ Status StreamingManager::updateMeshStreamingAsync(GpuScene& scene, MeshHandle me
 
 Status StreamingManager::waitForAsyncStreamingIdle(GpuScene& scene, MeshHandle mesh, u64 frameIndex,
                                                    u32 maxWaitMs) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.StreamingManager.waitForAsyncStreamingIdle");
     auto* entry = findEntry(mesh);
     if (entry == nullptr || device_ == nullptr) {
         return Status::error(StatusCode::NotFound, "Streamed mesh not registered");

@@ -1,6 +1,9 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
+if(@CYVEYL_TRACE@)
+    find_dependency(CyInsightLib 0.1.0 CONFIG)
+endif()
 # Cyveyl::Core links Cyprisme::Runtime; Cyveyl::Gltf (when built) links Cyprisme::Gltf, which a
 # static CyveylGltf still needs at the consumer's link step -> request exactly what was built.
 # Cyveyl::Core links CySkalyr::CySkalyr (which finds CySokl itself): use the flavour Cyveyl was

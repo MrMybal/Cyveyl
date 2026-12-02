@@ -1,3 +1,4 @@
+#include "debug/Trace.h"
 #include "cyveyl/neural/NeuralRuntime.h"
 
 #include <cyskalyr/extra/Half.h>
@@ -176,6 +177,7 @@ const std::string& NeuralRuntime::variantUnavailableReason(KernelVariant variant
 }
 
 Status NeuralRuntime::initialize(rhi::Device& device, const NeuralRuntimeDesc& desc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.NeuralRuntime.initialize");
     shutdown();
     device_ = &device;
     spirvDir_ = desc.spirvDir;
@@ -346,6 +348,7 @@ Result<rhi::BufferHandle> NeuralRuntime::createDeviceBuffer(u64 sizeBytes,
 
 Result<GpuTensor> NeuralRuntime::createTensor(const TensorShape& shape, TensorType type,
                                               std::string_view debugName) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.NeuralRuntime.createTensor");
     if (device_ == nullptr) {
         return Result<GpuTensor>::error(StatusCode::GraphInvalidState,
                                         "NeuralRuntime is not initialized");
@@ -387,6 +390,7 @@ Status NeuralRuntime::uploadRaw(rhi::BufferHandle buffer, std::span<const f32> v
 }
 
 Status NeuralRuntime::upload(const GpuTensor& tensor, std::span<const f32> values) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.NeuralRuntime.upload");
     if (device_ == nullptr || !tensor.valid()) {
         return Status::error(StatusCode::InvalidArgument, "upload: invalid runtime or tensor");
     }
@@ -399,6 +403,7 @@ Status NeuralRuntime::upload(const GpuTensor& tensor, std::span<const f32> value
 }
 
 Result<std::vector<f32>> NeuralRuntime::download(const GpuTensor& tensor) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.NeuralRuntime.download");
     if (device_ == nullptr || !tensor.valid()) {
         return Result<std::vector<f32>>::error(StatusCode::InvalidArgument,
                                                "download: invalid runtime or tensor");
@@ -544,6 +549,7 @@ Status NeuralRuntime::checkDispatch(u32 x, u32 y, u32 z) const {
 
 Status NeuralRuntime::recordConv2d(rhi::CommandList& cmd, const ConvWeights& weights,
                                    const GpuTensor& input, const GpuTensor& output) const {
+    CYVEYL_TRACE_SCOPE("Cyveyl.NeuralRuntime.recordConv2d");
     if (device_ == nullptr) {
         return Status::error(StatusCode::GraphInvalidState, "NeuralRuntime is not initialized");
     }
@@ -619,6 +625,7 @@ Status NeuralRuntime::recordConv2d(rhi::CommandList& cmd, const ConvWeights& wei
 Status NeuralRuntime::recordEltwise(rhi::CommandList& cmd, EltwiseOp op, KernelVariant variant,
                                     const GpuTensor& a, const GpuTensor* b,
                                     const GpuTensor& output, const EltwiseParams& params) const {
+    CYVEYL_TRACE_SCOPE("Cyveyl.NeuralRuntime.recordEltwise");
     if (device_ == nullptr) {
         return Status::error(StatusCode::GraphInvalidState, "NeuralRuntime is not initialized");
     }

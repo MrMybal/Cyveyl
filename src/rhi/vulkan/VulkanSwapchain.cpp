@@ -1,3 +1,4 @@
+#include "debug/Trace.h"
 #include "rhi/vulkan/VulkanSwapchain.h"
 
 #include <algorithm>
@@ -15,6 +16,7 @@ VulkanSwapchain::~VulkanSwapchain() {
 }
 
 Status VulkanSwapchain::initialize(const SwapchainDesc& desc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanSwapchain.initialize");
     shutdown();
     desc_ = desc;
 
@@ -400,6 +402,7 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
 }
 
 Result<AcquiredImage> VulkanSwapchain::acquireNextImage(u64 timeoutNs) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanSwapchain.acquireNextImage");
     if (device_.isDeviceLost()) {
         return Result<AcquiredImage>::error(StatusCode::DeviceLost,
                                             "Cannot acquire swapchain image: device lost");
@@ -462,6 +465,7 @@ Result<AcquiredImage> VulkanSwapchain::acquireNextImage(u64 timeoutNs) {
 }
 
 Status VulkanSwapchain::present(u32 imageIndex) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanSwapchain.present");
     if (device_.isDeviceLost()) {
         return Status::error(StatusCode::DeviceLost, "Cannot present: device lost");
     }
@@ -506,6 +510,7 @@ Status VulkanSwapchain::present(u32 imageIndex) {
 }
 
 Status VulkanSwapchain::resize(Extent2D newExtent) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanSwapchain.resize");
     if (device_.isDeviceLost()) {
         return Status::error(StatusCode::DeviceLost, "Cannot resize swapchain: device lost");
     }

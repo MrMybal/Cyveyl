@@ -117,3 +117,4 @@ Conservez les notices complètes des composants redistribués. Consultez les [d�
 - [Notes de version et limites](VERSION.fr.md)
 - [Dépôt](https://github.com/MrMybal/Cyveyl) · [Problèmes](https://github.com/MrMybal/Cyveyl/issues)
 - [Architecture](docs/Architecture.md) · [Intégration](docs/ConsumerHandoff.md)
+- [Traces de débogage](Documentation/Documentation.html#/fr/tracing) · [CyInsightLib / CMake](docs/Tracing.md)

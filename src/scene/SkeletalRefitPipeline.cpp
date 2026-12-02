@@ -1,3 +1,4 @@
+#include "debug/Trace.h"
 #include "cyveyl/scene/SkeletalRefitPipeline.h"
 
 #include "cyveyl/graph/RenderGraph.h"
@@ -264,6 +265,7 @@ Status SkeletalRefitPipeline::registerSkinnedMesh(const GpuScene& scene, MeshHan
 
 Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene, MeshHandle mesh,
                                                std::span<const cyskalyr::Mat4> boneSkinMatrices) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.SkeletalRefitPipeline.evaluateAndRefit");
     auto* entry = findEntry(mesh);
     if (entry == nullptr || device_ == nullptr) {
         return Status::error(StatusCode::NotFound, "Skinned mesh not registered");

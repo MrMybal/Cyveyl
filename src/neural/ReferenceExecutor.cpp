@@ -1,3 +1,4 @@
+#include "debug/Trace.h"
 #include "cyveyl/neural/ReferenceExecutor.h"
 
 #include <cyskalyr/extra/Half.h>
@@ -35,6 +36,7 @@ f32 ReferenceExecutor::load(f32 value) const noexcept {
 Result<HostTensor> ReferenceExecutor::conv2d(const HostTensor& input, const Conv2dDesc& desc,
                                              std::span<const f32> weightsOhwi,
                                              std::span<const f32> bias) const {
+    CYVEYL_TRACE_SCOPE("Cyveyl.ReferenceExecutor.conv2d");
     if (Status st = validateConv2d(desc); !st) {
         return st;
     }
@@ -96,6 +98,7 @@ Result<HostTensor> ReferenceExecutor::conv2d(const HostTensor& input, const Conv
 Result<HostTensor> ReferenceExecutor::eltwise(EltwiseOp op, const HostTensor& a,
                                               const HostTensor* b,
                                               const EltwiseParams& params) const {
+    CYVEYL_TRACE_SCOPE("Cyveyl.ReferenceExecutor.eltwise");
     if (eltwiseOpIsBinary(op) && b == nullptr) {
         return Result<HostTensor>::error(StatusCode::InvalidArgument,
                                          std::string(eltwiseOpName(op)) +

@@ -1,3 +1,4 @@
+#include "debug/Trace.h"
 #include "cyveyl/scene/GltfSceneLoader.h"
 
 #include <cyprisme/cook/Cooker.h>
@@ -514,6 +515,7 @@ Result<LoadedGltfScene> cookAndUploadGltf(const cyprisme::GltfImportResult& impo
 Result<LoadedGltfScene> GltfSceneLoader::loadFromFile(const std::filesystem::path& path,
                                                       GpuScene& scene,
                                                       const GltfLoadOptions& options) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.GltfSceneLoader.loadFromFile");
     cyprisme::GltfImportOptions importOpts{};
     importOpts.mergeMeshes = options.mergeMeshes;
     importOpts.applyNodeTransforms = options.mergeMeshes;
@@ -545,6 +547,7 @@ Result<LoadedGltfScene> GltfSceneLoader::loadFromFile(const std::filesystem::pat
 Result<LoadedGltfScene> GltfSceneLoader::loadFromMemory(std::span<const u8> glbOrGltfBytes,
                                                         GpuScene& scene,
                                                         const GltfLoadOptions& options) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.GltfSceneLoader.loadFromMemory");
     if (glbOrGltfBytes.empty()) {
         return Result<LoadedGltfScene>::error(StatusCode::InvalidArgument, "Empty glTF buffer");
     }

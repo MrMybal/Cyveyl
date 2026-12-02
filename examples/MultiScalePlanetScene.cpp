@@ -1,3 +1,4 @@
+#include "debug/ApplicationTrace.h"
 #include "cyveyl/Cyveyl.h"
 
 #include <cyprisme/cook/Cooker.h>
@@ -54,7 +55,9 @@ cyprisme::RawMesh makeOrbitalCraft(float radius) {
 
 // Example 3: Multi-Scale LWC Planetary Scene about 10^8 km (1e13 cm) from the World Origin
 // (all lengths in centimetres, +X forward, +Y right, +Z up)
-int main() {
+int main(int argc, char** argv) {
+    cyveyl::debug::ApplicationTrace traceCapture(argc, argv);
+    CYVEYL_TRACE_SCOPE("Cyveyl.Application.MultiScaleExample");
     using namespace cyveyl;
 
     rhi::DeviceDesc devDesc{};
@@ -127,6 +130,7 @@ int main() {
                                                  : renderer::RenderMode::RasterPure;
     rs.enableMultiScaleAtmosphere = true;
 
+    cyveyl::debug::ApplicationTraceFrame traceFrame(0);
     if (!renderer.renderFrame(scene, cam, rt, rs).isOk()) {
         return 1;
     }

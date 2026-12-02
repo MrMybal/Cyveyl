@@ -21,6 +21,8 @@ External SDKs are discovered optionally at configure/runtime and are never requi
 
 ## External Geometry and Documentation
 
+- **CyInsightLib 0.1.0**: MIT, copyright 2026 Cyberalien — optional shared debugging runtime when `CYVEYL_TRACE=ON`. See [tracing](Tracing.md). The default OFF build neither downloads nor links it. The official fetched package installs its own license and CMake package with the tracing SDK.
+
 - **Cyprisme**: MIT, with its own package notices — required external geometry runtime. Examples, sandbox and tests also use `Cyprisme::Cook`; `Cyveyl::Gltf` is built only when `Cyprisme::Gltf` is available. Retain the notices supplied with the installed Cyprisme package, including those of its optional components.
 - **CyDoc 0.2.0**: MIT — generation tooling and the distributed manual reader, separate from the rendering library. Its full notice is included at [`Documentation/DocData/cydoc.LICENSE.txt`](../Documentation/DocData/cydoc.LICENSE.txt). Node.js is needed to generate the manual, not to read it.
 

@@ -1,3 +1,4 @@
+#include "debug/ApplicationTrace.h"
 #include "cyveyl/Cyveyl.h"
 
 #include <cyprisme/cook/Cooker.h>
@@ -49,7 +50,9 @@ cyprisme::RawMesh makeCube(float h) {
 
 // Example 2: Embedding Cyveyl as a headless offscreen viewport inside a host SDK (e.g. CyGameSDK)
 // Demonstrates live viewport resize, mode switching, and Chrome Trace JSON GPU profiling export.
-int main() {
+int main(int argc, char** argv) {
+    cyveyl::debug::ApplicationTrace traceCapture(argc, argv);
+    CYVEYL_TRACE_SCOPE("Cyveyl.Application.ViewportExample");
     using namespace cyveyl;
 
     rhi::DeviceDesc devDesc{};
@@ -94,6 +97,7 @@ int main() {
     std::string traceJson;
 
     for (u32 sIdx = 0u; sIdx < 2u; ++sIdx) {
+        cyveyl::debug::ApplicationTraceFrame traceFrame(sIdx);
         const Extent2D vp = sizes[sIdx];
         cam.setPerspective(1.04719755f, vp.width, vp.height, 10.0f);
         cam.lookAt({-320.0, 280.0, 190.0}, {0.0, 0.0, 0.0});

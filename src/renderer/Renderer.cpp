@@ -1,3 +1,9 @@
+#include "debug/Trace.h"
+namespace {
+CYVEYL_TRACE_VALUE_DEFINE(kTraceFrameMode, "Cyveyl.Frame.requestedMode", "mode", UInt64);
+CYVEYL_TRACE_VALUE_DEFINE(kTraceFrameWidth, "Cyveyl.Frame.width", "pixels", UInt64);
+CYVEYL_TRACE_VALUE_DEFINE(kTraceFrameHeight, "Cyveyl.Frame.height", "pixels", UInt64);
+}
 #include "cyveyl/renderer/Renderer.h"
 #include "cyveyl/scene/TextureManager.h"
 
@@ -688,6 +694,7 @@ Renderer::~Renderer() {
 
 Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys,
                             const RendererDesc& desc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.initialize");
     // Releases the previous device's resources. Registered extensions receive onUnregister() but
     // stay registered: they are re-registered against the new device at the end of initialize().
     shutdown();
@@ -1707,6 +1714,7 @@ void Renderer::rebuildExtensionStageOrder() {
 
 Status Renderer::dispatchExtensions(RenderStage stage, graph::RenderGraph& rg,
                                     const FrameBlackboard& blackboard, u32& invocationCounter) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.dispatchExtensions");
     std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
     const auto& order = extensionStageOrder_[static_cast<usize>(stage)];
     // Indices stay valid: extensions_ is never mutated while frameInProgress_ (ops are queued)
@@ -1741,6 +1749,7 @@ void Renderer::notifyExtensionsFrameEnd(u32 frameSlot, bool committed) noexcept 
 // ============================================================================
 
 Status Renderer::flushInFlightFrames() {
+    CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.flushInFlightFrames");
     if (device_ == nullptr) {
         return Status::ok();
     }
@@ -1887,6 +1896,7 @@ TwoPassCullStats Renderer::readTwoPassCullStats() const {
 }
 
 Status Renderer::processTextureStreaming() {
+    CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.processTextureStreaming");
     if (textureManager_ == nullptr) {
         return Status::ok();
     }
@@ -2828,6 +2838,10 @@ namespace {
 Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
                              const RenderTargetDesc& target, const RenderSettings& settings,
                              graph::GpuProfiler* profiler) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.renderFrame");
+    CYVEYL_TRACE_VALUE(kTraceFrameMode, static_cast<unsigned>(settings.mode));
+    CYVEYL_TRACE_VALUE(kTraceFrameWidth, target.extent.width);
+    CYVEYL_TRACE_VALUE(kTraceFrameHeight, target.extent.height);
     if (device_ == nullptr || !target.colorTarget.valid()) {
         return Status::error(StatusCode::InvalidArgument,
                              "Renderer not initialized or invalid render target");
@@ -3076,6 +3090,7 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
 // MODE 3 (Offline Ground-Truth Path Tracer: VK_KHR_ray_tracing_pipeline (+SER) OR VK_KHR_ray_query)
 // ---------------------------------------------------------------------------------------------
 Status Renderer::recordPathTraceOffline(FrameContext& fc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.recordPathTraceOffline");
     graph::RenderGraph& rg = fc.rg;
     FrameBlackboard& bb = fc.blackboard;
     const RenderSettings* cfg = &fc.settings;
@@ -3268,6 +3283,7 @@ Status Renderer::recordPathTraceOffline(FrameContext& fc) {
 // MODE 1 (Pure Raster), MODE 2 (Hybrid) & real-time PT: VisibilityBuffer primary visibility
 // ---------------------------------------------------------------------------------------------
 Status Renderer::recordVisibility(FrameContext& fc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.recordVisibility");
     graph::RenderGraph& rg = fc.rg;
     FrameBlackboard& bb = fc.blackboard;
     const RenderSettings& s = fc.settings;
@@ -3462,6 +3478,7 @@ void Renderer::recordMipFeedback(FrameContext& fc) {
 
 // Optional DDGI (Dynamic Diffuse Global Illumination) Ray-Traced Probe Update (v0.6)
 void Renderer::recordDdgi(FrameContext& fc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.recordDdgi");
     fc.activeDdgi = fc.useDdgi;
     if (!fc.activeDdgi) {
         return;
@@ -3590,6 +3607,7 @@ void Renderer::recordDdgi(FrameContext& fc) {
 // Real-Time Wavefront Path Tracing + ReSTIR DI/GI + SVGF / DenoiserHook
 // ---------------------------------------------------------------------------------------------
 Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.recordPathTraceRealtime");
     graph::RenderGraph& rg = fc.rg;
     const RenderSettings* cfg = &fc.settings;
     const Extent2D vp = fc.vp;
@@ -4090,6 +4108,7 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
 // MODE 2 — Hybrid: VisibilityBuffer primary + RayQuery soft shadows & reflections/GI (+DDGI/WBOIT)
 // ---------------------------------------------------------------------------------------------
 void Renderer::recordHybridLighting(FrameContext& fc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.recordHybridLighting");
     graph::RenderGraph& rg = fc.rg;
     const RenderSettings* cfg = &fc.settings;
     const Extent2D vp = fc.vp;
@@ -4605,6 +4624,7 @@ void Renderer::recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& out
 }
 
 void Renderer::recordRasterLighting(FrameContext& fc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.recordRasterLighting");
     graph::RenderGraph& rg = fc.rg;
     const RenderSettings* cfg = &fc.settings;
     const Extent2D vp = fc.vp;
@@ -5216,6 +5236,7 @@ void Renderer::recordDepthOfFieldAndMotionBlur(FrameContext& fc, Extent2D extent
 // Temporal reconstruction (UpscalerHook OR native TAA) + auto-exposure + bloom + DoF/MB + overlays
 // ---------------------------------------------------------------------------------------------
 Status Renderer::recordTemporalAndPost(FrameContext& fc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.recordTemporalAndPost");
     graph::RenderGraph& rg = fc.rg;
     FrameBlackboard& bb = fc.blackboard;
     const RenderSettings* cfg = &fc.settings;
@@ -5492,6 +5513,7 @@ Status Renderer::recordTemporalAndPost(FrameContext& fc) {
 
 // AgX / ACES Tone Mapping + sRGB OETF + Optional 3D Color Grading LUT (+ FXAA / lens FX)
 void Renderer::recordToneMapAndLens(FrameContext& fc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.recordToneMapAndLens");
     graph::RenderGraph& rg = fc.rg;
     const RenderSettings* cfg = &fc.settings;
     const Extent2D postVp = fc.postVp;
@@ -5587,6 +5609,7 @@ void Renderer::recordTelemetryReadback(FrameContext& fc) {
 // Submission, commit & rollback
 // ---------------------------------------------------------------------------------------------
 Status Renderer::submitFrame(FrameContext& fc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.submitFrame");
     graph::RenderGraph& rg = fc.rg;
     rg.setTransientResourcePool(transientPool_.get());
     Status st = rg.compile(device_);
@@ -5660,6 +5683,7 @@ Status Renderer::submitFrame(FrameContext& fc) {
 }
 
 void Renderer::commitFrame(FrameContext& fc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.commitFrame");
     // Histories not written this frame become stale (feature toggled off / other path taken)
     taaHistoryValid_ = fc.taaWritten;
     taaHistoryMode_ = fc.effectiveMode;
@@ -5728,6 +5752,7 @@ void Renderer::discardFrame(FrameContext& fc, bool executionAttempted) {
 Status Renderer::renderStereoFrame(scene::GpuScene& scene, scene::Camera& leftEye,
                                    scene::Camera& rightEye, const StereoRenderTargetDesc& target,
                                    const RenderSettings& settings, graph::GpuProfiler* profiler) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.renderStereoFrame");
     if (device_ == nullptr || !target.colorTargetArray.valid()) {
         return Status::error(StatusCode::InvalidArgument,
                              "Renderer not initialized or invalid stereo target");

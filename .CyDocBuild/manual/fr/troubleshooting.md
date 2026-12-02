@@ -4,9 +4,9 @@ title: Dépanner la préparation et le rendu
 description: Résoudre les paquets absents, les erreurs de shaders, les capacités GPU et l'historique périmé.
 section: Référence
 order: 9
-sourceRevision: 1
+sourceRevision: 2
 previous: api
-next: licensing
+next: tracing
 ---
 
 ## CMake ne trouve pas Cyprisme {#package}

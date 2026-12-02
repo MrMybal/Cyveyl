@@ -1,3 +1,7 @@
+#include "debug/Trace.h"
+namespace {
+CYVEYL_TRACE_VALUE_DEFINE(kTraceUploadBytes, "Cyveyl.RHI.uploadBytes", "bytes", UInt64);
+}
 #include "rhi/vulkan/VulkanDevice.h"
 #include "rhi/vulkan/VulkanCommandList.h"
 #include "rhi/vulkan/VulkanSwapchain.h"
@@ -183,6 +187,11 @@ VKAPI_ATTR VkBool32 VKAPI_CALL VulkanDevice::debugMessengerCallback(
         }
     }
 
+    if (sev == ValidationSeverity::Error) {
+        CYVEYL_TRACE_LOG(Error, "Cyveyl.Vulkan.Validation", msg);
+    } else if (sev == ValidationSeverity::Warning) {
+        CYVEYL_TRACE_LOG(Warning, "Cyveyl.Vulkan.Validation", msg);
+    }
     if (self != nullptr && self->validationCallback_) {
         self->validationCallback_(sev, msg);
     } else if (sev != ValidationSeverity::Info) {
@@ -197,6 +206,7 @@ VulkanDevice::~VulkanDevice() {
 }
 
 Status VulkanDevice::initialize(const DeviceDesc& desc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.initialize");
     shutdown();
     headless_ = desc.headless;
     validationCallback_ = desc.validationCallback;
@@ -1099,6 +1109,7 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
 }
 
 void VulkanDevice::shutdown() {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.shutdown");
     // Always drain the GPU before destroying anything: after simulateDeviceLostForTesting() the
     // device is still alive and may be executing; on a really lost device vkDeviceWaitIdle returns
     // VK_ERROR_DEVICE_LOST promptly.
@@ -1336,6 +1347,7 @@ const VulkanQueryPool* VulkanDevice::getQueryPool(QueryPoolHandle handle) const 
 }
 
 Result<BufferHandle> VulkanDevice::createBuffer(const BufferDesc& desc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.createBuffer");
     if (desc.size == 0ull) {
         return Result<BufferHandle>::error(StatusCode::InvalidArgument,
                                            "Buffer size must be greater than zero");
@@ -1475,6 +1487,7 @@ void VulkanDevice::unmapBuffer(BufferHandle handle) {
 }
 
 Status VulkanDevice::readBuffer(BufferHandle handle, void* data, u64 sizeBytes, u64 srcOffset) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.readBuffer");
     if (data == nullptr || sizeBytes == 0ull) {
         return Status::error(StatusCode::InvalidArgument, "Invalid readback data or size");
     }
@@ -1508,6 +1521,8 @@ Status VulkanDevice::readBuffer(BufferHandle handle, void* data, u64 sizeBytes, 
 
 Status VulkanDevice::uploadBuffer(BufferHandle handle, const void* data, u64 sizeBytes,
                                   u64 dstOffset) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.uploadBuffer");
+    CYVEYL_TRACE_VALUE(kTraceUploadBytes, sizeBytes);
     if (data == nullptr || sizeBytes == 0ull) {
         return Status::error(StatusCode::InvalidArgument, "Invalid upload data or size");
     }
@@ -1732,6 +1747,7 @@ Result<TextureHandle> VulkanDevice::finalizeTextureCreation(VkImage image,
 }
 
 Result<TextureHandle> VulkanDevice::createTexture(const TextureDesc& desc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.createTexture");
     if (desc.format == Format::Undefined || desc.extent.width == 0u || desc.extent.height == 0u) {
         return Result<TextureHandle>::error(StatusCode::InvalidArgument,
                                             "Invalid texture format or zero extent");
@@ -1939,6 +1955,7 @@ Result<TextureInfo> VulkanDevice::textureInfo(TextureHandle handle) const {
 
 Status VulkanDevice::uploadTextureMips(TextureHandle handle, std::span<const TextureMipUpload> mips,
                                        TextureLayout finalLayout) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.uploadTextureMips");
     if (mips.empty()) {
         return Status::ok();
     }
@@ -2176,6 +2193,7 @@ void VulkanDevice::destroyShader(ShaderHandle handle) {
 }
 
 Result<PipelineHandle> VulkanDevice::createComputePipeline(const ComputePipelineDesc& desc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.createComputePipeline");
     VulkanShader shader{};
     {
         ResourceReadLock lock(resourceMutex_);
@@ -2234,6 +2252,7 @@ Result<PipelineHandle> VulkanDevice::createComputePipeline(const ComputePipeline
 }
 
 Result<PipelineHandle> VulkanDevice::createGraphicsPipeline(const GraphicsPipelineDesc& desc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.createGraphicsPipeline");
     const bool isMeshPipeline = desc.meshShader.valid();
     VulkanShader vs{};
     VulkanShader ts{};
@@ -2463,6 +2482,7 @@ Result<PipelineHandle> VulkanDevice::createGraphicsPipeline(const GraphicsPipeli
 }
 
 Result<PipelineHandle> VulkanDevice::createRayTracingPipeline(const RayTracingPipelineDesc& desc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.createRayTracingPipeline");
     if (!capabilities_.hasRayTracingPipeline || vkCreateRayTracingPipelinesKHR == nullptr ||
         vkGetRayTracingShaderGroupHandlesKHR == nullptr) {
         return Result<PipelineHandle>::error(
@@ -2728,6 +2748,7 @@ void VulkanDevice::destroyQueryPool(QueryPoolHandle handle) {
 
 Result<std::vector<u64>> VulkanDevice::resolveTimestampQueries(QueryPoolHandle handle,
                                                                u32 firstQuery, u32 queryCount) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.resolveTimestampQueries");
     VulkanQueryPool qp{};
     {
         ResourceReadLock lock(resourceMutex_);
@@ -2786,6 +2807,7 @@ Result<u64> VulkanDevice::ensureAsScratchLocked(u64 sizeBytes) {
 }
 
 Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& desc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.createBlas");
     if (!capabilities_.hasRayQuery || vkCreateAccelerationStructureKHR == nullptr) {
         return Result<AccelerationStructureHandle>::error(
             StatusCode::UnsupportedFeature,
@@ -3489,6 +3511,7 @@ Result<AccelerationStructureHandle> VulkanDevice::createClasBlas(const ClasBlasD
 }
 
 Status VulkanDevice::refitBlas(AccelerationStructureHandle blas, const BlasDesc& desc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.refitBlas");
     if (!capabilities_.hasRayQuery || vkCmdBuildAccelerationStructuresKHR == nullptr) {
         return Status::error(StatusCode::UnsupportedFeature, "RT not supported");
     }
@@ -3606,6 +3629,7 @@ Status VulkanDevice::refitBlas(AccelerationStructureHandle blas, const BlasDesc&
 }
 
 Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& desc) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.createTlas");
     if (!capabilities_.hasRayQuery || vkCreateAccelerationStructureKHR == nullptr) {
         return Result<AccelerationStructureHandle>::error(StatusCode::UnsupportedFeature,
                                                           "RT TLAS not supported on this GPU");
@@ -3857,6 +3881,7 @@ void VulkanDevice::releaseCommandBatch(CommandBatch batch) {
 }
 
 Result<std::unique_ptr<CommandList>> VulkanDevice::beginCommandList(QueueType queue) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.beginCommandList");
     if (isDeviceLost()) {
         return Result<std::unique_ptr<CommandList>>::error(
             StatusCode::DeviceLost, "Cannot begin command list: Vulkan device is lost");
@@ -3915,6 +3940,7 @@ Result<std::unique_ptr<CommandList>> VulkanDevice::beginCommandList(QueueType qu
 }
 
 Result<u64> VulkanDevice::submit(std::unique_ptr<CommandList> cmd, const SubmitInfo& submitInfo) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.submit");
     if (isDeviceLost()) {
         return Result<u64>::error(StatusCode::DeviceLost,
                                   "Cannot submit command list: Vulkan device is lost");
@@ -4085,6 +4111,7 @@ VkResult VulkanDevice::queuePresent(QueueType queue, const VkPresentInfoKHR& pre
 }
 
 Status VulkanDevice::submitAndWait(std::unique_ptr<CommandList> cmd) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.submitAndWait");
     if (!cmd) {
         return Status::error(StatusCode::InvalidArgument, "CommandList is null");
     }
@@ -4131,6 +4158,7 @@ bool VulkanDevice::isTimelineComplete(QueueType queue, u64 value) const noexcept
 }
 
 Status VulkanDevice::waitTimeline(QueueType queue, u64 value, u64 timeoutNs) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.waitTimeline");
     if (value == 0ull) {
         return Status::ok();
     }
@@ -4205,6 +4233,7 @@ Status VulkanDevice::waitIdleAllQueues(const char* context) {
 }
 
 Status VulkanDevice::waitIdle() {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.waitIdle");
     if (device_ == VK_NULL_HANDLE) {
         return Status::ok();
     }
@@ -5133,6 +5162,8 @@ void VulkanDevice::notifyDeviceLost(std::string_view context) {
 }
 
 void VulkanDevice::publishDeviceLost(std::string_view context) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.deviceLost");
+    CYVEYL_TRACE_LOG(Error, "Cyveyl.Vulkan.DeviceLost", std::string(context).c_str());
     // Called without any queue / staging / retire lock held: the user callback may re-enter the
     // device freely.
     DeviceLostInfo info{};

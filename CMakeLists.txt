@@ -3,6 +3,7 @@ project(Cyveyl VERSION 2.0.1 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
+include(cmake/CyveylTracing.cmake)
 
 option(CYVEYL_BUILD_TESTS "Build Cyveyl contract and headless GPU regression tests" OFF)
 option(CYVEYL_BUILD_EXAMPLES "Build Cyveyl integration examples" OFF)
@@ -271,6 +272,12 @@ endif()
 # ---------------------------------------------------------------------------
 # Install & Package Export
 # ---------------------------------------------------------------------------
+foreach(_cyveyl_instrumented_target IN LISTS CYVEYL_EXPORT_TARGETS)
+    if(NOT _cyveyl_instrumented_target STREQUAL "Cyveyl")
+        cyveyl_instrument_target(${_cyveyl_instrumented_target})
+    endif()
+endforeach()
+
 install(TARGETS ${CYVEYL_EXPORT_TARGETS}
     EXPORT CyveylTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -590,6 +597,9 @@ endif()
 
 function(cyveyl_configure_app_target target_name)
     target_link_libraries(${target_name} PRIVATE Cyveyl::Cyveyl ${ARGN})
+    target_include_directories(${target_name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    cyveyl_instrument_target(${target_name})
+    cyveyl_deploy_trace_runtime(${target_name})
     target_compile_definitions(${target_name}
         PRIVATE
             CYVEYL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
@@ -616,6 +626,18 @@ endfunction()
 # ---------------------------------------------------------------------------
 if(CYVEYL_BUILD_TESTS)
     enable_testing()
+
+    add_executable(cyveyl_trace_disabled tests/TraceDisabled.cpp)
+    target_include_directories(cyveyl_trace_disabled PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(cyveyl_trace_disabled PRIVATE CYVEYL_TRACE_ENABLED=0)
+    add_test(NAME cyveyl_trace_disabled COMMAND cyveyl_trace_disabled)
+    set_tests_properties(cyveyl_trace_disabled PROPERTIES LABELS cpu)
+    if(CYVEYL_TRACE)
+        add_executable(cyveyl_trace_integration tests/TraceIntegration.cpp)
+        cyveyl_configure_app_target(cyveyl_trace_integration CyInsightLib::Trace)
+        add_test(NAME cyveyl_trace_integration COMMAND cyveyl_trace_integration)
+        set_tests_properties(cyveyl_trace_integration PROPERTIES LABELS "cpu;trace")
+    endif()
 
     set(CYVEYL_TEST_TIMEOUT 600 CACHE STRING "Per-test CTest timeout in seconds")
 

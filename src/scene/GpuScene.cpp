@@ -1,3 +1,4 @@
+#include "debug/Trace.h"
 #include "cyveyl/scene/GpuScene.h"
 
 #include "MeshletLod.h"
@@ -457,6 +458,7 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMeshAsync(
 
 Result<MeshHandle> GpuScene::uploadAsset(const cyprisme::CyprismeAsset& asset,
                                          std::string_view debugName) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.GpuScene.uploadAsset");
     auto res = buildUploadedMesh(asset, debugName);
     if (!res) {
         return res.status();
@@ -485,6 +487,7 @@ Status GpuScene::updateStreamedMesh(MeshHandle handle, const cyprisme::CyprismeA
 Result<u64> GpuScene::beginAsyncStreamedMeshUpload(MeshHandle handle,
                                                    const cyprisme::CyprismeAsset& asset,
                                                    std::string_view debugName) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.GpuScene.beginAsyncStreamedMeshUpload");
     if (!handle.valid() || handle.index >= meshes_.size()) {
         return Result<u64>::error(StatusCode::NotFound,
                                   "Invalid MeshHandle for beginAsyncStreamedMeshUpload");
@@ -553,6 +556,7 @@ void GpuScene::swapInMesh(u32 meshIndex, UploadedMesh&& newMesh) {
 }
 
 u32 GpuScene::pollAsyncMeshUploads() {
+    CYVEYL_TRACE_SCOPE("Cyveyl.GpuScene.pollAsyncMeshUploads");
     u32 swappedCount = 0u;
     for (usize i = 0u; i < pendingAsyncUploads_.size();) {
         auto& pending = pendingAsyncUploads_[i];
@@ -865,6 +869,7 @@ void GpuScene::rebuildClusterTasks() {
 }
 
 Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.GpuScene.syncToGpu");
     const u32 slot = frameSlot % kMaxFrameSlots;
     activeFrameSlot_ = slot;
 

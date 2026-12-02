@@ -1,3 +1,4 @@
+#include "debug/ApplicationTrace.h"
 #include "cyveyl/Cyveyl.h"
 #if defined(CYVEYL_HAS_GLTF) && CYVEYL_HAS_GLTF
 #include "cyveyl/scene/GltfSceneLoader.h"
@@ -249,6 +250,8 @@ LRESULT CALLBACK sandboxWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 int main(int argc, char** argv) {
+    cyveyl::debug::ApplicationTrace traceCapture(argc, argv);
+    CYVEYL_TRACE_SCOPE("Cyveyl.Application.Sandbox");
     using namespace cyveyl;
 
     bool headless = false;
@@ -446,6 +449,7 @@ int main(int argc, char** argv) {
         };
         const u32 framesToRun = (maxFrames > 0u) ? maxFrames : 4u;
         for (u32 f = 0u; f < framesToRun; ++f) {
+            cyveyl::debug::ApplicationTraceFrame traceFrame(f);
             state.settings.mode = modes[f % 4u];
             state.settings.enablePick = (f == 0u);
             state.settings.pickPixelX = kWidth / 2u;
@@ -566,6 +570,7 @@ int main(int argc, char** argv) {
             continue;
         }
         const auto& img = acq.value();
+        cyveyl::debug::ApplicationTraceFrame traceFrame(frame);
 
         // The eye sits orbitDist behind the target along the viewing direction, raised by 60 cm.
         const f64 cosPitch = cyskalyr::cos(state.pitch);

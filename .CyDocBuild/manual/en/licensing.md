@@ -4,8 +4,8 @@ title: Licenses and distribution
 description: Understand Cyveyl's MIT license and the scope of third-party components.
 section: Reference
 order: 10
-revision: 1
-previous: troubleshooting
+revision: 2
+previous: tracing
 next:
 ---
 
@@ -24,6 +24,7 @@ Cyveyl is licensed under MIT, copyright 2026 MrMybal CyberAlien. Preserve the fu
 | Slang | Apache-2.0 with LLVM exception and supplied third-party notices | External shader compiler; optional runtime library |
 | Khronos Vulkan Validation Layers | Apache-2.0 | Optional development diagnostics |
 | CyDoc 0.2.0 | MIT | This manual's reader and generation tool, separate from the rendering library |
+| CyInsightLib 0.1.0 | MIT | Optional shared debugging runtime with `CYVEYL_TRACE=ON`; absent from the default OFF build |
 
 Cyveyl ships vendored notices under `third_party/licenses/`; the SDK installs them under `share/Cyveyl/licenses/`. The source manifest records pinned revisions and SHA-256 file hashes. The manual's CyDoc notice is supplied in `DocData/cydoc.LICENSE.txt`. Retain these notices with the relevant redistributed components. The table is an index, not a replacement for the full texts or external package notices.
 

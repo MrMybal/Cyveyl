@@ -1,3 +1,4 @@
+#include "debug/Trace.h"
 #include "cyveyl/shader/ShaderSystem.h"
 
 #include <algorithm>
@@ -329,6 +330,7 @@ void ShaderSystem::addDefaultIncludeDir(std::filesystem::path dir) {
 }
 
 Result<SpirvReflection> ShaderSystem::inspectSpirv(std::span<const u32> spirv) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.ShaderSystem.inspectSpirv");
     if (spirv.size() < 5u) {
         return Result<SpirvReflection>::error(StatusCode::InvalidSpirv,
                                               "SPIR-V stream shorter than 5-word header");
@@ -468,6 +470,7 @@ Result<CompiledShader> ShaderSystem::compileViaSlangc(const ShaderCompileRequest
     std::filesystem::remove(outLog, ec);
 
     if (rc != 0) {
+        CYVEYL_TRACE_LOG(Error, "Cyveyl.Shader.Compile", diag.c_str());
         std::filesystem::remove(outSpv, ec);
         return Result<CompiledShader>::error(StatusCode::ShaderCompileFailed,
                                              "slangc failed (" + std::to_string(rc) + ") for " +
@@ -484,6 +487,7 @@ Result<CompiledShader> ShaderSystem::compileViaSlangc(const ShaderCompileRequest
 }
 
 Result<CompiledShader> ShaderSystem::compileSlangFile(const ShaderCompileRequest& request) const {
+    CYVEYL_TRACE_SCOPE("Cyveyl.ShaderSystem.compileSlangFile");
 #if defined(CYVEYL_HAS_SLANG_RUNTIME) && CYVEYL_HAS_SLANG_RUNTIME
     // In-process libslang path (fast runtime compilation & hot-reload). It mirrors the slangc
     // command line of compileViaSlangc(): spirv_1_6, direct SPIR-V, entry-point names, SCALAR
@@ -754,6 +758,7 @@ bool ShaderSystem::newestWriteTime(std::span<const std::filesystem::path> files,
 Result<rhi::ShaderHandle> ShaderSystem::registerShader(std::string key,
                                                        const ShaderCompileRequest& request,
                                                        ShaderReloadCallback onReload) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.ShaderSystem.registerShader");
     if (device_ == nullptr) {
         return Result<rhi::ShaderHandle>::error(StatusCode::InvalidArgument,
                                                 "ShaderSystem requires an active rhi::Device");
@@ -857,6 +862,7 @@ void ShaderSystem::clear() {
 }
 
 Result<u32> ShaderSystem::pollHotReload() {
+    CYVEYL_TRACE_SCOPE("Cyveyl.ShaderSystem.pollHotReload");
     lastHotReloadErrors_.clear();
     if (device_ == nullptr) {
         return 0u;

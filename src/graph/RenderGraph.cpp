@@ -1,3 +1,7 @@
+#include "debug/Trace.h"
+namespace {
+CYVEYL_TRACE_VALUE_DEFINE(kTraceGraphPasses, "Cyveyl.RenderGraph.passes", "passes", UInt64);
+}
 #include "cyveyl/graph/RenderGraph.h"
 
 #include <algorithm>
@@ -844,6 +848,7 @@ u32 RenderGraph::addPass(std::string name, rhi::QueueType queue, const SetupFn& 
 // Compilation
 // -------------------------------------------------------------------------------------------------
 Status RenderGraph::compile(const rhi::Device* device) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.RenderGraph.compile");
     compiled_ = false;
     report_ = CompiledGraphReport{};
     const u32 passCount = static_cast<u32>(passes_.size());
@@ -1834,6 +1839,7 @@ Status RenderGraph::compile(const rhi::Device* device) {
 Status RenderGraph::materializeResources(rhi::Device& device, TransientAllocationSet& allocs,
                                          std::vector<rhi::TextureHandle>& liveTextures,
                                          std::vector<rhi::BufferHandle>& liveBuffers) const {
+    CYVEYL_TRACE_SCOPE("Cyveyl.RenderGraph.materializeResources");
     liveTextures.assign(textures_.size(), rhi::TextureHandle{});
     liveBuffers.assign(buffers_.size(), rhi::BufferHandle{});
 
@@ -1936,6 +1942,8 @@ rhi::BarrierBatch resolveBarrierBatch(const rhi::BarrierBatch& compiledBatch,
 
 Result<TransientAllocationSet> RenderGraph::execute(rhi::Device& device, rhi::CommandList& cmd,
                                                     GpuProfiler* profiler) const {
+    CYVEYL_TRACE_SCOPE("Cyveyl.RenderGraph.execute");
+    CYVEYL_TRACE_VALUE(kTraceGraphPasses, report_.executionOrder.size());
     if (!compiled_) {
         return Result<TransientAllocationSet>::error(
             StatusCode::GraphInvalidState, "RenderGraph::compile() must be called before execute()");
@@ -1970,6 +1978,8 @@ Result<TransientAllocationSet> RenderGraph::execute(rhi::Device& device, rhi::Co
             profiler->beginPass(cmd, pass.name, pass.queue);
         }
         if (pass.execute) {
+            CYVEYL_TRACE_SCOPE("Cyveyl.RenderGraph.recordPass");
+            CYVEYL_TRACE_LOG(Trace, "Cyveyl.RenderGraph.Pass", pass.name.c_str());
             pass.execute(ctx, cmd);
         }
         if (profiler != nullptr) {
@@ -1987,6 +1997,8 @@ Result<TransientAllocationSet> RenderGraph::execute(rhi::Device& device, rhi::Co
 Result<ExecutionReceipt> RenderGraph::executeMultiQueue(
     rhi::Device& device, GpuProfiler* profiler,
     std::span<const rhi::TimelineWait> externalWaits, bool enableParallelRecording) const {
+    CYVEYL_TRACE_SCOPE("Cyveyl.RenderGraph.executeMultiQueue");
+    CYVEYL_TRACE_VALUE(kTraceGraphPasses, report_.executionOrder.size());
     if (!compiled_) {
         return Result<ExecutionReceipt>::error(
             StatusCode::GraphInvalidState,
@@ -2086,6 +2098,8 @@ Result<ExecutionReceipt> RenderGraph::executeMultiQueue(
                 profiler->beginReservedScope(*cmd, batchScopes[bIdx][localIdx], pass.name);
             }
             if (pass.execute) {
+                CYVEYL_TRACE_SCOPE("Cyveyl.RenderGraph.recordPass");
+                CYVEYL_TRACE_LOG(Trace, "Cyveyl.RenderGraph.Pass", pass.name.c_str());
                 pass.execute(ctx, *cmd);
             }
             if (profiled) {

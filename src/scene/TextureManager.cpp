@@ -1,3 +1,4 @@
+#include "debug/Trace.h"
 #include "cyveyl/scene/TextureManager.h"
 
 #include <cyskalyr/core/Math.h>
@@ -178,6 +179,7 @@ void TextureManager::shutdown() {
 }
 
 Result<Ktx2ImageData> TextureManager::parseKtx2(std::span<const u8> bytes) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.TextureManager.parseKtx2");
     if (bytes.size() < 80u) {
         return Result<Ktx2ImageData>::error(StatusCode::InvalidArgument,
                                             "KTX2 buffer too small (< 80 byte header)");
@@ -378,6 +380,7 @@ u32 TextureManager::computePinnedTailTopMip(const Ktx2ImageData& src) const noex
 }
 
 Status TextureManager::rebuildTextureAtTopMip(ManagedTexture& tex, u32 newTopMip) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.TextureManager.rebuildTextureAtTopMip");
     const u32 clampedTop =
         std::min(newTopMip, tex.source.mipLevels > 0u ? tex.source.mipLevels - 1u : 0u);
     const u32 resMips = tex.source.mipLevels - clampedTop;
@@ -566,6 +569,7 @@ Result<TextureAssetHandle> TextureManager::loadKtx2FromMemory(std::span<const u8
 
 Result<TextureAssetHandle> TextureManager::loadKtx2FromFile(const std::filesystem::path& path,
                                                             bool streamable) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.TextureManager.loadKtx2FromFile");
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) {
         return Result<TextureAssetHandle>::error(StatusCode::IoError,
@@ -626,6 +630,7 @@ Result<u32> TextureManager::processMipFeedbackFrame(std::span<const u32> minMipP
 }
 
 Result<u32> TextureManager::updateMipStreaming(u64 frameIndex) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.TextureManager.updateMipStreaming");
     u64 currentStreamBytes = 0ull;
     for (const auto& t : textures_) {
         if (t.streamable) {
@@ -1079,6 +1084,7 @@ Result<TextureAssetHandle> TextureManager::loadHdrEnvironmentFromMemory(
 
 Result<TextureAssetHandle> TextureManager::loadHdrEnvironmentFromFile(
     const std::filesystem::path& path) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.TextureManager.loadHdrEnvironmentFromFile");
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs.is_open()) {
         return Result<TextureAssetHandle>::error(StatusCode::IoError,

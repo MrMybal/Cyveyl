@@ -30,3 +30,5 @@ CMakeUserPresets.json
 *.log
 .codex/
 .claude/
+*.cytrace
+*.cytrace.*

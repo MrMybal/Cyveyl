@@ -1,3 +1,4 @@
+#include "debug/Trace.h"
 #include "cyveyl/scene/RtScene.h"
 
 #include "MeshletLod.h"
@@ -278,6 +279,7 @@ Status RtScene::ensureSlotBuffer(rhi::BufferHandle& buf, u64 bytes, const char* 
 }
 
 Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshIndex) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.RtScene.buildBlasForMesh");
     // Cyprisme API-agnostic descriptors: flags / dynamic-update policy / CLAS / OMM metadata.
     auto blasDescRes = cyprisme::buildBlasBuildDesc(asset, 0u);
     if (!blasDescRes) {
@@ -597,6 +599,7 @@ Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshI
 }
 
 Status RtScene::syncFromScene(const GpuScene& scene, const Camera& camera) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.RtScene.syncFromScene");
     if (!device_.capabilities().hasRayQuery) {
         return Status::error(StatusCode::UnsupportedFeature,
                              "GPU does not support VK_KHR_ray_query");
@@ -752,6 +755,7 @@ bool RtScene::canRefitMesh(u32 meshIndex) const noexcept {
 Status RtScene::refitMeshBlas(u32 meshIndex, rhi::BufferHandle deformedPositionsBuf,
                               u32 vertexCount, u32 vertexStride,
                               rhi::BufferHandle deformedNormalsBuf) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.RtScene.refitMeshBlas");
     if (meshIndex >= blasEntries_.size() || !blasEntries_[meshIndex].blas.valid()) {
         return Status::error(StatusCode::NotFound, "Invalid RT meshIndex for BLAS refit");
     }

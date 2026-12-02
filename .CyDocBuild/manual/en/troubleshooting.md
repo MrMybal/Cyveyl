@@ -4,9 +4,9 @@ title: Troubleshoot setup and rendering
 description: Resolve missing packages, shader failures, device requirements and stale history.
 section: Reference
 order: 9
-revision: 1
+revision: 2
 previous: api
-next: licensing
+next: tracing
 ---
 
 ## CMake cannot find Cyprisme {#package}

@@ -244,12 +244,12 @@
       "description": "Understand Cyveyl's MIT license and the scope of third-party components.",
       "section": "Reference",
       "order": 10,
-      "revision": "1",
-      "previous": "troubleshooting",
+      "revision": "2",
+      "previous": "tracing",
       "next": "",
       "locale": "en",
-      "html": "<h2 id=\"license\">Cyveyl<a class=\"heading-anchor\" href=\"#/en/licensing/license\" aria-label=\"Link to Cyveyl\">#</a></h2><p>Cyveyl is licensed under MIT, copyright 2026 MrMybal CyberAlien. Preserve the full <code>LICENSE</code> supplied with the sources or installed SDK. The MIT license permits use, modification and redistribution subject to its notice requirements and warranty disclaimer.</p>\n<h2 id=\"components\">Components<a class=\"heading-anchor\" href=\"#/en/licensing/components\" aria-label=\"Link to Components\">#</a></h2><table>\n<thead>\n<tr>\n<th>Component</th>\n<th>License</th>\n<th>Scope</th>\n</tr>\n</thead>\n<tbody><tr>\n<td>Cyprisme</td>\n<td>MIT; retain its own package notices</td>\n<td>External geometry runtime; Cook for examples and tools; optional glTF support</td>\n</tr>\n<tr>\n<td>volk</td>\n<td>MIT</td>\n<td>Vendored Vulkan dynamic loader</td>\n</tr>\n<tr>\n<td>VulkanMemoryAllocator</td>\n<td>MIT</td>\n<td>Vendored GPU allocation implementation</td>\n</tr>\n<tr>\n<td>Vulkan-Headers</td>\n<td>Apache-2.0 OR MIT</td>\n<td>Vendored Vulkan API headers</td>\n</tr>\n<tr>\n<td>Slang</td>\n<td>Apache-2.0 with LLVM exception and supplied third-party notices</td>\n<td>External shader compiler; optional runtime library</td>\n</tr>\n<tr>\n<td>Khronos Vulkan Validation Layers</td>\n<td>Apache-2.0</td>\n<td>Optional development diagnostics</td>\n</tr>\n<tr>\n<td>CyDoc 0.2.0</td>\n<td>MIT</td>\n<td>This manual&#39;s reader and generation tool, separate from the rendering library</td>\n</tr>\n</tbody></table>\n<p>Cyveyl ships vendored notices under <code>third_party/licenses/</code>; the SDK installs them under <code>share/Cyveyl/licenses/</code>. The source manifest records pinned revisions and SHA-256 file hashes. The manual&#39;s CyDoc notice is supplied in <code>DocData/cydoc.LICENSE.txt</code>. Retain these notices with the relevant redistributed components. The table is an index, not a replacement for the full texts or external package notices.</p>\n<h2 id=\"optional\">Optional integrations<a class=\"heading-anchor\" href=\"#/en/licensing/optional\" aria-label=\"Link to Optional integrations\">#</a></h2><p>External denoiser and upscaler SDKs have their own distribution terms. The hook interfaces do not include vendor code or grant vendor rights. Android requires a separately installed NDK; a Vulkan driver is supplied by the platform or hardware vendor.</p>\n<h2 id=\"links\">Project links<a class=\"heading-anchor\" href=\"#/en/licensing/links\" aria-label=\"Link to Project links\">#</a></h2><ul>\n<li><a href=\"https://github.com/MrMybal/Cyveyl\" target=\"_blank\" rel=\"noopener noreferrer\">Source repository</a></li>\n<li><a href=\"https://github.com/MrMybal/Cyveyl/issues\" target=\"_blank\" rel=\"noopener noreferrer\">Issue tracker</a></li>\n<li><a href=\"https://github.com/MrMybal/CyDoc\" target=\"_blank\" rel=\"noopener noreferrer\">CyDoc source</a></li>\n</ul>\n",
-      "text": "Cyveyl # Cyveyl is licensed under MIT, copyright 2026 MrMybal CyberAlien. Preserve the full LICENSE supplied with the sources or installed SDK. The MIT license permits use, modification and redistribution subject to its notice requirements and warranty disclaimer. Components # Component License Scope Cyprisme MIT; retain its own package notices External geometry runtime; Cook for examples and tools; optional glTF support volk MIT Vendored Vulkan dynamic loader VulkanMemoryAllocator MIT Vendored GPU allocation implementation Vulkan-Headers Apache-2.0 OR MIT Vendored Vulkan API headers Slang Apache-2.0 with LLVM exception and supplied third-party notices External shader compiler; optional runtime library Khronos Vulkan Validation Layers Apache-2.0 Optional development diagnostics CyDoc 0.2.0 MIT This manual's reader and generation tool, separate from the rendering library Cyveyl ships vendored notices under third_party/licenses/ ; the SDK installs them under share/Cyveyl/licenses/ . The source manifest records pinned revisions and SHA-256 file hashes. The manual's CyDoc notice is supplied in DocData/cydoc.LICENSE.txt . Retain these notices with the relevant redistributed components. The table is an index, not a replacement for the full texts or external package notices. Optional integrations # External denoiser and upscaler SDKs have their own distribution terms. The hook interfaces do not include vendor code or grant vendor rights. Android requires a separately installed NDK; a Vulkan driver is supplied by the platform or hardware vendor. Project links # Source repository Issue tracker CyDoc source",
+      "html": "<h2 id=\"license\">Cyveyl<a class=\"heading-anchor\" href=\"#/en/licensing/license\" aria-label=\"Link to Cyveyl\">#</a></h2><p>Cyveyl is licensed under MIT, copyright 2026 MrMybal CyberAlien. Preserve the full <code>LICENSE</code> supplied with the sources or installed SDK. The MIT license permits use, modification and redistribution subject to its notice requirements and warranty disclaimer.</p>\n<h2 id=\"components\">Components<a class=\"heading-anchor\" href=\"#/en/licensing/components\" aria-label=\"Link to Components\">#</a></h2><table>\n<thead>\n<tr>\n<th>Component</th>\n<th>License</th>\n<th>Scope</th>\n</tr>\n</thead>\n<tbody><tr>\n<td>Cyprisme</td>\n<td>MIT; retain its own package notices</td>\n<td>External geometry runtime; Cook for examples and tools; optional glTF support</td>\n</tr>\n<tr>\n<td>volk</td>\n<td>MIT</td>\n<td>Vendored Vulkan dynamic loader</td>\n</tr>\n<tr>\n<td>VulkanMemoryAllocator</td>\n<td>MIT</td>\n<td>Vendored GPU allocation implementation</td>\n</tr>\n<tr>\n<td>Vulkan-Headers</td>\n<td>Apache-2.0 OR MIT</td>\n<td>Vendored Vulkan API headers</td>\n</tr>\n<tr>\n<td>Slang</td>\n<td>Apache-2.0 with LLVM exception and supplied third-party notices</td>\n<td>External shader compiler; optional runtime library</td>\n</tr>\n<tr>\n<td>Khronos Vulkan Validation Layers</td>\n<td>Apache-2.0</td>\n<td>Optional development diagnostics</td>\n</tr>\n<tr>\n<td>CyDoc 0.2.0</td>\n<td>MIT</td>\n<td>This manual&#39;s reader and generation tool, separate from the rendering library</td>\n</tr>\n<tr>\n<td>CyInsightLib 0.1.0</td>\n<td>MIT</td>\n<td>Optional shared debugging runtime with <code>CYVEYL_TRACE=ON</code>; absent from the default OFF build</td>\n</tr>\n</tbody></table>\n<p>Cyveyl ships vendored notices under <code>third_party/licenses/</code>; the SDK installs them under <code>share/Cyveyl/licenses/</code>. The source manifest records pinned revisions and SHA-256 file hashes. The manual&#39;s CyDoc notice is supplied in <code>DocData/cydoc.LICENSE.txt</code>. Retain these notices with the relevant redistributed components. The table is an index, not a replacement for the full texts or external package notices.</p>\n<h2 id=\"optional\">Optional integrations<a class=\"heading-anchor\" href=\"#/en/licensing/optional\" aria-label=\"Link to Optional integrations\">#</a></h2><p>External denoiser and upscaler SDKs have their own distribution terms. The hook interfaces do not include vendor code or grant vendor rights. Android requires a separately installed NDK; a Vulkan driver is supplied by the platform or hardware vendor.</p>\n<h2 id=\"links\">Project links<a class=\"heading-anchor\" href=\"#/en/licensing/links\" aria-label=\"Link to Project links\">#</a></h2><ul>\n<li><a href=\"https://github.com/MrMybal/Cyveyl\" target=\"_blank\" rel=\"noopener noreferrer\">Source repository</a></li>\n<li><a href=\"https://github.com/MrMybal/Cyveyl/issues\" target=\"_blank\" rel=\"noopener noreferrer\">Issue tracker</a></li>\n<li><a href=\"https://github.com/MrMybal/CyDoc\" target=\"_blank\" rel=\"noopener noreferrer\">CyDoc source</a></li>\n</ul>\n",
+      "text": "Cyveyl # Cyveyl is licensed under MIT, copyright 2026 MrMybal CyberAlien. Preserve the full LICENSE supplied with the sources or installed SDK. The MIT license permits use, modification and redistribution subject to its notice requirements and warranty disclaimer. Components # Component License Scope Cyprisme MIT; retain its own package notices External geometry runtime; Cook for examples and tools; optional glTF support volk MIT Vendored Vulkan dynamic loader VulkanMemoryAllocator MIT Vendored GPU allocation implementation Vulkan-Headers Apache-2.0 OR MIT Vendored Vulkan API headers Slang Apache-2.0 with LLVM exception and supplied third-party notices External shader compiler; optional runtime library Khronos Vulkan Validation Layers Apache-2.0 Optional development diagnostics CyDoc 0.2.0 MIT This manual's reader and generation tool, separate from the rendering library CyInsightLib 0.1.0 MIT Optional shared debugging runtime with CYVEYL_TRACE=ON ; absent from the default OFF build Cyveyl ships vendored notices under third_party/licenses/ ; the SDK installs them under share/Cyveyl/licenses/ . The source manifest records pinned revisions and SHA-256 file hashes. The manual's CyDoc notice is supplied in DocData/cydoc.LICENSE.txt . Retain these notices with the relevant redistributed components. The table is an index, not a replacement for the full texts or external package notices. Optional integrations # External denoiser and upscaler SDKs have their own distribution terms. The hook interfaces do not include vendor code or grant vendor rights. Android requires a separately installed NDK; a Vulkan driver is supplied by the platform or hardware vendor. Project links # Source repository Issue tracker CyDoc source",
       "headings": [
         {
           "id": "license",
@@ -282,17 +282,17 @@
         {
           "anchor": "components",
           "start": 278,
-          "end": 1288
+          "end": 1402
         },
         {
           "anchor": "optional",
-          "start": 1313,
-          "end": 1563
+          "start": 1427,
+          "end": 1677
         },
         {
           "anchor": "links",
-          "start": 1580,
-          "end": 1624
+          "start": 1694,
+          "end": 1738
         }
       ],
       "languages": [],
@@ -698,14 +698,83 @@
       "kind": "guide"
     },
     {
+      "id": "tracing",
+      "title": "Capture debugging traces",
+      "description": "Record Cyveyl CPU scopes, frame markers, diagnostics and GPU profiler results with CyInsightLib.",
+      "section": "Reference",
+      "order": 9.5,
+      "previous": "troubleshooting",
+      "next": "licensing",
+      "revision": "1",
+      "locale": "en",
+      "html": "<h2 id=\"enable\">Enable tracing<a class=\"heading-anchor\" href=\"#/en/tracing/enable\" aria-label=\"Link to Enable tracing\">#</a></h2><p>Configure your normal Cyveyl build with <code>-DCYVEYL_TRACE=ON</code>, then rebuild. This optional mode works independently of Release or Debug. It uses a single shared CyInsightLib runtime. An existing compatible shared package is reused; otherwise CMake retrieves the revision specified by the official integration guide. The private repository uses your normal Git credentials. A local checkout or installed package can support offline builds.</p>\n<p>The default <code>CYVEYL_TRACE=OFF</code> removes instrumentation without evaluating its arguments. It requires no CyInsightLib runtime or download. Only Cyveyl is instrumented; its rendering dependencies are not changed.</p>\n<h2 id=\"capture\">Record a run<a class=\"heading-anchor\" href=\"#/en/tracing/capture\" aria-label=\"Link to Record a run\">#</a></h2><p>The sandbox and three built-in examples accept the same capture options:</p>\n<div class=\"code-block\"><div class=\"code-toolbar\"><span>powershell</span><button type=\"button\" data-copy-code>Copy</button></div><pre><code class=\"language-powershell\"><span class=\"code-line\" id=\"L1\" data-line=\"1\">./build/trace/Release/cyveyl_sandbox.exe --headless --frames 4 --trace build/trace/sandbox.cytrace</span></code></pre></div><p>Use the executable location from your build. <code>--trace-live</code> collects in memory without a file and prints a final summary. Neither option starts a separate rendering mode. If tracing cannot start, the application reports the error and continues its normal work. Without a capture option, these applications do not start a session.</p>\n<p>The capture contains CPU scopes, frame markers, numeric rendering values and Vulkan warnings/errors. Trace files can contain source paths and diagnostics; keep captures with your debugging data.</p>\n<h2 id=\"host\">Use your own application session<a class=\"heading-anchor\" href=\"#/en/tracing/host\" aria-label=\"Link to Use your own application session\">#</a></h2><p>When embedding Cyveyl, start your application&#39;s CyInsightLib session and use its frame macros around your loop. Cyveyl contributes to that same runtime. Keep the session alive until the producers and scopes have finished, then stop it before unloading instrumented modules. Library initialization does not start a session or open a file.</p>\n<h2 id=\"gpu\">GPU timings<a class=\"heading-anchor\" href=\"#/en/tracing/gpu\" aria-label=\"Link to GPU timings\">#</a></h2><p>Pass and resolve a <code>GpuProfiler</code> as usual to include named GPU pass timings. CPU tracing alone does not introduce GPU waits or queries. These GPU zones are uncalibrated and carry no CPU frame ID: their clock has not been aligned to the CPU, and delayed results must not be assigned to the current frame.</p>\n<p>For complete CMake package and host integration instructions, see <code>docs/Tracing.md</code> in the source checkout and the <a href=\"https://github.com/MrMybal/CyInsightLib/blob/main/docs/Integration.md\" target=\"_blank\" rel=\"noopener noreferrer\">CyInsightLib integration guide</a>.</p>\n",
+      "text": "Enable tracing # Configure your normal Cyveyl build with -DCYVEYL_TRACE=ON , then rebuild. This optional mode works independently of Release or Debug. It uses a single shared CyInsightLib runtime. An existing compatible shared package is reused; otherwise CMake retrieves the revision specified by the official integration guide. The private repository uses your normal Git credentials. A local checkout or installed package can support offline builds. The default CYVEYL_TRACE=OFF removes instrumentation without evaluating its arguments. It requires no CyInsightLib runtime or download. Only Cyveyl is instrumented; its rendering dependencies are not changed. Record a run # The sandbox and three built-in examples accept the same capture options: powershell Copy ./build/trace/Release/cyveyl_sandbox.exe --headless --frames 4 --trace build/trace/sandbox.cytrace Use the executable location from your build. --trace-live collects in memory without a file and prints a final summary. Neither option starts a separate rendering mode. If tracing cannot start, the application reports the error and continues its normal work. Without a capture option, these applications do not start a session. The capture contains CPU scopes, frame markers, numeric rendering values and Vulkan warnings/errors. Trace files can contain source paths and diagnostics; keep captures with your debugging data. Use your own application session # When embedding Cyveyl, start your application's CyInsightLib session and use its frame macros around your loop. Cyveyl contributes to that same runtime. Keep the session alive until the producers and scopes have finished, then stop it before unloading instrumented modules. Library initialization does not start a session or open a file. GPU timings # Pass and resolve a GpuProfiler as usual to include named GPU pass timings. CPU tracing alone does not introduce GPU waits or queries. These GPU zones are uncalibrated and carry no CPU frame ID: their clock has not been aligned to the CPU, and delayed results must not be assigned to the current frame. For complete CMake package and host integration instructions, see docs/Tracing.md in the source checkout and the CyInsightLib integration guide . ./build/trace/Release/cyveyl_sandbox.exe --headless --frames 4 --trace build/trace/sandbox.cytrace",
+      "headings": [
+        {
+          "id": "enable",
+          "text": "Enable tracing",
+          "level": 2
+        },
+        {
+          "id": "capture",
+          "text": "Record a run",
+          "level": 2
+        },
+        {
+          "id": "host",
+          "text": "Use your own application session",
+          "level": 2
+        },
+        {
+          "id": "gpu",
+          "text": "GPU timings",
+          "level": 2
+        }
+      ],
+      "anchors": [
+        "L1"
+      ],
+      "searchSections": [
+        {
+          "anchor": "enable",
+          "start": 17,
+          "end": 661
+        },
+        {
+          "anchor": "capture",
+          "start": 677,
+          "end": 1387
+        },
+        {
+          "anchor": "host",
+          "start": 1423,
+          "end": 1760
+        },
+        {
+          "anchor": "gpu",
+          "start": 1775,
+          "end": 2222
+        }
+      ],
+      "languages": [
+        "powershell"
+      ],
+      "code": "./build/trace/Release/cyveyl_sandbox.exe --headless --frames 4 --trace build/trace/sandbox.cytrace",
+      "assets": [],
+      "links": [
+        "https://github.com/MrMybal/CyInsightLib/blob/main/docs/Integration.md"
+      ],
+      "kind": "guide"
+    },
+    {
       "id": "troubleshooting",
       "title": "Troubleshoot setup and rendering",
       "description": "Resolve missing packages, shader failures, device requirements and stale history.",
       "section": "Reference",
       "order": 9,
-      "revision": "1",
+      "revision": "2",
       "previous": "api",
-      "next": "licensing",
+      "next": "tracing",
       "locale": "en",
       "html": "<h2 id=\"package\">CMake cannot find Cyprisme<a class=\"heading-anchor\" href=\"#/en/troubleshooting/package\" aria-label=\"Link to CMake cannot find Cyprisme\">#</a></h2><p>Check that the prefix contains <code>lib/cmake/Cyprisme/CyprismeConfig.cmake</code> and matches your build architecture. Set <code>CYPRISME_PREFIX</code> for the Windows presets or pass <code>-DCMAKE_PREFIX_PATH=...</code> to CMake. Reconfigure after changing the dependency. A successful configuration reports the installed Cyprisme shader path.</p>\n<h2 id=\"shaders\">Shaders are missing or fail to compile<a class=\"heading-anchor\" href=\"#/en/troubleshooting/shaders\" aria-label=\"Link to Shaders are missing or fail to compile\">#</a></h2><p>Check that <code>slangc</code> is on PATH or that <code>SLANG_DIR</code> names the SDK root. Reconfigure and rebuild the shader target. Confirm that the Cyveyl shader root, Cyprisme shader/shared-header paths and precompiled SPIR-V directory match the current installation. Preserve the compiler diagnostics when a shader reports <code>ShaderCompileFailed</code>.</p>\n<h2 id=\"device\">The device fails or an RT mode shows raster output<a class=\"heading-anchor\" href=\"#/en/troubleshooting/device\" aria-label=\"Link to The device fails or an RT mode shows raster output\">#</a></h2><p>Update the Vulkan driver and inspect device capabilities. The raster path requires more than a Vulkan version string; see <a href=\"#/en/overview/platforms\">platform requirements</a>. Missing ray-query support causes an intentional raster fallback. No window appears when <code>--headless</code> is used; on non-Windows systems this sandbox only provides the headless path.</p>\n<p>If the validation layer cannot be found, install the Khronos Vulkan validation layers and set <code>VK_LAYER_PATH</code> to their manifest directory when needed. Validation diagnostics describe application/API misuse; address them before assuming a visual defect is in a material.</p>\n<h2 id=\"history\">Ghosting, stale accumulation or an unexpected pick<a class=\"heading-anchor\" href=\"#/en/troubleshooting/history\" aria-label=\"Link to Ghosting, stale accumulation or an unexpected pick\">#</a></h2><p>Reset temporal history after changing the camera abruptly or replacing a scene. Check target dimensions and the pixel coordinates sent with <code>RenderSettings::enablePick</code>. Read <code>Renderer::lastPickResult()</code> after the completed frame. A miss is a valid result when the selected pixel contains no geometry.</p>\n<h2 id=\"manual\">The local manual is blank<a class=\"heading-anchor\" href=\"#/en/troubleshooting/manual\" aria-label=\"Link to The local manual is blank\">#</a></h2><p>Copy the entire <code>Documentation/</code> directory. <code>Documentation.html</code> needs its sibling <code>DocData/</code> directory. Open the HTML itself rather than its JSON manifest. The exported reader does not need Node.js, a server or a network connection.</p>\n",
       "text": "CMake cannot find Cyprisme # Check that the prefix contains lib/cmake/Cyprisme/CyprismeConfig.cmake and matches your build architecture. Set CYPRISME_PREFIX for the Windows presets or pass -DCMAKE_PREFIX_PATH=... to CMake. Reconfigure after changing the dependency. A successful configuration reports the installed Cyprisme shader path. Shaders are missing or fail to compile # Check that slangc is on PATH or that SLANG_DIR names the SDK root. Reconfigure and rebuild the shader target. Confirm that the Cyveyl shader root, Cyprisme shader/shared-header paths and precompiled SPIR-V directory match the current installation. Preserve the compiler diagnostics when a shader reports ShaderCompileFailed . The device fails or an RT mode shows raster output # Update the Vulkan driver and inspect device capabilities. The raster path requires more than a Vulkan version string; see platform requirements . Missing ray-query support causes an intentional raster fallback. No window appears when --headless is used; on non-Windows systems this sandbox only provides the headless path. If the validation layer cannot be found, install the Khronos Vulkan validation layers and set VK_LAYER_PATH to their manifest directory when needed. Validation diagnostics describe application/API misuse; address them before assuming a visual defect is in a material. Ghosting, stale accumulation or an unexpected pick # Reset temporal history after changing the camera abruptly or replacing a scene. Check target dimensions and the pixel coordinates sent with RenderSettings::enablePick . Read Renderer::lastPickResult() after the completed frame. A miss is a valid result when the selected pixel contains no geometry. The local manual is blank # Copy the entire Documentation/ directory. Documentation.html needs its sibling DocData/ directory. Open the HTML itself rather than its JSON manifest. The exported reader does not need Node.js, a server or a network connection.",
@@ -1004,12 +1073,12 @@
       "description": "Comprendre la licence MIT de Cyveyl et le périmètre des composants tiers.",
       "section": "Référence",
       "order": 10,
-      "sourceRevision": "1",
-      "previous": "troubleshooting",
+      "sourceRevision": "2",
+      "previous": "tracing",
       "next": "",
       "locale": "fr",
-      "html": "<h2 id=\"license\">Cyveyl<a class=\"heading-anchor\" href=\"#/fr/licensing/license\" aria-label=\"Lien vers Cyveyl\">#</a></h2><p>Cyveyl est sous licence MIT, copyright 2026 MrMybal CyberAlien. Conservez le fichier <code>LICENSE</code> complet fourni avec les sources ou le SDK installé. La licence MIT autorise l&#39;utilisation, la modification et la redistribution sous réserve de ses obligations de conservation des mentions et de son exclusion de garantie.</p>\n<h2 id=\"components\">Composants<a class=\"heading-anchor\" href=\"#/fr/licensing/components\" aria-label=\"Lien vers Composants\">#</a></h2><table>\n<thead>\n<tr>\n<th>Composant</th>\n<th>Licence</th>\n<th>Périmètre</th>\n</tr>\n</thead>\n<tbody><tr>\n<td>Cyprisme</td>\n<td>MIT ; conserver les notices de son paquet</td>\n<td>Runtime géométrique externe ; Cook pour les exemples et outils ; support glTF facultatif</td>\n</tr>\n<tr>\n<td>volk</td>\n<td>MIT</td>\n<td>Chargeur dynamique Vulkan fourni</td>\n</tr>\n<tr>\n<td>VulkanMemoryAllocator</td>\n<td>MIT</td>\n<td>Implémentation d&#39;allocation GPU fournie</td>\n</tr>\n<tr>\n<td>Vulkan-Headers</td>\n<td>Apache-2.0 OR MIT</td>\n<td>En-têtes de l&#39;API Vulkan fournis</td>\n</tr>\n<tr>\n<td>Slang</td>\n<td>Apache-2.0 avec exception LLVM et notices tierces associées</td>\n<td>Compilateur de shaders externe ; bibliothèque d&#39;exécution facultative</td>\n</tr>\n<tr>\n<td>Couches de validation Vulkan Khronos</td>\n<td>Apache-2.0</td>\n<td>Diagnostics de développement facultatifs</td>\n</tr>\n<tr>\n<td>CyDoc 0.2.0</td>\n<td>MIT</td>\n<td>Lecteur et outil de génération de ce manuel, distincts de la bibliothèque de rendu</td>\n</tr>\n</tbody></table>\n<p>Cyveyl fournit les notices intégrées dans <code>third_party/licenses/</code> ; le SDK les installe dans <code>share/Cyveyl/licenses/</code>. Le manifeste des sources consigne les révisions fixées et les empreintes SHA-256. La notice CyDoc du manuel est fournie dans <code>DocData/cydoc.LICENSE.txt</code>. Conservez ces notices avec les composants redistribués concernés. Le tableau est un index, sans remplacer les textes complets ni les notices des paquets externes.</p>\n<h2 id=\"optional\">Intégrations facultatives<a class=\"heading-anchor\" href=\"#/fr/licensing/optional\" aria-label=\"Lien vers Intégrations facultatives\">#</a></h2><p>Les SDK externes de débruitage et de mise à l&#39;échelle ont leurs propres conditions de distribution. Les interfaces de hooks ne contiennent pas le code des fournisseurs et n&#39;accordent aucun droit sur leurs SDK. Android demande un NDK installé séparément ; le pilote Vulkan provient de la plateforme ou du fabricant du matériel.</p>\n<h2 id=\"links\">Liens du projet<a class=\"heading-anchor\" href=\"#/fr/licensing/links\" aria-label=\"Lien vers Liens du projet\">#</a></h2><ul>\n<li><a href=\"https://github.com/MrMybal/Cyveyl\" target=\"_blank\" rel=\"noopener noreferrer\">Dépôt des sources</a></li>\n<li><a href=\"https://github.com/MrMybal/Cyveyl/issues\" target=\"_blank\" rel=\"noopener noreferrer\">Suivi des problèmes</a></li>\n<li><a href=\"https://github.com/MrMybal/CyDoc\" target=\"_blank\" rel=\"noopener noreferrer\">Sources de CyDoc</a></li>\n</ul>\n",
-      "text": "Cyveyl # Cyveyl est sous licence MIT, copyright 2026 MrMybal CyberAlien. Conservez le fichier LICENSE complet fourni avec les sources ou le SDK installé. La licence MIT autorise l'utilisation, la modification et la redistribution sous réserve de ses obligations de conservation des mentions et de son exclusion de garantie. Composants # Composant Licence Périmètre Cyprisme MIT ; conserver les notices de son paquet Runtime géométrique externe ; Cook pour les exemples et outils ; support glTF facultatif volk MIT Chargeur dynamique Vulkan fourni VulkanMemoryAllocator MIT Implémentation d'allocation GPU fournie Vulkan-Headers Apache-2.0 OR MIT En-têtes de l'API Vulkan fournis Slang Apache-2.0 avec exception LLVM et notices tierces associées Compilateur de shaders externe ; bibliothèque d'exécution facultative Couches de validation Vulkan Khronos Apache-2.0 Diagnostics de développement facultatifs CyDoc 0.2.0 MIT Lecteur et outil de génération de ce manuel, distincts de la bibliothèque de rendu Cyveyl fournit les notices intégrées dans third_party/licenses/ ; le SDK les installe dans share/Cyveyl/licenses/ . Le manifeste des sources consigne les révisions fixées et les empreintes SHA-256. La notice CyDoc du manuel est fournie dans DocData/cydoc.LICENSE.txt . Conservez ces notices avec les composants redistribués concernés. Le tableau est un index, sans remplacer les textes complets ni les notices des paquets externes. Intégrations facultatives # Les SDK externes de débruitage et de mise à l'échelle ont leurs propres conditions de distribution. Les interfaces de hooks ne contiennent pas le code des fournisseurs et n'accordent aucun droit sur leurs SDK. Android demande un NDK installé séparément ; le pilote Vulkan provient de la plateforme ou du fabricant du matériel. Liens du projet # Dépôt des sources Suivi des problèmes Sources de CyDoc",
+      "html": "<h2 id=\"license\">Cyveyl<a class=\"heading-anchor\" href=\"#/fr/licensing/license\" aria-label=\"Lien vers Cyveyl\">#</a></h2><p>Cyveyl est sous licence MIT, copyright 2026 MrMybal CyberAlien. Conservez le fichier <code>LICENSE</code> complet fourni avec les sources ou le SDK installé. La licence MIT autorise l&#39;utilisation, la modification et la redistribution sous réserve de ses obligations de conservation des mentions et de son exclusion de garantie.</p>\n<h2 id=\"components\">Composants<a class=\"heading-anchor\" href=\"#/fr/licensing/components\" aria-label=\"Lien vers Composants\">#</a></h2><table>\n<thead>\n<tr>\n<th>Composant</th>\n<th>Licence</th>\n<th>Périmètre</th>\n</tr>\n</thead>\n<tbody><tr>\n<td>Cyprisme</td>\n<td>MIT ; conserver les notices de son paquet</td>\n<td>Runtime géométrique externe ; Cook pour les exemples et outils ; support glTF facultatif</td>\n</tr>\n<tr>\n<td>volk</td>\n<td>MIT</td>\n<td>Chargeur dynamique Vulkan fourni</td>\n</tr>\n<tr>\n<td>VulkanMemoryAllocator</td>\n<td>MIT</td>\n<td>Implémentation d&#39;allocation GPU fournie</td>\n</tr>\n<tr>\n<td>Vulkan-Headers</td>\n<td>Apache-2.0 OR MIT</td>\n<td>En-têtes de l&#39;API Vulkan fournis</td>\n</tr>\n<tr>\n<td>Slang</td>\n<td>Apache-2.0 avec exception LLVM et notices tierces associées</td>\n<td>Compilateur de shaders externe ; bibliothèque d&#39;exécution facultative</td>\n</tr>\n<tr>\n<td>Couches de validation Vulkan Khronos</td>\n<td>Apache-2.0</td>\n<td>Diagnostics de développement facultatifs</td>\n</tr>\n<tr>\n<td>CyDoc 0.2.0</td>\n<td>MIT</td>\n<td>Lecteur et outil de génération de ce manuel, distincts de la bibliothèque de rendu</td>\n</tr>\n<tr>\n<td>CyInsightLib 0.1.0</td>\n<td>MIT</td>\n<td>Runtime partagé de débogage facultatif avec <code>CYVEYL_TRACE=ON</code> ; absent de la compilation OFF par défaut</td>\n</tr>\n</tbody></table>\n<p>Cyveyl fournit les notices intégrées dans <code>third_party/licenses/</code> ; le SDK les installe dans <code>share/Cyveyl/licenses/</code>. Le manifeste des sources consigne les révisions fixées et les empreintes SHA-256. La notice CyDoc du manuel est fournie dans <code>DocData/cydoc.LICENSE.txt</code>. Conservez ces notices avec les composants redistribués concernés. Le tableau est un index, sans remplacer les textes complets ni les notices des paquets externes.</p>\n<h2 id=\"optional\">Intégrations facultatives<a class=\"heading-anchor\" href=\"#/fr/licensing/optional\" aria-label=\"Lien vers Intégrations facultatives\">#</a></h2><p>Les SDK externes de débruitage et de mise à l&#39;échelle ont leurs propres conditions de distribution. Les interfaces de hooks ne contiennent pas le code des fournisseurs et n&#39;accordent aucun droit sur leurs SDK. Android demande un NDK installé séparément ; le pilote Vulkan provient de la plateforme ou du fabricant du matériel.</p>\n<h2 id=\"links\">Liens du projet<a class=\"heading-anchor\" href=\"#/fr/licensing/links\" aria-label=\"Lien vers Liens du projet\">#</a></h2><ul>\n<li><a href=\"https://github.com/MrMybal/Cyveyl\" target=\"_blank\" rel=\"noopener noreferrer\">Dépôt des sources</a></li>\n<li><a href=\"https://github.com/MrMybal/Cyveyl/issues\" target=\"_blank\" rel=\"noopener noreferrer\">Suivi des problèmes</a></li>\n<li><a href=\"https://github.com/MrMybal/CyDoc\" target=\"_blank\" rel=\"noopener noreferrer\">Sources de CyDoc</a></li>\n</ul>\n",
+      "text": "Cyveyl # Cyveyl est sous licence MIT, copyright 2026 MrMybal CyberAlien. Conservez le fichier LICENSE complet fourni avec les sources ou le SDK installé. La licence MIT autorise l'utilisation, la modification et la redistribution sous réserve de ses obligations de conservation des mentions et de son exclusion de garantie. Composants # Composant Licence Périmètre Cyprisme MIT ; conserver les notices de son paquet Runtime géométrique externe ; Cook pour les exemples et outils ; support glTF facultatif volk MIT Chargeur dynamique Vulkan fourni VulkanMemoryAllocator MIT Implémentation d'allocation GPU fournie Vulkan-Headers Apache-2.0 OR MIT En-têtes de l'API Vulkan fournis Slang Apache-2.0 avec exception LLVM et notices tierces associées Compilateur de shaders externe ; bibliothèque d'exécution facultative Couches de validation Vulkan Khronos Apache-2.0 Diagnostics de développement facultatifs CyDoc 0.2.0 MIT Lecteur et outil de génération de ce manuel, distincts de la bibliothèque de rendu CyInsightLib 0.1.0 MIT Runtime partagé de débogage facultatif avec CYVEYL_TRACE=ON ; absent de la compilation OFF par défaut Cyveyl fournit les notices intégrées dans third_party/licenses/ ; le SDK les installe dans share/Cyveyl/licenses/ . Le manifeste des sources consigne les révisions fixées et les empreintes SHA-256. La notice CyDoc du manuel est fournie dans DocData/cydoc.LICENSE.txt . Conservez ces notices avec les composants redistribués concernés. Le tableau est un index, sans remplacer les textes complets ni les notices des paquets externes. Intégrations facultatives # Les SDK externes de débruitage et de mise à l'échelle ont leurs propres conditions de distribution. Les interfaces de hooks ne contiennent pas le code des fournisseurs et n'accordent aucun droit sur leurs SDK. Android demande un NDK installé séparément ; le pilote Vulkan provient de la plateforme ou du fabricant du matériel. Liens du projet # Dépôt des sources Suivi des problèmes Sources de CyDoc",
       "headings": [
         {
           "id": "license",
@@ -1042,17 +1111,17 @@
         {
           "anchor": "components",
           "start": 337,
-          "end": 1434
+          "end": 1559
         },
         {
           "anchor": "optional",
-          "start": 1463,
-          "end": 1789
+          "start": 1588,
+          "end": 1914
         },
         {
           "anchor": "links",
-          "start": 1808,
-          "end": 1862
+          "start": 1933,
+          "end": 1987
         }
       ],
       "languages": [],
@@ -1064,7 +1133,7 @@
         "https://github.com/MrMybal/CyDoc"
       ],
       "kind": "guide",
-      "revision": "0f818ce2bb29"
+      "revision": "b37b51abc2b9"
     },
     {
       "id": "materials",
@@ -1465,14 +1534,84 @@
       "revision": "470d2e6fc0e6"
     },
     {
+      "id": "tracing",
+      "title": "Capturer des traces de débogage",
+      "description": "Enregistrer les portées CPU, marqueurs d'image, diagnostics et résultats du profileur GPU avec CyInsightLib.",
+      "section": "Référence",
+      "order": 9.5,
+      "previous": "troubleshooting",
+      "next": "licensing",
+      "sourceRevision": "1",
+      "locale": "fr",
+      "html": "<h2 id=\"enable\">Activer le traçage<a class=\"heading-anchor\" href=\"#/fr/tracing/enable\" aria-label=\"Lien vers Activer le traçage\">#</a></h2><p>Configurez votre compilation habituelle de Cyveyl avec <code>-DCYVEYL_TRACE=ON</code>, puis recompilez. Ce mode facultatif fonctionne indépendamment de Release ou Debug. Il utilise un runtime CyInsightLib partagé unique. Un paquet partagé compatible déjà installé est réutilisé ; sinon CMake récupère la révision indiquée par le guide officiel d&#39;intégration. Le dépôt privé utilise vos identifiants Git habituels. Une copie locale ou un paquet installé permet la compilation hors ligne.</p>\n<p>La valeur par défaut <code>CYVEYL_TRACE=OFF</code> retire l&#39;instrumentation sans évaluer ses arguments. Aucun runtime ni téléchargement de CyInsightLib n&#39;est requis. Seul Cyveyl est instrumenté ; ses dépendances de rendu ne sont pas modifiées.</p>\n<h2 id=\"capture\">Enregistrer une exécution<a class=\"heading-anchor\" href=\"#/fr/tracing/capture\" aria-label=\"Lien vers Enregistrer une exécution\">#</a></h2><p>Le sandbox et les trois exemples intégrés acceptent les mêmes options de capture :</p>\n<div class=\"code-block\"><div class=\"code-toolbar\"><span>powershell</span><button type=\"button\" data-copy-code>Copier</button></div><pre><code class=\"language-powershell\"><span class=\"code-line\" id=\"L1\" data-line=\"1\">./build/trace/Release/cyveyl_sandbox.exe --headless --frames 4 --trace build/trace/sandbox.cytrace</span></code></pre></div><p>Utilisez l&#39;emplacement de l&#39;exécutable produit par votre compilation. <code>--trace-live</code> collecte en mémoire sans fichier et affiche un bilan final. Ces options n&#39;ajoutent pas de mode de rendu. Si le traçage ne peut pas démarrer, l&#39;application affiche l&#39;erreur et poursuit son travail normal. Sans option de capture, ces applications ne démarrent aucune session.</p>\n<p>La capture contient les portées CPU, marqueurs d&#39;image, valeurs numériques de rendu et avertissements/erreurs Vulkan. Les fichiers peuvent contenir des chemins sources et des diagnostics ; conservez-les avec vos données de débogage.</p>\n<h2 id=\"host\">Utiliser la session de votre application<a class=\"heading-anchor\" href=\"#/fr/tracing/host\" aria-label=\"Lien vers Utiliser la session de votre application\">#</a></h2><p>Si vous intégrez Cyveyl, démarrez la session CyInsightLib de votre application et placez ses marqueurs d&#39;image autour de la boucle. Cyveyl contribue au même runtime. Conservez la session jusqu&#39;à la fin des producteurs et des portées, puis arrêtez-la avant de décharger les modules instrumentés. L&#39;initialisation des bibliothèques ne démarre aucune session et n&#39;ouvre aucun fichier.</p>\n<h2 id=\"gpu\">Temps GPU<a class=\"heading-anchor\" href=\"#/fr/tracing/gpu\" aria-label=\"Lien vers Temps GPU\">#</a></h2><p>Passez et résolvez un <code>GpuProfiler</code> comme d&#39;habitude pour inclure les temps des passes GPU avec leurs noms. Le traçage CPU seul n&#39;ajoute ni attente ni requête GPU. Ces zones GPU ne sont pas calibrées et n&#39;ont pas d&#39;identifiant d&#39;image CPU : leur horloge n&#39;est pas alignée sur celle du CPU, et les résultats différés ne doivent pas être attribués à l&#39;image courante.</p>\n<p>Pour les instructions complètes de paquet CMake et d&#39;intégration à l&#39;application hôte, consultez <code>docs/Tracing.md</code> dans les sources et le <a href=\"https://github.com/MrMybal/CyInsightLib/blob/main/docs/Integration.md\" target=\"_blank\" rel=\"noopener noreferrer\">guide d&#39;intégration CyInsightLib</a>.</p>\n",
+      "text": "Activer le traçage # Configurez votre compilation habituelle de Cyveyl avec -DCYVEYL_TRACE=ON , puis recompilez. Ce mode facultatif fonctionne indépendamment de Release ou Debug. Il utilise un runtime CyInsightLib partagé unique. Un paquet partagé compatible déjà installé est réutilisé ; sinon CMake récupère la révision indiquée par le guide officiel d'intégration. Le dépôt privé utilise vos identifiants Git habituels. Une copie locale ou un paquet installé permet la compilation hors ligne. La valeur par défaut CYVEYL_TRACE=OFF retire l'instrumentation sans évaluer ses arguments. Aucun runtime ni téléchargement de CyInsightLib n'est requis. Seul Cyveyl est instrumenté ; ses dépendances de rendu ne sont pas modifiées. Enregistrer une exécution # Le sandbox et les trois exemples intégrés acceptent les mêmes options de capture : powershell Copier ./build/trace/Release/cyveyl_sandbox.exe --headless --frames 4 --trace build/trace/sandbox.cytrace Utilisez l'emplacement de l'exécutable produit par votre compilation. --trace-live collecte en mémoire sans fichier et affiche un bilan final. Ces options n'ajoutent pas de mode de rendu. Si le traçage ne peut pas démarrer, l'application affiche l'erreur et poursuit son travail normal. Sans option de capture, ces applications ne démarrent aucune session. La capture contient les portées CPU, marqueurs d'image, valeurs numériques de rendu et avertissements/erreurs Vulkan. Les fichiers peuvent contenir des chemins sources et des diagnostics ; conservez-les avec vos données de débogage. Utiliser la session de votre application # Si vous intégrez Cyveyl, démarrez la session CyInsightLib de votre application et placez ses marqueurs d'image autour de la boucle. Cyveyl contribue au même runtime. Conservez la session jusqu'à la fin des producteurs et des portées, puis arrêtez-la avant de décharger les modules instrumentés. L'initialisation des bibliothèques ne démarre aucune session et n'ouvre aucun fichier. Temps GPU # Passez et résolvez un GpuProfiler comme d'habitude pour inclure les temps des passes GPU avec leurs noms. Le traçage CPU seul n'ajoute ni attente ni requête GPU. Ces zones GPU ne sont pas calibrées et n'ont pas d'identifiant d'image CPU : leur horloge n'est pas alignée sur celle du CPU, et les résultats différés ne doivent pas être attribués à l'image courante. Pour les instructions complètes de paquet CMake et d'intégration à l'application hôte, consultez docs/Tracing.md dans les sources et le guide d'intégration CyInsightLib . ./build/trace/Release/cyveyl_sandbox.exe --headless --frames 4 --trace build/trace/sandbox.cytrace",
+      "headings": [
+        {
+          "id": "enable",
+          "text": "Activer le traçage",
+          "level": 2
+        },
+        {
+          "id": "capture",
+          "text": "Enregistrer une exécution",
+          "level": 2
+        },
+        {
+          "id": "host",
+          "text": "Utiliser la session de votre application",
+          "level": 2
+        },
+        {
+          "id": "gpu",
+          "text": "Temps GPU",
+          "level": 2
+        }
+      ],
+      "anchors": [
+        "L1"
+      ],
+      "searchSections": [
+        {
+          "anchor": "enable",
+          "start": 21,
+          "end": 726
+        },
+        {
+          "anchor": "capture",
+          "start": 755,
+          "end": 1544
+        },
+        {
+          "anchor": "host",
+          "start": 1588,
+          "end": 1969
+        },
+        {
+          "anchor": "gpu",
+          "start": 1982,
+          "end": 2516
+        }
+      ],
+      "languages": [
+        "powershell"
+      ],
+      "code": "./build/trace/Release/cyveyl_sandbox.exe --headless --frames 4 --trace build/trace/sandbox.cytrace",
+      "assets": [],
+      "links": [
+        "https://github.com/MrMybal/CyInsightLib/blob/main/docs/Integration.md"
+      ],
+      "kind": "guide",
+      "revision": "3b84a8faff5b"
+    },
+    {
       "id": "troubleshooting",
       "title": "Dépanner la préparation et le rendu",
       "description": "Résoudre les paquets absents, les erreurs de shaders, les capacités GPU et l'historique périmé.",
       "section": "Référence",
       "order": 9,
-      "sourceRevision": "1",
+      "sourceRevision": "2",
       "previous": "api",
-      "next": "licensing",
+      "next": "tracing",
       "locale": "fr",
       "html": "<h2 id=\"package\">CMake ne trouve pas Cyprisme<a class=\"heading-anchor\" href=\"#/fr/troubleshooting/package\" aria-label=\"Lien vers CMake ne trouve pas Cyprisme\">#</a></h2><p>Vérifiez que le préfixe contient <code>lib/cmake/Cyprisme/CyprismeConfig.cmake</code> et correspond à l&#39;architecture compilée. Définissez <code>CYPRISME_PREFIX</code> pour les presets Windows ou passez <code>-DCMAKE_PREFIX_PATH=...</code> à CMake. Reconfigurez après avoir changé la dépendance. Une configuration réussie affiche le chemin des shaders Cyprisme installés.</p>\n<h2 id=\"shaders\">Les shaders manquent ou ne compilent pas<a class=\"heading-anchor\" href=\"#/fr/troubleshooting/shaders\" aria-label=\"Lien vers Les shaders manquent ou ne compilent pas\">#</a></h2><p>Vérifiez que <code>slangc</code> est dans PATH ou que <code>SLANG_DIR</code> désigne la racine du SDK. Reconfigurez et recompilez la cible des shaders. Assurez-vous que la racine des shaders Cyveyl, les chemins des shaders et en-têtes partagés Cyprisme et le répertoire SPIR-V précompilé correspondent à l&#39;installation actuelle. Conservez les diagnostics du compilateur en cas de <code>ShaderCompileFailed</code>.</p>\n<h2 id=\"device\">Le périphérique échoue ou un mode RT affiche du raster<a class=\"heading-anchor\" href=\"#/fr/troubleshooting/device\" aria-label=\"Lien vers Le périphérique échoue ou un mode RT affiche du raster\">#</a></h2><p>Actualisez le pilote Vulkan et examinez les capacités du périphérique. Le chemin raster exige davantage qu&#39;un numéro de version Vulkan ; consultez les <a href=\"#/fr/overview/platforms\">prérequis de plateforme</a>. L&#39;absence de requêtes de rayons entraîne volontairement un repli raster. Aucune fenêtre ne s&#39;ouvre avec <code>--headless</code> ; hors Windows, ce sandbox propose uniquement le chemin hors écran.</p>\n<p>Si la couche de validation est introuvable, installez les couches Vulkan Khronos et définissez au besoin <code>VK_LAYER_PATH</code> vers leur répertoire de manifestes. Les diagnostics signalent un mauvais usage de l&#39;application ou de l&#39;API ; corrigez-les avant d&#39;attribuer un défaut visuel au matériau.</p>\n<h2 id=\"history\">Images fantômes, accumulation périmée ou sélection inattendue<a class=\"heading-anchor\" href=\"#/fr/troubleshooting/history\" aria-label=\"Lien vers Images fantômes, accumulation périmée ou sélection inattendue\">#</a></h2><p>Réinitialisez l&#39;historique temporel après un déplacement brutal de caméra ou le remplacement d&#39;une scène. Vérifiez les dimensions de la cible et les coordonnées envoyées avec <code>RenderSettings::enablePick</code>. Lisez <code>Renderer::lastPickResult()</code> après la fin du rendu. Une absence de résultat est normale si le pixel sélectionné ne contient aucune géométrie.</p>\n<h2 id=\"manual\">Le manuel local reste vide<a class=\"heading-anchor\" href=\"#/fr/troubleshooting/manual\" aria-label=\"Lien vers Le manuel local reste vide\">#</a></h2><p>Copiez tout le répertoire <code>Documentation/</code>. <code>Documentation.html</code> a besoin du dossier <code>DocData/</code> placé à côté. Ouvrez le HTML lui-même plutôt que son manifeste JSON. Le lecteur exporté ne demande ni Node.js, ni serveur, ni connexion réseau.</p>\n",
       "text": "CMake ne trouve pas Cyprisme # Vérifiez que le préfixe contient lib/cmake/Cyprisme/CyprismeConfig.cmake et correspond à l'architecture compilée. Définissez CYPRISME_PREFIX pour les presets Windows ou passez -DCMAKE_PREFIX_PATH=... à CMake. Reconfigurez après avoir changé la dépendance. Une configuration réussie affiche le chemin des shaders Cyprisme installés. Les shaders manquent ou ne compilent pas # Vérifiez que slangc est dans PATH ou que SLANG_DIR désigne la racine du SDK. Reconfigurez et recompilez la cible des shaders. Assurez-vous que la racine des shaders Cyveyl, les chemins des shaders et en-têtes partagés Cyprisme et le répertoire SPIR-V précompilé correspondent à l'installation actuelle. Conservez les diagnostics du compilateur en cas de ShaderCompileFailed . Le périphérique échoue ou un mode RT affiche du raster # Actualisez le pilote Vulkan et examinez les capacités du périphérique. Le chemin raster exige davantage qu'un numéro de version Vulkan ; consultez les prérequis de plateforme . L'absence de requêtes de rayons entraîne volontairement un repli raster. Aucune fenêtre ne s'ouvre avec --headless ; hors Windows, ce sandbox propose uniquement le chemin hors écran. Si la couche de validation est introuvable, installez les couches Vulkan Khronos et définissez au besoin VK_LAYER_PATH vers leur répertoire de manifestes. Les diagnostics signalent un mauvais usage de l'application ou de l'API ; corrigez-les avant d'attribuer un défaut visuel au matériau. Images fantômes, accumulation périmée ou sélection inattendue # Réinitialisez l'historique temporel après un déplacement brutal de caméra ou le remplacement d'une scène. Vérifiez les dimensions de la cible et les coordonnées envoyées avec RenderSettings::enablePick . Lisez Renderer::lastPickResult() après la fin du rendu. Une absence de résultat est normale si le pixel sélectionné ne contient aucune géométrie. Le manuel local reste vide # Copiez tout le répertoire Documentation/ . Documentation.html a besoin du dossier DocData/ placé à côté. Ouvrez le HTML lui-même plutôt que son manifeste JSON. Le lecteur exporté ne demande ni Node.js, ni serveur, ni connexion réseau.",

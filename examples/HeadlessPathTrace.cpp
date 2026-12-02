@@ -1,3 +1,4 @@
+#include "debug/ApplicationTrace.h"
 #include "cyveyl/Cyveyl.h"
 
 #include <cyprisme/cook/Cooker.h>
@@ -54,6 +55,8 @@ cyprisme::RawMesh makeSphere(float radius, int stacks, int slices) {
 
 // Example 1: Headless progressive Ground-Truth Path Tracing (OpenPBR + AgX -> optional PPM export)
 int main(int argc, char** argv) {
+    cyveyl::debug::ApplicationTrace traceCapture(argc, argv);
+    CYVEYL_TRACE_SCOPE("Cyveyl.Application.HeadlessPathTrace");
     using namespace cyveyl;
 
     std::string outputPpm;
@@ -136,6 +139,7 @@ int main(int argc, char** argv) {
     s.toneMapper = renderer::ToneMapOperator::AgX;
 
     for (u32 i = 0u; i < spp; ++i) {
+        cyveyl::debug::ApplicationTraceFrame traceFrame(i);
         s.resetAccumulation = (i == 0u);
         if (!renderer.renderFrame(scene, cam, rt, s).isOk()) {
             return 1;
