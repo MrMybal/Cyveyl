@@ -9,7 +9,7 @@
     <td width="400" align="center" valign="middle"><strong>Cyveyl</strong></td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de la bibliothèque</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>2.0.1</strong></a><br><strong>Distribution des sources</strong></p>
+      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>2.1.0</strong></a><br><strong>Distribution des sources</strong></p>
       <p><sub>C++20 · Vulkan 1.3+</sub></p>
     </td>
   </tr>
@@ -19,11 +19,11 @@
 
 Un moteur de rendu C++20 modulaire pour les développeurs qui ont besoin d'une vue Vulkan, de rendu hors écran ou d'une couche de rendu pour leur moteur. Cyveyl associe un graphe de rendu déclaratif, la géométrie virtualisée Cyprisme et un modèle de matériau OpenPBR partagé entre quatre modes de rendu.
 
-> **2.0.1 · Distribution des sources**
+> **2.1.0 · Distribution des sources**
 >
 > Compilez les bibliothèques et le sandbox facultatif depuis les sources. Consultez les [notes de version et limites actuelles](VERSION.fr.md) et signalez les problèmes dans le [suivi](https://github.com/MrMybal/Cyveyl/issues).
 
-> **Problème connu — Meta Quest 3 (Adreno 740).** En 2.0.1, 13 tests sur 19 font planter le compilateur de shaders du pilote Adreno (`libllvm-qgl.so`) à la création de leurs pipelines, comme en 1.0.0, et `cyveyl_neural_op_parity_regression` dépasse sa tolérance sur deux convolutions F16. Les 16 shaders compute qui font planter le compilateur avec le SPIR-V de la 1.0.0 comme avec celui de la 2.0.x : `ClusterCull`, `ClusterCullPass1`, `ClusterCullPass2`, `ClusteredLights`, `DagCutGpu`, `DdgiTraceProbes`, `DdgiUpdateIrradiance`, `DdgiUpdateVisibility`, `DebugVisualize`, `DepthOfField`, `ExtHookSim`, `Gtao`, `HizSsr`, `HybridLighting`, `MassiveInstanceCull`, `MipFeedback`. Les passes GPU de Cyveyl ne tournent donc pas sur ce casque. Détails, sonde et résultats : [`tools/quest3-adreno/`](tools/quest3-adreno/README.md).
+> **Problème connu — Meta Quest 3 (Adreno 740).** Mesuré avec la 2.0.1, pas refait avec la 2.1.0 : 13 tests sur 19 font planter le compilateur de shaders du pilote Adreno (`libllvm-qgl.so`) à la création de leurs pipelines, comme en 1.0.0, et `cyveyl_neural_op_parity_regression` dépasse sa tolérance sur deux convolutions F16. Les 16 shaders compute qui font planter le compilateur avec le SPIR-V de la 1.0.0 comme avec celui de la 2.0.x : `ClusterCull`, `ClusterCullPass1`, `ClusterCullPass2`, `ClusteredLights`, `DagCutGpu`, `DdgiTraceProbes`, `DdgiUpdateIrradiance`, `DdgiUpdateVisibility`, `DebugVisualize`, `DepthOfField`, `ExtHookSim`, `Gtao`, `HizSsr`, `HybridLighting`, `MassiveInstanceCull`, `MipFeedback`. Les passes GPU de Cyveyl ne tournent donc pas sur ce casque. Détails, sonde et résultats : [`tools/quest3-adreno/`](tools/quest3-adreno/README.md).
 
 ## Ce que vous pouvez faire
 

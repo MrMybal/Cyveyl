@@ -9,7 +9,7 @@
     <td width="400" align="center" valign="middle"><strong>Cyveyl</strong></td>
     <td width="300" align="right" valign="top">
       <p><sub>Library license</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.md"><strong>2.0.1</strong></a><br><strong>Source distribution</strong></p>
+      <p><sub>Version</sub><br><a href="VERSION.md"><strong>2.1.0</strong></a><br><strong>Source distribution</strong></p>
       <p><sub>C++20 · Vulkan 1.3+</sub></p>
     </td>
   </tr>
@@ -19,11 +19,11 @@
 
 A modular C++20 rendering engine for developers who need a Vulkan viewport, offscreen rendering or an engine rendering layer. Cyveyl combines a declarative render graph, Cyprisme virtualized geometry and a shared OpenPBR material model across four rendering modes.
 
-> **2.0.1 · Source distribution**
+> **2.1.0 · Source distribution**
 >
 > Build the libraries and optional sandbox from source. Read the [version notes and current limitations](VERSION.md), and report problems in the [issue tracker](https://github.com/MrMybal/Cyveyl/issues).
 
-> **Known issue — Meta Quest 3 (Adreno 740).** In 2.0.1, 13 of the 19 tests crash in the shader compiler of the Adreno driver (`libllvm-qgl.so`) when their pipelines are created, as in 1.0.0, and `cyveyl_neural_op_parity_regression` exceeds its tolerance on two F16 convolutions. The 16 compute shaders that crash the compiler with both the 1.0.0 and the 2.0.x SPIR-V: `ClusterCull`, `ClusterCullPass1`, `ClusterCullPass2`, `ClusteredLights`, `DagCutGpu`, `DdgiTraceProbes`, `DdgiUpdateIrradiance`, `DdgiUpdateVisibility`, `DebugVisualize`, `DepthOfField`, `ExtHookSim`, `Gtao`, `HizSsr`, `HybridLighting`, `MassiveInstanceCull`, `MipFeedback`. Cyveyl's GPU passes therefore do not run on this headset. Details, probe and results: [`tools/quest3-adreno/`](tools/quest3-adreno/README.md).
+> **Known issue — Meta Quest 3 (Adreno 740).** Measured with 2.0.1 and not re-run with 2.1.0: 13 of the 19 tests crash in the shader compiler of the Adreno driver (`libllvm-qgl.so`) when their pipelines are created, as in 1.0.0, and `cyveyl_neural_op_parity_regression` exceeds its tolerance on two F16 convolutions. The 16 compute shaders that crash the compiler with both the 1.0.0 and the 2.0.x SPIR-V: `ClusterCull`, `ClusterCullPass1`, `ClusterCullPass2`, `ClusteredLights`, `DagCutGpu`, `DdgiTraceProbes`, `DdgiUpdateIrradiance`, `DdgiUpdateVisibility`, `DebugVisualize`, `DepthOfField`, `ExtHookSim`, `Gtao`, `HizSsr`, `HybridLighting`, `MassiveInstanceCull`, `MipFeedback`. Cyveyl's GPU passes therefore do not run on this headset. Details, probe and results: [`tools/quest3-adreno/`](tools/quest3-adreno/README.md).
 
 ## What you can do
 

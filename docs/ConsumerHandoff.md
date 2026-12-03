@@ -1,9 +1,9 @@
 # Cyveyl Consumer Handoff Guide
 
-> **Known issue — Meta Quest 3 (Adreno 740).** In 2.0.1, 13 of the 19 tests crash in the shader compiler of the Adreno driver (`libllvm-qgl.so`) when their pipelines are created, as in 1.0.0, and `cyveyl_neural_op_parity_regression` exceeds its tolerance on two F16 convolutions. The 16 compute shaders that crash the compiler with both the 1.0.0 and the 2.0.x SPIR-V: `ClusterCull`, `ClusterCullPass1`, `ClusterCullPass2`, `ClusteredLights`, `DagCutGpu`, `DdgiTraceProbes`, `DdgiUpdateIrradiance`, `DdgiUpdateVisibility`, `DebugVisualize`, `DepthOfField`, `ExtHookSim`, `Gtao`, `HizSsr`, `HybridLighting`, `MassiveInstanceCull`, `MipFeedback`. Cyveyl's GPU passes therefore do not run on this headset. Details, probe and results: [`tools/quest3-adreno/`](../tools/quest3-adreno/README.md).
+> **Known issue — Meta Quest 3 (Adreno 740).** Measured with 2.0.1 and not re-run with 2.1.0: 13 of the 19 tests crash in the shader compiler of the Adreno driver (`libllvm-qgl.so`) when their pipelines are created, as in 1.0.0, and `cyveyl_neural_op_parity_regression` exceeds its tolerance on two F16 convolutions. The 16 compute shaders that crash the compiler with both the 1.0.0 and the 2.0.x SPIR-V: `ClusterCull`, `ClusterCullPass1`, `ClusterCullPass2`, `ClusteredLights`, `DagCutGpu`, `DdgiTraceProbes`, `DdgiUpdateIrradiance`, `DdgiUpdateVisibility`, `DebugVisualize`, `DepthOfField`, `ExtHookSim`, `Gtao`, `HizSsr`, `HybridLighting`, `MassiveInstanceCull`, `MipFeedback`. Cyveyl's GPU passes therefore do not run on this headset. Details, probe and results: [`tools/quest3-adreno/`](../tools/quest3-adreno/README.md).
 >
-> **2.0.1 changes the layout of `scene::GpuScene` and `scene::RtScene`** (private members only): every
-> consumer must recompile against the 2.0.1 headers.
+> **2.1.0 changes the layout of `renderer::Renderer`** (private members only), as 2.0.1 changed
+> `scene::GpuScene` and `scene::RtScene`: every consumer must recompile against the 2.1.0 headers.
 
 This document defines the stable integration contract for downstream engines and applications (`CyGameSDK`, `CyUI`, `Cy3DView`, `CyVR_UI`, `Cyngine`) consuming an installed **Cyveyl** package.
 

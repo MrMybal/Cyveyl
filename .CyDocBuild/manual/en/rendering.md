@@ -4,7 +4,7 @@ title: Choose a render mode
 description: Raster, hybrid lighting, real-time path tracing and progressive reference images.
 section: Rendering
 order: 3
-revision: 1
+revision: 2
 previous: sandbox
 next: materials
 ---
@@ -24,7 +24,7 @@ The renderer selects `RasterPure` when a ray-traced mode is requested without ra
 
 ## Tune quality {#quality}
 
-`RenderSettings` controls frustum, normal-cone and Hi-Z culling, mesh-shader preference, shadows, GTAO, TAA, bloom and auto-exposure. Set `toneMapper` to `AgX`, `ACES` or `None`. Use `maxBounces` and `samplesPerPixel` for path-tracing work, and the `enableRestirDi`, `enableRestirGi` and `enableSvgf` switches for real-time reconstruction.
+`RenderSettings` controls frustum, normal-cone and Hi-Z culling, mesh-shader preference, shadows, GTAO, TAA, bloom and auto-exposure. Set `toneMapper` to `AgX`, `ACES` or `None`. Use `maxBounces` and `samplesPerPixel` for path-tracing work, and the `enableRestirDi`, `enableRestirGi` and `enableSvgf` switches for real-time reconstruction. ReSTIR spatial reuse picks its neighbours by G-buffer compatibility, and a duplication map lowers the weight of the GI history where one sample has been copied to many nearby pixels: less blotchy noise from frame to frame, for a small loss of energy.
 
 Offline rendering accumulates samples over successive frames. Use `pathTraceAccumulatedSamples()` to report progress. Call `resetTemporalHistory()` after a camera cut or a discontinuous scene change; otherwise history from the previous view can affect the new image.
 

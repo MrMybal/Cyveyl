@@ -4,7 +4,7 @@
 
 ## Distribution actuelle
 
-La version **2.0.1** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **19 suites de tests CTest automatisées**. Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
+La version **2.1.0** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **20 suites de tests CTest automatisées**. Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
 
 ### Périmètre & notes
 
@@ -13,6 +13,31 @@ La version **2.0.1** est distribuée sous forme de sources avec export CMake com
 - Les toolchains externes `Cyprisme` et `Slang` doivent être installées avant une compilation hors ligne (zéro téléchargement pendant le configure CMake).
 
 Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pour les signalements.
+
+## 2.1.0 — Sélection des voisins ReSTIR, carte de duplication et traçage facultatif
+
+- **Recompilez tout consommateur : la disposition de `renderer::Renderer` change.** Elle gagne des
+  membres privés (deux pipelines et trois tampons par pixel pour les passes ci-dessous) ; l'API
+  publique ne change pas. `PathTraceRealtime` alloue 24 octets de plus par pixel (environ 50 Mo en
+  1920×1080).
+- `PathTraceRealtime` : la réutilisation spatiale de ReSTIR DI et GI choisit jusqu'à 4 voisins selon
+  leur compatibilité dans le G-buffer (Junkins et al., HPG 2026) parmi 32 candidats dans un disque de
+  8 pixels, dans une nouvelle passe, `Restir_SelectNeighbours`, partagée par les deux. Les décalages
+  fixes et le test binaire profondeur/normale disparaissent.
+- `PathTraceRealtime` : carte de duplication du GI (ReSTIR PT Enhanced, Lin et al. 2026) dans une
+  nouvelle passe, `RestirGi_Duplication`. La réutilisation temporelle abaisse son plafond de confiance
+  là où un échantillon est dupliqué autour d'un pixel : moins de corrélation, pour une petite perte
+  d'énergie (environ 0,5 % de la luminance dans les scènes de test).
+- Mesuré en 1920×1080 sur une RTX 3090 face à une référence hors ligne à 1024 spp, sans SVGF : MSE
+  relative de la moyenne sur 48 images -7 % (pièce simple) et -17 % (pièce encombrée), corrélation
+  temporelle au décalage 3 -18 % et -22 %. Les deux passes ajoutent 0,8 à 0,9 ms de temps GPU. Voir
+  [`docs/PathTracingPipeline.md`](docs/PathTracingPipeline.md).
+- **Traçage CyInsightLib facultatif** (`-DCYVEYL_TRACE=ON`, désactivé par défaut) : portées CPU,
+  marqueurs d'image, journaux de validation et durées des passes GPU ; `--trace` et `--trace-live`
+  dans le sandbox et les exemples. Voir [`docs/Tracing.md`](docs/Tracing.md). Nouveau test :
+  `cyveyl_trace_disabled`.
+- Meta Quest 3 : pas refait. Les deux nouveaux shaders compute (`RestirSelectNeighbours`,
+  `RestirGiDuplication`) n'ont pas été essayés sur le casque.
 
 ## 2.0.1 — Tables par image, compilations propres et état du Quest 3
 

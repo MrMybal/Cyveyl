@@ -4,7 +4,7 @@
 
 ## Current distribution
 
-Version **2.0.1** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 19 automated CTest suites. The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
+Version **2.1.0** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 20 automated CTest suites. The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
 
 ### Current scope & notes
 
@@ -13,6 +13,27 @@ Version **2.0.1** is distributed as source with CMake package export (`find_pack
 - External `Cyprisme` and `Slang` toolchains must be installed before building offline (zero network downloads at configure time).
 
 Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
+
+## 2.1.0 — ReSTIR Neighbour Selection, Duplication Map and Optional Tracing
+
+- **Recompile every consumer: the layout of `renderer::Renderer` changes.** It gains private members
+  (two pipelines and three per-pixel buffers for the passes below); no public API changes.
+  `PathTraceRealtime` allocates 24 more bytes per pixel (about 50 MB at 1920×1080).
+- `PathTraceRealtime`: ReSTIR DI and GI spatial reuse picks up to 4 neighbours by G-buffer
+  compatibility (Junkins et al., HPG 2026) among 32 candidates in an 8-pixel disk, in a new pass,
+  `Restir_SelectNeighbours`, shared by both. The fixed offsets and the binary depth/normal test are gone.
+- `PathTraceRealtime`: GI duplication map (ReSTIR PT Enhanced, Lin et al. 2026) in a new pass,
+  `RestirGi_Duplication`. Temporal reuse lowers its confidence cap where a sample is duplicated around a
+  pixel, trading correlation for a small energy loss (about 0.5 % of the luminance in the test scenes).
+- Measured at 1920×1080 on an RTX 3090 against a 1024 spp offline reference, SVGF off: relative MSE
+  of the 48-frame mean -7 % (simple room) and -17 % (cluttered room), lag-3 temporal correlation -18 %
+  and -22 %. The two passes add 0.8 to 0.9 ms of GPU time. See
+  [`docs/PathTracingPipeline.md`](docs/PathTracingPipeline.md).
+- **Optional CyInsightLib tracing** (`-DCYVEYL_TRACE=ON`, off by default): CPU scopes, frame markers,
+  validation logs and GPU pass timings; `--trace` and `--trace-live` in the sandbox and the examples.
+  See [`docs/Tracing.md`](docs/Tracing.md). New test: `cyveyl_trace_disabled`.
+- Meta Quest 3: not re-run. The two new compute shaders (`RestirSelectNeighbours`,
+  `RestirGiDuplication`) have not been tried on the headset.
 
 ## 2.0.1 — Per-Frame Tables, Clean Builds and the Quest 3 Status
 
