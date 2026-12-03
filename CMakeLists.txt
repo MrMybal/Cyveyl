@@ -367,9 +367,11 @@ if(CYVEYL_HAS_SLANGC)
     set(_spv_wf_prefix_cs "${_cyveyl_shader_out_dir}/WavefrontBucketPrefix.cs.spv")
     set(_spv_wf_scatter_cs "${_cyveyl_shader_out_dir}/WavefrontBucketScatter.cs.spv")
     set(_spv_restir_di_init_cs "${_cyveyl_shader_out_dir}/RestirDiInitial.cs.spv")
+    set(_spv_restir_select_nb_cs "${_cyveyl_shader_out_dir}/RestirSelectNeighbours.cs.spv")
     set(_spv_restir_di_reuse_cs "${_cyveyl_shader_out_dir}/RestirDiReuse.cs.spv")
     set(_spv_wf_trace_cs "${_cyveyl_shader_out_dir}/WavefrontTrace.cs.spv")
     set(_spv_restir_gi_reuse_cs "${_cyveyl_shader_out_dir}/RestirGiReuse.cs.spv")
+    set(_spv_restir_gi_dup_cs "${_cyveyl_shader_out_dir}/RestirGiDuplication.cs.spv")
     set(_spv_svgf_temporal_cs "${_cyveyl_shader_out_dir}/SvgfTemporal.cs.spv")
     set(_spv_svgf_atrous_cs "${_cyveyl_shader_out_dir}/SvgfAtrous.cs.spv")
     set(_spv_dag_cut_cs "${_cyveyl_shader_out_dir}/DagCutGpu.cs.spv")
@@ -469,9 +471,11 @@ if(CYVEYL_HAS_SLANGC)
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/WavefrontPrimary.slang" ENTRY csWavefrontBucketPrefix STAGE compute OUTPUT "${_spv_wf_prefix_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/WavefrontPrimary.slang" ENTRY csWavefrontBucketScatter STAGE compute OUTPUT "${_spv_wf_scatter_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirDi.slang" ENTRY csRestirDiInitial STAGE compute OUTPUT "${_spv_restir_di_init_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirDi.slang" ENTRY csRestirSelectNeighbours STAGE compute OUTPUT "${_spv_restir_select_nb_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirDi.slang" ENTRY csRestirDiSpatioTemporal STAGE compute OUTPUT "${_spv_restir_di_reuse_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/WavefrontTrace.slang" ENTRY csWavefrontTrace STAGE compute OUTPUT "${_spv_wf_trace_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirGi.slang" ENTRY csRestirGiReuse STAGE compute OUTPUT "${_spv_restir_gi_reuse_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirGi.slang" ENTRY csRestirGiDuplication STAGE compute OUTPUT "${_spv_restir_gi_dup_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/denoise/Svfg.slang" ENTRY csSvgfTemporal STAGE compute OUTPUT "${_spv_svgf_temporal_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/denoise/Svfg.slang" ENTRY csSvgfAtrous STAGE compute OUTPUT "${_spv_svgf_atrous_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/DagCutGpu.slang" ENTRY csDagCutSelect STAGE compute OUTPUT "${_spv_dag_cut_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
@@ -542,8 +546,8 @@ if(CYVEYL_HAS_SLANGC)
         "${_spv_bloom_cs}" "${_spv_tonemap_cs}"
         "${_spv_hybrid_cs}" "${_spv_offline_pt_cs}"
         "${_spv_wf_primary_cs}" "${_spv_wf_prefix_cs}" "${_spv_wf_scatter_cs}"
-        "${_spv_restir_di_init_cs}" "${_spv_restir_di_reuse_cs}"
-        "${_spv_wf_trace_cs}" "${_spv_restir_gi_reuse_cs}"
+        "${_spv_restir_di_init_cs}" "${_spv_restir_select_nb_cs}" "${_spv_restir_di_reuse_cs}"
+        "${_spv_wf_trace_cs}" "${_spv_restir_gi_reuse_cs}" "${_spv_restir_gi_dup_cs}"
         "${_spv_svgf_temporal_cs}" "${_spv_svgf_atrous_cs}"
         "${_spv_dag_cut_cs}" "${_spv_skin_verts_cs}" "${_spv_refit_bounds_cs}"
         "${_spv_ibl_irr_cs}" "${_spv_ibl_spec_cs}"

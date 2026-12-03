@@ -18,6 +18,7 @@ struct RestirDiParams {
     GpuReservoirDi* prevReservoirs;
     GpuReservoirDi* curReservoirs;
     GpuReservoirDi* outReservoirs;
+    uint4* spatialNeighbours; // per pixel: up to 4 neighbour pixel indices (kNoNeighbour = none)
     uint lightCount;
     uint tlasIndex;
     uint motionSampledIndex;
@@ -226,25 +227,14 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
             }
         }
 
-        // 2. Spatial Reuse across 4 random nearby pixels within 12 px radius
-        static const int2 kOffsets[4] = {int2(-5, -3), int2(5, -4), int2(-4, 6), int2(6, 4)};
-        for (uint n = 0u; n < 4u; ++n) {
-            int2 jitter = int2(int((rng.nextFloat() - 0.5) * 6.0),
-                               int((rng.nextFloat() - 0.5) * 6.0));
-            int2 nbPx = clamp(int2(tid.xy) + kOffsets[n] + jitter, int2(0, 0),
-                              int2(int(p.width) - 1, int(p.height) - 1));
-            uint nbIdx = uint(nbPx.y) * p.width + uint(nbPx.x);
-            GpuPrimarySurface nbSurf = p.surfaces[nbIdx];
-            if (nbSurf.posAndDepth.w <= 0.0) {
+        // 2. Spatial reuse of up to 4 neighbours chosen by G-buffer compatibility
+        //    (csRestirSelectNeighbours)
+        uint4 nbSel = p.spatialNeighbours[pixelIdx];
+        for (uint n = 0u; n < kMaxSpatialNeighbours; ++n) {
+            if (nbSel[n] == kNoNeighbour) {
                 continue;
             }
-            float depthRelErr =
-                abs(nbSurf.posAndDepth.w - surf.posAndDepth.w) / max(surf.posAndDepth.w, 0.1 * kUnitsPerMetre);
-            float normDot = dot(nbSurf.normalAndMatId.xyz, surf.normalAndMatId.xyz);
-            if (depthRelErr > 0.12 || normDot < 0.85) {
-                continue;
-            }
-            GpuReservoirDi nbR = p.curReservoirs[nbIdx];
+            GpuReservoirDi nbR = p.curReservoirs[nbSel[n]];
             if (nbR.lightIndex < p.lightCount && nbR.M > 0u && nbR.W > 0.0) {
                 uint nbM = min(nbR.M, 8u);
                 float3 L;
@@ -283,4 +273,19 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
         directRad = float3(0.0);
     }
     outDirect[tid.xy] = float4(max(directRad, float3(0.0)), 1.0);
+}
+
+// Pass 1b: compatibility-guided spatial neighbour selection (WavefrontCommon.
+// selectSpatialNeighbours), shared by the DI and GI spatial reuse passes of this frame.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csRestirSelectNeighbours(uint3 tid : SV_DispatchThreadID) {
+    RestirDiParams p = pc.params[0];
+    if (tid.x >= p.width || tid.y >= p.height) {
+        return;
+    }
+    GpuCameraData cam = p.camera[0];
+    RngState rng = RngState(tid.xy, cam.frameIndex, 40009u);
+    p.spatialNeighbours[tid.y * p.width + tid.x] =
+        selectSpatialNeighbours(p.surfaces, int2(tid.xy), p.width, p.height, rng);
 }

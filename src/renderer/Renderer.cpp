@@ -480,6 +480,7 @@ struct RestirDiParamsGpu {
     u64 prevReservoirsAddr = 0ull;
     u64 curReservoirsAddr = 0ull;
     u64 outReservoirsAddr = 0ull;
+    u64 spatialNeighboursAddr = 0ull; // uint4 per pixel (csRestirSelectNeighbours)
     u32 lightCount = 0u;
     u32 tlasIndex = kInvalidBindlessIndex;
     u32 motionSampledIndex = 0u;
@@ -522,6 +523,9 @@ struct RestirGiParamsGpu {
     u64 prevGiReservoirsAddr = 0ull;
     u64 curGiReservoirsAddr = 0ull;
     u64 outGiReservoirsAddr = 0ull;
+    u64 sampleHashesAddr = 0ull;      // u32 per pixel: identity of the stored GI sample (0 = none)
+    u64 duplicationScoresAddr = 0ull; // f32 per pixel: duplication score of the previous frame
+    u64 spatialNeighboursAddr = 0ull; // uint4 per pixel (csRestirSelectNeighbours)
     u32 tlasIndex = kInvalidBindlessIndex;
     u32 directSampledIndex = 0u;
     u32 motionSampledIndex = 0u;
@@ -674,9 +678,9 @@ CYVEYL_ASSERT_GPU_LAYOUT(HybridParamsGpu, cloudCoverage, 180);
 CYVEYL_ASSERT_GPU_LAYOUT(PathTraceParamsGpu, cloudCoverage, 88);
 CYVEYL_ASSERT_GPU_LAYOUT(WavefrontPrimaryParamsGpu, pad0, 120);
 CYVEYL_ASSERT_GPU_LAYOUT(WavefrontSortParamsGpu, pad1, 52);
-CYVEYL_ASSERT_GPU_LAYOUT(RestirDiParamsGpu, pad1, 116);
+CYVEYL_ASSERT_GPU_LAYOUT(RestirDiParamsGpu, pad1, 124);
 CYVEYL_ASSERT_GPU_LAYOUT(WavefrontTraceParamsGpu, pad2, 104);
-CYVEYL_ASSERT_GPU_LAYOUT(RestirGiParamsGpu, pad2, 112);
+CYVEYL_ASSERT_GPU_LAYOUT(RestirGiParamsGpu, pad2, 136);
 CYVEYL_ASSERT_GPU_LAYOUT(SvgfTemporalPushGpu, historyValid, 64);
 CYVEYL_ASSERT_GPU_LAYOUT(SvgfAtrousPushGpu, pad0, 48);
 CYVEYL_ASSERT_GPU_LAYOUT(TaaPushConstants, historyValid, 32);
@@ -1023,6 +1027,10 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
         createOptionalCompute("Cyveyl.RestirDiInitCS", "cyveyl/pathtracing/RestirDi.slang",
                               "csRestirDiInitial", "RestirDiInitial.cs.spv",
                               "Cyveyl.Pipeline.RestirDiInit", restirDiInitialPipeline_);
+        createOptionalCompute("Cyveyl.RestirSelectNeighboursCS", "cyveyl/pathtracing/RestirDi.slang",
+                              "csRestirSelectNeighbours", "RestirSelectNeighbours.cs.spv",
+                              "Cyveyl.Pipeline.RestirSelectNeighbours",
+                              restirSelectNeighboursPipeline_);
         createOptionalCompute("Cyveyl.RestirDiReuseCS", "cyveyl/pathtracing/RestirDi.slang",
                               "csRestirDiSpatioTemporal", "RestirDiReuse.cs.spv",
                               "Cyveyl.Pipeline.RestirDiReuse", restirDiReusePipeline_);
@@ -1032,6 +1040,10 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
         createOptionalCompute("Cyveyl.RestirGiReuseCS", "cyveyl/pathtracing/RestirGi.slang",
                               "csRestirGiReuse", "RestirGiReuse.cs.spv",
                               "Cyveyl.Pipeline.RestirGiReuse", restirGiReusePipeline_);
+        createOptionalCompute("Cyveyl.RestirGiDuplicationCS", "cyveyl/pathtracing/RestirGi.slang",
+                              "csRestirGiDuplication", "RestirGiDuplication.cs.spv",
+                              "Cyveyl.Pipeline.RestirGiDuplication",
+                              restirGiDuplicationPipeline_);
         createOptionalCompute("Cyveyl.SvgfTemporalCS", "cyveyl/denoise/Svfg.slang",
                               "csSvgfTemporal", "SvgfTemporal.cs.spv",
                               "Cyveyl.Pipeline.SvgfTemporal", svgfTemporalPipeline_);
@@ -1062,9 +1074,10 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
                 disableFeature("Real-time wavefront path tracing", s,
                                {&wfPrimaryPipeline_, &wfBucketPrefixPipeline_,
                                 &wfBucketScatterPipeline_, &restirDiInitialPipeline_,
+                                &restirSelectNeighboursPipeline_,
                                 &restirDiReusePipeline_, &wfTracePipeline_,
-                                &restirGiReusePipeline_, &svgfTemporalPipeline_,
-                                &svgfAtrousPipeline_},
+                                &restirGiReusePipeline_, &restirGiDuplicationPipeline_,
+                                &svgfTemporalPipeline_, &svgfAtrousPipeline_},
                                {&wfPrimaryParamsBuf_, &wfSortParamsBuf_, &restirDiParamsBuf_,
                                 &wfTraceParamsBuf_, &restirGiParamsBuf_});
             }
@@ -2393,8 +2406,9 @@ void Renderer::shutdown() {
           &vsmMarkPipeline_, &vsmAllocPipeline_, &vsmBuildDrawsPipeline_, &vsmShadowGfxPipeline_,
           &ddgiTracePipeline_, &ddgiIrrPipeline_, &ddgiVisPipeline_, &wfPrimaryPipeline_,
           &wfBucketPrefixPipeline_, &wfBucketScatterPipeline_, &restirDiInitialPipeline_,
-          &restirDiReusePipeline_, &wfTracePipeline_, &restirGiReusePipeline_,
-          &svgfTemporalPipeline_, &svgfAtrousPipeline_, &taaPipeline_, &autoExposurePipeline_,
+          &restirSelectNeighboursPipeline_, &restirDiReusePipeline_, &wfTracePipeline_, &restirGiReusePipeline_,
+          &restirGiDuplicationPipeline_, &svgfTemporalPipeline_, &svgfAtrousPipeline_,
+          &taaPipeline_, &autoExposurePipeline_,
           &bloomPipeline_, &toneMapPipeline_}) {
         device_->destroyPipeline(*p);
         *p = {};
@@ -2461,7 +2475,8 @@ void Renderer::releaseRealtimePtResources(bool immediate) noexcept {
          {&wfSurfacesBuf_, &wfRayQueueBuf_, &wfSortedRayQueueBuf_, &wfQueueCounterBuf_,
           &wfBucketCountsBuf_, &wfBucketOffsetsBuf_, &restirDiCurBuf_, &restirDiHistoryBuf_[0],
           &restirDiHistoryBuf_[1], &restirGiCurBuf_, &restirGiHistoryBuf_[0],
-          &restirGiHistoryBuf_[1]}) {
+          &restirGiHistoryBuf_[1], &restirGiSampleHashBuf_, &restirGiDuplicationBuf_,
+          &restirSpatialNeighboursBuf_}) {
         if (b->valid()) {
             if (immediate) {
                 device_->destroyBuffer(*b);
@@ -2535,6 +2550,9 @@ Status Renderer::ensureRealtimePtResources(Extent2D viewport) {
     chain(pixelCount * 48ull, "Cyveyl.RestirGiCur", restirGiCurBuf_);
     chain(pixelCount * 48ull, "Cyveyl.RestirGiHist0", restirGiHistoryBuf_[0]);
     chain(pixelCount * 48ull, "Cyveyl.RestirGiHist1", restirGiHistoryBuf_[1]);
+    chain(pixelCount * 4ull, "Cyveyl.RestirGiSampleHash", restirGiSampleHashBuf_);
+    chain(pixelCount * 4ull, "Cyveyl.RestirGiDuplication", restirGiDuplicationBuf_);
+    chain(pixelCount * 16ull, "Cyveyl.RestirSpatialNeighbours", restirSpatialNeighboursBuf_);
 
     auto makeHistTex = [&](rhi::Format fmt, const char* name, rhi::TextureHandle& dst) {
         if (!st.isOk()) {
@@ -2897,8 +2915,10 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
     case RenderMode::PathTraceRealtime:
         if (!rtCapable || !wfPrimaryPipeline_.valid() || !wfBucketPrefixPipeline_.valid() ||
             !wfBucketScatterPipeline_.valid() || !restirDiInitialPipeline_.valid() ||
+            !restirSelectNeighboursPipeline_.valid() ||
             !restirDiReusePipeline_.valid() || !wfTracePipeline_.valid() ||
-            !restirGiReusePipeline_.valid() || !svgfTemporalPipeline_.valid() ||
+            !restirGiReusePipeline_.valid() || !restirGiDuplicationPipeline_.valid() ||
+            !svgfTemporalPipeline_.valid() ||
             !svgfAtrousPipeline_.valid()) {
             candidate = RenderMode::RasterPure;
         }
@@ -3655,6 +3675,10 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
     const auto rgDiOut = rg.importBuffer("RestirDiOut", restirDiHistoryBuf_[curSlot], dummyBuf);
     const auto rgGiCur = rg.importBuffer("RestirGiCur", restirGiCurBuf_, dummyBuf);
     const auto rgGiOut = rg.importBuffer("RestirGiOut", restirGiHistoryBuf_[curSlot], dummyBuf);
+    const auto rgGiHash = rg.importBuffer("RestirGiSampleHash", restirGiSampleHashBuf_, dummyBuf);
+    const auto rgGiDup = rg.importBuffer("RestirGiDuplication", restirGiDuplicationBuf_, dummyBuf);
+    const auto rgNeighbours =
+        rg.importBuffer("RestirSpatialNeighbours", restirSpatialNeighboursBuf_, dummyBuf);
 
     rhi::TextureDesc momDesc{};
     momDesc.extent = {vp.width, vp.height, 1u};
@@ -3816,6 +3840,7 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
             dp.prevReservoirsAddr = device_->getBufferDeviceAddress(restirDiHistoryBuf_[prevSlot]);
             dp.curReservoirsAddr = device_->getBufferDeviceAddress(restirDiCurBuf_);
             dp.outReservoirsAddr = device_->getBufferDeviceAddress(restirDiHistoryBuf_[curSlot]);
+            dp.spatialNeighboursAddr = device_->getBufferDeviceAddress(restirSpatialNeighboursBuf_);
             dp.lightCount = sceneBufs.lightCount;
             dp.tlasIndex = rtScene_->tlasBindlessIndex();
             dp.motionSampledIndex =
@@ -3837,12 +3862,32 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
             cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
         });
 
+    // 4b. Compatibility-guided spatial neighbour selection (Junkins et al., HPG 2026), shared by
+    // the DI and GI spatial reuse passes. Uses the DI parameters uploaded by RestirDi_Initial.
+    rg.addPass(
+        "Restir_SelectNeighbours", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readBuffer(rgSurfaces, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.writeBuffer(rgNeighbours, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+        },
+        [this, vp, frameSlot](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
+            ResolvePushConstants push{
+                device_->getBufferDeviceAddress(restirDiParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(restirSelectNeighboursPipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+        });
+
     rg.addPass(
         "RestirDi_SpatioTemporal", rhi::QueueType::Graphics,
         [&](graph::PassBuilder& b) {
             b.readBuffer(rgSurfaces, rhi::PipelineStage::ComputeShader,
                          rhi::AccessFlags::ShaderRead);
             b.readBuffer(rgDiCur, rhi::PipelineStage::ComputeShader, rhi::AccessFlags::ShaderRead);
+            b.readBuffer(rgNeighbours, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
             b.readSampledTexture(rgMotion, rhi::PipelineStage::ComputeShader);
             if (rtHistValid) {
                 b.readSampledTexture(rgSvgfNdPrev, rhi::PipelineStage::ComputeShader);
@@ -3903,12 +3948,19 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
             b.readBuffer(rgSurfaces, rhi::PipelineStage::ComputeShader,
                          rhi::AccessFlags::ShaderRead);
             b.readBuffer(rgGiCur, rhi::PipelineStage::ComputeShader, rhi::AccessFlags::ShaderRead);
+            b.readBuffer(rgNeighbours, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
             b.readSampledTexture(rgDirect, rhi::PipelineStage::ComputeShader);
             b.readSampledTexture(rgMotion, rhi::PipelineStage::ComputeShader);
             if (rtHistValid) {
                 b.readSampledTexture(rgSvgfNdPrev, rhi::PipelineStage::ComputeShader);
+                // Previous frame's duplication scores (overwritten by RestirGi_Duplication below)
+                b.readBuffer(rgGiDup, rhi::PipelineStage::ComputeShader,
+                             rhi::AccessFlags::ShaderRead);
             }
             b.writeBuffer(rgGiOut, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+            b.writeBuffer(rgGiHash, rhi::PipelineStage::ComputeShader,
                           rhi::AccessFlags::ShaderWrite);
             b.writeStorageTexture(rgHdrRaw);
         },
@@ -3924,6 +3976,9 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
                 device_->getBufferDeviceAddress(restirGiHistoryBuf_[prevSlot]);
             gp.curGiReservoirsAddr = device_->getBufferDeviceAddress(restirGiCurBuf_);
             gp.outGiReservoirsAddr = device_->getBufferDeviceAddress(restirGiHistoryBuf_[curSlot]);
+            gp.sampleHashesAddr = device_->getBufferDeviceAddress(restirGiSampleHashBuf_);
+            gp.duplicationScoresAddr = device_->getBufferDeviceAddress(restirGiDuplicationBuf_);
+            gp.spatialNeighboursAddr = device_->getBufferDeviceAddress(restirSpatialNeighboursBuf_);
             gp.tlasIndex = rtScene_->tlasBindlessIndex();
             gp.directSampledIndex =
                 device_->textureInfo(ctx.texture(rgDirect)).value().bindlessSampledIndex;
@@ -3944,6 +3999,24 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
             cmd.bindComputePipeline(restirGiReusePipeline_);
             cmd.pushConstants(push);
             cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+        });
+
+    // 6b. Duplication map (ReSTIR PT Enhanced, Lin et al. 2026, Section 5): per pixel, the share
+    // of the 17x17 neighbourhood holding the same GI sample; the next frame's temporal reuse
+    // lowers its confidence cap where samples are duplicated (correlation traded for some bias).
+    rg.addPass(
+        "RestirGi_Duplication", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readBuffer(rgGiHash, rhi::PipelineStage::ComputeShader, rhi::AccessFlags::ShaderRead);
+            b.writeBuffer(rgGiDup, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+        },
+        [this, vp, frameSlot](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
+            ResolvePushConstants push{
+                device_->getBufferDeviceAddress(restirGiParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(restirGiDuplicationPipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch((vp.width + 15u) / 16u, (vp.height + 15u) / 16u, 1u);
         });
 
     // SVGF temporal pass (native denoiser) or normal/depth-history-only variant (any other

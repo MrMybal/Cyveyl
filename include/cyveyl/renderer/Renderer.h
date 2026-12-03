@@ -446,9 +446,11 @@ private:
     rhi::PipelineHandle wfBucketPrefixPipeline_{};
     rhi::PipelineHandle wfBucketScatterPipeline_{};
     rhi::PipelineHandle restirDiInitialPipeline_{};
+    rhi::PipelineHandle restirSelectNeighboursPipeline_{};
     rhi::PipelineHandle restirDiReusePipeline_{};
     rhi::PipelineHandle wfTracePipeline_{};
     rhi::PipelineHandle restirGiReusePipeline_{};
+    rhi::PipelineHandle restirGiDuplicationPipeline_{};
     rhi::PipelineHandle svgfTemporalPipeline_{};
     rhi::PipelineHandle svgfAtrousPipeline_{};
     rhi::PipelineHandle taaPipeline_{};
@@ -527,6 +529,12 @@ private:
     rhi::BufferHandle restirDiHistoryBuf_[2]{};
     rhi::BufferHandle restirGiCurBuf_{};
     rhi::BufferHandle restirGiHistoryBuf_[2]{};
+    // Per-pixel identity of the stored GI sample, and the duplication score computed from it
+    // (read by the next frame's temporal reuse to lower its confidence cap).
+    rhi::BufferHandle restirGiSampleHashBuf_{};
+    rhi::BufferHandle restirGiDuplicationBuf_{};
+    // Spatial reuse neighbours chosen once per pixel and frame for both DI and GI (uint4)
+    rhi::BufferHandle restirSpatialNeighboursBuf_{};
     rhi::TextureHandle svgfColorHistory_[2]{};
     rhi::TextureHandle svgfMomentsHistory_[2]{};
     rhi::TextureHandle svgfNormalDepthHistory_[2]{};

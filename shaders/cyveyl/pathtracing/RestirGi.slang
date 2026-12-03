@@ -16,6 +16,10 @@ struct RestirGiParams {
     GpuReservoirGi* prevGiReservoirs;
     GpuReservoirGi* curGiReservoirs;
     GpuReservoirGi* outGiReservoirs;
+    uint* sampleHashes;        // per pixel: giSampleIdentity of the stored sample (0 = none)
+    float* duplicationScores;  // per pixel: duplication score of the stored sample (previous
+                               // frame when read by csRestirGiReuse)
+    uint4* spatialNeighbours;  // per pixel: up to 4 neighbour pixel indices (kNoNeighbour = none)
     uint tlasIndex;
     uint directSampledIndex;
     uint motionSampledIndex;
@@ -42,12 +46,21 @@ ConstantBuffer<RestirGiPush> pc;
 //   initial     M = 1, W = 1 / p_source (primary BSDF pdf, written by WavefrontTrace)
 //   combine     w_i = p_hat_r(y_i) * W_i * M_i (* |J| for spatial reuse), M = sum M_i
 //   final       W = w_sum / (M * p_hat_r(y)),  L_indirect = f |cos| Lo(y) * W
-//   temporal    M capped at kTemporalMCap x the current M (history bounded)
-//   spatial     reconnection Jacobian |J| = (cos_r / cos_q) * (|x_q - x_s|^2 / |x_r - x_s|^2)
+//   temporal    M capped at Cap x the current M (history bounded), with
+//               Cap = lerp(kTemporalMCap, kMinTemporalMCap, dup^kDuplicationBeta) where dup is
+//               the duplication score of the reused reservoir (csRestirGiDuplication, ReSTIR PT
+//               Enhanced, Lin et al. 2026, Section 5). The cap depends on the sample, so the MIS
+//               weights no longer sum to one: this trades correlation for a small energy loss.
+//   spatial     up to 4 neighbours chosen by G-buffer compatibility (csRestirSelectNeighbours,
+//               WavefrontCommon.selectSpatialNeighbours);
+//               reconnection Jacobian |J| = (cos_r / cos_q) * (|x_q - x_s|^2 / |x_r - x_s|^2)
 //               using the stored sample normal; samples outside [1/10, 10] are rejected
 // Sky samples store a direction (sample normal = 0): J = 1, visibility to infinity.
 // Delta primary samples (W < 0) are not reusable and are added as-is.
 static const float kTemporalMCap = 20.0;
+static const float kMinTemporalMCap = 1.0;
+static const float kDuplicationBeta = 0.1;
+static const int kDuplicationRadius = 8; // 17 x 17 window, 288 other pixels
 static const float kStoredMCap = 20.0;
 static const float kMaxJacobian = 10.0;
 
@@ -116,6 +129,15 @@ GiTargetEval evalGiTarget(GpuPrimarySurface surf, OpenPbrSlab bsdf, float3 sampl
     return r;
 }
 
+// Identity of a stored GI sample: shifted copies of one initial candidate keep the same position
+// bits within a frame (spatial reuse copies them, temporal reuse adds the same camera delta).
+uint giSampleIdentity(float3 samplePos) {
+    uint h = pcgHash(asuint(samplePos.x) ^ 0x9E3779B9u);
+    h = pcgHash(h ^ asuint(samplePos.y));
+    h = pcgHash(h ^ asuint(samplePos.z));
+    return max(h, 1u);
+}
+
 // Reconnection Jacobian for reusing a neighbour sample (visible point xq) at xr.
 float reconnectionJacobian(float3 xr, float3 xq, float3 samplePos, float3 sampleNormal) {
     if (dot(sampleNormal, sampleNormal) < 1e-6) {
@@ -150,6 +172,7 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
     if (surf.posAndDepth.w <= 0.0) {
         // Sky pixel: emit physical sky stored in surf.emissionAndMeta
         p.outGiReservoirs[pixelIdx] = emptyReservoirGi();
+        p.sampleHashes[pixelIdx] = 0u;
         outHdr[tid.xy] = float4(surf.emissionAndMeta.rgb, 1.0);
         return;
     }
@@ -201,7 +224,12 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
                         uint prevIdx = uint(prevPx.y) * p.width + uint(prevPx.x);
                         GpuReservoirGi prevGi = p.prevGiReservoirs[prevIdx];
                         if (prevGi.samplePosAndM.w > 0.0 && prevGi.sampleNormalAndW.w > 0.0) {
-                            float prevM = min(prevGi.samplePosAndM.w, kTemporalMCap * curM);
+                            float dup = p.duplicationScores[prevIdx];
+                            float cap = (dup > 0.0)
+                                            ? lerp(kTemporalMCap, kMinTemporalMCap,
+                                                   pow(min(dup, 1.0), kDuplicationBeta))
+                                            : kTemporalMCap;
+                            float prevM = min(prevGi.samplePosAndM.w, cap * curM);
                             // Previous-frame camera-relative positions -> current camera space
                             bool prevSky = dot(prevGi.sampleNormalAndW.xyz, prevGi.sampleNormalAndW.xyz) < 1e-6;
                             float3 samplePos = prevSky ? prevGi.samplePosAndM.xyz
@@ -219,25 +247,15 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
                 }
             }
 
-            // 2. Spatial reuse of 4 neighbours' initial reservoirs with the reconnection Jacobian
-            static const int2 kOffsets[4] = {int2(-6, 2), int2(6, -2), int2(-2, -6), int2(2, 6)};
-            for (uint n = 0u; n < 4u; ++n) {
-                int2 nbPx = clamp(int2(tid.xy) + kOffsets[n], int2(0, 0),
-                                  int2(int(p.width) - 1, int(p.height) - 1));
-                uint nbIdx = uint(nbPx.y) * p.width + uint(nbPx.x);
-                if (nbIdx == pixelIdx) {
+            // 2. Spatial reuse of up to 4 neighbours' initial reservoirs, chosen by compatibility
+            //    (csRestirSelectNeighbours), with the reconnection Jacobian
+            uint4 nbSel = p.spatialNeighbours[pixelIdx];
+            for (uint n = 0u; n < kMaxSpatialNeighbours; ++n) {
+                uint nbIdx = nbSel[n];
+                if (nbIdx == kNoNeighbour) {
                     continue;
                 }
                 GpuPrimarySurface nbSurf = p.surfaces[nbIdx];
-                if (nbSurf.posAndDepth.w <= 0.0) {
-                    continue;
-                }
-                float depthRelErr =
-                    abs(nbSurf.posAndDepth.w - surf.posAndDepth.w) / max(surf.posAndDepth.w, 0.1 * kUnitsPerMetre);
-                float normDot = dot(nbSurf.normalAndMatId.xyz, surf.normalAndMatId.xyz);
-                if (depthRelErr > 0.10 || normDot < 0.88) {
-                    continue;
-                }
                 GpuReservoirGi nbGi = p.curGiReservoirs[nbIdx];
                 if (nbGi.samplePosAndM.w <= 0.0 || nbGi.sampleNormalAndW.w <= 0.0) {
                     continue;
@@ -289,6 +307,9 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
     }
 
     p.outGiReservoirs[pixelIdx] = combined;
+    // Only reservoirs the next frame can reuse (W > 0) take part in the duplication map
+    p.sampleHashes[pixelIdx] =
+        (combined.sampleNormalAndW.w > 0.0) ? giSampleIdentity(combined.samplePosAndM.xyz) : 0u;
 
     Texture2D<float4> directTex = gSampledTextures[NonUniformResourceIndex(p.directSampledIndex)];
     float3 directRad = directTex.Load(int3(int(tid.x), int(tid.y), 0)).rgb;
@@ -298,4 +319,43 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
     }
     // Real-time firefly guard on the final noisy estimate only (denoiser input)
     outHdr[tid.xy] = float4(min(max(totalRad, float3(0.0)), float3(64.0)), 1.0);
+}
+
+// Duplication map (ReSTIR PT Enhanced, Lin, Kettunen, Wyman 2026, Section 5): for each pixel, the
+// number of other pixels of its 17 x 17 neighbourhood that hold the same sample, divided by 288.
+// 16 x 16 pixels per group read a 32 x 32 tile of sample identities from groupshared memory.
+static const uint kDupGroup = 16u;
+static const uint kDupTile = kDupGroup + 2u * uint(kDuplicationRadius);
+groupshared uint gsSampleHash[kDupTile * kDupTile];
+
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void csRestirGiDuplication(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID,
+                           uint3 ltid : SV_GroupThreadID, uint lidx : SV_GroupIndex) {
+    RestirGiParams p = pc.params[0];
+    int2 tileOrigin = int2(gid.xy * kDupGroup) - kDuplicationRadius;
+    for (uint i = lidx; i < kDupTile * kDupTile; i += kDupGroup * kDupGroup) {
+        int2 q = tileOrigin + int2(int(i % kDupTile), int(i / kDupTile));
+        bool inside = q.x >= 0 && q.y >= 0 && q.x < int(p.width) && q.y < int(p.height);
+        gsSampleHash[i] = inside ? p.sampleHashes[uint(q.y) * p.width + uint(q.x)] : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (tid.x >= p.width || tid.y >= p.height) {
+        return;
+    }
+    uint centre = (ltid.y + uint(kDuplicationRadius)) * kDupTile + ltid.x + uint(kDuplicationRadius);
+    uint h = gsSampleHash[centre];
+    uint count = 0u;
+    if (h != 0u) {
+        for (uint dy = 0u; dy <= 2u * uint(kDuplicationRadius); ++dy) {
+            uint row = (ltid.y + dy) * kDupTile + ltid.x;
+            for (uint dx = 0u; dx <= 2u * uint(kDuplicationRadius); ++dx) {
+                count += (gsSampleHash[row + dx] == h) ? 1u : 0u;
+            }
+        }
+        count -= 1u; // the pixel itself
+    }
+    float side = float(2 * kDuplicationRadius + 1);
+    p.duplicationScores[tid.y * p.width + tid.x] = float(count) / (side * side - 1.0);
 }

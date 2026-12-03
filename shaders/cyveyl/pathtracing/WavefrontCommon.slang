@@ -66,6 +66,115 @@ public float luminanceRec709(float3 c) {
     return max(0.0, dot(c, float3(0.2126, 0.7152, 0.0722)));
 }
 
+// ---------------------------------------------------------------------------------------------
+// Compatibility-guided spatial neighbour selection (Junkins, Lin, Kettunen, Wyman, "Compatibility-
+// Guided Neighbor Selection for Spatiotemporal Resampling", HPG 2026, Algorithm 1). Instead of
+// fixed offsets filtered by a binary depth/normal test, kSpatialCandidates pixels are drawn in a
+// kSpatialRadiusPx disk and up to kMaxSpatialNeighbours of them are resampled, without
+// replacement, proportionally to a continuous compatibility score. The score only reads the
+// G-buffer (never the samples or their weights), so the choice of neighbours adds no bias.
+// Score h = h_p * h_n (Eq. 14-15): h_p = exp(-|x1 - y1| / s), with s = sqrt(Omega d^2 / pi) the
+// world radius of the solid angle Omega = 0.05 sr at the current primary hit distance d, and
+// h_n = max(n.n', 0)^8. Positions are camera-relative, so |x1| is the camera-to-hit distance.
+// csRestirSelectNeighbours (RestirDi.slang) runs it once per pixel for both DI and GI reuse.
+// Radius: the paper uses R = 30 px, but its ReSTIR PT shifts evaluate visibility for every
+// candidate. Here only the selected sample gets a shadow ray, so distant neighbours bring samples
+// that are often occluded at the current pixel; at 1920x1080, R = 30 doubled the relative MSE
+// and R = 12 was already worse than R = 8.
+// ---------------------------------------------------------------------------------------------
+public static const uint kSpatialCandidates = 32u;   // K (the paper's "Fast" setting)
+public static const float kSpatialRadiusPx = 8.0;    // R, in pixels (see above)
+public static const uint kMaxSpatialNeighbours = 4u; // M
+
+// Shirley-Chiu concentric mapping of [0,1)^2 onto the unit disk.
+float2 concentricDisk(float2 u) {
+    float2 o = 2.0 * u - 1.0;
+    if (o.x == 0.0 && o.y == 0.0) {
+        return float2(0.0, 0.0);
+    }
+    float r;
+    float theta;
+    if (abs(o.x) > abs(o.y)) {
+        r = o.x;
+        theta = 0.785398163 * (o.y / o.x);
+    } else {
+        r = o.y;
+        theta = 1.570796327 - 0.785398163 * (o.x / o.y);
+    }
+    return r * float2(cos(theta), sin(theta));
+}
+
+// Selects up to kMaxSpatialNeighbours (= 4) neighbour pixels of `px`; unused slots hold
+// kNoNeighbour. Candidates come from the R2 sequence (Roberts 2018) with a random start index, in
+// 32-bit fixed point (alpha = 1/g, 1/g^2 with g the plastic number), mapped to the disk. The
+// selection is A-ES (Efraimidis 2015): keep the 4 largest keys log(u) / h. It stops early once
+// more than 4 candidates score above 0.5. Keys and indices live in vector registers (no dynamic
+// array indexing, which would spill to local memory).
+public static const uint kNoNeighbour = 0xFFFFFFFFu;
+
+public uint4 selectSpatialNeighbours(GpuPrimarySurface* surfaces, int2 px, uint width,
+                                     uint height, inout RngState rng) {
+    uint4 sel = uint4(kNoNeighbour);
+    uint pixelIdx = uint(px.y) * width + uint(px.x);
+    float4 curPos = surfaces[pixelIdx].posAndDepth;
+    if (curPos.w <= 0.0) {
+        return sel; // sky
+    }
+    float3 curN = surfaces[pixelIdx].normalAndMatId.xyz;
+    float invS = 1.0 / max(length(curPos.xyz) * 0.126156626, 1e-6); // s = sqrt(0.05 / pi) * d
+    float4 keys = float4(-1e30);
+    uint start = rng.nextUint();
+    uint good = 0u;
+    for (uint k = 0u; k < kSpatialCandidates; ++k) {
+        uint n = start + k;
+        float2 u = float2(float((n * 3242174889u) >> 8u), float((n * 2447445414u) >> 8u)) *
+                   (1.0 / 16777216.0);
+        int2 nbPx = px + int2(round(concentricDisk(u) * kSpatialRadiusPx));
+        if (all(nbPx == px) || nbPx.x < 0 || nbPx.y < 0 || nbPx.x >= int(width) ||
+            nbPx.y >= int(height)) {
+            continue;
+        }
+        uint nbIdx = uint(nbPx.y) * width + uint(nbPx.x);
+        float4 nbPos = surfaces[nbIdx].posAndDepth;
+        if (nbPos.w <= 0.0) {
+            continue; // sky
+        }
+        // h = h_p * h_n (Eq. 14-15)
+        float c = max(dot(curN, surfaces[nbIdx].normalAndMatId.xyz), 0.0);
+        float c2 = c * c;
+        float c4 = c2 * c2;
+        float h = exp(-length(curPos.xyz - nbPos.xyz) * invS) * (c4 * c4);
+        if (h <= 0.0) {
+            continue;
+        }
+        // Replace the smallest kept key when this candidate's key is larger.
+        float key = log(1.0 - rng.nextFloat()) / h;
+        float m = min(min(keys.x, keys.y), min(keys.z, keys.w));
+        if (key > m) {
+            if (keys.x == m) {
+                keys.x = key;
+                sel.x = nbIdx;
+            } else if (keys.y == m) {
+                keys.y = key;
+                sel.y = nbIdx;
+            } else if (keys.z == m) {
+                keys.z = key;
+                sel.z = nbIdx;
+            } else {
+                keys.w = key;
+                sel.w = nbIdx;
+            }
+        }
+        if (h > 0.5) {
+            ++good;
+            if (good > kMaxSpatialNeighbours) {
+                break;
+            }
+        }
+    }
+    return sel;
+}
+
 public GpuReservoirDi emptyReservoirDi() {
     GpuReservoirDi r;
     r.lightIndex = 0xFFFFFFFFu;
