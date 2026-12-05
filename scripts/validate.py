@@ -50,15 +50,21 @@ def verify_third_party_manifest() -> None:
 
 def verify_rhi_header_isolation() -> None:
     forbidden = re.compile(r'#\s*include\s*[<"](vulkan/|volk\.h|vk_mem_alloc\.h)')
+    interop_include = re.compile(r'#\s*include\s*[<"][^>"\n]*VulkanInterop\.h[>"]')
     include_dir = ROOT / "include"
+    opt_in_interop = include_dir / "cyveyl" / "interop" / "VulkanInterop.h"
     leaks = []
     for h in include_dir.rglob("*.h"):
+        # Native host integration explicitly opts into Vulkan; every other public
+        # header must remain backend-neutral, including its transitive includes.
+        if h == opt_in_interop:
+            continue
         text = h.read_text(encoding="utf-8")
-        if forbidden.search(text):
+        if forbidden.search(text) or interop_include.search(text):
             leaks.append(str(h.relative_to(ROOT)))
     if leaks:
         raise RuntimeError(f"Public Vulkan header leak detected in: {', '.join(leaks)}")
-    print("[PASS] RHI isolation audit: 0 Vulkan/volk/VMA includes in include/")
+    print("[PASS] RHI isolation audit: backend-neutral public headers; VulkanInterop.h is opt-in")
 
 
 def main() -> int:
