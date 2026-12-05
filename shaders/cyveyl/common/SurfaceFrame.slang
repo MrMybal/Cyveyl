@@ -77,10 +77,38 @@ public void reorthonormalizeFrame(float3 N, inout float3 T, inout float3 B) {
     B = Bn;
 }
 
-// Flip a shading frame to the other hemisphere (N -> -N) keeping T (anisotropy direction).
+// Flip a shading frame to the other side of the surface (seen from behind). A tangent-space
+// normal (a, b, c) stands for a T + b B + c N on the front side; the same relief seen from the
+// back has the opposite normal, -(a T + b B + c N), so all three axes are negated. Negating only
+// N and B mirrored the relief along T. The anisotropy axis is unchanged (T and -T are the same
+// axis) and the frame stays orthonormal; its handedness flips, which no user depends on
+// (reorthonormalizeFrame reads it back from the frame, the BSDF only projects on the axes).
 public void flipShadingFrame(inout float3 N, inout float3 T, inout float3 B) {
     N = -N;
-    B = -B; // cross(-N, T) = -cross(N, T): keeps the frame right-handed with the same handedness
+    T = -T;
+    B = -B;
+}
+
+// Smallest cosine kept between a shading normal and the view direction.
+public static const float kMinShadingNdotV = 0.02;
+
+// Bend a shading normal that faces away from the viewer (normal map at grazing incidence, smooth
+// normal past the silhouette) back to N.V = kMinShadingNdotV, keeping its component perpendicular
+// to V: with N.V <= 0 the BSDF is zero and cannot be sampled, which shades the texel black.
+// V = unit direction toward the viewer. T / B are re-orthonormalized (tangent direction kept).
+// Returns true when the frame was changed.
+public bool ensureShadingFrameFacesView(float3 V, inout float3 N, inout float3 T, inout float3 B) {
+    float nv = dot(N, V);
+    if (nv >= kMinShadingNdotV) {
+        return false;
+    }
+    // N - (N.V) V is perpendicular to V; adding kMinShadingNdotV V gives a normal whose cosine
+    // with V is kMinShadingNdotV / sqrt(|N_perp|^2 + kMinShadingNdotV^2) >= ~kMinShadingNdotV
+    float3 bent = N + V * (kMinShadingNdotV - nv);
+    float len2 = dot(bent, bent);
+    N = (len2 > 1e-12) ? bent * rsqrt(len2) : V;
+    reorthonormalizeFrame(N, T, B);
+    return true;
 }
 
 // Octahedral SNORM16x2 decode (same encoding as Cyprisme normals/tangents).
@@ -93,6 +121,25 @@ public float3 decodeOctahedralSnorm16Packed(uint packed) {
     n.x += (n.x >= 0.0) ? -t : t;
     n.y += (n.y >= 0.0) ? -t : t;
     return normalize(n);
+}
+
+// Exact inverse of decodeOctahedralSnorm16Packed / Cyprisme encodeOctahedralNormal (CySkalyr
+// packOctSnorm16): p = v.xy / (|x|+|y|+|z|), lower hemisphere folded as (1 - |p.yx|) *
+// signNotZero(p), then round(clamp(p, -1, 1) * 32767) half away from zero, x in the low 16 bits.
+public uint encodeOctahedralSnorm16Packed(float3 v) {
+    float sum = abs(v.x) + abs(v.y) + abs(v.z);
+    float2 p = float2(0.0, 0.0);
+    if (sum > 0.0) {
+        p = v.xy / sum;
+        if (v.z < 0.0) {
+            float2 s = float2((p.x >= 0.0) ? 1.0 : -1.0, (p.y >= 0.0) ? 1.0 : -1.0);
+            p = (1.0 - abs(p.yx)) * s;
+        }
+    }
+    float2 q = clamp(p, -1.0, 1.0) * 32767.0;
+    int qx = int(sign(q.x) * floor(abs(q.x) + 0.5));
+    int qy = int(sign(q.y) * floor(abs(q.y) + 0.5));
+    return (uint(qx) & 0xFFFFu) | ((uint(qy) & 0xFFFFu) << 16u);
 }
 
 // Cyprisme writes this exact packed value (octahedral (1,0,0)) when the source mesh had NO

@@ -1,7 +1,9 @@
 #include "rhi/vulkan/VulkanCommandList.h"
 
+#include "cyveyl/core/Log.h"
+
 #include <algorithm>
-#include <cassert>
+#include <string>
 
 namespace cyveyl::rhi::vk {
 
@@ -10,13 +12,23 @@ VulkanCommandList::VulkanCommandList(VulkanDevice& device, CommandBatch batch)
 
 VulkanCommandList::~VulkanCommandList() {
     if (batch_.pool != VK_NULL_HANDLE) {
-        if (!ended_) {
+        // A failed list may have stopped inside a render pass: it is reset without being ended.
+        if (!ended_ && !failed()) {
             vkEndCommandBuffer(batch_.cmd);
             ended_ = true;
         }
         device_.releaseCommandBatch(batch_);
         batch_ = CommandBatch{};
     }
+}
+
+void VulkanCommandList::fail(StatusCode code, const char* command, const char* what) {
+    if (failed()) {
+        return;
+    }
+    recordingError_ = Status::error(code, std::string("CommandList::") + command + ": " + what);
+    cyveyl::detail::log(LogLevel::Error, "%s (the command list will not be submitted)",
+                        recordingError_.message.c_str());
 }
 
 Status VulkanCommandList::endRecording() {
@@ -33,6 +45,9 @@ Status VulkanCommandList::endRecording() {
 }
 
 void VulkanCommandList::pipelineBarrier(const BarrierBatch& batch) {
+    if (failed()) {
+        return;
+    }
     if (batch.empty()) {
         return;
     }
@@ -54,8 +69,10 @@ void VulkanCommandList::pipelineBarrier(const BarrierBatch& batch) {
 
     for (const auto& bb : batch.bufferBarriers) {
         const VulkanBuffer* buf = device_.getBuffer(bb.buffer);
+        // Dropping the barrier alone would leave what follows unsynchronized.
         if (buf == nullptr) {
-            continue;
+            fail(StatusCode::NotFound, "pipelineBarrier", "invalid BufferHandle");
+            return;
         }
         VkBufferMemoryBarrier2 b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
         b.srcStageMask = toVkStage2(bb.srcStage);
@@ -73,7 +90,8 @@ void VulkanCommandList::pipelineBarrier(const BarrierBatch& batch) {
     for (const auto& tb : batch.textureBarriers) {
         const VulkanTexture* tex = device_.getTexture(tb.texture);
         if (tex == nullptr) {
-            continue;
+            fail(StatusCode::NotFound, "pipelineBarrier", "invalid TextureHandle");
+            return;
         }
         VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
         b.srcStageMask = toVkStage2(tb.srcStage);
@@ -105,11 +123,21 @@ void VulkanCommandList::pipelineBarrier(const BarrierBatch& batch) {
 }
 
 void VulkanCommandList::beginRendering(const RenderingInfo& info) {
+    if (failed()) {
+        return;
+    }
+    if (info.viewMask != 0u && !device_.capabilities().hasMultiview) {
+        fail(StatusCode::UnsupportedFeature, "beginRendering", "viewMask needs multiview");
+        return;
+    }
     auto& colorAttachments = scratchColorAttachments_;
     colorAttachments.clear();
     for (const auto& ca : info.colorAttachments) {
         const VulkanTexture* tex = device_.getTexture(ca.texture);
-        assert(tex != nullptr);
+        if (tex == nullptr) {
+            fail(StatusCode::NotFound, "beginRendering", "invalid color attachment TextureHandle");
+            return;
+        }
         VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         att.imageView = tex->view;
         att.imageLayout = toVkImageLayout(ca.layout);
@@ -121,7 +149,10 @@ void VulkanCommandList::beginRendering(const RenderingInfo& info) {
         att.clearValue.color.float32[3] = ca.clearColor.rgba[3];
         if (ca.resolveTexture.valid()) {
             const VulkanTexture* resolveTex = device_.getTexture(ca.resolveTexture);
-            assert(resolveTex != nullptr);
+            if (resolveTex == nullptr) {
+                fail(StatusCode::NotFound, "beginRendering", "invalid color resolve TextureHandle");
+                return;
+            }
             att.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
             att.resolveImageView = resolveTex->view;
             att.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -134,7 +165,10 @@ void VulkanCommandList::beginRendering(const RenderingInfo& info) {
     const VkRenderingAttachmentInfo* pStencil = nullptr;
     if (info.hasDepthAttachment) {
         const VulkanTexture* tex = device_.getTexture(info.depthAttachment.texture);
-        assert(tex != nullptr);
+        if (tex == nullptr) {
+            fail(StatusCode::NotFound, "beginRendering", "invalid depth attachment TextureHandle");
+            return;
+        }
         depthAttachment.imageView = tex->view;
         depthAttachment.imageLayout = toVkImageLayout(info.depthAttachment.layout);
         depthAttachment.loadOp = toVkLoadOp(info.depthAttachment.loadOp);
@@ -145,7 +179,10 @@ void VulkanCommandList::beginRendering(const RenderingInfo& info) {
             info.depthAttachment.clearDepthStencil.stencil;
         if (info.depthAttachment.resolveTexture.valid()) {
             const VulkanTexture* resolveTex = device_.getTexture(info.depthAttachment.resolveTexture);
-            assert(resolveTex != nullptr);
+            if (resolveTex == nullptr) {
+                fail(StatusCode::NotFound, "beginRendering", "invalid depth resolve TextureHandle");
+                return;
+            }
             // SAMPLE_ZERO: the only depth resolve mode every Vulkan 1.2 device supports
             depthAttachment.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
             depthAttachment.resolveImageView = resolveTex->view;
@@ -175,10 +212,16 @@ void VulkanCommandList::beginRendering(const RenderingInfo& info) {
 }
 
 void VulkanCommandList::endRendering() {
+    if (failed()) {
+        return;
+    }
     vkCmdEndRendering(batch_.cmd);
 }
 
 void VulkanCommandList::setViewport(const Viewport& viewport) {
+    if (failed()) {
+        return;
+    }
     VkViewport vp{};
     vp.x = viewport.x;
     vp.y = viewport.y;
@@ -190,6 +233,9 @@ void VulkanCommandList::setViewport(const Viewport& viewport) {
 }
 
 void VulkanCommandList::setScissor(const Rect2D& scissor) {
+    if (failed()) {
+        return;
+    }
     VkRect2D rect{};
     rect.offset.x = scissor.offset.x;
     rect.offset.y = scissor.offset.y;
@@ -199,6 +245,9 @@ void VulkanCommandList::setScissor(const Rect2D& scissor) {
 }
 
 void VulkanCommandList::setFragmentShadingRate(u32 fragmentWidth, u32 fragmentHeight) {
+    if (failed()) {
+        return;
+    }
     if (!device_.capabilities().hasFragmentShadingRate || vkCmdSetFragmentShadingRateKHR == nullptr) {
         return;
     }
@@ -215,8 +264,18 @@ void VulkanCommandList::setFragmentShadingRate(u32 fragmentWidth, u32 fragmentHe
 }
 
 void VulkanCommandList::bindGraphicsPipeline(PipelineHandle pipeline) {
+    if (failed()) {
+        return;
+    }
     const VulkanPipeline* p = device_.getPipeline(pipeline);
-    assert(p != nullptr && p->bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS);
+    if (p == nullptr) {
+        fail(StatusCode::NotFound, "bindGraphicsPipeline", "invalid PipelineHandle");
+        return;
+    }
+    if (p->bindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        fail(StatusCode::InvalidArgument, "bindGraphicsPipeline", "not a graphics pipeline");
+        return;
+    }
     vkCmdBindPipeline(batch_.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeline);
     if (!graphicsBindlessBound_) {
         const VkDescriptorSet set = device_.globalDescriptorSet();
@@ -228,8 +287,18 @@ void VulkanCommandList::bindGraphicsPipeline(PipelineHandle pipeline) {
 }
 
 void VulkanCommandList::bindComputePipeline(PipelineHandle pipeline) {
+    if (failed()) {
+        return;
+    }
     const VulkanPipeline* p = device_.getPipeline(pipeline);
-    assert(p != nullptr && p->bindPoint == VK_PIPELINE_BIND_POINT_COMPUTE);
+    if (p == nullptr) {
+        fail(StatusCode::NotFound, "bindComputePipeline", "invalid PipelineHandle");
+        return;
+    }
+    if (p->bindPoint != VK_PIPELINE_BIND_POINT_COMPUTE) {
+        fail(StatusCode::InvalidArgument, "bindComputePipeline", "not a compute pipeline");
+        return;
+    }
     vkCmdBindPipeline(batch_.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipeline);
     if (!computeBindlessBound_) {
         const VkDescriptorSet set = device_.globalDescriptorSet();
@@ -241,8 +310,18 @@ void VulkanCommandList::bindComputePipeline(PipelineHandle pipeline) {
 }
 
 void VulkanCommandList::bindRayTracingPipeline(PipelineHandle pipeline) {
+    if (failed()) {
+        return;
+    }
     const VulkanPipeline* p = device_.getPipeline(pipeline);
-    assert(p != nullptr && p->bindPoint == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
+    if (p == nullptr) {
+        fail(StatusCode::NotFound, "bindRayTracingPipeline", "invalid PipelineHandle");
+        return;
+    }
+    if (p->bindPoint != VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
+        fail(StatusCode::InvalidArgument, "bindRayTracingPipeline", "not a ray tracing pipeline");
+        return;
+    }
     vkCmdBindPipeline(batch_.cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, p->pipeline);
     if (!rtBindlessBound_) {
         const VkDescriptorSet set = device_.globalDescriptorSet();
@@ -254,92 +333,175 @@ void VulkanCommandList::bindRayTracingPipeline(PipelineHandle pipeline) {
 }
 
 void VulkanCommandList::pushConstants(const void* data, u32 sizeBytes, u32 offsetBytes) {
-    assert(data != nullptr && offsetBytes + sizeBytes <= kMaxPushConstantBytes);
+    if (failed()) {
+        return;
+    }
+    if (data == nullptr || offsetBytes > kMaxPushConstantBytes ||
+        sizeBytes > kMaxPushConstantBytes - offsetBytes) {
+        fail(StatusCode::InvalidArgument, "pushConstants",
+             "null data or range beyond kMaxPushConstantBytes");
+        return;
+    }
     vkCmdPushConstants(batch_.cmd, device_.globalPipelineLayout(), VK_SHADER_STAGE_ALL, offsetBytes,
                        sizeBytes, data);
 }
 
 void VulkanCommandList::draw(u32 vertexCount, u32 instanceCount, u32 firstVertex,
                              u32 firstInstance) {
+    if (failed()) {
+        return;
+    }
     vkCmdDraw(batch_.cmd, vertexCount, instanceCount, firstVertex, firstInstance);
 }
 
 void VulkanCommandList::drawIndexed(u32 indexCount, u32 instanceCount, u32 firstIndex,
                                     i32 vertexOffset, u32 firstInstance) {
+    if (failed()) {
+        return;
+    }
     vkCmdDrawIndexed(batch_.cmd, indexCount, instanceCount, firstIndex, vertexOffset,
                      firstInstance);
 }
 
 void VulkanCommandList::drawIndirect(BufferHandle argsBuffer, u64 offset, u32 drawCount,
                                      u32 stride) {
+    if (failed()) {
+        return;
+    }
     const VulkanBuffer* buf = device_.getBuffer(argsBuffer);
-    assert(buf != nullptr);
+    if (buf == nullptr) {
+        fail(StatusCode::NotFound, "drawIndirect", "invalid BufferHandle");
+        return;
+    }
     vkCmdDrawIndirect(batch_.cmd, buf->buffer, offset, drawCount, stride);
 }
 
 void VulkanCommandList::drawIndirectCount(BufferHandle argsBuffer, u64 argsOffset,
                                           BufferHandle countBuffer, u64 countOffset,
                                           u32 maxDrawCount, u32 stride) {
+    if (failed()) {
+        return;
+    }
     const VulkanBuffer* args = device_.getBuffer(argsBuffer);
     const VulkanBuffer* cnt = device_.getBuffer(countBuffer);
-    assert(args != nullptr && cnt != nullptr);
+    if (args == nullptr || cnt == nullptr) {
+        fail(StatusCode::NotFound, "drawIndirectCount", "invalid BufferHandle");
+        return;
+    }
     vkCmdDrawIndirectCount(batch_.cmd, args->buffer, argsOffset, cnt->buffer, countOffset,
                            maxDrawCount, stride);
 }
 
 void VulkanCommandList::drawMeshTasks(u32 groupCountX, u32 groupCountY, u32 groupCountZ) {
-    assert(vkCmdDrawMeshTasksEXT != nullptr);
+    if (failed()) {
+        return;
+    }
+    if (vkCmdDrawMeshTasksEXT == nullptr) {
+        fail(StatusCode::UnsupportedFeature, "drawMeshTasks", "VK_EXT_mesh_shader is not enabled");
+        return;
+    }
     vkCmdDrawMeshTasksEXT(batch_.cmd, groupCountX, groupCountY, groupCountZ);
 }
 
 void VulkanCommandList::drawMeshTasksIndirectCount(BufferHandle argsBuffer, u64 argsOffset,
                                                    BufferHandle countBuffer, u64 countOffset,
                                                    u32 maxDrawCount, u32 stride) {
-    assert(vkCmdDrawMeshTasksIndirectCountEXT != nullptr);
+    if (failed()) {
+        return;
+    }
+    if (vkCmdDrawMeshTasksIndirectCountEXT == nullptr) {
+        fail(StatusCode::UnsupportedFeature, "drawMeshTasksIndirectCount",
+             "VK_EXT_mesh_shader is not enabled");
+        return;
+    }
     const VulkanBuffer* args = device_.getBuffer(argsBuffer);
     const VulkanBuffer* cnt = device_.getBuffer(countBuffer);
-    assert(args != nullptr && cnt != nullptr);
+    if (args == nullptr || cnt == nullptr) {
+        fail(StatusCode::NotFound, "drawMeshTasksIndirectCount", "invalid BufferHandle");
+        return;
+    }
     vkCmdDrawMeshTasksIndirectCountEXT(batch_.cmd, args->buffer, argsOffset, cnt->buffer,
                                        countOffset, maxDrawCount, stride);
 }
 
 void VulkanCommandList::bindIndexBuffer(BufferHandle buffer, u64 offset, bool indexType16) {
+    if (failed()) {
+        return;
+    }
     const VulkanBuffer* buf = device_.getBuffer(buffer);
-    assert(buf != nullptr);
+    if (buf == nullptr) {
+        fail(StatusCode::NotFound, "bindIndexBuffer", "invalid BufferHandle");
+        return;
+    }
     vkCmdBindIndexBuffer(batch_.cmd, buf->buffer, offset,
                          indexType16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
 }
 
 void VulkanCommandList::dispatch(u32 groupCountX, u32 groupCountY, u32 groupCountZ) {
+    if (failed()) {
+        return;
+    }
     vkCmdDispatch(batch_.cmd, groupCountX, groupCountY, groupCountZ);
 }
 
 void VulkanCommandList::dispatchIndirect(BufferHandle buffer, u64 offset) {
+    if (failed()) {
+        return;
+    }
     const VulkanBuffer* buf = device_.getBuffer(buffer);
-    assert(buf != nullptr);
+    if (buf == nullptr) {
+        fail(StatusCode::NotFound, "dispatchIndirect", "invalid BufferHandle");
+        return;
+    }
     vkCmdDispatchIndirect(batch_.cmd, buf->buffer, offset);
 }
 
 void VulkanCommandList::traceRays(PipelineHandle pipeline, u32 width, u32 height, u32 depth) {
-    assert(vkCmdTraceRaysKHR != nullptr);
+    if (failed()) {
+        return;
+    }
+    if (vkCmdTraceRaysKHR == nullptr) {
+        fail(StatusCode::UnsupportedFeature, "traceRays",
+             "VK_KHR_ray_tracing_pipeline is not enabled");
+        return;
+    }
     const VulkanPipeline* p = device_.getPipeline(pipeline);
-    assert(p != nullptr && p->bindPoint == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
+    if (p == nullptr) {
+        fail(StatusCode::NotFound, "traceRays", "invalid PipelineHandle");
+        return;
+    }
+    if (p->bindPoint != VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
+        fail(StatusCode::InvalidArgument, "traceRays", "not a ray tracing pipeline");
+        return;
+    }
     vkCmdTraceRaysKHR(batch_.cmd, &p->sbtRayGen, &p->sbtMiss, &p->sbtHit, &p->sbtCallable, width,
                       height, depth);
 }
 
 void VulkanCommandList::fillBuffer(BufferHandle dst, u64 offset, u64 sizeBytes, u32 value) {
+    if (failed()) {
+        return;
+    }
     const VulkanBuffer* d = device_.getBuffer(dst);
-    assert(d != nullptr);
+    if (d == nullptr) {
+        fail(StatusCode::NotFound, "fillBuffer", "invalid BufferHandle");
+        return;
+    }
     vkCmdFillBuffer(batch_.cmd, d->buffer, offset, (sizeBytes == ~0ull) ? VK_WHOLE_SIZE : sizeBytes,
                     value);
 }
 
 void VulkanCommandList::copyBuffer(BufferHandle src, BufferHandle dst, u64 sizeBytes,
                                    u64 srcOffset, u64 dstOffset) {
+    if (failed()) {
+        return;
+    }
     const VulkanBuffer* s = device_.getBuffer(src);
     const VulkanBuffer* d = device_.getBuffer(dst);
-    assert(s != nullptr && d != nullptr);
+    if (s == nullptr || d == nullptr) {
+        fail(StatusCode::NotFound, "copyBuffer", "invalid BufferHandle");
+        return;
+    }
     VkBufferCopy2 region{VK_STRUCTURE_TYPE_BUFFER_COPY_2};
     region.srcOffset = srcOffset;
     region.dstOffset = dstOffset;
@@ -356,9 +518,15 @@ void VulkanCommandList::copyBuffer(BufferHandle src, BufferHandle dst, u64 sizeB
 void VulkanCommandList::copyBufferToTexture(BufferHandle src, TextureHandle dst,
                                             TextureLayout dstLayout,
                                             const BufferTextureCopyRegion& region) {
+    if (failed()) {
+        return;
+    }
     const VulkanBuffer* s = device_.getBuffer(src);
     const VulkanTexture* d = device_.getTexture(dst);
-    assert(s != nullptr && d != nullptr);
+    if (s == nullptr || d == nullptr) {
+        fail(StatusCode::NotFound, "copyBufferToTexture", "invalid BufferHandle or TextureHandle");
+        return;
+    }
 
     VkBufferImageCopy2 copy{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
     copy.bufferOffset = region.bufferOffset;
@@ -387,9 +555,15 @@ void VulkanCommandList::copyBufferToTexture(BufferHandle src, TextureHandle dst,
 void VulkanCommandList::copyTextureToBuffer(TextureHandle src, TextureLayout srcLayout,
                                             BufferHandle dst,
                                             const BufferTextureCopyRegion& region) {
+    if (failed()) {
+        return;
+    }
     const VulkanTexture* s = device_.getTexture(src);
     const VulkanBuffer* d = device_.getBuffer(dst);
-    assert(s != nullptr && d != nullptr);
+    if (s == nullptr || d == nullptr) {
+        fail(StatusCode::NotFound, "copyTextureToBuffer", "invalid TextureHandle or BufferHandle");
+        return;
+    }
 
     VkBufferImageCopy2 copy{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
     copy.bufferOffset = region.bufferOffset;
@@ -417,8 +591,14 @@ void VulkanCommandList::copyTextureToBuffer(TextureHandle src, TextureLayout src
 
 void VulkanCommandList::clearColorTexture(TextureHandle texture, TextureLayout layout,
                                           const ClearColorValue& color) {
+    if (failed()) {
+        return;
+    }
     const VulkanTexture* tex = device_.getTexture(texture);
-    assert(tex != nullptr);
+    if (tex == nullptr) {
+        fail(StatusCode::NotFound, "clearColorTexture", "invalid TextureHandle");
+        return;
+    }
     VkClearColorValue cv{};
     cv.float32[0] = color.rgba[0];
     cv.float32[1] = color.rgba[1];
@@ -436,14 +616,26 @@ void VulkanCommandList::clearColorTexture(TextureHandle texture, TextureLayout l
 }
 
 void VulkanCommandList::resetQueryPool(QueryPoolHandle pool, u32 firstQuery, u32 queryCount) {
+    if (failed()) {
+        return;
+    }
     const VulkanQueryPool* qp = device_.getQueryPool(pool);
-    assert(qp != nullptr);
+    if (qp == nullptr) {
+        fail(StatusCode::NotFound, "resetQueryPool", "invalid QueryPoolHandle");
+        return;
+    }
     vkCmdResetQueryPool(batch_.cmd, qp->pool, firstQuery, queryCount);
 }
 
 void VulkanCommandList::writeTimestamp(QueryPoolHandle pool, PipelineStage stage, u32 queryIndex) {
+    if (failed()) {
+        return;
+    }
     const VulkanQueryPool* qp = device_.getQueryPool(pool);
-    assert(qp != nullptr);
+    if (qp == nullptr) {
+        fail(StatusCode::NotFound, "writeTimestamp", "invalid QueryPoolHandle");
+        return;
+    }
     vkCmdWriteTimestamp2(batch_.cmd, toVkStage2(stage), qp->pool, queryIndex);
 }
 

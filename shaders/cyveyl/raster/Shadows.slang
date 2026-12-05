@@ -16,16 +16,25 @@ struct ShadowPushConstants {
 [[vk::push_constant]]
 ConstantBuffer<ShadowPushConstants> shadowPc;
 
-// Coarse per-cluster rejection against the light frustum. Only applied to orthographic
+// Coarse per-cluster classification against the light frustum. Only applied to orthographic
 // (directional / CSM) projections where clip.w == 1: the bounding sphere is tested against the
-// [-1, 1] XY box and the Reversed-Z [0, 1] depth slab. Perspective (local light) projections are
-// left to hardware clipping.
-bool isClusterOutsideOrthoLightFrustum(float3 centerCamRel, float radius) {
+// [-1, 1] XY box and the far plane of the Reversed-Z [0, 1] depth slab. Perspective (local light)
+// projections are left to hardware clipping.
+static const uint kClusterInside = 0u;
+static const uint kClusterOutside = 1u;
+// Entirely in front of the light near plane (depth > 1): still an occluder for the whole slab.
+// Without depth clamp it would be clipped away, so its vertices are flattened onto the near
+// plane ("pancaking"). Exact because the whole cluster is in front: a cluster that only crosses
+// the plane is left to the clipper, a per-vertex clamp would bend its triangles (a ground quad
+// larger than the caster range would get a wrong depth everywhere).
+static const uint kClusterPancake = 2u;
+
+uint classifyClusterInOrthoLightFrustum(float3 centerCamRel, float radius) {
     Mat4Col vp = shadowPc.lightViewProj;
     bool isOrtho = abs(vp.c0.w) < 1e-6 && abs(vp.c1.w) < 1e-6 && abs(vp.c2.w) < 1e-6 &&
                    abs(vp.c3.w - 1.0) < 1e-6;
     if (!isOrtho) {
-        return false;
+        return kClusterInside;
     }
     float4 c = mulMat4(vp, float4(centerCamRel, 1.0));
     float sx = length(float3(vp.c0.x, vp.c1.x, vp.c2.x));
@@ -34,7 +43,10 @@ bool isClusterOutsideOrthoLightFrustum(float3 centerCamRel, float radius) {
     float rx = radius * sx;
     float ry = radius * sy;
     float rz = radius * sz;
-    return abs(c.x) > 1.0 + rx || abs(c.y) > 1.0 + ry || c.z < -rz || c.z > 1.0 + rz;
+    if (abs(c.x) > 1.0 + rx || abs(c.y) > 1.0 + ry || c.z < -rz) {
+        return kClusterOutside;
+    }
+    return (c.z - rz > 1.0) ? kClusterPancake : kClusterInside;
 }
 
 // Vertex-less shadow depth pass rendering all meshlet triangles into a shadow map tile.
@@ -60,7 +72,9 @@ float4 vsShadowDepth(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceI
     float3 centerCamRel = mulMat4Point(inst.modelMatrix, m.boundingSphere.xyz);
     float maxScale = max(length(inst.modelMatrix.c0.xyz),
                          max(length(inst.modelMatrix.c1.xyz), length(inst.modelMatrix.c2.xyz)));
-    if (isClusterOutsideOrthoLightFrustum(centerCamRel, m.boundingSphere.w * maxScale)) {
+    uint clusterClass =
+        classifyClusterInOrthoLightFrustum(centerCamRel, m.boundingSphere.w * maxScale);
+    if (clusterClass == kClusterOutside) {
         return float4(0.0, 0.0, -2.0, 1.0);
     }
 
@@ -70,7 +84,11 @@ float4 vsShadowDepth(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceI
 
     float3 localPos = decodeMeshVertexPosition(mesh, globalVert);
     float3 camRelPos = mulMat4Point(inst.modelMatrix, localPos);
-    return mulMat4(shadowPc.lightViewProj, float4(camRelPos, 1.0));
+    float4 clip = mulMat4(shadowPc.lightViewProj, float4(camRelPos, 1.0));
+    if (clusterClass == kClusterPancake) {
+        clip.z = clip.w; // on the near plane (reversed-Z depth 1)
+    }
+    return clip;
 }
 
 [shader("fragment")]

@@ -50,10 +50,19 @@ struct alignas(16) GpuMeshHeader {
     u32 vertexCount = 0u;
     u32 dagNodeCount = 0u;
     u32 maxLodLevel = 0u;
+    // GPU-deformed streams (SkeletalRefitPipeline via bindDeformedPositions); 0 = not deformed.
+    u64 deformedNormalsAddr = 0ull;  // float4* (xyz = deformed local normal)
+    u64 deformedTangentsAddr = 0ull; // u32* (octahedral SNORM16x2, same encoding as tangentOctPacked)
+    u64 prevPositionsAddr = 0ull;    // float4* (deformed local positions of the previous frame)
+    u64 deformPad = 0ull;
 };
-static_assert(sizeof(GpuMeshHeader) == 96, "GpuMeshHeader must be 96 bytes (SceneData.slang)");
+static_assert(sizeof(GpuMeshHeader) == 128, "GpuMeshHeader must be 128 bytes (SceneData.slang)");
 static_assert(offsetof(GpuMeshHeader, quantOriginPad) == 48, "GpuMeshHeader::quantOriginPad offset");
 static_assert(offsetof(GpuMeshHeader, meshletCount) == 80, "GpuMeshHeader::meshletCount offset");
+static_assert(offsetof(GpuMeshHeader, deformedNormalsAddr) == 96,
+              "GpuMeshHeader::deformedNormalsAddr offset");
+static_assert(offsetof(GpuMeshHeader, prevPositionsAddr) == 112,
+              "GpuMeshHeader::prevPositionsAddr offset");
 
 struct alignas(16) GpuInstanceData {
     cyskalyr::Mat4 modelMatrix{};
@@ -193,8 +202,13 @@ public:
     GpuScene& operator=(const GpuScene&) = delete;
 
     // Upload a CyprismeAsset directly (meshlets, quantized positions, quantized attributes, DAG).
+    // Meshes leave the scene through rollbackTo() and clear() only; a mesh uploaded later into the
+    // same slot gets another generation, so the handles of the removed mesh are refused.
     [[nodiscard]] Result<MeshHandle> uploadAsset(const cyprisme::CyprismeAsset& asset,
                                                  std::string_view debugName = "CyprismeMesh");
+    [[nodiscard]] bool isMeshAlive(MeshHandle handle) const noexcept;
+    // Handle of the mesh in slot `index` (< meshCount()), invalid otherwise.
+    [[nodiscard]] MeshHandle meshHandleAt(u32 index) const noexcept;
 
     // Re-uploads GPU streams for a mesh after Cyprisme::PageStreamer loads/evicts streaming pages.
     // Non-blocking: the upload goes through the Transfer queue and the new streams are swapped in
@@ -225,9 +239,18 @@ public:
 
     // Binds a GPU-deformed Float4 position buffer (from SkeletalRefitPipeline) for rendering.
     // `deformedMeshletsBuf` optionally redirects the meshlet stream (per-frame refitted bounds).
+    // Optional deformed streams (invalid handle = rest pose / none):
+    //  * `deformedNormalsFloat4Buf`  float4 local normals, `deformedTangentsBuf` packed octahedral
+    //    tangents: raster shading reads them instead of the rest-pose attributes;
+    //  * `prevPositionsFloat4Buf` float4 positions of the previous evaluation (motion vectors).
+    //    It is used by the next synced frame only: syncToGpu() then makes the previous positions
+    //    equal to the current ones, so a pose that is not re-evaluated has zero deformation motion.
     // Rebinding is cheap: mesh headers are versioned and re-uploaded per frame slot.
     void bindDeformedPositions(MeshHandle handle, rhi::BufferHandle deformedPositionsFloat4Buf,
-                               rhi::BufferHandle deformedMeshletsBuf = {});
+                               rhi::BufferHandle deformedMeshletsBuf = {},
+                               rhi::BufferHandle deformedNormalsFloat4Buf = {},
+                               rhi::BufferHandle deformedTangentsBuf = {},
+                               rhi::BufferHandle prevPositionsFloat4Buf = {});
 
     [[nodiscard]] Result<InstanceHandle> addInstance(const InstanceDesc& desc);
     // Cyngine: removes an instance. Its slot (the index the GPU and the picking results use)
@@ -240,6 +263,10 @@ public:
     // Sets the current transform. The previous-frame transform used for motion vectors is the one
     // uploaded by the last syncToGpu() (refreshed once per frame), so several updates within a
     // frame keep the true previous-frame transform and stopped objects get zero motion.
+    // Known limit: "previous" means the previous syncToGpu(), whatever became of that frame. After
+    // a frame that failed before being displayed, or with two syncToGpu() per displayed frame
+    // (several viewports sharing the scene), one frame of object motion vectors is wrong (zero
+    // for the second sync). The scene cannot tell: only its caller knows which frame was shown.
     void updateInstanceTransform(InstanceHandle handle, const cyskalyr::DVec3& worldPos,
                                  const cyskalyr::Quat& rotation, const cyskalyr::Vec3& scale);
     void setInstanceMaterial(InstanceHandle handle, u32 materialIndex);
@@ -247,6 +274,8 @@ public:
     // Massive GPU Indirect Instancing (v0.6): uploads up to 100k+ compact instances ONCE to GPU VRAM;
     // culling (Frustum + Distance + Hi-Z), LOD selection & wind animation execute 100% on GPU!
     static constexpr u32 kMaxVisibleMassiveInstances = 16384u;
+    // The returned index is the batch's position; rollbackTo() removes the batches of the meshes
+    // it drops, which shifts the batches added after them.
     [[nodiscard]] Result<u32> addMassiveInstanceBatch(
         const MassiveInstanceBatchDesc& desc, std::span<const CompactInstanceData> instances);
     void clearMassiveInstanceBatches();
@@ -368,6 +397,10 @@ public:
     // Monotonic version of the mesh source geometry (bumped on upload and on each streamed swap,
     // NOT when deformed positions are bound). Used by RtScene for per-mesh BLAS invalidation.
     [[nodiscard]] u64 meshGeometryVersion(MeshHandle handle) const noexcept;
+    // Identity of a mesh, kept across its streamed swaps and unique across every GpuScene
+    // instance (0 for an invalid handle): tells "same mesh, new geometry" from "another mesh in
+    // this slot".
+    [[nodiscard]] u64 meshUid(MeshHandle handle) const noexcept;
 
     // Batch-load rollback support (GltfSceneLoader): records current counts / removes everything
     // created after the checkpoint (GPU buffers are retired GPU-safely).
@@ -401,6 +434,7 @@ private:
         std::vector<cyprisme::SelectedClusterRef> resolvedCutRefs;
         u32 minResidentLod = 0u;
         u64 geometryVersion = 0ull;
+        u64 uid = 0ull; // meshUid()
         cyprisme::CyprismeAsset assetCopy;
 
         rhi::BufferHandle meshletsBuf{};
@@ -426,6 +460,8 @@ private:
     static void reresolveCutAfterSwap(UploadedMesh& mesh);
     void swapInMesh(u32 meshIndex, UploadedMesh&& newMesh);
     void rebuildClusterTasks();
+    // Ends the generation of the mesh slots [firstIndex, meshCount()) (before they are removed).
+    void retireMeshSlots(u32 firstIndex) noexcept;
 
     struct PendingAsyncMeshUpload {
         MeshHandle mesh{};
@@ -457,11 +493,17 @@ private:
         u32 lod1MeshletCount = 0u;
     };
 
+    // LOD 0 / LOD 1 meshlet ranges of `batch` in the current meshlet layout of its mesh.
+    static void updateMassiveBatchLodRanges(MassiveBatch& batch, const UploadedMesh& mesh);
+
     [[nodiscard]] Status ensureDynamicBuffer(rhi::BufferHandle& handle, u64 requiredBytes,
                                              std::string_view name);
 
     rhi::Device& device_;
     std::vector<UploadedMesh> meshes_;
+    // Generation of every mesh slot ever used (never shrinks: a slot emptied by rollbackTo() or
+    // clear() keeps counting).
+    std::vector<u32> meshGenerations_;
     std::vector<SceneInstance> instances_;
     std::vector<u32> freeInstanceSlots_; // removed slots, reused last-freed first
     std::vector<MassiveBatch> massiveBatches_;

@@ -2,7 +2,9 @@
 #include "TestSupport.h"
 
 #include <cyprisme/cook/Cooker.h>
+#include <cyprisme/cook/Writer.h>
 #include <cyprisme/runtime/Asset.h>
+#include <cyprisme/runtime/Reader.h>
 
 #include <algorithm>
 #include <cmath>
@@ -299,6 +301,159 @@ int main() {
         CYVEYL_CHECK(computeStdDev(imgWind0) > 8.0);
         CYVEYL_CHECK(windPsnr < 38.0);
         scene.clear();
+    }
+
+    // =========================================================================
+    // PART A2: Massive batches vs mesh bounds away from the pivot, rollbackTo(), stale mesh
+    //          handles and streamed mesh swaps
+    // =========================================================================
+    {
+        renderer::RenderSettings rs{};
+        rs.mode = renderer::RenderMode::RasterPure;
+        rs.enableTaa = false;
+        rs.enableAutoExposure = false;
+        rs.enableBloom = false;
+        rs.enableGtao = false;
+        rs.enableShadows = false;
+
+        scene::LightDesc sun{};
+        sun.type = scene::LightType::Directional;
+        sun.direction = {-0.3f, 0.5f, 0.85f};
+        sun.intensity = 4.0f;
+
+        // --- 1. A box 12 m above its pivot: the pivot is far below the view, the box is in it.
+        cyprisme::RawMesh raisedBox = makeBox(40.0f, 40.0f, 40.0f);
+        for (auto& p : raisedBox.positions) {
+            p.z += 1200.0f;
+        }
+        auto raisedAsset = cyprisme::cookMesh(raisedBox, cookCfg).takeValue().asset;
+
+        scene::GpuScene scene(*device);
+        auto mFloor = scene.uploadAsset(floorAsset, "A2Floor").takeValue();
+        const u32 matSoil = scene.addMaterial(
+            scene::MaterialBuilder{}.baseColor(0.28f, 0.24f, 0.18f).roughness(0.9f).build());
+        const u32 matBox = scene.addMaterial(
+            scene::MaterialBuilder{}.baseColor(0.90f, 0.15f, 0.10f).roughness(0.5f).build());
+        (void)scene.addInstance({mFloor, {0.0, 0.0, -25.0}, {}, {1, 1, 1}, matSoil});
+        scene.addLight(sun);
+
+        const auto beforeRaised = scene.checkpoint();
+        auto mRaised = scene.uploadAsset(raisedAsset, "RaisedBox").takeValue();
+        constexpr u32 kRowCount = 8u;
+        std::vector<scene::CompactInstanceData> row(kRowCount);
+        for (u32 i = 0u; i < kRowCount; ++i) {
+            row[i].posOffset = {0.0f, (static_cast<f32>(i) - 3.5f) * 160.0f, 0.0f};
+            row[i].scale = 1.0f;
+            row[i].materialOverride = matBox;
+            row[i].seed = i + 1u;
+        }
+        scene::MassiveInstanceBatchDesc rowDesc{};
+        rowDesc.mesh = mRaised;
+        rowDesc.batchOrigin = {0.0, 0.0, 0.0};
+        rowDesc.materialIndex = matBox;
+        rowDesc.maxDrawDistance = 6000.0f;
+        rowDesc.lod1Distance = 5000.0f;
+        rowDesc.debugName = "RaisedBoxRow";
+        CYVEYL_CHECK(scene.addMassiveInstanceBatch(rowDesc, row).isOk());
+
+        scene::Camera cam;
+        cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+        cam.lookAt({-900.0, 0.0, 1200.0}, {0.0, 0.0, 1200.0});
+        renderer.resetTemporalHistory();
+        CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
+        CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
+        const auto rowStats = renderer.readMassiveInstancingStats();
+        const auto imgRow = readbackRgba8(*device, outTex, {kW, kH});
+        CYVEYL_CHECK(rowStats.processedInstances == kRowCount);
+        CYVEYL_CHECK(rowStats.visibleInstances == kRowCount);
+
+        // --- 2. rollbackTo() drops the mesh: its batch goes with it, its handle dies.
+        scene.rollbackTo(beforeRaised);
+        CYVEYL_CHECK(scene.massiveBatchCount() == 0u);
+        CYVEYL_CHECK(!scene.isMeshAlive(mRaised));
+        CYVEYL_CHECK(scene.isMeshAlive(mFloor));
+        renderer.resetTemporalHistory();
+        CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
+        CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
+        const auto imgNoRow = readbackRgba8(*device, outTex, {kW, kH});
+        const double rowPsnr = computePsnr(imgRow, imgNoRow);
+        CYVEYL_CHECK(rowPsnr < 36.0); // the boxes were drawn
+
+        // --- 3. Another mesh takes the slot: the old handle must not reach it.
+        auto mReused = scene.uploadAsset(sphereAsset, "ReusesTheSlot").takeValue();
+        CYVEYL_CHECK(mReused.index == mRaised.index);
+        CYVEYL_CHECK(!(mReused == mRaised));
+        CYVEYL_CHECK(scene.isMeshAlive(mReused) && !scene.isMeshAlive(mRaised));
+        CYVEYL_CHECK(scene.meshUid(mRaised) == 0ull && scene.meshUid(mReused) != 0ull);
+        CYVEYL_CHECK(!scene.addInstance({mRaised, {0.0, 0.0, 300.0}, {}, {1, 1, 1}, matBox}).hasValue());
+        CYVEYL_CHECK(!scene.addMassiveInstanceBatch(rowDesc, row).isOk());
+        CYVEYL_CHECK(scene.addInstance({mReused, {0.0, 0.0, 1200.0}, {}, {1, 1, 1}, matBox}).hasValue());
+        CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
+        scene.clear();
+
+        // --- 4. A streamed mesh in a batch: after its pages changed, the batch draws the same
+        //        meshlets as a batch created on the final mesh.
+        cyprisme::CookSettings pagedCfg = cookCfg;
+        pagedCfg.targetPageSizeBytes = 8u * 1024u;
+        auto paged = cyprisme::cookMesh(makeSphere(75.0f, 32, 48), pagedCfg).takeValue().asset;
+        const auto pagedBytes = cyprisme::writeCyprismeToMemory(paged).takeValue();
+        const cyprisme::ByteSpan pagedSpan{pagedBytes.data(), pagedBytes.size()};
+        cyprisme::ReadOptions rootOnly{};
+        rootOnly.loadAllPages = false;
+        rootOnly.loadRootPageOnly = true;
+        const auto pagedRoot = cyprisme::readCyprismeFromMemory(pagedSpan, rootOnly).takeValue();
+        const auto pagedFull = cyprisme::readCyprismeFromMemory(pagedSpan).takeValue();
+        CYVEYL_CHECK(pagedFull.pages.size() >= 2u && pagedRoot.pages.size() == 1u);
+
+        std::vector<scene::CompactInstanceData> balls(6u);
+        for (u32 i = 0u; i < 6u; ++i) {
+            balls[i].posOffset = {0.0f, (static_cast<f32>(i) - 2.5f) * 190.0f, 0.0f};
+            balls[i].scale = 1.0f;
+            balls[i].materialOverride = matBox;
+            balls[i].seed = i + 1u;
+        }
+        auto buildBallScene = [&](scene::GpuScene& s, const cyprisme::CyprismeAsset& first) {
+            auto mesh = s.uploadAsset(first, "PagedBall").takeValue();
+            (void)s.addMaterial(scene::MaterialBuilder{}.baseColor(0.3f, 0.3f, 0.3f).build());
+            const u32 mat = s.addMaterial(
+                scene::MaterialBuilder{}.baseColor(0.90f, 0.15f, 0.10f).roughness(0.5f).build());
+            scene::MassiveInstanceBatchDesc d{};
+            d.mesh = mesh;
+            d.materialIndex = mat;
+            d.maxDrawDistance = 6000.0f;
+            d.lod1Distance = 5000.0f;
+            d.debugName = "PagedBallRow";
+            for (auto& b : balls) {
+                b.materialOverride = mat;
+            }
+            CYVEYL_CHECK(s.addMassiveInstanceBatch(d, balls).isOk());
+            s.addLight(sun);
+            return mesh;
+        };
+        scene::GpuScene swapped(*device);
+        const auto mSwapped = buildBallScene(swapped, pagedRoot);
+        CYVEYL_CHECK(swapped.updateStreamedMesh(mSwapped, pagedFull, "PagedBallFull").isOk());
+        scene::GpuScene direct(*device);
+        (void)buildBallScene(direct, pagedFull);
+
+        cam.lookAt({-700.0, 0.0, 0.0}, {0.0, 0.0, 0.0});
+        renderer.resetTemporalHistory();
+        CYVEYL_CHECK(renderer.renderFrame(direct, cam, rt, rs).isOk());
+        CYVEYL_CHECK(renderer.renderFrame(direct, cam, rt, rs).isOk());
+        const auto imgDirect = readbackRgba8(*device, outTex, {kW, kH});
+        renderer.resetTemporalHistory();
+        CYVEYL_CHECK(renderer.renderFrame(swapped, cam, rt, rs).isOk());
+        CYVEYL_CHECK(renderer.renderFrame(swapped, cam, rt, rs).isOk());
+        const auto imgSwapped = readbackRgba8(*device, outTex, {kW, kH});
+        const double swapPsnr = computePsnr(imgDirect, imgSwapped);
+        CYVEYL_CHECK(computeStdDev(imgDirect) > 8.0);
+        CYVEYL_CHECK(swapPsnr > 45.0);
+
+        std::printf("[V06] Massive batches: raisedVisible=%u/%u rowVsRollback=%.2f dB | "
+                    "streamedSwapVsDirect=%.2f dB\n",
+                    rowStats.visibleInstances, kRowCount, rowPsnr, swapPsnr);
+        swapped.clear();
+        direct.clear();
     }
 
     // =========================================================================

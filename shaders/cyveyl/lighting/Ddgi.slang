@@ -73,7 +73,11 @@ void csDdgiTraceProbes(uint3 tid : SV_DispatchThreadID) {
                                        200.0 * kUnitsPerMetre, p.rtMeshes, p.rtInstances,
                                        p.materials);
     if (!hit.hit) {
-        float3 skyRad = evaluatePhysicalSkyWithClouds(rayDir, sky, (p.flags & 1u) != 0u, 0.0);
+        // No decorative sun disk: the sun reaches the probes as the directional light sampled at
+        // the ray hits below (the disk on top would count it twice), and a 2-degree disk hit by
+        // one ray out of a few dozen only makes the probes flicker.
+        float3 skyRad =
+            evaluatePhysicalSkyWithCloudsEx(rayDir, sky, (p.flags & 1u) != 0u, 0.0, false);
         p.rayBuffer[globalIdx] = float4(min(skyRad, float3(16.0)), 200.0 * kUnitsPerMetre);
         return;
     }
@@ -84,8 +88,9 @@ void csDdgiTraceProbes(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-    ResolvedSurfaceMaterial rm = resolveMaterialTextures(
-        p.materials[hit.materialIndex], hit.uv, hit.normal, hit.tangent, hit.bitangent, 2.0);
+    ResolvedSurfaceMaterial rm = resolveMaterialTexturesForView(
+        p.materials[hit.materialIndex], hit.uv, hit.normal, hit.tangent, hit.bitangent, 2.0,
+        -rayDir);
     GpuMaterial mat = rm.mat;
     float3 N = rm.normal;
     float3 albedo = mat.baseColorWeight.rgb * mat.baseColorWeight.w *

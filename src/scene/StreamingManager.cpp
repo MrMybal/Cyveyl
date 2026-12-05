@@ -1,6 +1,7 @@
 #include "debug/Trace.h"
 #include "cyveyl/scene/StreamingManager.h"
 
+#include "cyveyl/core/Log.h"
 #include "cyveyl/graph/RenderGraph.h"
 
 #include <algorithm>
@@ -30,6 +31,47 @@ struct DagCutParamsGpu {
 struct DagCutPushGpu {
     u64 paramsAddr = 0ull;
 };
+
+// A page that failed to load is asked again after 30 frames, then 60, 120... up to 1920.
+constexpr u64 kFirstRetryDelayFrames = 30ull;
+constexpr u32 kMaxRetryDelayShift = 6u;
+
+// The view cyprisme::selectDagCut needs, in the mesh's own space.
+struct MeshLocalView {
+    cyskalyr::Vec3 cameraLocal{};
+    f32 projectionScale = 1.0f;
+    f32 nearDistance = 5.0f;
+};
+
+MeshLocalView meshLocalView(const Camera& camera, const cyskalyr::DVec3& instanceWorldPos,
+                            const cyskalyr::Quat& instanceRotation,
+                            const cyskalyr::Vec3& instanceScale) noexcept {
+    // Camera position relative to the instance via double-precision LWC subtraction, then
+    // through the inverse rotation and scale of the instance.
+    const cyskalyr::Vec3 rel = cyskalyr::toCameraRelative(camera.worldPosition(), instanceWorldPos);
+    const cyskalyr::Quat q =
+        cyskalyr::normalizeOr(instanceRotation, cyskalyr::Quat::identity(), 1e-10f);
+    const cyskalyr::Vec3 unrotated = cyskalyr::rotate(cyskalyr::conjugate(q), rel);
+    const cyskalyr::Vec3 s{std::max(std::abs(instanceScale.x), 1e-8f),
+                           std::max(std::abs(instanceScale.y), 1e-8f),
+                           std::max(std::abs(instanceScale.z), 1e-8f)};
+    const f32 minScale = std::min({s.x, s.y, s.z});
+    const f32 maxScale = std::max({s.x, s.y, s.z});
+
+    MeshLocalView view{};
+    view.cameraLocal = {unrotated.x / instanceScale.x, unrotated.y / instanceScale.y,
+                        unrotated.z / instanceScale.z};
+    if (!(std::abs(instanceScale.x) > 1e-8f) || !(std::abs(instanceScale.y) > 1e-8f) ||
+        !(std::abs(instanceScale.z) > 1e-8f)) {
+        view.cameraLocal = unrotated; // degenerate scale: nothing sensible to divide by
+    }
+    // Error and distance scale together under a uniform scale, so the projected error is the one
+    // of the unscaled mesh. A non-uniform scale can stretch the error by maxScale while the
+    // distance only shrinks by minScale: over-estimate by their ratio (more detail, never less).
+    view.projectionScale = camera.projectionScale() * (maxScale / minScale);
+    view.nearDistance = camera.nearPlane() / maxScale;
+    return view;
+}
 
 } // namespace
 
@@ -95,21 +137,122 @@ void StreamingManager::shutdown() {
     }
     for (auto& e : entries_) {
         if (!e) continue;
-        e->asyncLoader.stopWorker();
-        // GPU-safe: a DagCutGpu dispatch may still be in flight.
-        for (rhi::BufferHandle* h : {&e->dagGroupsBuf, &e->residentMaskBuf, &e->outGroupsBuf,
-                                     &e->outCountBuf, &e->outReqFlagsBuf, &e->paramsBuf}) {
-            if (h->valid()) {
-                device_->retireBuffer(*h);
-            }
-            *h = {};
-        }
+        releaseEntry(*e);
     }
     entries_.clear();
     entryByMesh_.clear();
     device_->destroyPipeline(dagCutPipeline_);
     dagCutPipeline_ = {};
     device_ = nullptr;
+}
+
+void StreamingManager::releaseEntry(StreamedEntry& entry) {
+    entry.asyncLoader.stopWorker();
+    // GPU-safe: a DagCutGpu dispatch may still be in flight.
+    for (rhi::BufferHandle* h : {&entry.dagGroupsBuf, &entry.residentMaskBuf, &entry.outGroupsBuf,
+                                 &entry.outCountBuf, &entry.outReqFlagsBuf, &entry.paramsBuf}) {
+        if (h->valid()) {
+            device_->retireBuffer(*h);
+        }
+        *h = {};
+    }
+}
+
+void StreamingManager::removeEntryOfMeshIndex(u32 meshIndex) {
+    const auto it = entryByMesh_.find(meshIndex);
+    if (it == entryByMesh_.end()) {
+        return;
+    }
+    if (entries_[it->second]) {
+        releaseEntry(*entries_[it->second]);
+        entries_[it->second].reset(); // the slot stays: the other entries keep their index
+    }
+    entryByMesh_.erase(it);
+}
+
+void StreamingManager::unregisterStreamedMesh(MeshHandle mesh) {
+    if (device_ != nullptr && findEntry(mesh) != nullptr) {
+        removeEntryOfMeshIndex(mesh.index);
+    }
+}
+
+void StreamingManager::notePageFailure(StreamedEntry& entry, u32 pageIndex, const std::string& why,
+                                       u64 frameIndex) {
+    PageFailure& failure = entry.failedPages[pageIndex];
+    if (failure.failures == 0u) {
+        cyveyl::detail::log(LogLevel::Warning,
+                            "Streaming: page %u of mesh %u failed to load (%s); it is asked again "
+                            "after a growing delay",
+                            pageIndex, entry.mesh.index, why.c_str());
+    }
+    const u32 shift = std::min(failure.failures, kMaxRetryDelayShift);
+    failure.retryFrame = frameIndex + (kFirstRetryDelayFrames << shift);
+    ++failure.failures;
+    ++entry.lastStats.failedPageLoads;
+}
+
+void StreamingManager::dropPagesInBackoff(const StreamedEntry& entry, std::vector<u32>& pages,
+                                          u64 frameIndex) {
+    if (entry.failedPages.empty()) {
+        return;
+    }
+    // Planning a page that is not going to be loaded would evict others to make room for it.
+    std::erase_if(pages, [&](u32 pageIndex) {
+        const auto it = entry.failedPages.find(pageIndex);
+        return it != entry.failedPages.end() && frameIndex < it->second.retryFrame;
+    });
+}
+
+u32 StreamingManager::installCompletions(StreamedEntry& entry, u64 frameIndex,
+                                         std::unordered_set<u32>* outstanding,
+                                         std::string* firstError) {
+    std::vector<cyprisme::PageLoadCompletion> done;
+    entry.asyncLoader.pollCompletions(done);
+    u32 installed = 0u;
+    for (auto& comp : done) {
+        entry.pagesInFlight.erase(comp.pageIndex);
+        if (outstanding != nullptr) {
+            outstanding->erase(comp.pageIndex);
+        }
+        if (!comp.status.isOk()) {
+            notePageFailure(entry, comp.pageIndex, comp.status.message, frameIndex);
+            if (firstError != nullptr && firstError->empty()) {
+                *firstError =
+                    "page " + std::to_string(comp.pageIndex) + ": " + comp.status.message;
+            }
+            continue;
+        }
+        entry.failedPages.erase(comp.pageIndex);
+        const cyprisme::StreamingPageDesc* desc = entry.asset.findPageDesc(comp.pageIndex);
+        if (entry.asset.findResidentPage(comp.pageIndex) == nullptr) {
+            entry.asset.pages.push_back(std::move(comp.page));
+        }
+        entry.streamer.markPageLoaded(comp.pageIndex, desc != nullptr ? desc->uncompressedSize : 0ull,
+                                      frameIndex);
+        ++installed;
+    }
+    return installed;
+}
+
+void StreamingManager::refreshStats(const StreamedEntry& entry, const GpuScene& scene,
+                                    u64 frameIndex) const {
+    const auto ringStats = device_->stagingRingStats();
+    StreamingStats& s = entry.lastStats;
+    s.totalPages = static_cast<u32>(entry.asset.pageTable.size());
+    s.residentPages = static_cast<u32>(entry.asset.pages.size());
+    s.residentBytes = entry.streamer.residentBytes();
+    s.budgetBytes = entry.streamer.budgetBytes();
+    s.inFlightDecodeJobs = static_cast<u32>(entry.pagesInFlight.size());
+    s.inFlightGpuTransfers = scene.pendingAsyncUploadCount();
+    s.transferQueueSubmissions = ringStats.uploadSubmissions;
+    s.stagingRingUploadedBytes = ringStats.totalUploadedBytes;
+    s.rootPagePinned = entry.streamer.isPageResident(0u);
+    s.pagesInBackoff = 0u;
+    for (const auto& [pageIndex, failure] : entry.failedPages) {
+        if (frameIndex < failure.retryFrame) {
+            ++s.pagesInBackoff;
+        }
+    }
 }
 
 StreamingManager::StreamedEntry* StreamingManager::findEntry(MeshHandle mesh) noexcept {
@@ -141,7 +284,8 @@ void StreamingManager::pollGpuDagCut(const StreamedEntry& entry) const noexcept 
 }
 
 Status StreamingManager::applyPlanSync(StreamedEntry& entry, const cyprisme::StreamPlan& plan,
-                                       u64 frameIndex) {
+                                       u64 frameIndex, u32& outLoaded) {
+    outLoaded = 0u;
     // 1. In-memory bytes or memory-mapped file: Cyprisme's synchronous helper.
     cyprisme::ByteSpan fileBytes{entry.serializedBytes.data(), entry.serializedBytes.size()};
     if (fileBytes.size() == 0u) {
@@ -151,11 +295,30 @@ Status StreamingManager::applyPlanSync(StreamedEntry& entry, const cyprisme::Str
         }
     }
     if (fileBytes.size() > 0u) {
-        const cyprisme::Status applySt =
-            entry.streamer.applyPlanFromMemory(fileBytes, entry.asset, plan, frameIndex);
-        if (!applySt.isOk()) {
+        // The evictions, then one page at a time (the order of applyPlanFromMemory): a page that
+        // fails is recorded and neither hides the pages after it nor the evictions already done.
+        cyprisme::StreamPlan step{};
+        step.pagesToEvict = plan.pagesToEvict;
+        (void)entry.streamer.applyPlanFromMemory(fileBytes, entry.asset, step, frameIndex);
+        step.pagesToEvict.clear();
+        std::string firstFailure;
+        for (const u32 loadIdx : plan.pagesToLoad) {
+            step.pagesToLoad.assign(1u, loadIdx);
+            const cyprisme::Status loadSt =
+                entry.streamer.applyPlanFromMemory(fileBytes, entry.asset, step, frameIndex);
+            if (loadSt.isOk()) {
+                entry.failedPages.erase(loadIdx);
+                ++outLoaded;
+                continue;
+            }
+            notePageFailure(entry, loadIdx, loadSt.message, frameIndex);
+            if (firstFailure.empty()) {
+                firstFailure = "page " + std::to_string(loadIdx) + ": " + loadSt.message;
+            }
+        }
+        if (!firstFailure.empty()) {
             return Status::error(StatusCode::IoError,
-                                 "PageStreamer::applyPlanFromMemory failed: " + applySt.message);
+                                 "PageStreamer::applyPlanFromMemory failed: " + firstFailure);
         }
         return Status::ok();
     }
@@ -168,7 +331,9 @@ Status StreamingManager::applyPlanSync(StreamedEntry& entry, const cyprisme::Str
     //    pages synchronously through the AsyncPageLoader (pumped on this thread).
     for (const u32 evictIdx : plan.pagesToEvict) {
         if (evictIdx == 0u) continue; // Root Page 0 is always pinned
-        entry.asyncLoader.cancelPending(evictIdx);
+        if (entry.asyncLoader.cancelPending(evictIdx)) {
+            entry.pagesInFlight.erase(evictIdx);
+        }
         entry.streamer.markPageEvicted(evictIdx);
         entry.asset.pages.erase(std::remove_if(entry.asset.pages.begin(), entry.asset.pages.end(),
                                                [evictIdx](const cyprisme::MeshletPageData& p) {
@@ -182,39 +347,19 @@ Status StreamingManager::applyPlanSync(StreamedEntry& entry, const cyprisme::Str
         cyprisme::PageLoadRequest req{};
         req.pageIndex = loadIdx;
         req.priority = 0xFFFFFFFFu; // synchronous request: ahead of background prefetches
-        (void)entry.asyncLoader.enqueue(req);
+        if (entry.asyncLoader.enqueue(req)) {
+            entry.pagesInFlight.insert(loadIdx);
+        }
         outstanding.insert(loadIdx);
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    std::vector<cyprisme::PageLoadCompletion> done;
     std::string firstError;
     while (!outstanding.empty()) {
         const bool pumped = entry.asyncLoader.pumpOne();
-        done.clear();
-        entry.asyncLoader.pollCompletions(done);
-        for (auto& comp : done) {
-            outstanding.erase(comp.pageIndex);
-            if (!comp.status.isOk()) {
-                if (firstError.empty()) {
-                    firstError = "page " + std::to_string(comp.pageIndex) + ": " +
-                                 comp.status.message;
-                }
-                continue;
-            }
-            u64 sz = 0ull;
-            for (const auto& pd : entry.asset.pageTable) {
-                if (pd.pageIndex == comp.pageIndex) {
-                    sz = pd.uncompressedSize;
-                    break;
-                }
-            }
-            if (entry.asset.findResidentPage(comp.pageIndex) == nullptr) {
-                entry.asset.pages.push_back(std::move(comp.page));
-            }
-            entry.streamer.markPageLoaded(comp.pageIndex, sz, frameIndex);
-        }
+        outLoaded += installCompletions(entry, frameIndex, &outstanding, &firstError);
         if (outstanding.empty()) break;
         if (std::chrono::steady_clock::now() > deadline) {
+            // The pages still decoding are installed by a later update (installCompletions).
             return Status::error(StatusCode::IoError,
                                  "Timed out decoding streamed pages through the I/O backend");
         }
@@ -257,30 +402,37 @@ Status StreamingManager::finishRegisterEntry(GpuScene& scene, std::unique_ptr<St
     const u64 groupCount = std::max<u64>(1ull, entry->asset.dagGroups.size());
     const u64 pageCount = std::max<u64>(1ull, entry->asset.pageTable.size());
 
+    // A failed registration leaves nothing behind: the decoding started above is stopped and the
+    // buffers created so far are released.
+    auto fail = [&](const Status& why) {
+        releaseEntry(*entry);
+        return why;
+    };
+
     Status st = makeBuf(groupCount * sizeof(cyprisme::gpu::GpuClusterGroup),
                         rhi::MemoryUsage::GpuOnly, "Cyveyl.DagGroups", entry->dagGroupsBuf);
-    if (!st.isOk()) return st;
+    if (!st.isOk()) return fail(st);
     if (!entry->asset.dagGroups.empty()) {
         st = device_->uploadBuffer(entry->dagGroupsBuf, entry->asset.dagGroups.data(),
                                    entry->asset.dagGroups.size() *
                                        sizeof(cyprisme::gpu::GpuClusterGroup));
-        if (!st.isOk()) return st;
+        if (!st.isOk()) return fail(st);
     }
 
     st = makeBuf(pageCount * sizeof(u32), rhi::MemoryUsage::CpuToGpu, "Cyveyl.ResidentPageMask",
                  entry->residentMaskBuf);
-    if (!st.isOk()) return st;
+    if (!st.isOk()) return fail(st);
     st = makeBuf(std::max<u64>(64ull, entry->asset.dagNodes.size()) * sizeof(u32),
                  rhi::MemoryUsage::GpuToCpu, "Cyveyl.DagCutOutGroups", entry->outGroupsBuf);
-    if (!st.isOk()) return st;
+    if (!st.isOk()) return fail(st);
     st = makeBuf(16ull, rhi::MemoryUsage::GpuToCpu, "Cyveyl.DagCutOutCount", entry->outCountBuf);
-    if (!st.isOk()) return st;
+    if (!st.isOk()) return fail(st);
     st = makeBuf(pageCount * sizeof(u32), rhi::MemoryUsage::GpuToCpu, "Cyveyl.DagCutReqPages",
                  entry->outReqFlagsBuf);
-    if (!st.isOk()) return st;
+    if (!st.isOk()) return fail(st);
     st = makeBuf(sizeof(DagCutParamsGpu), rhi::MemoryUsage::CpuToGpu, "Cyveyl.DagCutParams",
                  entry->paramsBuf);
-    if (!st.isOk()) return st;
+    if (!st.isOk()) return fail(st);
 
     entry->lastStats.totalPages = static_cast<u32>(entry->asset.pageTable.size());
     entry->lastStats.residentPages = static_cast<u32>(entry->asset.pages.size());
@@ -289,9 +441,16 @@ Status StreamingManager::finishRegisterEntry(GpuScene& scene, std::unique_ptr<St
     entry->lastStats.rootPagePinned = entry->streamer.isPageResident(0u);
 
     const MeshHandle mesh = entry->mesh;
+    // Registered before (or a previous mesh of this slot): release that entry, its decoding
+    // thread and buffers, instead of leaving it unreachable until shutdown().
+    removeEntryOfMeshIndex(mesh.index);
     entryByMesh_[mesh.index] = entries_.size();
     entries_.push_back(std::move(entry));
-    return scene.updateStreamedMesh(mesh, entries_.back()->asset, "StreamedRootInit");
+    st = scene.updateStreamedMesh(mesh, entries_.back()->asset, "StreamedRootInit");
+    if (!st.isOk()) {
+        removeEntryOfMeshIndex(mesh.index);
+    }
+    return st;
 }
 
 Status StreamingManager::registerStreamedMesh(GpuScene& scene, MeshHandle mesh,
@@ -350,15 +509,27 @@ Status StreamingManager::updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
                                              const cyskalyr::DVec3& instanceWorldPos,
                                              const Camera& camera, u64 frameIndex,
                                              f32 maxErrorPixels) {
+    return updateMeshStreaming(scene, mesh, instanceWorldPos, cyskalyr::Quat::identity(),
+                               cyskalyr::Vec3{1.0f, 1.0f, 1.0f}, camera, frameIndex,
+                               maxErrorPixels);
+}
+
+Status StreamingManager::updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
+                                             const cyskalyr::DVec3& instanceWorldPos,
+                                             const cyskalyr::Quat& instanceRotation,
+                                             const cyskalyr::Vec3& instanceScale,
+                                             const Camera& camera, u64 frameIndex,
+                                             f32 maxErrorPixels) {
     CYVEYL_TRACE_SCOPE("Cyveyl.StreamingManager.updateMeshStreaming");
     auto* entry = findEntry(mesh);
     if (entry == nullptr || device_ == nullptr) {
         return Status::error(StatusCode::NotFound, "Streamed mesh not registered");
     }
 
-    // Camera position in mesh-local space via double-precision LWC subtraction
-    const cyskalyr::Vec3 camLocal =
-        cyskalyr::toCameraRelative(camera.worldPosition(), instanceWorldPos);
+    // Camera position in mesh-local space (double-precision LWC subtraction inside)
+    const MeshLocalView localView =
+        meshLocalView(camera, instanceWorldPos, instanceRotation, instanceScale);
+    const cyskalyr::Vec3 camLocal = localView.cameraLocal;
 
     // 1. GPU DagCutGpu.slang compute selection (validates the GPU DAG cut + feedback path).
     //    Never waited on: the previous dispatch is polled and a new one is only issued once its
@@ -384,9 +555,9 @@ Status StreamingManager::updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
         dp.outSelectedGroupIdsAddr = device_->getBufferDeviceAddress(entry->outGroupsBuf);
         dp.outSelectedCountAddr = device_->getBufferDeviceAddress(entry->outCountBuf);
         dp.outRequestedPageFlagsAddr = device_->getBufferDeviceAddress(entry->outReqFlagsBuf);
-        dp.cameraLocalAndScale = {camLocal.x, camLocal.y, camLocal.z, camera.projectionScale()};
+        dp.cameraLocalAndScale = {camLocal.x, camLocal.y, camLocal.z, localView.projectionScale};
         dp.maxErrorPixels = maxErrorPixels;
-        dp.nearDistance = camera.nearPlane();
+        dp.nearDistance = localView.nearDistance;
         dp.dagNodeCount = static_cast<u32>(entry->asset.dagNodes.size());
         dp.pageCount = pageCount;
         upSt = device_->uploadBuffer(entry->paramsBuf, &dp, sizeof(dp));
@@ -454,12 +625,20 @@ Status StreamingManager::updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
         }
     }
 
+    // Pages decoded in the background since the last update (asynchronous updates of this mesh,
+    // or a synchronous load that timed out): take them before planning.
+    const u32 lateInstalled = installCompletions(*entry, frameIndex);
+    if (lateInstalled > 0u) {
+        entry->lastStats.totalLoads += lateInstalled;
+        entry->gpuUploadPending = true;
+    }
+
     // 2. Run zero-allocation cyprisme::selectDagCut + PageStreamer LRU plan under strict VRAM budget
     cyprisme::DagViewParams view{};
     view.cameraLocalPos = camLocal;
-    view.projectionScale = camera.projectionScale();
+    view.projectionScale = localView.projectionScale;
     view.maxErrorPixels = maxErrorPixels;
-    view.nearDistance = camera.nearPlane();
+    view.nearDistance = localView.nearDistance;
     view.residentPageMask = entry->streamer.residencyMask().data();
     view.residentPageMaskSize = static_cast<u32>(entry->streamer.residencyMask().size());
 
@@ -475,22 +654,29 @@ Status StreamingManager::updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
         }
     }
 
+    dropPagesInBackoff(*entry, requestedPages, frameIndex);
+
     const cyprisme::StreamPlan plan =
         entry->streamer.planFrame(entry->asset, requestedPages, frameIndex);
 
+    Status applySt = Status::ok();
     if (!plan.pagesToEvict.empty() || !plan.pagesToLoad.empty()) {
         // File-registered meshes have no serialized bytes: go through the mapped file / backend.
-        Status applySt = applyPlanSync(*entry, plan, frameIndex);
-        if (!applySt.isOk()) {
-            return applySt;
-        }
-        entry->lastStats.totalLoads += static_cast<u32>(plan.pagesToLoad.size());
+        u32 loaded = 0u;
+        applySt = applyPlanSync(*entry, plan, frameIndex, loaded);
+        entry->lastStats.totalLoads += loaded;
         entry->lastStats.totalEvictions += static_cast<u32>(plan.pagesToEvict.size());
+        // Even a plan that failed half-way changed entry.asset and the streamer (evictions, the
+        // pages before the failing one): the GPU streams and the cut have to follow them.
+        entry->gpuUploadPending = true;
+    }
 
+    if (entry->gpuUploadPending) {
         Status upSt = scene.updateStreamedMesh(mesh, entry->asset, "StreamedMeshUpdated");
         if (!upSt.isOk()) {
-            return upSt;
+            return upSt; // gpuUploadPending stays set: the next update uploads again
         }
+        entry->gpuUploadPending = false;
 
         // Re-select crack-free cut with updated residency mask
         view.residentPageMask = entry->streamer.residencyMask().data();
@@ -501,21 +687,24 @@ Status StreamingManager::updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
 
     scene.setMeshActiveCut(mesh, entry->scratch.selectedClusters);
 
-    entry->lastStats.totalPages = static_cast<u32>(entry->asset.pageTable.size());
-    entry->lastStats.residentPages = static_cast<u32>(entry->asset.pages.size());
-    entry->lastStats.residentBytes = entry->streamer.residentBytes();
-    entry->lastStats.budgetBytes = entry->streamer.budgetBytes();
     entry->lastStats.selectedClusters = static_cast<u32>(entry->scratch.selectedClusters.size());
-    entry->lastStats.inFlightGpuTransfers = scene.pendingAsyncUploadCount();
-    entry->lastStats.rootPagePinned = entry->streamer.isPageResident(0u);
-    const auto ringStats = device_->stagingRingStats();
-    entry->lastStats.transferQueueSubmissions = ringStats.uploadSubmissions;
-    entry->lastStats.stagingRingUploadedBytes = ringStats.totalUploadedBytes;
-    return Status::ok();
+    refreshStats(*entry, scene, frameIndex);
+    return applySt;
 }
 
 Status StreamingManager::updateMeshStreamingAsync(GpuScene& scene, MeshHandle mesh,
                                                   const cyskalyr::DVec3& instanceWorldPos,
+                                                  const Camera& camera, u64 frameIndex,
+                                                  f32 maxErrorPixels) {
+    return updateMeshStreamingAsync(scene, mesh, instanceWorldPos, cyskalyr::Quat::identity(),
+                                    cyskalyr::Vec3{1.0f, 1.0f, 1.0f}, camera, frameIndex,
+                                    maxErrorPixels);
+}
+
+Status StreamingManager::updateMeshStreamingAsync(GpuScene& scene, MeshHandle mesh,
+                                                  const cyskalyr::DVec3& instanceWorldPos,
+                                                  const cyskalyr::Quat& instanceRotation,
+                                                  const cyskalyr::Vec3& instanceScale,
                                                   const Camera& camera, u64 frameIndex,
                                                   f32 maxErrorPixels) {
     CYVEYL_TRACE_SCOPE("Cyveyl.StreamingManager.updateMeshStreamingAsync");
@@ -528,20 +717,20 @@ Status StreamingManager::updateMeshStreamingAsync(GpuScene& scene, MeshHandle me
     (void)scene.pollAsyncMeshUploads();
 
     // 2. Non-blocking poll: install pages decoded by cyprisme::AsyncPageLoader background worker
-    const u32 newlyInstalled =
-        entry->asyncLoader.applyCompletions(entry->streamer, entry->asset, frameIndex);
+    //    (a page that failed is recorded and held back, see notePageFailure)
+    const u32 newlyInstalled = installCompletions(*entry, frameIndex);
     entry->lastStats.asyncWorkerLoads += newlyInstalled;
     entry->lastStats.totalLoads += newlyInstalled;
 
-    // 3. Evaluate crack-free DAG cut in mesh-local space via double-precision LWC subtraction
-    const cyskalyr::Vec3 camLocal =
-        cyskalyr::toCameraRelative(camera.worldPosition(), instanceWorldPos);
+    // 3. Evaluate crack-free DAG cut in mesh-local space (double-precision LWC subtraction inside)
+    const MeshLocalView localView =
+        meshLocalView(camera, instanceWorldPos, instanceRotation, instanceScale);
 
     cyprisme::DagViewParams view{};
-    view.cameraLocalPos = camLocal;
-    view.projectionScale = camera.projectionScale();
+    view.cameraLocalPos = localView.cameraLocal;
+    view.projectionScale = localView.projectionScale;
     view.maxErrorPixels = maxErrorPixels;
-    view.nearDistance = camera.nearPlane();
+    view.nearDistance = localView.nearDistance;
     view.residentPageMask = entry->streamer.residencyMask().data();
     view.residentPageMaskSize = static_cast<u32>(entry->streamer.residencyMask().size());
 
@@ -556,6 +745,8 @@ Status StreamingManager::updateMeshStreamingAsync(GpuScene& scene, MeshHandle me
         }
     }
 
+    dropPagesInBackoff(*entry, requestedPages, frameIndex);
+
     // 4. Plan LRU evictions & background page loads strictly within VRAM byte budget
     const cyprisme::StreamPlan plan =
         entry->streamer.planFrame(entry->asset, requestedPages, frameIndex);
@@ -564,7 +755,9 @@ Status StreamingManager::updateMeshStreamingAsync(GpuScene& scene, MeshHandle me
     if (!plan.pagesToEvict.empty()) {
         for (const u32 evictIdx : plan.pagesToEvict) {
             if (evictIdx == 0u) continue; // Root Page 0 is always pinned
-            entry->asyncLoader.cancelPending(evictIdx);
+            if (entry->asyncLoader.cancelPending(evictIdx)) {
+                entry->pagesInFlight.erase(evictIdx);
+            }
             entry->streamer.markPageEvicted(evictIdx);
             entry->asset.pages.erase(
                 std::remove_if(entry->asset.pages.begin(), entry->asset.pages.end(),
@@ -584,16 +777,20 @@ Status StreamingManager::updateMeshStreamingAsync(GpuScene& scene, MeshHandle me
         req.pageIndex = loadIdx;
         req.priority = priority > 0u ? priority-- : 0u;
         req.skipShadingAttributes = false;
-        (void)entry->asyncLoader.enqueue(req);
+        if (entry->asyncLoader.enqueue(req)) {
+            entry->pagesInFlight.insert(loadIdx);
+        }
     }
 
     // 5. If resident pages changed, launch a 100% asynchronous Transfer-queue staging ring upload!
-    if (residencyChanged) {
+    entry->gpuUploadPending = entry->gpuUploadPending || residencyChanged;
+    if (entry->gpuUploadPending) {
         auto upRes =
             scene.beginAsyncStreamedMeshUpload(mesh, entry->asset, "StreamedMeshAsyncTransfer");
         if (!upRes) {
-            return upRes.status();
+            return upRes.status(); // gpuUploadPending stays set: the next update uploads again
         }
+        entry->gpuUploadPending = false;
         // Re-select crack-free cut matching updated residency mask
         view.residentPageMask = entry->streamer.residencyMask().data();
         view.residentPageMaskSize = static_cast<u32>(entry->streamer.residencyMask().size());
@@ -603,17 +800,8 @@ Status StreamingManager::updateMeshStreamingAsync(GpuScene& scene, MeshHandle me
 
     scene.setMeshActiveCut(mesh, entry->scratch.selectedClusters);
 
-    const auto ringStats = device_->stagingRingStats();
-    entry->lastStats.totalPages = static_cast<u32>(entry->asset.pageTable.size());
-    entry->lastStats.residentPages = static_cast<u32>(entry->asset.pages.size());
-    entry->lastStats.residentBytes = entry->streamer.residentBytes();
-    entry->lastStats.budgetBytes = entry->streamer.budgetBytes();
     entry->lastStats.selectedClusters = static_cast<u32>(entry->scratch.selectedClusters.size());
-    entry->lastStats.inFlightDecodeJobs = static_cast<u32>(entry->asyncLoader.pendingCount());
-    entry->lastStats.inFlightGpuTransfers = scene.pendingAsyncUploadCount();
-    entry->lastStats.transferQueueSubmissions = ringStats.uploadSubmissions;
-    entry->lastStats.stagingRingUploadedBytes = ringStats.totalUploadedBytes;
-    entry->lastStats.rootPagePinned = entry->streamer.isPageResident(0u);
+    refreshStats(*entry, scene, frameIndex);
     return Status::ok();
 }
 
@@ -627,30 +815,29 @@ Status StreamingManager::waitForAsyncStreamingIdle(GpuScene& scene, MeshHandle m
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(maxWaitMs);
     while (std::chrono::steady_clock::now() < deadline) {
-        const u32 installed =
-            entry->asyncLoader.applyCompletions(entry->streamer, entry->asset, frameIndex);
+        const u32 installed = installCompletions(*entry, frameIndex);
         if (installed > 0u) {
             entry->lastStats.asyncWorkerLoads += installed;
             entry->lastStats.totalLoads += installed;
+            entry->gpuUploadPending = true;
+        }
+        if (entry->gpuUploadPending) {
             auto upRes =
                 scene.beginAsyncStreamedMeshUpload(mesh, entry->asset, "StreamedMeshAsyncFlush");
             if (!upRes) {
                 return upRes.status();
             }
+            entry->gpuUploadPending = false;
         }
         (void)scene.pollAsyncMeshUploads();
-        if (entry->asyncLoader.pendingCount() == 0u && scene.pendingAsyncUploadCount() == 0u) {
+        // pagesInFlight, not asyncLoader.pendingCount(): a page being decoded has left the queue
+        // and is not idle yet.
+        if (entry->pagesInFlight.empty() && scene.pendingAsyncUploadCount() == 0u) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    const auto ringStats = device_->stagingRingStats();
-    entry->lastStats.residentPages = static_cast<u32>(entry->asset.pages.size());
-    entry->lastStats.residentBytes = entry->streamer.residentBytes();
-    entry->lastStats.inFlightDecodeJobs = static_cast<u32>(entry->asyncLoader.pendingCount());
-    entry->lastStats.inFlightGpuTransfers = scene.pendingAsyncUploadCount();
-    entry->lastStats.transferQueueSubmissions = ringStats.uploadSubmissions;
-    entry->lastStats.stagingRingUploadedBytes = ringStats.totalUploadedBytes;
+    refreshStats(*entry, scene, frameIndex);
     return Status::ok();
 }
 

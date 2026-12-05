@@ -1,6 +1,8 @@
 #include "debug/Trace.h"
 #include "cyveyl/scene/TextureManager.h"
 
+#include "cyveyl/core/Log.h"
+
 #include <cyskalyr/core/Math.h>
 #include <cyskalyr/extra/Half.h>
 
@@ -9,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <locale>
 #include <sstream>
 
 namespace cyveyl::scene {
@@ -641,6 +644,7 @@ void TextureManager::requestTargetTopMip(TextureAssetHandle handle, u32 targetTo
     }
     t.requestedTopMip = std::min(targetTopMip, t.pinnedTailTopMip);
     t.lastUsedFrame = frameIndex;
+    t.demotionDeferred = false; // an explicit request is applied as it is
 }
 
 u32 TextureManager::applyGpuMipFeedback(std::span<const u32> minMipPerBindlessSlot,
@@ -656,10 +660,30 @@ u32 TextureManager::applyGpuMipFeedback(std::span<const u32> minMipPerBindlessSl
         if (t.bindlessSampledIndex < minMipPerBindlessSlot.size()) {
             const u32 reqMip = minMipPerBindlessSlot[t.bindlessSampledIndex];
             if (reqMip != 0xFFFFFFFFu) {
-                t.requestedTopMip = std::min(reqMip, t.pinnedTailTopMip);
+                const u32 wanted = std::min(reqMip, t.pinnedTailTopMip);
+                if (wanted <= t.currentTopMip) {
+                    t.requestedTopMip = wanted;
+                    t.demotionDeferred = false;
+                } else if (!t.demotionDeferred) {
+                    // The feedback of one frame is noisy (camera cuts, a surface crossing a mip
+                    // boundary): drop the finer mips only if it keeps asking for less.
+                    t.requestedTopMip = wanted;
+                    t.demotionDeferred = true;
+                    t.demotionFrame = frameIndex + config_.hysteresisFrames;
+                } else {
+                    t.requestedTopMip = std::min(t.requestedTopMip, wanted);
+                }
                 t.lastUsedFrame = frameIndex;
                 ++touched;
             }
+        } else if (!feedbackSpanWarned_ && !minMipPerBindlessSlot.empty()) {
+            feedbackSpanWarned_ = true;
+            cyveyl::detail::log(LogLevel::Warning,
+                                "TextureManager: streamable texture '%s' uses bindless slot %u, "
+                                "beyond the %zu slots of the mip feedback: it stays at its "
+                                "current mips",
+                                t.debugName.c_str(), t.bindlessSampledIndex,
+                                minMipPerBindlessSlot.size());
         }
     }
     return touched;
@@ -690,9 +714,13 @@ Result<u32> TextureManager::updateMipStreaming(u64 frameIndex) {
             continue;
         }
         if (t.requestedTopMip > t.currentTopMip) {
+            if (t.demotionDeferred && frameIndex < t.demotionFrame) {
+                continue; // feedback-driven: wait for the hysteresis (applyGpuMipFeedback)
+            }
             const u64 oldBytes = t.residentBytes;
             Status st = rebuildTextureAtTopMip(t, t.requestedTopMip);
             if (!st.isOk()) return st;
+            t.demotionDeferred = false;
             currentStreamBytes = (currentStreamBytes - oldBytes) + t.residentBytes;
             ++totalEvictions_;
             ++updates;
@@ -726,6 +754,11 @@ Result<u32> TextureManager::updateMipStreaming(u64 frameIndex) {
                 if (j == idx || !textures_[j].streamable) {
                     continue;
                 }
+                // A texture requested (or promoted) this frame or the few before is in use:
+                // evicting it would only make the two textures swap their mips every frame.
+                if (textures_[j].lastUsedFrame + config_.hysteresisFrames >= frameIndex) {
+                    continue;
+                }
                 if (textures_[j].currentTopMip < textures_[j].pinnedTailTopMip &&
                     textures_[j].lastUsedFrame < oldestFrame) {
                     oldestFrame = textures_[j].lastUsedFrame;
@@ -740,6 +773,7 @@ Result<u32> TextureManager::updateMipStreaming(u64 frameIndex) {
             Status evSt = rebuildTextureAtTopMip(v, v.pinnedTailTopMip);
             if (!evSt.isOk()) return evSt;
             v.requestedTopMip = v.pinnedTailTopMip;
+            v.demotionDeferred = false;
             currentStreamBytes = (currentStreamBytes - vOld) + v.residentBytes;
             ++totalEvictions_;
             ++updates;
@@ -751,9 +785,18 @@ Result<u32> TextureManager::updateMipStreaming(u64 frameIndex) {
         if (updates >= config_.maxUpdatesPerFrame) {
             break;
         }
-        if (currentStreamBytes + deltaBytes <= config_.budgetBytes) {
+        // No room for the mip asked for: take the finest one that fits rather than nothing. The
+        // request stands, so the rest follows when room appears.
+        u32 targetTopMip = t.requestedTopMip;
+        while (targetTopMip < t.currentTopMip &&
+               (currentStreamBytes - t.residentBytes) +
+                       computeBytesFromTopMip(t.source, targetTopMip) >
+                   config_.budgetBytes) {
+            ++targetTopMip;
+        }
+        if (targetTopMip < t.currentTopMip) {
             const u64 oldBytes = t.residentBytes;
-            Status prSt = rebuildTextureAtTopMip(t, t.requestedTopMip);
+            Status prSt = rebuildTextureAtTopMip(t, targetTopMip);
             if (!prSt.isOk()) return prSt;
             t.lastUsedFrame = std::max(t.lastUsedFrame, frameIndex);
             currentStreamBytes = (currentStreamBytes - oldBytes) + t.residentBytes;
@@ -966,6 +1009,7 @@ Result<HdrImageData> TextureManager::parseRadianceHdr(std::span<const u8> bytes)
     u32 h = 0u;
     {
         std::istringstream ls(line);
+        ls.imbue(std::locale::classic()); // not the host's global locale (digit grouping)
         std::string tokY, tokX;
         if (!(ls >> tokY >> h >> tokX >> w) || (tokY != "-Y" && tokY != "+Y") || tokX != "+X") {
             return Result<HdrImageData>::error(
@@ -976,6 +1020,16 @@ Result<HdrImageData> TextureManager::parseRadianceHdr(std::span<const u8> bytes)
     if (w == 0u || h == 0u || w > 16384u || h > 8192u) {
         return Result<HdrImageData>::error(StatusCode::InvalidArgument,
                                            "Invalid Radiance HDR dimensions");
+    }
+
+    // The header alone must not size the allocation (up to 2 GiB for a few bytes of file): every
+    // scanline takes at least 4 bytes per pixel flat, or 4 bytes + 2 bytes per run of at most 127
+    // pixels in each of the 4 channels when run-length encoded.
+    const usize minRowBytes =
+        std::min(static_cast<usize>(w) * 4u, 4u + 8u * ((static_cast<usize>(w) + 126u) / 127u));
+    if ((bytes.size() - pos) / minRowBytes < h) {
+        return Result<HdrImageData>::error(StatusCode::InvalidArgument,
+                                           "Truncated Radiance HDR pixel data");
     }
 
     HdrImageData out{};
@@ -1056,6 +1110,7 @@ Result<std::vector<u8>> TextureManager::writeRadianceHdrToMemory(const HdrImageD
                                               "Invalid HdrImageData for writing");
     }
     std::ostringstream hdr;
+    hdr.imbue(std::locale::classic()); // no digit grouping in the resolution
     hdr << "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y " << img.height << " +X " << img.width
         << "\n";
     const std::string headerStr = hdr.str();
@@ -1063,9 +1118,11 @@ Result<std::vector<u8>> TextureManager::writeRadianceHdrToMemory(const HdrImageD
     std::vector<u8> out(headerStr.size() + pixelBytes);
     std::memcpy(out.data(), headerStr.data(), headerStr.size());
     u8* dst = out.data() + headerStr.size();
-    for (u32 i = 0u; i < img.width * img.height; ++i) {
+    // usize: width * height wraps in 32 bits from 65536 x 65536
+    const usize pixelCount = static_cast<usize>(img.width) * img.height;
+    for (usize i = 0u; i < pixelCount; ++i) {
         rgbToRgbe(img.rgba32f[i * 4u + 0u], img.rgba32f[i * 4u + 1u], img.rgba32f[i * 4u + 2u],
-                  dst + static_cast<usize>(i) * 4u);
+                  dst + i * 4u);
     }
     return out;
 }
@@ -1077,22 +1134,80 @@ Result<TextureAssetHandle> TextureManager::loadHdrEnvironmentFromMemory(
         return parsed.status();
     }
     const auto& img = parsed.value();
-    const usize pxCount = static_cast<usize>(img.width) * img.height;
-    std::vector<u8> rgba16f(pxCount * 8u);
-    for (usize i = 0u; i < pxCount; ++i) {
-        const u16 hR = f32ToF16(img.rgba32f[i * 4u + 0u]);
-        const u16 hG = f32ToF16(img.rgba32f[i * 4u + 1u]);
-        const u16 hB = f32ToF16(img.rgba32f[i * 4u + 2u]);
-        const u16 hA = f32ToF16(1.0f);
-        std::memcpy(rgba16f.data() + i * 8u + 0u, &hR, 2u);
-        std::memcpy(rgba16f.data() + i * 8u + 2u, &hG, 2u);
-        std::memcpy(rgba16f.data() + i * 8u + 4u, &hB, 2u);
-        std::memcpy(rgba16f.data() + i * 8u + 6u, &hA, 2u);
+
+    // Full mip chain, built here: the IBL prefilter reads the mip whose texel solid angle
+    // matches each of its samples (IblPrefilter.slang). With a single level every sample falls
+    // back to mip 0 and a small bright sun leaves blotches in the irradiance and specular maps.
+    // Each level is the average of the level above weighted by the solid angle of its rows
+    // (lat-long image: the rows shrink towards the poles), so the energy is preserved.
+    const u32 mipLevels = calcFullMipCount(img.width, img.height);
+    std::vector<std::vector<u8>> mipData(mipLevels);
+    usize totalBytes = 0u;
+    {
+        const f64 kPi = 3.14159265358979323846;
+        std::vector<f32> cur(img.rgba32f.begin(),
+                             img.rgba32f.begin() +
+                                 static_cast<std::ptrdiff_t>(static_cast<usize>(img.width) *
+                                                             img.height * 4u));
+        u32 w = img.width;
+        u32 h = img.height;
+        for (u32 level = 0u; level < mipLevels; ++level) {
+            const usize pxCount = static_cast<usize>(w) * h;
+            std::vector<u8>& rgba16f = mipData[level];
+            rgba16f.resize(pxCount * 8u);
+            for (usize i = 0u; i < pxCount; ++i) {
+                const u16 texel[4] = {f32ToF16(cur[i * 4u + 0u]), f32ToF16(cur[i * 4u + 1u]),
+                                      f32ToF16(cur[i * 4u + 2u]), f32ToF16(1.0f)};
+                std::memcpy(rgba16f.data() + i * 8u, texel, sizeof(texel));
+            }
+            totalBytes += rgba16f.size();
+            if (level + 1u == mipLevels) {
+                break;
+            }
+            const u32 nw = std::max(1u, w >> 1u);
+            const u32 nh = std::max(1u, h >> 1u);
+            std::vector<f32> next(static_cast<usize>(nw) * nh * 4u, 1.0f);
+            // Source rows / columns of a destination texel: its 2 children, or every remaining
+            // one on the last texel of an odd-sized level
+            auto srcEnd = [](u32 dst, u32 dstSize, u32 srcSize) {
+                return (dst + 1u == dstSize) ? srcSize : std::min(srcSize, 2u * dst + 2u);
+            };
+            for (u32 y = 0u; y < nh; ++y) {
+                const u32 y0 = std::min(2u * y, h - 1u);
+                const u32 y1 = srcEnd(y, nh, h);
+                for (u32 x = 0u; x < nw; ++x) {
+                    const u32 x0 = std::min(2u * x, w - 1u);
+                    const u32 x1 = srcEnd(x, nw, w);
+                    f64 sum[3] = {0.0, 0.0, 0.0};
+                    f64 weightSum = 0.0;
+                    for (u32 sy = y0; sy < y1; ++sy) {
+                        const f64 rowWeight =
+                            std::cos(kPi * static_cast<f64>(sy) / static_cast<f64>(h)) -
+                            std::cos(kPi * static_cast<f64>(sy + 1u) / static_cast<f64>(h));
+                        for (u32 sx = x0; sx < x1; ++sx) {
+                            const usize o = (static_cast<usize>(sy) * w + sx) * 4u;
+                            sum[0] += rowWeight * static_cast<f64>(cur[o + 0u]);
+                            sum[1] += rowWeight * static_cast<f64>(cur[o + 1u]);
+                            sum[2] += rowWeight * static_cast<f64>(cur[o + 2u]);
+                            weightSum += rowWeight;
+                        }
+                    }
+                    const usize o = (static_cast<usize>(y) * nw + x) * 4u;
+                    const f64 inv = weightSum > 0.0 ? 1.0 / weightSum : 0.0;
+                    next[o + 0u] = static_cast<f32>(sum[0] * inv);
+                    next[o + 1u] = static_cast<f32>(sum[1] * inv);
+                    next[o + 2u] = static_cast<f32>(sum[2] * inv);
+                }
+            }
+            cur = std::move(next);
+            w = nw;
+            h = nh;
+        }
     }
 
     rhi::TextureDesc td{};
     td.extent = {img.width, img.height, 1u};
-    td.mipLevels = 1u;
+    td.mipLevels = mipLevels;
     td.format = rhi::Format::RGBA16_FLOAT;
     td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst;
     td.debugName = std::string(debugName);
@@ -1100,11 +1215,13 @@ Result<TextureAssetHandle> TextureManager::loadHdrEnvironmentFromMemory(
     if (!texRes) {
         return texRes.status();
     }
-    rhi::TextureMipUpload up{};
-    up.mipLevel = 0u;
-    up.arrayLayer = 0u;
-    up.data = rgba16f;
-    Status upSt = device_.uploadTextureMips(texRes.value(), {&up, 1u});
+    std::vector<rhi::TextureMipUpload> uploads(mipLevels);
+    for (u32 level = 0u; level < mipLevels; ++level) {
+        uploads[level].mipLevel = level;
+        uploads[level].arrayLayer = 0u;
+        uploads[level].data = mipData[level];
+    }
+    Status upSt = device_.uploadTextureMips(texRes.value(), uploads);
     if (!upSt.isOk()) {
         device_.destroyTexture(texRes.value());
         return upSt;
@@ -1114,10 +1231,10 @@ Result<TextureAssetHandle> TextureManager::loadHdrEnvironmentFromMemory(
     mt.source.format = rhi::Format::RGBA16_FLOAT;
     mt.source.width = img.width;
     mt.source.height = img.height;
-    mt.source.mipLevels = 1u;
+    mt.source.mipLevels = mipLevels;
     mt.gpuTexture = texRes.value();
     mt.bindlessSampledIndex = device_.textureInfo(texRes.value()).value().bindlessSampledIndex;
-    mt.residentBytes = rgba16f.size();
+    mt.residentBytes = totalBytes;
     mt.streamable = false;
     mt.debugName = std::string(debugName);
 
@@ -1134,7 +1251,12 @@ Result<TextureAssetHandle> TextureManager::loadHdrEnvironmentFromFile(
         return Result<TextureAssetHandle>::error(StatusCode::IoError,
                                                  "Failed to open HDR file: " + path.string());
     }
-    const auto sz = static_cast<usize>(ifs.tellg());
+    const auto end = ifs.tellg();
+    if (end < 0) { // -1 on failure: not a size to allocate
+        return Result<TextureAssetHandle>::error(StatusCode::IoError,
+                                                 "Failed to size HDR file: " + path.string());
+    }
+    const auto sz = static_cast<usize>(end);
     ifs.seekg(0, std::ios::beg);
     std::vector<u8> bytes(sz);
     if (sz > 0u && !ifs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(sz))) {
@@ -1257,9 +1379,19 @@ Result<TextureAssetHandle> TextureManager::loadCubeLutFromMemory(std::span<const
     std::string line;
     u32 N = 0u;
     std::vector<std::array<f32, 3>> entries;
+    bool customDomain = false;
     while (std::getline(iss, line)) {
         if (line.empty() || line[0] == '#') continue;
         std::istringstream ls(line);
+        ls.imbue(std::locale::classic()); // "0.5" whatever the host's global locale
+        if (line.rfind("DOMAIN_MIN", 0) == 0 || line.rfind("DOMAIN_MAX", 0) == 0) {
+            const f32 expected = line.rfind("DOMAIN_MIN", 0) == 0 ? 0.0f : 1.0f;
+            std::string kw;
+            f32 d[3] = {expected, expected, expected};
+            ls >> kw >> d[0] >> d[1] >> d[2];
+            customDomain = customDomain || d[0] != expected || d[1] != expected || d[2] != expected;
+            continue;
+        }
         if (line.rfind("LUT_3D_SIZE", 0) == 0) {
             std::string kw;
             u32 parsedN = 0u;
@@ -1284,6 +1416,14 @@ Result<TextureAssetHandle> TextureManager::loadCubeLutFromMemory(std::span<const
     if (N < 2u || N > kMaxCubeLutSize || entries.size() < static_cast<usize>(N) * N * N) {
         return Result<TextureAssetHandle>::error(StatusCode::InvalidArgument,
                                                  "Invalid .cube 3D LUT file");
+    }
+    if (customDomain) {
+        // The grading pass indexes the LUT with colours in [0, 1]: another input domain would
+        // need a remap there. Loaded as it is, the grade is stretched.
+        cyveyl::detail::log(LogLevel::Warning,
+                            "TextureManager: .cube LUT '%.*s' declares a DOMAIN_MIN/DOMAIN_MAX "
+                            "other than [0, 1], which is not applied",
+                            static_cast<int>(debugName.size()), debugName.data());
     }
     outLutSize = N;
     const u32 stripW = N * N;

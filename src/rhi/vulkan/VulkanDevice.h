@@ -11,6 +11,7 @@
 #include <functional>
 #include <mutex>
 #include <shared_mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace cyveyl::rhi::vk {
@@ -380,6 +381,9 @@ private:
     void deferSlotReleaseLocked(BindlessSlotKind kind, u32 index, const GpuTicket& ticket);
     void deferTextureSlotsLocked(const VulkanTexture& tex, const GpuTicket& ticket);
     void reclaimRetired(bool force);
+    // Runs `destroy` once every submission issued so far has completed, like retireBuffer(), for
+    // an object that has no handle yet (an acceleration structure whose build failed).
+    void retireNative(std::function<void()> destroy);
     void destroyBufferNative(VulkanBuffer& buf);
     void destroyTextureNative(VulkanTexture& tex);
     void destroyAccelerationStructureNative(VulkanAccelerationStructure& as);
@@ -394,6 +398,8 @@ private:
     [[nodiscard]] bool tryAllocateStagingLocked(u64 alignedSize, u64& outOffset);
     QueueState& queueState(QueueType type) noexcept;
     const QueueState& queueState(QueueType type) const noexcept;
+    // UnsupportedFeature for a format or a view type the enabled features do not cover.
+    [[nodiscard]] Status checkTextureSupport(const TextureDesc& desc) const;
     Result<TextureHandle> finalizeTextureCreation(VkImage image, VmaAllocation allocation,
                                                   const TextureDesc& desc, bool aliased);
     Status initializePipelineCache(const std::string& path);
@@ -441,7 +447,7 @@ private:
     const u32* breadcrumbMapped_ = nullptr;
     bool hasBufferMarker_ = false;
     mutable std::mutex breadcrumbMutex_;
-    std::vector<std::pair<u32, std::string>> breadcrumbLabels_;
+    std::unordered_map<u32, std::string> breadcrumbLabels_;
 
     // Unique queue family indices for concurrent sharing across Graphics / AsyncCompute / Transfer
     std::vector<u32> uniqueAllQueueFamilies_;
@@ -507,6 +513,7 @@ private:
     std::array<QueueState, 3> queues_;
     std::array<std::mutex, 3> vkQueueMutexes_;
     bool samplerAnisotropyEnabled_ = false;
+    bool imageCubeArrayEnabled_ = false;
     f32 maxSamplerAnisotropy_ = 1.0f;
     mutable std::shared_mutex resourceMutex_;
 

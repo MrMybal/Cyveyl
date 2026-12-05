@@ -352,7 +352,12 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
     createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                             (transferDstSupported ? static_cast<VkImageUsageFlags>(VK_IMAGE_USAGE_TRANSFER_DST_BIT) : 0u);
     createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    createInfo.preTransform = caps.currentTransform;
+    // Cyveyl renders unrotated, into an extent that is not swapped for a rotated surface (Android
+    // in landscape): let the compositor rotate whenever the surface allows it.
+    createInfo.preTransform =
+        (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0u
+            ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+            : caps.currentTransform;
     createInfo.compositeAlpha = compositeAlpha;
     createInfo.presentMode = chosenPresentMode;
     createInfo.clipped = VK_TRUE;
@@ -374,6 +379,11 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
     format_ = fromVkFormat(vkFormat_);
     extent_ = Extent2D{chosenExtent.width, chosenExtent.height};
     needsResize_ = false;
+    recreateRequired_ = false;
+    preTransformDiffers_ = (createInfo.preTransform != caps.currentTransform);
+    surfaceTransformAtCreation_ = caps.currentTransform;
+    surfaceExtentAtCreation_ = caps.currentExtent;
+    suboptimalReportsSinceQuery_ = 0u;
     if (wasRecreated) {
         ++recreationCount_;
     }
@@ -428,6 +438,38 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
     return Status::ok();
 }
 
+bool VulkanSwapchain::suboptimalNeedsRecreation() {
+    if (!preTransformDiffers_) {
+        return true;
+    }
+    // Android also reports VK_SUBOPTIMAL_KHR while preTransform is not the surface's transform,
+    // which is what this swapchain chose: only a surface that changed since needs a new one. The
+    // surface query is not free there, so it does not run on every report.
+    constexpr u32 kReportsPerSurfaceQuery = 64u;
+    if (++suboptimalReportsSinceQuery_ < kReportsPerSurfaceQuery) {
+        return false;
+    }
+    suboptimalReportsSinceQuery_ = 0u;
+    VkSurfaceCapabilitiesKHR caps{};
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device_.vkPhysicalDevice(), surface_, &caps) !=
+        VK_SUCCESS) {
+        return true;
+    }
+    return caps.currentTransform != surfaceTransformAtCreation_ ||
+           caps.currentExtent.width != surfaceExtentAtCreation_.width ||
+           caps.currentExtent.height != surfaceExtentAtCreation_.height;
+}
+
+Status VulkanSwapchain::surfaceLostStatus(const char* context) {
+    surfaceLost_ = true;
+    needsResize_ = true;
+    recreateRequired_ = true;
+    return Status::error(StatusCode::SwapchainOutOfDate,
+                         std::string(context) +
+                             ": VK_ERROR_SURFACE_LOST_KHR (Swapchain::surfaceLost(): create a "
+                             "new swapchain for the new surface)");
+}
+
 Result<AcquiredImage> VulkanSwapchain::acquireNextImage(u64 timeoutNs) {
     CYVEYL_TRACE_SCOPE("Cyveyl.VulkanSwapchain.acquireNextImage");
     if (device_.isDeviceLost()) {
@@ -438,6 +480,14 @@ Result<AcquiredImage> VulkanSwapchain::acquireNextImage(u64 timeoutNs) {
         needsResize_ = true;
         return Result<AcquiredImage>::error(StatusCode::SwapchainOutOfDate,
                                             "Swapchain is not initialized");
+    }
+    if (recreateRequired_) {
+        // A failed acquire or present left a binary semaphore signaled, or an image acquired:
+        // only resize() (new semaphores, new images) brings the swapchain back.
+        return Result<AcquiredImage>::error(
+            StatusCode::SwapchainOutOfDate,
+            surfaceLost_ ? "Surface lost: create a new swapchain for the new surface"
+                         : "Swapchain must be recreated (resize) after a failed acquire/present");
     }
 
     // The ring holds imageCount + 1 semaphores, so the submit that consumed this one is normally
@@ -465,11 +515,17 @@ Result<AcquiredImage> VulkanSwapchain::acquireNextImage(u64 timeoutNs) {
         device_.notifyDeviceLost("vkAcquireNextImageKHR");
         return vkErrorStatus(StatusCode::DeviceLost, res, "vkAcquireNextImageKHR");
     }
+    if (res == VK_TIMEOUT || res == VK_NOT_READY) {
+        // No image within timeoutNs: no semaphore signal operation was queued.
+        return vkErrorStatus(StatusCode::Timeout, res, "vkAcquireNextImageKHR");
+    }
+    if (res == VK_ERROR_SURFACE_LOST_KHR) {
+        return surfaceLostStatus("vkAcquireNextImageKHR");
+    }
     if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR) {
-        // VK_TIMEOUT / VK_NOT_READY: no semaphore signal operation was queued.
         return vkErrorStatus(StatusCode::InternalError, res, "vkAcquireNextImageKHR");
     }
-    const bool suboptimal = (res == VK_SUBOPTIMAL_KHR);
+    const bool suboptimal = (res == VK_SUBOPTIMAL_KHR) && suboptimalNeedsRecreation();
     if (suboptimal) {
         needsResize_ = true;
     }
@@ -480,6 +536,10 @@ Result<AcquiredImage> VulkanSwapchain::acquireNextImage(u64 timeoutNs) {
     auto waitRes = device_.submitSemaphoreOperations(
         QueueType::Graphics, acquireSem, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_NULL_HANDLE);
     if (!waitRes) {
+        // The image is acquired and its semaphore signaled, with nothing left to wait for it:
+        // neither can be used again before the swapchain is recreated.
+        needsResize_ = true;
+        recreateRequired_ = true;
         return waitRes.status();
     }
     acquireSemaphoreWaitValues_[slot] = waitRes.value();
@@ -514,7 +574,7 @@ Status VulkanSwapchain::waitForPresent(u64 presentId, u64 timeoutNs) {
     const VkResult res = vkWaitForPresentKHR(device_.vkDevice(), swapchain_, presentId, timeoutNs);
     if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) {
         lastCompletedPresentId_ = std::max(lastCompletedPresentId_, presentId);
-        if (res == VK_SUBOPTIMAL_KHR) {
+        if (res == VK_SUBOPTIMAL_KHR && suboptimalNeedsRecreation()) {
             needsResize_ = true;
         }
         return Status::ok();
@@ -560,6 +620,9 @@ Result<u64> VulkanSwapchain::presentWithId(u32 imageIndex) {
     auto sigRes = device_.submitSemaphoreOperations(QueueType::Graphics, VK_NULL_HANDLE,
                                                     VK_PIPELINE_STAGE_2_NONE, renderFinished);
     if (!sigRes) {
+        // The image stays acquired and can no longer be presented: recreate to get it back.
+        needsResize_ = true;
+        recreateRequired_ = true;
         return sigRes.status();
     }
 
@@ -587,7 +650,9 @@ Result<u64> VulkanSwapchain::presentWithId(u32 imageIndex) {
     }
     if (res == VK_SUBOPTIMAL_KHR) {
         // The image was presented: success, but the swapchain should be recreated.
-        needsResize_ = true;
+        if (suboptimalNeedsRecreation()) {
+            needsResize_ = true;
+        }
         return presentId;
     }
     if (res == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -598,7 +663,14 @@ Result<u64> VulkanSwapchain::presentWithId(u32 imageIndex) {
         device_.notifyDeviceLost("vkQueuePresentKHR");
         return vkErrorStatus(StatusCode::DeviceLost, res, "vkQueuePresentKHR");
     }
+    if (res == VK_ERROR_SURFACE_LOST_KHR) {
+        return surfaceLostStatus("vkQueuePresentKHR");
+    }
     if (res != VK_SUCCESS) {
+        // The request was not queued: renderFinished stays signaled (signaling it again would be
+        // invalid) and the image stays acquired, until the swapchain is recreated.
+        needsResize_ = true;
+        recreateRequired_ = true;
         return vkErrorStatus(StatusCode::InternalError, res, "vkQueuePresentKHR");
     }
     return presentId;
@@ -608,6 +680,13 @@ Status VulkanSwapchain::resize(Extent2D newExtent) {
     CYVEYL_TRACE_SCOPE("Cyveyl.VulkanSwapchain.resize");
     if (device_.isDeviceLost()) {
         return Status::error(StatusCode::DeviceLost, "Cannot resize swapchain: device lost");
+    }
+    if (surfaceLost_) {
+        // The VkSurfaceKHR is gone with its window (Android: onPause/onResume): a swapchain cannot
+        // be created on it again.
+        return Status::error(StatusCode::SwapchainOutOfDate,
+                             "Cannot resize swapchain: surface lost (Swapchain::surfaceLost()), "
+                             "create a new swapchain for the new surface");
     }
     if (newExtent.width == 0u || newExtent.height == 0u) {
         needsResize_ = true;

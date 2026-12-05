@@ -199,13 +199,17 @@ void rgHardwareRtPathTrace() {
     float cloudCov = ((p.flags & 2u) != 0u) ? p.cloudCoverage : 0.0;
     bool useSer = ((p.flags & 4u) != 0u);
     bool multiScale = (p.flags & 1u) != 0u;
-    bool sunIsNeeLight = (p.lightCount > 0u) && (lightType(p.lights[0]) == kLightDirectional);
 
     // Previous scattering vertex (MIS of BSDF-sampled area-light hits, sun-disk exclusion)
     bool prevSpecular = true;
     float prevBsdfPdf = 0.0;
     float3 prevPos = float3(0.0);
     float prevLightTotal = -1.0;
+
+    // Same path length, ray extent and sky as the RayQuery reference (OfflinePathTracer.slang):
+    // the two reference tracers must converge to the same image.
+    uint bounces = max(1u, min(p.maxBounces, 16u));
+    float rayTMax = 1e6 * kUnitsPerMetre;
 
 #if defined(CYVEYL_PATH_HOOKS)
     PathHookContext hctx;
@@ -220,19 +224,19 @@ void rgHardwareRtPathTrace() {
     uint hookRecorded = 0u;
 #endif
 
-    for (uint bounce = 0u; bounce < p.maxBounces; ++bounce) {
+    for (uint bounce = 0u; bounce < bounces; ++bounce) {
         RayDesc ray;
         ray.Origin = rayOrigin;
         ray.Direction = rayDir;
         ray.TMin = 1e-4 * kUnitsPerMetre;
-        ray.TMax = 1e5 * kUnitsPerMetre;
+        ray.TMax = rayTMax;
 
         PrimaryHitPayload pl;
         pl.hit = 0u;
         pl.instanceIdx = 0u;
         pl.geomIdx = 0u;
         pl.primIdx = 0u;
-        pl.t = 1e5 * kUnitsPerMetre;
+        pl.t = rayTMax;
         pl.bary = float2(0.0, 0.0);
         pl.frontFace = 1u;
         tracePrimaryRay(tlas, ray, p, useSer, pl);
@@ -259,9 +263,10 @@ void rgHardwareRtPathTrace() {
         }
 
         if (pl.hit == 0u) {
-            bool includeSun = prevSpecular || !sunIsNeeLight;
-            float3 skyCol = evaluatePhysicalSkyWithCloudsEx(rayDir, sky, multiScale,
-                                                            (bounce == 0u) ? cloudCov : 0.0, includeSun);
+            bool includeSun = prevSpecular || !lightsIncludeSun(p.lights, p.lightCount);
+            // Clouds on every bounce, like the RayQuery reference (they were only on camera rays)
+            float3 skyCol = evaluatePhysicalSkyWithCloudsEx(rayDir, sky, multiScale, cloudCov,
+                                                            includeSun);
             radiance += throughput * skyCol;
             break;
         }
@@ -271,9 +276,9 @@ void rgHardwareRtPathTrace() {
         }
 
         RtSurfaceHit hit = decodeRtPayloadHit(pl, rayDir, p.rtMeshes, p.rtInstances);
-        ResolvedSurfaceMaterial rm = resolveMaterialTextures(
+        ResolvedSurfaceMaterial rm = resolveMaterialTexturesForView(
             p.materials[hit.materialIndex], hit.uv, hit.normal, hit.tangent, hit.bitangent,
-            (bounce == 0u) ? 0.0 : 1.0);
+            (bounce == 0u) ? 0.0 : 1.0, -rayDir);
         GpuMaterial mat = rm.mat;
         float3 N = rm.normal;
         float3 T = rm.tangent;

@@ -8,8 +8,21 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <random>
 #include <sstream>
 #include <unordered_set>
+
+#if defined(_WIN32)
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    include <windows.h>
+#else
+#    include <unistd.h>
+#endif
 
 #if defined(CYVEYL_HAS_SLANG_RUNTIME) && CYVEYL_HAS_SLANG_RUNTIME
 #    include <slang-com-ptr.h>
@@ -64,17 +77,171 @@ rhi::ShaderStage executionModelToStage(u32 model) noexcept {
                                               "-emit-spirv-directly", "-Wno-41012", "-Wno-39001"};
 [[maybe_unused]] constexpr const char* kSlangcLayoutFlags[] = {"-fvk-use-entrypoint-name", "-fvk-use-scalar-layout"};
 
-[[maybe_unused]] std::string quoteArg(const std::string& arg) {
-    std::string out = "\"";
-    for (char c : arg) {
-        if (c == '"') {
-            out += "\\\"";
+// Name of the temporary files of one compile. Every Cyveyl process writes to the same temporary
+// directory: a per-process counter alone made two processes write, load and delete each other's
+// files. The random tag also covers a process id reused after a crash left files behind.
+[[maybe_unused]] std::string uniqueTempStem() {
+    static const u64 sProcessTag = [] {
+        std::random_device rd;
+        return (static_cast<u64>(rd()) << 32u) | static_cast<u64>(rd());
+    }();
+    static std::atomic<u64> sCompileSeq{0ull};
+    const u64 seq = sCompileSeq.fetch_add(1ull, std::memory_order_relaxed);
+#if defined(_WIN32)
+    const u64 pid = static_cast<u64>(GetCurrentProcessId());
+#else
+    const u64 pid = static_cast<u64>(getpid());
+#endif
+    std::ostringstream oss;
+    oss << "cyveyl_slang_" << pid << "_" << std::hex << sProcessTag << std::dec << "_" << seq;
+    return oss.str();
+}
+
+// One slangc argument in the form the platform's process API takes (wide on Windows).
+using NativeString = std::filesystem::path::string_type;
+
+[[maybe_unused]] NativeString toNativeArg(const std::string& arg) {
+#if defined(_WIN32)
+    const int len = static_cast<int>(arg.size());
+    const int count =
+        (len > 0) ? MultiByteToWideChar(CP_ACP, 0u, arg.data(), len, nullptr, 0) : 0;
+    std::wstring wide(static_cast<usize>(count > 0 ? count : 0), L'\0');
+    if (count > 0) {
+        MultiByteToWideChar(CP_ACP, 0u, arg.data(), len, wide.data(), count);
+    }
+    return wide;
+#else
+    return arg;
+#endif
+}
+
+#if defined(_WIN32)
+// Appends one argument quoted by the rules of CommandLineToArgvW and of the C runtime: a
+// backslash is literal unless a double quote follows, so the backslashes before a quote (the
+// closing one included: "C:\dir\" would otherwise swallow the next arguments) are doubled and an
+// embedded quote is escaped.
+[[maybe_unused]] void appendQuotedArg(std::wstring& cmdLine, const std::wstring& arg) {
+    if (!cmdLine.empty()) {
+        cmdLine.push_back(L' ');
+    }
+    cmdLine.push_back(L'"');
+    usize backslashes = 0u;
+    for (const wchar_t c : arg) {
+        if (c == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        cmdLine.append((c == L'"') ? backslashes * 2u + 1u : backslashes, L'\\');
+        cmdLine.push_back(c);
+        backslashes = 0u;
+    }
+    cmdLine.append(backslashes * 2u, L'\\');
+    cmdLine.push_back(L'"');
+}
+#else
+// Inside single quotes sh interprets nothing; a single quote itself is written '\''.
+[[maybe_unused]] std::string quoteShellArg(const std::string& arg) {
+    std::string out = "'";
+    for (const char c : arg) {
+        if (c == '\'') {
+            out += "'\\''";
         } else {
-            out += c;
+            out.push_back(c);
         }
     }
-    out += "\"";
+    out.push_back('\'');
     return out;
+}
+#endif
+
+// Runs `exe` with `args`, standard output and error written to `logFile`, and waits for it.
+// Returns false (with `error`) when the process could not be started. On Windows the process is
+// created directly, without cmd.exe: no character of an argument (space, quote, %NAME%, &) is
+// interpreted on the way and no console window appears in a GUI host.
+[[maybe_unused]] bool runCompiler(const std::filesystem::path& exe,
+                                  const std::vector<NativeString>& args,
+                                  const std::filesystem::path& logFile, int& exitCode,
+                                  std::string& error) {
+#if defined(_WIN32)
+    std::wstring cmdLine;
+    appendQuotedArg(cmdLine, exe.native());
+    for (const auto& arg : args) {
+        appendQuotedArg(cmdLine, arg);
+    }
+    if (cmdLine.size() >= 32767u) {
+        error = "command line longer than 32767 characters";
+        return false;
+    }
+
+    SECURITY_ATTRIBUTES inheritable{};
+    inheritable.nLength = sizeof(inheritable);
+    inheritable.bInheritHandle = TRUE;
+    const HANDLE log = CreateFileW(logFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inheritable,
+                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (log == INVALID_HANDLE_VALUE) {
+        error = "cannot create the log file (Windows error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    const HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   &inheritable, OPEN_EXISTING, 0u, nullptr);
+    const bool hasNul = (nul != INVALID_HANDLE_VALUE);
+
+    // Only these handles go to the child. With plain handle inheritance a compile started at the
+    // same time on another thread would also receive this log file and keep it open.
+    HANDLE inherited[2] = {log, nul};
+    SIZE_T attrBytes = 0u;
+    InitializeProcThreadAttributeList(nullptr, 1u, 0u, &attrBytes);
+    std::vector<unsigned char> attrStorage(attrBytes);
+    const auto attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrStorage.data());
+    PROCESS_INFORMATION process{};
+    bool started = false;
+    DWORD startError = 0u;
+    if (attrBytes != 0u && InitializeProcThreadAttributeList(attrList, 1u, 0u, &attrBytes)) {
+        if (UpdateProcThreadAttribute(attrList, 0u, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited,
+                                      (hasNul ? 2u : 1u) * sizeof(HANDLE), nullptr, nullptr)) {
+            STARTUPINFOEXW startup{};
+            startup.StartupInfo.cb = sizeof(startup);
+            startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            startup.StartupInfo.hStdInput = hasNul ? nul : nullptr;
+            startup.StartupInfo.hStdOutput = log;
+            startup.StartupInfo.hStdError = log;
+            startup.lpAttributeList = attrList;
+            started = CreateProcessW(exe.c_str(), cmdLine.data(), nullptr, nullptr, TRUE,
+                                     CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+                                     nullptr, &startup.StartupInfo, &process) != FALSE;
+        }
+        if (!started) {
+            startError = GetLastError();
+        }
+        DeleteProcThreadAttributeList(attrList);
+    } else {
+        startError = GetLastError();
+    }
+    CloseHandle(log);
+    if (hasNul) {
+        CloseHandle(nul);
+    }
+    if (!started) {
+        error = "cannot start the process (Windows error " + std::to_string(startError) + ")";
+        return false;
+    }
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD code = 1u;
+    GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    exitCode = static_cast<int>(code);
+    return true;
+#else
+    std::string cmd = quoteShellArg(exe.string());
+    for (const auto& arg : args) {
+        cmd += " " + quoteShellArg(arg);
+    }
+    cmd += " > " + quoteShellArg(logFile.string()) + " 2>&1";
+    exitCode = std::system(cmd.c_str());
+    (void)error;
+    return true;
+#endif
 }
 
 [[maybe_unused]] std::string readEnvVar(const char* name) {
@@ -198,6 +365,35 @@ struct ShaderSystem::InProcessSlang {
     Slang::ComPtr<slang::IGlobalSession> globalSession;
     bool creationFailed = false;
 };
+
+namespace {
+// Same stage as slangStageName() gives to slangc -stage.
+SlangStage slangStageOf(rhi::ShaderStage stage) noexcept {
+    switch (stage) {
+    case rhi::ShaderStage::Vertex:
+        return SLANG_STAGE_VERTEX;
+    case rhi::ShaderStage::Fragment:
+        return SLANG_STAGE_FRAGMENT;
+    case rhi::ShaderStage::Compute:
+        return SLANG_STAGE_COMPUTE;
+    case rhi::ShaderStage::Task:
+        return SLANG_STAGE_AMPLIFICATION;
+    case rhi::ShaderStage::Mesh:
+        return SLANG_STAGE_MESH;
+    case rhi::ShaderStage::RayGen:
+        return SLANG_STAGE_RAY_GENERATION;
+    case rhi::ShaderStage::AnyHit:
+        return SLANG_STAGE_ANY_HIT;
+    case rhi::ShaderStage::ClosestHit:
+        return SLANG_STAGE_CLOSEST_HIT;
+    case rhi::ShaderStage::Miss:
+        return SLANG_STAGE_MISS;
+    case rhi::ShaderStage::None:
+        return SLANG_STAGE_COMPUTE;
+    }
+    return SLANG_STAGE_COMPUTE;
+}
+} // namespace
 #else
 struct ShaderSystem::InProcessSlang {};
 #endif
@@ -228,7 +424,10 @@ const char* slangStageName(rhi::ShaderStage stage) noexcept {
     return "compute";
 }
 
-ShaderSystem::ShaderSystem(rhi::Device* device) : device_(device) {
+// The libslang state is created here, not on the first compile: compileSlangFile() is const and
+// may run on several threads, which must not race to create it.
+ShaderSystem::ShaderSystem(rhi::Device* device)
+    : device_(device), inProcess_(std::make_shared<InProcessSlang>()) {
     discoverDefaultCompiler();
 }
 
@@ -440,52 +639,60 @@ Result<CompiledShader> ShaderSystem::compileViaSlangc(const ShaderCompileRequest
                                                  request.sourcePath.string());
     }
 
-    static std::atomic<u64> sCompileSeq{0ull};
-    const u64 seq = sCompileSeq.fetch_add(1ull, std::memory_order_relaxed);
     const auto tmpDir = std::filesystem::temp_directory_path();
-    const auto outSpv = tmpDir / ("cyveyl_slang_" + std::to_string(seq) + ".spv");
-    const auto outLog = tmpDir / ("cyveyl_slang_" + std::to_string(seq) + ".log");
+    const std::string tmpStem = uniqueTempStem();
+    const auto outSpv = tmpDir / (tmpStem + ".spv");
+    const auto outLog = tmpDir / (tmpStem + ".log");
 
-    std::ostringstream cmd;
-#if defined(_WIN32)
-    // cmd.exe strips outer quotes when the first token is quoted; wrap the whole command line.
-    cmd << "\"";
-#endif
     // Mirrors cmake/SlangShaders.cmake exactly: CYVEYL_SLANGC_COMMON_FLAGS, -entry, -stage,
     // CYVEYL_SLANGC_LAYOUT_FLAGS, then capabilities / include dirs / defines.
-    cmd << quoteArg(slangcPath_.string()) << " " << quoteArg(request.sourcePath.string());
+    std::vector<NativeString> args;
+    args.push_back(request.sourcePath.native());
     for (const char* flag : kSlangcCommonFlags) {
-        cmd << " " << flag;
+        args.push_back(toNativeArg(flag));
     }
-    cmd << " -entry " << quoteArg(request.entryPoint) << " -stage "
-        << slangStageName(request.stage);
+    args.push_back(toNativeArg("-entry"));
+    args.push_back(toNativeArg(request.entryPoint));
+    args.push_back(toNativeArg("-stage"));
+    args.push_back(toNativeArg(slangStageName(request.stage)));
     for (const char* flag : kSlangcLayoutFlags) {
-        cmd << " " << flag;
+        args.push_back(toNativeArg(flag));
     }
 
     for (const auto& cap : request.capabilities) {
-        cmd << " -capability " << quoteArg(cap);
+        args.push_back(toNativeArg("-capability"));
+        args.push_back(toNativeArg(cap));
+    }
+    // The request's directories are searched first, as in collectSourceDependencies(): a module
+    // found there replaces the one of the default directories (the host's path hooks module).
+    for (const auto& inc : request.includeDirs) {
+        args.push_back(toNativeArg("-I"));
+        args.push_back(inc.native());
     }
     for (const auto& inc : defaultIncludeDirs_) {
-        cmd << " -I " << quoteArg(inc.string());
-    }
-    for (const auto& inc : request.includeDirs) {
-        cmd << " -I " << quoteArg(inc.string());
+        args.push_back(toNativeArg("-I"));
+        args.push_back(inc.native());
     }
     for (const auto& def : request.defines) {
-        cmd << " -D " << quoteArg(def);
+        args.push_back(toNativeArg("-D"));
+        args.push_back(toNativeArg(def));
     }
+    args.push_back(toNativeArg("-o"));
+    args.push_back(outSpv.native());
 
-    cmd << " -o " << quoteArg(outSpv.string()) << " > " << quoteArg(outLog.string()) << " 2>&1";
-#if defined(_WIN32)
-    cmd << "\"";
-#endif
-
-    const int rc = std::system(cmd.str().c_str());
+    int rc = 0;
+    std::string startError;
+    const bool started = runCompiler(slangcPath_, args, outLog, rc, startError);
     const std::string diag = readTextFile(outLog);
     std::error_code ec;
     std::filesystem::remove(outLog, ec);
 
+    if (!started) {
+        std::filesystem::remove(outSpv, ec);
+        return Result<CompiledShader>::error(StatusCode::ShaderCompileFailed,
+                                             "slangc could not be run for " +
+                                                 request.sourcePath.string() + ": " + startError);
+    }
     if (rc != 0) {
         CYVEYL_TRACE_LOG(Error, "Cyveyl.Shader.Compile", diag.c_str());
         std::filesystem::remove(outSpv, ec);
@@ -510,11 +717,8 @@ Result<CompiledShader> ShaderSystem::compileSlangFile(const ShaderCompileRequest
     // In-process libslang path (fast runtime compilation & hot-reload). It mirrors the slangc
     // command line of compileViaSlangc(): spirv_1_6, direct SPIR-V, entry-point names, SCALAR
     // layout (-fvk-use-scalar-layout), defines (-D) and capabilities (-capability).
-    if (!inProcess_) {
-        inProcess_ = std::make_shared<InProcessSlang>();
-    }
-    InProcessSlang& rt = *inProcess_;
-    std::lock_guard<std::mutex> lock(rt.mutex);
+    InProcessSlang& rt = *inProcess_; // created by the constructor
+    std::unique_lock<std::mutex> lock(rt.mutex);
     if (!rt.globalSession && !rt.creationFailed) {
         // createGlobalSession is expensive (loads the core module): do it once per ShaderSystem.
         if (SLANG_FAILED(slang::createGlobalSession(rt.globalSession.writeRef()))) {
@@ -537,11 +741,12 @@ Result<CompiledShader> ShaderSystem::compileSlangFile(const ShaderCompileRequest
         targetDesc.compilerOptionEntries = &targetScalarLayout;
         targetDesc.compilerOptionEntryCount = 1u;
 
+        // Same order as the slangc command line: the request's directories first.
         std::vector<std::string> searchPathStrings;
-        for (const auto& inc : defaultIncludeDirs_) {
+        for (const auto& inc : request.includeDirs) {
             searchPathStrings.push_back(inc.string());
         }
-        for (const auto& inc : request.includeDirs) {
+        for (const auto& inc : defaultIncludeDirs_) {
             searchPathStrings.push_back(inc.string());
         }
         searchPathStrings.push_back(request.sourcePath.parent_path().string());
@@ -584,17 +789,29 @@ Result<CompiledShader> ShaderSystem::compileSlangFile(const ShaderCompileRequest
             e.value.intValue0 = 1;
             optionEntries.push_back(e);
         }
-        for (const auto& cap : request.capabilities) {
-            const SlangCapabilityID capId = globalSession->findCapability(cap.c_str());
-            if (capId == SLANG_CAPABILITY_UNKNOWN) {
-                return Result<CompiledShader>::error(StatusCode::ShaderCompileFailed,
-                                                     "libslang: unknown capability '" + cap + "'");
+        for (const auto& capList : request.capabilities) {
+            // slangc -capability takes "a+b" (all of them); findCapability() only knows one name.
+            usize begin = 0u;
+            while (begin <= capList.size()) {
+                const usize plus = capList.find('+', begin);
+                const usize end = (plus == std::string::npos) ? capList.size() : plus;
+                const std::string cap = trimCopy(capList.substr(begin, end - begin));
+                begin = end + 1u;
+                if (cap.empty()) {
+                    continue;
+                }
+                const SlangCapabilityID capId = globalSession->findCapability(cap.c_str());
+                if (capId == SLANG_CAPABILITY_UNKNOWN) {
+                    return Result<CompiledShader>::error(
+                        StatusCode::ShaderCompileFailed,
+                        "libslang: unknown capability '" + cap + "'");
+                }
+                slang::CompilerOptionEntry e{};
+                e.name = slang::CompilerOptionName::Capability;
+                e.value.kind = slang::CompilerOptionValueKind::Int;
+                e.value.intValue0 = static_cast<int32_t>(capId);
+                optionEntries.push_back(e);
             }
-            slang::CompilerOptionEntry e{};
-            e.name = slang::CompilerOptionName::Capability;
-            e.value.kind = slang::CompilerOptionValueKind::Int;
-            e.value.intValue0 = static_cast<int32_t>(capId);
-            optionEntries.push_back(e);
         }
 
         slang::SessionDesc sessionDesc{};
@@ -610,51 +827,83 @@ Result<CompiledShader> ShaderSystem::compileSlangFile(const ShaderCompileRequest
         // A fresh session per compile (cheap) so edited modules are re-read on hot-reload.
         Slang::ComPtr<slang::ISession> session;
         if (SLANG_SUCCEEDED(globalSession->createSession(sessionDesc, session.writeRef()))) {
+            // From here on the result is libslang's verdict on the shader, decided by the return
+            // code of each step: a step that fails is a compile error (never retried with slangc,
+            // which would only repeat it), a step that succeeds with warnings goes on. Every step
+            // overwrites the blob, so the diagnostics are accumulated.
             Slang::ComPtr<slang::IBlob> diagBlob;
+            std::string diagnostics;
+            const auto collectDiagnostics = [&]() {
+                if (diagBlob) {
+                    diagnostics.append(static_cast<const char*>(diagBlob->getBufferPointer()),
+                                       diagBlob->getBufferSize());
+                    diagBlob.setNull();
+                }
+            };
+            const auto failedAt = [&](const char* step) {
+                collectDiagnostics();
+                std::string message = std::string("libslang ") + step + " failed for " +
+                                      request.sourcePath.string();
+                if (!diagnostics.empty()) {
+                    message += ": " + diagnostics;
+                }
+                CYVEYL_TRACE_LOG(Error, "Cyveyl.Shader.Compile", message.c_str());
+                return Result<CompiledShader>::error(StatusCode::ShaderCompileFailed,
+                                                     std::move(message));
+            };
+
             const std::string modulePath = request.sourcePath.string();
             slang::IModule* mod = session->loadModule(modulePath.c_str(), diagBlob.writeRef());
-            if (mod != nullptr) {
-                Slang::ComPtr<slang::IEntryPoint> ep;
-                if (SLANG_SUCCEEDED(mod->findEntryPointByName(request.entryPoint.c_str(),
-                                                              ep.writeRef()))) {
-                    slang::IComponentType* comps[] = {mod, ep.get()};
-                    Slang::ComPtr<slang::IComponentType> program;
-                    Slang::ComPtr<slang::IComponentType> linked;
-                    Slang::ComPtr<slang::IBlob> codeBlob;
-                    if (SLANG_SUCCEEDED(session->createCompositeComponentType(
-                            comps, 2, program.writeRef(), diagBlob.writeRef())) &&
-                        SLANG_SUCCEEDED(
-                            program->link(linked.writeRef(), diagBlob.writeRef())) &&
-                        SLANG_SUCCEEDED(linked->getEntryPointCode(
-                            0, 0, codeBlob.writeRef(), diagBlob.writeRef())) &&
-                        codeBlob && codeBlob->getBufferSize() > 0 &&
-                        (codeBlob->getBufferSize() % 4) == 0) {
-                        CompiledShader out{};
-                        out.spirv.resize(codeBlob->getBufferSize() / sizeof(u32));
-                        std::memcpy(out.spirv.data(), codeBlob->getBufferPointer(),
-                                    codeBlob->getBufferSize());
-                        if (diagBlob) {
-                            out.diagnostics.assign(
-                                static_cast<const char*>(diagBlob->getBufferPointer()),
-                                diagBlob->getBufferSize());
-                        }
-                        auto refl = inspectSpirv(out.spirv);
-                        if (!refl) {
-                            return refl.status();
-                        }
-                        out.reflection = refl.takeValue();
-                        return out;
-                    }
-                }
+            if (mod == nullptr) {
+                return failedAt("loadModule");
             }
-            if (diagBlob) {
-                std::string diag(static_cast<const char*>(diagBlob->getBufferPointer()),
-                                 diagBlob->getBufferSize());
-                return Result<CompiledShader>::error(StatusCode::ShaderCompileFailed,
-                                                     "libslang failed: " + diag);
+            collectDiagnostics();
+            // Checked against the requested stage, as slangc does with -entry / -stage.
+            Slang::ComPtr<slang::IEntryPoint> ep;
+            if (SLANG_FAILED(mod->findAndCheckEntryPoint(request.entryPoint.c_str(),
+                                                         slangStageOf(request.stage),
+                                                         ep.writeRef(), diagBlob.writeRef())) ||
+                !ep) {
+                return failedAt("findAndCheckEntryPoint");
             }
+            collectDiagnostics();
+            slang::IComponentType* comps[] = {mod, ep.get()};
+            Slang::ComPtr<slang::IComponentType> program;
+            if (SLANG_FAILED(session->createCompositeComponentType(comps, 2, program.writeRef(),
+                                                                   diagBlob.writeRef()))) {
+                return failedAt("createCompositeComponentType");
+            }
+            collectDiagnostics();
+            Slang::ComPtr<slang::IComponentType> linked;
+            if (SLANG_FAILED(program->link(linked.writeRef(), diagBlob.writeRef()))) {
+                return failedAt("link");
+            }
+            collectDiagnostics();
+            Slang::ComPtr<slang::IBlob> codeBlob;
+            if (SLANG_FAILED(linked->getEntryPointCode(0, 0, codeBlob.writeRef(),
+                                                       diagBlob.writeRef())) ||
+                !codeBlob || codeBlob->getBufferSize() == 0 ||
+                (codeBlob->getBufferSize() % 4) != 0) {
+                return failedAt("getEntryPointCode");
+            }
+            collectDiagnostics();
+
+            CompiledShader out{};
+            out.spirv.resize(codeBlob->getBufferSize() / sizeof(u32));
+            std::memcpy(out.spirv.data(), codeBlob->getBufferPointer(),
+                        codeBlob->getBufferSize());
+            out.diagnostics = std::move(diagnostics);
+            auto refl = inspectSpirv(out.spirv);
+            if (!refl) {
+                return refl.status();
+            }
+            out.reflection = refl.takeValue();
+            return out;
         }
     }
+    // libslang itself is unusable (no global session, no session): compile with slangc, without
+    // holding the libslang lock during the process.
+    lock.unlock();
 #endif
     return compileViaSlangc(request);
 }
@@ -885,9 +1134,14 @@ Result<u32> ShaderSystem::pollHotReload() {
     if (device_ == nullptr) {
         return 0u;
     }
-    u32 reloadedCount = 0u;
     u32 attempted = 0u;
     Status firstError = Status::ok();
+    // 1. Compile every modified shader. No callback runs here, so shaders_ does not change.
+    struct Reloaded {
+        std::string key;
+        rhi::ShaderHandle handle{};
+    };
+    std::vector<Reloaded> reloaded;
     for (auto& [key, entry] : shaders_) {
         if (entry.request.sourcePath.empty() || !std::filesystem::exists(entry.request.sourcePath)) {
             continue;
@@ -931,19 +1185,36 @@ Result<u32> ShaderSystem::pollHotReload() {
             continue;
         }
 
-        (void)device_->waitIdle();
-        device_->destroyShader(entry.handle);
-        entry.handle = newHandleRes.value();
-
-        if (entry.onReload) {
-            entry.onReload(key, entry.handle);
+        reloaded.push_back(Reloaded{key, newHandleRes.value()});
+    }
+    if (reloaded.empty()) {
+        if (attempted > 0u && !firstError.isOk()) {
+            return firstError;
         }
-        ++reloadedCount;
+        return 0u;
     }
-    if (reloadedCount == 0u && attempted > 0u && !firstError.isOk()) {
-        return firstError;
+
+    // 2. Replace the handles: one wait for the whole batch before the old modules go away.
+    (void)device_->waitIdle();
+    for (const Reloaded& r : reloaded) {
+        WatchedShader& entry = shaders_.find(r.key)->second;
+        device_->destroyShader(entry.handle);
+        entry.handle = r.handle;
     }
-    return reloadedCount;
+
+    // 3. Callbacks, once every handle is the new one. A callback may register or unregister
+    // shaders (its own included): the entry is looked up again by key and the callback is copied
+    // before the call. An entry removed or registered again by an earlier callback is skipped,
+    // its handle is no longer the one reloaded here.
+    for (const Reloaded& r : reloaded) {
+        const auto it = shaders_.find(r.key);
+        if (it == shaders_.end() || it->second.handle != r.handle || !it->second.onReload) {
+            continue;
+        }
+        const ShaderReloadCallback onReload = it->second.onReload;
+        onReload(r.key, r.handle);
+    }
+    return static_cast<u32>(reloaded.size());
 }
 
 } // namespace cyveyl::shader

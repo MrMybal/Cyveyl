@@ -293,11 +293,21 @@ public:
     // Imported resources: an initial stage of None means "unknown prior GPU access" (e.g. a
     // persistent resource written by the previous frame). The first access on each queue then
     // waits on AllCommands/MemoryWrite. Imported textures always use that conservative rule
-    // (with `initialLayout` as the old layout of the first transition).
+    // (with `initialLayout` as the old layout of the first transition). An explicit initial stage
+    // describes an access on the Graphics queue: a first access on AsyncCompute uses the
+    // conservative rule too.
     [[nodiscard]] RgBufferHandle
     importBuffer(std::string name, rhi::BufferHandle handle, const rhi::BufferDesc& desc,
                  rhi::PipelineStage initialStage = rhi::PipelineStage::None,
                  rhi::AccessFlags initialAccess = rhi::AccessFlags::None);
+
+    // Format given to createTexture() / importTexture() (Undefined for an invalid handle): lets a
+    // pass choose the layout it reads a texture with (depth formats: DepthStencilReadOnly).
+    [[nodiscard]] rhi::Format textureFormat(RgTextureHandle texture) const noexcept {
+        return (texture.valid() && texture.index < textures_.size())
+                   ? textures_[texture.index].desc.format
+                   : rhi::Format::Undefined;
+    }
 
     u32 addPass(std::string name, rhi::QueueType queue, const SetupFn& setup, ExecuteFn execute);
 
@@ -339,13 +349,16 @@ public:
 
     // Multi-queue execution with Timeline Semaphores: runs independent AsyncCompute passes
     // concurrently with Graphics passes on the dedicated hardware compute queue when available.
-    // `externalWaits` are applied to the FIRST submission of EACH queue used by the graph (e.g.
-    // the previous frame's graphics and compute timelines).
+    // `externalWaits` are applied to EVERY submission of the graph (e.g. the previous frame's
+    // graphics and compute timelines): a semaphore wait only covers the batch it is attached to.
     // Set `enableParallelRecording = true` to record submission batches concurrently on the
     // host's executor (see setRecordingExecutor) or, without one, on the library's own pool; each
     // batch uses its own VkCommandPool. Pass execute
     // callbacks must then be thread-safe with respect to each other. Profiling stays enabled:
     // timestamp scopes are reserved up front on the calling thread.
+    // On an error, and when a pass callback throws (the exception is rethrown to the caller, also
+    // from execute()), the transient resources are released and the profiler holds no scope of
+    // the frame. After an exception from execute(), discard the command list: do not submit it.
     [[nodiscard]] Result<ExecutionReceipt>
     executeMultiQueue(rhi::Device& device, GpuProfiler* profiler = nullptr,
                       std::span<const rhi::TimelineWait> externalWaits = {},

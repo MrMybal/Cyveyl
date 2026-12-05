@@ -98,3 +98,14 @@ public ResolvedSurfaceMaterial resolveMaterialTextures(GpuMaterial mat, float2 u
 
     return res;
 }
+
+// Same, for a surface shaded from the direction V (unit, toward the viewer / the previous path
+// vertex): a normal-mapped (or interpolated) normal that ends up facing away from V is bent back
+// to grazing instead of being kept, which made the BSDF vanish (black texels at grazing angles).
+public ResolvedSurfaceMaterial resolveMaterialTexturesForView(GpuMaterial mat, float2 uv, float3 N,
+                                                              float3 T, float3 B, float mipLod,
+                                                              float3 V) {
+    ResolvedSurfaceMaterial res = resolveMaterialTextures(mat, uv, N, T, B, mipLod);
+    ensureShadingFrameFacesView(V, res.normal, res.tangent, res.bitangent);
+    return res;
+}

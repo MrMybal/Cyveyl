@@ -103,10 +103,13 @@ StereoVsOut vsStereoMultiview(uint vertexId : SV_VertexID, uint instanceId : SV_
 
 // Single-pass VK_KHR_multiview Fragment Shader (unified OpenPBR BSDF + direct lights + IBL/Sky)
 [shader("fragment")]
-float4 fsStereoMultiview(StereoVsOut input) : SV_Target0 {
+float4 fsStereoMultiview(StereoVsOut input, uint viewId : SV_ViewID) : SV_Target0 {
     StereoMultiviewParams p = pcStereo.params[0];
     GpuMaterial rawMat = p.materials[input.materialIndex];
 
+    // The lights (like the instances) are relative to the reference (left) camera: light them at
+    // the reference-relative position. Only the view vector starts at the shading eye.
+    float3 posRefRel = input.posEyeRel - p.eyeOffsetFromRef[min(viewId, 1u)].xyz;
     float3 V = normalize(-input.posEyeRel);
     float3 N = normalize(input.normalWorld);
     float3 T;
@@ -118,7 +121,7 @@ float4 fsStereoMultiview(StereoVsOut input) : SV_Target0 {
         flipShadingFrame(N, T, B);
     }
 
-    ResolvedSurfaceMaterial rm = resolveMaterialTextures(rawMat, input.uv, N, T, B, 0.0);
+    ResolvedSurfaceMaterial rm = resolveMaterialTexturesForView(rawMat, input.uv, N, T, B, 0.0, V);
     GpuMaterial mat = rm.mat;
     N = rm.normal;
     T = rm.tangent;
@@ -132,7 +135,7 @@ float4 fsStereoMultiview(StereoVsOut input) : SV_Target0 {
 
     for (uint li = 0u; li < p.lightCount; ++li) {
         // Shared light model (common/Lights.slang)
-        LightIncidence inc = evaluateLightIncidence(p.lights[li], input.posEyeRel);
+        LightIncidence inc = evaluateLightIncidence(p.lights[li], posRefRel);
         float NdotL = max(dot(N, inc.wi), 0.0);
         if (inc.valid && NdotL > 0.0) {
             BsdfEval e = bsdf.eval(V, inc.wi, N, T, B);

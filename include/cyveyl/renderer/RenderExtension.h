@@ -19,13 +19,19 @@ namespace cyveyl::renderer {
 // core or creating a second Vulkan device.
 //
 // Exact dispatch order inside Renderer::renderFrame() (all modes; stages that do not apply to the
-// active mode still run, with the blackboard handles of that stage left invalid):
+// active mode still run, with the blackboard handles of that stage left invalid). One exception:
+// with a direct visibility debug view (DebugViewMode::MeshletId, DagLodLevel, NormalCone or
+// DepthLinear) the frame has no HDR image, and TransparentAndVolumetric and PostReconstruction
+// are NOT dispatched (the other stages are).
 //   1. FrameUpload      - first passes of the frame graph.
 //   2. PreRayTrace      - dispatched BEFORE RtScene::syncFromScene(): CPU-side scene/BLAS/TLAS
 //                         mutations made here (GpuScene instances, RtScene::refitMeshBlas) are part
 //                         of this frame's TLAS. `tlasHandle` is the PREVIOUS frame's TLAS (invalid
-//                         on the first frame); GPU passes recorded here execute early in the graph,
-//                         before every ray-traced pass.
+//                         on the first frame, and whenever the previous frame did not synchronize
+//                         RtScene: raster mode without DDGI, stereo frame); GPU passes recorded
+//                         here execute early in the graph, before every ray-traced pass. From the
+//                         next stage on, `tlasHandle` is this frame's TLAS, valid only in the
+//                         ray-traced modes or with DDGI (never a stale TLAS of an earlier frame).
 //   3. PreCullCompute   - before cluster culling; `hiZPyramid` = previous frame's pyramid.
 //   4. GeometryOpaque   - after the main VisibilityBuffer rasterization and BEFORE the Hi-Z build:
 //                         extensions may rasterize opaque geometry into `visibilityBuffer` +
@@ -34,12 +40,18 @@ namespace cyveyl::renderer {
 //                         and two-pass re-test). Visibility IDs must reference GpuVisibleCluster
 //                         entries appended atomically at `visibleCount[0]` into `visibleClusters`
 //                         (capacity `maxVisibleClusters`); depth-only geometry may skip that.
+//                         Every appended entry `slot` MUST also get its draw command
+//                         `indirectDrawArgs[slot]` = {vertexCount = 3 * triangles of the meshlet,
+//                         instanceCount = 1, firstVertex = 0, firstInstance = slot}: the
+//                         translucent, WBOIT and Forward+ passes draw
+//                         drawIndirectCount(indirectDrawArgs, visibleCount) and would otherwise
+//                         replay the stale arguments an earlier frame left in that slot.
 //                         `hiZPyramid` is NOT yet rebuilt for the current frame here.
 //   5. TransparentAndVolumetric (render resolution HDR; the frame data guides are available),
 //   6. PostReconstruction (display resolution HDR after TAA / upscaler / reconstruction hook),
 //   7. DebugOverlay (pre tone-map HDR), 8. UiOverlay (LDR output).
 // renderStereoFrame() dispatches the same stages; the blackboard then exposes 2-layer array
-// targets (`isStereo`/`viewCount`), no VisibilityBuffer and no Hi-Z.
+// targets (`isStereo`/`viewCount`), no VisibilityBuffer, no Hi-Z and no TLAS.
 enum class RenderStage : u32 {
     FrameUpload = 0u,              // GPU compute decompression (e.g. CyFold -> VRAM) & async uploads before rendering
     PreCullCompute = 1u,           // GPU particle/fluid simulation, procedural terrain meshlet generation

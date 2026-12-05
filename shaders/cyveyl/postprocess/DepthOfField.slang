@@ -26,6 +26,7 @@ struct DepthOfFieldPush {
 [[vk::push_constant]]
 ConstantBuffer<DepthOfFieldPush> pc;
 
+// Blur RADIUS in pixels (half the circle of confusion), capped at maxBlurPx.
 float computeCoCPixels(float linearDepth, float focusDist, float fStop, float focalMm,
                        float maxBlurPx, float viewportHeight) {
     // Physical thin-lens Circle of Confusion mapped onto a 24mm full-frame vertical sensor.
@@ -34,10 +35,12 @@ float computeCoCPixels(float linearDepth, float focusDist, float fStop, float fo
     float focus = max(focusDist, f + 0.05 * kUnitsPerMetre);
     float depth = max(linearDepth, 0.05 * kUnitsPerMetre);
     float apertureDiam = f / max(fStop, 0.7);
+    // Thin lens: DIAMETER of the circle of confusion on the sensor
     float cocWorld = abs(depth - focus) * (f * apertureDiam) /
                      max(depth * (focus - f), 1e-4 * kSquareUnitsPerSquareMetre);
-    float cocPixels = (cocWorld / (0.024 * kUnitsPerMetre)) * viewportHeight;
-    return clamp(cocPixels, 0.0, maxBlurPx);
+    // The gather spreads its taps over a disk of this radius: half the diameter
+    float cocRadiusPixels = 0.5 * (cocWorld / (0.024 * kUnitsPerMetre)) * viewportHeight;
+    return clamp(cocRadiusPixels, 0.0, maxBlurPx);
 }
 
 [shader("compute")]
@@ -64,6 +67,9 @@ void csDepthOfField(uint3 tid : SV_DispatchThreadID) {
     float centerCoc = computeCoCPixels(centerDepth, p.focusDistance, p.apertureFStop,
                                        p.focalLengthMm, p.maxBlurPixels, float(p.height));
 
+    // In-focus pixel: left untouched. The gather radius is the centre pixel's own blur radius, so
+    // a blurred foreground does NOT spread over an in-focus background (known limit of this
+    // single-pass gather).
     if (centerCoc < 0.35) {
         outTex[tid.xy] = float4(centerCol, 1.0);
         return;
@@ -74,6 +80,9 @@ void csDepthOfField(uint3 tid : SV_DispatchThreadID) {
     const float kGoldenAngle = 2.39996323;
     float3 accum = centerCol;
     float weightSum = 1.0;
+    uint depthW;
+    uint depthH;
+    depthTex.GetDimensions(depthW, depthH);
 
     for (uint i = 0u; i < kSamples; ++i) {
         float r = sqrt((float(i) + 0.5) / float(kSamples)) * centerCoc;
@@ -81,14 +90,18 @@ void csDepthOfField(uint3 tid : SV_DispatchThreadID) {
         float2 offsetUv = float2(cos(theta), sin(theta)) * r * invRes;
         float2 sampleUv = clamp(uv + offsetUv, float2(0.001), float2(0.999));
 
-        float sRevZ = depthTex.SampleLevel(samp, sampleUv, 0.0).x;
+        // Point load: a bilinear depth across a silhouette is a depth no surface has
+        int2 sTexel = clamp(int2(sampleUv * float2(float(depthW), float(depthH))), int2(0),
+                            int2(int(depthW) - 1, int(depthH) - 1));
+        float sRevZ = depthTex.Load(int3(sTexel, 0)).x;
         float sDepth = (sRevZ > 1e-5) ? (nearPlane / max(sRevZ, 1e-5)) : 1000.0 * kUnitsPerMetre;
         float sCoc = computeCoCPixels(sDepth, p.focusDistance, p.apertureFStop, p.focalLengthMm,
                                       p.maxBlurPixels, float(p.height));
 
-        // Prevent sharp foreground from bleeding weakly into blurred background while allowing
-        // out-of-focus foreground bokeh to bleed over background naturally.
-        float w = (sDepth < centerDepth) ? saturate(sCoc / max(centerCoc, 0.5) + 0.15)
+        // A foreground tap counts as much as its own blur covers the centre: a sharp foreground
+        // does not leak into the blurred background behind it. Background taps keep a floor so
+        // the background shows through a blurred foreground.
+        float w = (sDepth < centerDepth) ? saturate(sCoc / max(centerCoc, 0.5))
                                          : saturate(sCoc / max(centerCoc, 0.5) + 0.35);
         accum += hdrTex.SampleLevel(samp, sampleUv, 0.0).rgb * w;
         weightSum += w;

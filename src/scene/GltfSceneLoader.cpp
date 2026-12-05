@@ -8,11 +8,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <locale>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -114,10 +117,31 @@ private:
             ++pos_;
         }
         if (pos_ == start) return false;
-        const std::string tmp(text_.substr(start, pos_ - start));
-        char* endPtr = nullptr;
-        out = std::strtod(tmp.c_str(), &endPtr);
-        return endPtr != nullptr && *endPtr == '\0';
+        // Not std::strtod: it follows the C locale of the host, and under a comma-decimal one
+        // (setlocale(LC_ALL, "") on a French system) it stops at the '.' of "0.5".
+        const std::string_view token = text_.substr(start, pos_ - start);
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+        const char* first = token.data();
+        const char* const last = token.data() + token.size();
+        if (*first == '+') ++first; // taken by strtod, not by from_chars
+        const auto res = std::from_chars(first, last, out);
+        if (res.ec == std::errc::result_out_of_range) {
+            // As strtod: too small a magnitude reads as 0, too large as infinity.
+            const usize expPos = token.find_first_of("eE");
+            const bool tiny = expPos != std::string_view::npos && expPos + 1u < token.size() &&
+                              token[expPos + 1u] == '-';
+            const f64 huge = std::numeric_limits<f64>::infinity();
+            out = tiny ? 0.0 : (token.front() == '-' ? -huge : huge);
+            return res.ptr == last;
+        }
+        return res.ec == std::errc{} && res.ptr == last;
+#else
+        // Standard libraries without floating-point from_chars (libc++ of the Android NDK).
+        std::istringstream is{std::string(token)};
+        is.imbue(std::locale::classic());
+        is >> out;
+        return !is.fail() && is.peek() == std::char_traits<char>::eof();
+#endif
     }
     bool parseValue(JsonValue& out, u32 depth) {
         if (depth > kMaxDepth || pos_ >= text_.size()) return false;

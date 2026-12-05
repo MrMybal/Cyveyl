@@ -13,7 +13,12 @@ namespace cyveyl::renderer {
 struct UpscalerInputs {
     graph::RgTextureHandle inputHdr{};       // RGBA16_FLOAT render-resolution HDR
     graph::RgTextureHandle motionVectors{};  // RG16_FLOAT screen-space UV motion vectors
-    graph::RgTextureHandle linearDepth{};    // R32_FLOAT linear camera-relative depth
+    // Render-resolution depth; its convention depends on `depthIsReversedZAttachment`:
+    //  - true  (raster modes, Hybrid): the D32_FLOAT reversed-Z depth attachment (larger =
+    //    closer, 0 = sky); read it with TextureLayout::DepthStencilReadOnly.
+    //  - false (PathTraceRealtime): R32_FLOAT linear distance to the camera in centimetres
+    //    (larger = farther, 0 = sky); a regular sampled texture.
+    graph::RgTextureHandle linearDepth{};
     graph::RgTextureHandle outUpscaledHdr{}; // RGBA16_FLOAT display-resolution HDR
     Extent2D renderExtent{0u, 0u};
     Extent2D displayExtent{0u, 0u};
@@ -21,7 +26,7 @@ struct UpscalerInputs {
     f32 jitterNdcY = 0.0f;
     u32 frameIndex = 0u;
     bool resetHistory = false;
-    bool depthIsReversedZAttachment = true;
+    bool depthIsReversedZAttachment = true; // convention and layout of `linearDepth` (see above)
 };
 
 // Extensible upscaler / temporal reconstruction interface.

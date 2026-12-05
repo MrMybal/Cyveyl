@@ -39,6 +39,11 @@ struct RestirDiPush {
 [[vk::push_constant]]
 ConstantBuffer<RestirDiPush> pc;
 
+// Confidence cap of the history, in frames: an initial reservoir has M = 1 (csRestirDiInitial),
+// the temporal reuse takes at most kDiHistoryMCap x the current M and the stored M has the same
+// bound (same scheme as ReSTIR GI: kTemporalMCap / kStoredMCap).
+static const uint kDiHistoryMCap = 20u;
+
 // Unshadowed contribution f * |cos| * LiG of a stored light sample (point on the light, or the
 // direction for directional lights) seen from the primary surface. Shared light model
 // (common/Lights.slang): area lights are sampled on their surface (area measure), so the
@@ -138,11 +143,13 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
     }
     // Enumerating every light (lightCount <= candidateCount) is a stratified estimator: each
     // candidate covers its own light, so the reservoir behaves as M = 1 over the light union.
-    if (p.lightCount <= candidateCount && res.M > 0u) {
-        res.M = 1u;
-    }
+    float risCount = (p.lightCount <= candidateCount) ? 1.0 : float(max(res.M, 1u));
+    // The reuse passes count an initial reservoir as ONE sample whatever its number of candidates
+    // (W already holds their average), so their M caps are in frames, as in ReSTIR GI. A reservoir
+    // whose candidates all had a zero target keeps M = 1 and W = 0: it is a valid zero estimate.
+    res.M = 1u;
 
-    if (res.lightIndex != 0xFFFFFFFFu && res.samplePosAndPdf.w > 0.0 && res.M > 0u) {
+    if (res.lightIndex != 0xFFFFFFFFu && res.samplePosAndPdf.w > 0.0) {
         // Visibility test on selected initial candidate (eliminates occluded samples before reuse)
         GpuLight selL = p.lights[res.lightIndex];
         float3 L;
@@ -153,7 +160,7 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
             res.W = 0.0;
             res.weightSum = 0.0;
         } else {
-            res.W = res.weightSum / max(float(res.M) * res.samplePosAndPdf.w, 1e-12);
+            res.W = res.weightSum / max(risCount * res.samplePosAndPdf.w, 1e-12);
         }
     }
 
@@ -194,11 +201,14 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
     GpuReservoirDi cur = p.curReservoirs[pixelIdx];
     GpuReservoirDi combined = emptyReservoirDi();
 
-    // Seed combined reservoir with current pixel's initial reservoir
+    // Seed combined reservoir with current pixel's initial reservoir. A reservoir without a usable
+    // sample (no candidate reached the pixel, or its sample is occluded: W = 0) is an estimate of
+    // zero: here and in the reuse below it still adds its M. Dropping it would average the
+    // non-zero estimates only, i.e. divide the result by P(a reservoir is non-zero).
+    combined.M = cur.M;
     if (cur.lightIndex != 0xFFFFFFFFu && cur.M > 0u) {
         float w = cur.samplePosAndPdf.w * cur.W * float(cur.M);
         combined.weightSum = w;
-        combined.M = cur.M;
         combined.lightIndex = cur.lightIndex;
         combined.samplePosAndPdf = cur.samplePosAndPdf;
     }
@@ -214,7 +224,8 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
             float2 mv = mvTex.Load(int3(int(tid.x), int(tid.y), 0)).xy;
             float2 curUv = (float2(tid.xy) + 0.5) * cam.viewportAndInv.zw;
             float2 prevUv = curUv + mv;
-            int2 prevPx = int2(prevUv * cam.viewportAndInv.xy);
+            // floor: int2() truncates toward zero and would map a slightly negative uv to pixel 0
+            int2 prevPx = int2(floor(prevUv * cam.viewportAndInv.xy));
             if (prevPx.x >= 0 && prevPx.x < int(p.width) && prevPx.y >= 0 &&
                 prevPx.y < int(p.height)) {
                 float4 prevND = prevNormDepthTex.Load(int3(prevPx, 0));
@@ -223,8 +234,14 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
                 if (prevND.w > 0.0 && depthRelErr < 0.12 && normDot > 0.85) {
                     uint prevIdx = uint(prevPx.y) * p.width + uint(prevPx.x);
                     GpuReservoirDi prevR = p.prevReservoirs[prevIdx];
-                    if (prevR.lightIndex < p.lightCount && prevR.M > 0u && prevR.W > 0.0) {
-                        uint clampedM = min(prevR.M, 20u * max(cur.M, 1u));
+                    uint clampedM = min(prevR.M, kDiHistoryMCap * max(cur.M, 1u));
+                    // A sample of a light that no longer exists says nothing: skip that history
+                    bool prevStale = prevR.lightIndex != 0xFFFFFFFFu && prevR.lightIndex >= p.lightCount;
+                    if (prevStale || prevR.M == 0u) {
+                        // nothing to reuse
+                    } else if (prevR.lightIndex == 0xFFFFFFFFu || !(prevR.W > 0.0)) {
+                        combined.M += clampedM; // zero estimate: counts with a zero weight
+                    } else {
                         float3 L;
                         float maxDist;
                         // Previous-frame camera-relative light points -> current camera space
@@ -252,8 +269,13 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
                 continue;
             }
             GpuReservoirDi nbR = p.curReservoirs[nbSel[n]];
-            if (nbR.lightIndex < p.lightCount && nbR.M > 0u && nbR.W > 0.0) {
-                uint nbM = min(nbR.M, 8u);
+            uint nbM = nbR.M; // initial reservoirs: 0 or 1
+            if (nbM == 0u) {
+                continue;
+            }
+            if (nbR.lightIndex >= p.lightCount || !(nbR.W > 0.0)) {
+                combined.M += nbM; // zero estimate: counts with a zero weight
+            } else {
                 float3 L;
                 float maxDist;
                 float pHat = luminanceRec709(evalLightContribution(
@@ -278,7 +300,6 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
         float pHat = luminanceRec709(contrib);
         combined.samplePosAndPdf.w = pHat;
         combined.W = (pHat > 0.0) ? combined.weightSum / (float(combined.M) * pHat) : 0.0;
-        combined.M = min(combined.M, 32u);
         if (combined.W > 0.0 &&
             !traceShadowRay(p.tlasIndex, shadowOrigin(surf, L), L, 1e-4 * kUnitsPerMetre, maxDist, p.rtMeshes,
                             p.rtInstances, p.materials)) {
@@ -287,7 +308,11 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
         } else {
             combined.W = 0.0;
         }
+    } else {
+        combined.W = 0.0;
     }
+    // Bounded history: the same cap the temporal reuse of the next frame applies
+    combined.M = min(combined.M, kDiHistoryMCap);
 
     p.outReservoirs[pixelIdx] = combined;
     if (any(isnan(directRad)) || any(isinf(directRad))) {

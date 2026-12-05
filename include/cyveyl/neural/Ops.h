@@ -53,11 +53,16 @@ struct Conv2dDesc {
     [[nodiscard]] constexpr u32 pad() const noexcept {
         return kernelSize / 2u;
     }
+    // Weights per output channel, without the 32-bit wrap of kTotal().
+    [[nodiscard]] constexpr u64 kTotal64() const noexcept {
+        return static_cast<u64>(kernelSize) * kernelSize * cin;
+    }
+    // 32-bit value given to the shaders: exact for a description accepted by validateConv2d().
     [[nodiscard]] constexpr u32 kTotal() const noexcept {
-        return kernelSize * kernelSize * cin;
+        return static_cast<u32>(kTotal64());
     }
     [[nodiscard]] constexpr u64 weightCount() const noexcept {
-        return static_cast<u64>(cout) * kTotal();
+        return static_cast<u64>(cout) * kTotal64();
     }
 };
 
@@ -73,6 +78,16 @@ struct Conv2dDesc {
     }
     if (static_cast<u32>(d.activation) > static_cast<u32>(Activation::Tanh)) {
         return Status::error(StatusCode::InvalidArgument, "Conv2d: unknown activation");
+    }
+    // The shaders index the weights with 32-bit integers (kTotal, oc * kTotal + k): a product
+    // that wraps would pass a weight array far smaller than the one they read.
+    if (d.kTotal64() > 0xFFFFFFFFull) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "Conv2d: kernelSize * kernelSize * cin exceeds 2^32-1");
+    }
+    if (d.weightCount() > kMaxTensorElements) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "Conv2d: more than 2^32-1 weights");
     }
     return Status::ok();
 }
@@ -123,6 +138,20 @@ inline constexpr u32 kEltwiseOpCount = 9u;
     if (Status st = validateShape(a); !st) {
         return st;
     }
+    // Output dimensions are computed in 64 bits and validated: h * 2, c * 4 or ca + cb of two
+    // valid shapes can exceed 32 bits (and wrap to a small, plausible shape).
+    const auto checked = [op](u64 h, u64 w, u64 c) -> Result<TensorShape> {
+        if (h > 0xFFFFFFFFull || w > 0xFFFFFFFFull || c > 0xFFFFFFFFull) {
+            return Result<TensorShape>::error(StatusCode::InvalidArgument,
+                                              std::string(eltwiseOpName(op)) +
+                                                  ": output dimension exceeds 2^32-1");
+        }
+        const TensorShape out{static_cast<u32>(h), static_cast<u32>(w), static_cast<u32>(c)};
+        if (Status st = validateShape(out); !st) {
+            return st;
+        }
+        return out;
+    };
     switch (op) {
     case EltwiseOp::Add:
     case EltwiseOp::Mul:
@@ -141,28 +170,28 @@ inline constexpr u32 kEltwiseOpCount = 9u;
                                               "Concat: spatial shapes differ " + toString(a) +
                                                   " vs " + toString(b));
         }
-        return TensorShape{a.h, a.w, a.c + b.c};
+        return checked(a.h, a.w, static_cast<u64>(a.c) + b.c);
     case EltwiseOp::PixelShuffle:
         if (a.c % 4u != 0u) {
             return Result<TensorShape>::error(StatusCode::InvalidArgument,
                                               "PixelShuffle: channels must be a multiple of 4");
         }
-        return TensorShape{a.h * 2u, a.w * 2u, a.c / 4u};
+        return checked(static_cast<u64>(a.h) * 2u, static_cast<u64>(a.w) * 2u, a.c / 4u);
     case EltwiseOp::PixelUnshuffle:
         if (a.h % 2u != 0u || a.w % 2u != 0u) {
             return Result<TensorShape>::error(StatusCode::InvalidArgument,
                                               "PixelUnshuffle: height and width must be even");
         }
-        return TensorShape{a.h / 2u, a.w / 2u, a.c * 4u};
+        return checked(a.h / 2u, a.w / 2u, static_cast<u64>(a.c) * 4u);
     case EltwiseOp::UpsampleBilinear2x:
-        return TensorShape{a.h * 2u, a.w * 2u, a.c};
+        return checked(static_cast<u64>(a.h) * 2u, static_cast<u64>(a.w) * 2u, a.c);
     case EltwiseOp::AvgPool2x2:
     case EltwiseOp::MaxPool2x2:
         if (a.h < 2u || a.w < 2u) {
             return Result<TensorShape>::error(StatusCode::InvalidArgument,
                                               "Pool2x2: height and width must be >= 2");
         }
-        return TensorShape{a.h / 2u, a.w / 2u, a.c};
+        return checked(a.h / 2u, a.w / 2u, a.c);
     }
     return Result<TensorShape>::error(StatusCode::InvalidArgument, "Unknown element-wise op");
 }

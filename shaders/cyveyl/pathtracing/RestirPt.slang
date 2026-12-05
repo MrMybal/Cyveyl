@@ -199,7 +199,8 @@ PtVertex ptPrimaryVertex(GpuPtPrimaryVertex pv, float3 posOffset, GpuMaterial* m
     float3 B = ptDecodeOct(pv.frame.z);
     v.Ng = ptDecodeOct(pv.frame.w);
     v.frontFace = (asuint(pv.uvMvFlags.w) & 1u) != 0u;
-    ResolvedSurfaceMaterial rm = resolveMaterialTextures(materials[mi], pv.uvMvFlags.xy, N, T, B, 0.0);
+    ResolvedSurfaceMaterial rm =
+        resolveMaterialTexturesForView(materials[mi], pv.uvMvFlags.xy, N, T, B, 0.0, v.V);
     v.N = rm.normal;
     v.T = rm.tangent;
     v.B = rm.bitangent;
@@ -213,8 +214,8 @@ PtVertex ptPrimaryVertex(GpuPtPrimaryVertex pv, float3 posOffset, GpuMaterial* m
 
 PtVertex ptHitVertex(RtSurfaceHit h, float3 V, GpuMaterial* materials) {
     PtVertex v;
-    ResolvedSurfaceMaterial rm =
-        resolveMaterialTextures(materials[h.materialIndex], h.uv, h.normal, h.tangent, h.bitangent, 1.0);
+    ResolvedSurfaceMaterial rm = resolveMaterialTexturesForView(
+        materials[h.materialIndex], h.uv, h.normal, h.tangent, h.bitangent, 1.0, V);
     v.P = h.posCamRel;
     v.N = rm.normal;
     v.T = rm.tangent;
@@ -269,8 +270,9 @@ bool ptReverseQualifies(PtVertex b, float3 wNext, float3 pA, float3 ngA, float t
 // ---------------------------------------------------------------------------------------------
 // Lights
 // ---------------------------------------------------------------------------------------------
+// The sun is whichever directional light the list holds, not necessarily lights[0]
 bool ptSunIsNeeLight(RestirPtParams p) {
-    return p.lightCount > 0u && lightType(p.lights[0]) == kLightDirectional;
+    return lightsIncludeSun(p.lights, p.lightCount);
 }
 
 float ptLightPmf(RestirPtParams p, float3 P, uint index) {
@@ -992,7 +994,11 @@ void csRestirPtInitialTemporal(uint3 tid : SV_DispatchThreadID) {
         if (found) {
             GpuPtReservoir prevR = ptToCurrentFrame(p, p.history[prevIdx], delta);
             float cPrev = ptConfidence(prevR);
-            if (ptHasPath(prevR) && cPrev > 0.0) {
+            // Only the confidence gates the reuse: a history without a path is an estimate of zero
+            // made of cPrev samples. Its shift fails (wP = 0) but the canonical path still gets
+            // its pairwise MIS weight against it; keeping W unchanged instead would never let W
+            // decrease where the paths are often empty (disocclusions, sparse lighting).
+            if (cPrev > 0.0) {
                 float dup = ((p.flags & kPtFlagDuplicationCap) != 0u) ? p.duplicationScores[prevIdx]
                                                                       : 0.0;
                 float cap = lerp(kPtTemporalMCap, kPtMinTemporalMCap,
@@ -1006,7 +1012,7 @@ void csRestirPtInitialTemporal(uint3 tid : SV_DispatchThreadID) {
                 PtShift toPrev = ptShift(p, sky, canonical, vPrev, prevThr);
                 // Pairwise MIS between the canonical path and the temporal one (GRIS)
                 float pCan = luminanceRec709(canonical.fAndW.rgb);
-                float pp = luminanceRec709(prevR.fAndW.rgb);
+                float pp = ptHasPath(prevR) ? luminanceRec709(prevR.fAndW.rgb) : 0.0;
                 float aP = luminanceRec709(toCur.fJ);  // p_hat_cur(T(X_prev)) |J|
                 float bC = luminanceRec709(toPrev.fJ); // p_hat_prev(T(X_cur)) |J|
                 float mP = (cPrev * pp + cCur * aP > 0.0) ? cPrev * pp / (cPrev * pp + cCur * aP) : 0.0;

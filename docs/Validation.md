@@ -6,7 +6,7 @@ All GPU tests run headless with **Vulkan Validation Layers (`VK_LAYER_KHRONOS_va
 
 | Target | Source | What It Validates |
 | :--- | :--- | :--- |
-| `cyveyl_contracts` | `tests/Contracts.cpp` | Pure CPU contracts: version `2.3.0`, types, SPIR-V reflection, RenderGraph cycle detection, dead-pass culling, Sync2 barriers, VRAM aliasing. |
+| `cyveyl_contracts` | `tests/Contracts.cpp` | Pure CPU contracts: version `2.4.0`, types, SPIR-V reflection, RenderGraph cycle detection, dead-pass culling, Sync2 barriers, VRAM aliasing. |
 | `cyveyl_trace_disabled` | `tests/TraceDisabled.cpp` | CPU only: with `CYVEYL_TRACE_ENABLED=0` the tracing macros compile to nothing and never evaluate their arguments. |
 | `cyveyl_cyskalyr_link_contracts` | `tests/CySkalyrLinkContracts.cpp` | CPU only: the CySokl / CySkalyr headers Cyveyl is compiled against match the linked libraries, a single CySokl in the process, no floating-point contraction or fast-math in Cyveyl or CySkalyr. |
 | `cyveyl_rhi_headless_regression` | `tests/RhiHeadlessRegression.cpp` | Live Vulkan 1.3/1.4 headless execution: BDA compute, BindlessHeap, Dynamic Rendering, VRAM aliasing savings, GpuProfiler timestamps, Slang hot-reload. |

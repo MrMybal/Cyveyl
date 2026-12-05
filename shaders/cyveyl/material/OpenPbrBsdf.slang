@@ -256,6 +256,45 @@ public float charlieD(float roughness, float NdotH) {
     return (2.0 + invR) * pow(sin2h, invR * 0.5) / kTwoPi;
 }
 
+// Directional albedo E_f(mu, roughness) of the white fuzz lobe of evalWithSide at weight 1,
+// charlieD(H) / (4 (mu_o + mu_i - mu_o mu_i)), integrated numerically with the cosine over the
+// hemisphere. It is NOT bounded by 1 (1.49 at mu = 0, roughness 0.08; 0.75 at roughness 0.5)
+// and is far from the former guess 0.25 (1 - 0.7 mu) at grazing angles, where the lobe plus the
+// base it sits on reflected up to 1.5 x the incident energy.
+// Rows: 1 / roughness uniform from 12.5 (roughness 0.08) to 1; columns: mu = (j / 15)^2.
+// Bilinear lookup error < 0.012 (0.002 at roughness 0.5).
+static const float kFuzzE[16][16] = {
+    {1.490129, 1.418064, 1.277299, 1.112565, 0.941624, 0.774681, 0.618311, 0.476942, 0.353475, 0.249566, 0.165754, 0.101549, 0.055513, 0.025390, 0.008266, 0.000796},
+    {1.448881, 1.380468, 1.246636, 1.089707, 0.926434, 0.766424, 0.615871, 0.478969, 0.358522, 0.256213, 0.172726, 0.107818, 0.060384, 0.028548, 0.009785, 0.001089},
+    {1.406422, 1.341677, 1.214836, 1.065805, 0.910337, 0.757436, 0.612908, 0.480705, 0.363518, 0.263032, 0.180052, 0.114560, 0.065763, 0.032157, 0.011611, 0.001494},
+    {1.362637, 1.301580, 1.181788, 1.040757, 0.893237, 0.747632, 0.609351, 0.482098, 0.368429, 0.270015, 0.187752, 0.121820, 0.071716, 0.036293, 0.013817, 0.002053},
+    {1.317395, 1.260047, 1.147366, 1.014441, 0.875021, 0.736909, 0.605115, 0.483080, 0.373215, 0.277149, 0.195845, 0.129649, 0.078320, 0.041048, 0.016493, 0.002831},
+    {1.270543, 1.216923, 1.111419, 0.986711, 0.855553, 0.725145, 0.600095, 0.483573, 0.377825, 0.284418, 0.204350, 0.138103, 0.085664, 0.046536, 0.019755, 0.003916},
+    {1.221896, 1.172027, 1.073768, 0.957398, 0.834673, 0.712195, 0.594166, 0.483476, 0.382192, 0.291793, 0.213284, 0.147246, 0.093857, 0.052897, 0.023755, 0.005437},
+    {1.171232, 1.125137, 1.034198, 0.926291, 0.812184, 0.697878, 0.587171, 0.482663, 0.386227, 0.299233, 0.222659, 0.157148, 0.103025, 0.060305, 0.028693, 0.007581},
+    {1.118280, 1.075985, 0.992443, 0.893134, 0.787842, 0.681973, 0.578914, 0.480974, 0.389817, 0.306679, 0.232482, 0.167887, 0.113321, 0.068980, 0.034835, 0.010619},
+    {1.062703, 1.024234, 0.948174, 0.857609, 0.761344, 0.664195, 0.569144, 0.478199, 0.392805, 0.314044, 0.242747, 0.179552, 0.124932, 0.079206, 0.042543, 0.014957},
+    {1.004073, 0.969458, 0.900969, 0.819305, 0.732298, 0.644181, 0.557532, 0.474061, 0.394980, 0.321199, 0.253427, 0.192236, 0.138087, 0.091353, 0.052323, 0.021203},
+    {0.941831, 0.911102, 0.850280, 0.777686, 0.700188, 0.621445, 0.543639, 0.468180, 0.396044, 0.327952, 0.264463, 0.206039, 0.153075, 0.105921, 0.064893, 0.030285},
+    {0.875228, 0.848417, 0.795368, 0.732029, 0.664316, 0.595327, 0.526856, 0.460023, 0.395566, 0.334007, 0.275734, 0.221064, 0.170267, 0.123599, 0.081308, 0.043654},
+    {0.803219, 0.780362, 0.735201, 0.681318, 0.623695, 0.564883, 0.506308, 0.448810, 0.392901, 0.338901, 0.287020, 0.237404, 0.190161, 0.145387, 0.103177, 0.063636},
+    {0.724274, 0.705410, 0.668260, 0.624056, 0.576862, 0.528707, 0.480674, 0.433349, 0.387038, 0.341883, 0.297923, 0.255138, 0.213464, 0.172811, 0.133068, 0.094103},
+    {0.635996, 0.621167, 0.592164, 0.557883, 0.521500, 0.484555, 0.447828, 0.411696, 0.376308, 0.341675, 0.307724, 0.274317, 0.241271, 0.208360, 0.175305, 0.141765},
+};
+
+public float fuzzDirectionalAlbedo(float mu, float roughness) {
+    float rf = clamp((12.5 - 1.0 / clamp(roughness, 0.08, 1.0)) / 11.5, 0.0, 1.0) * 15.0;
+    float mf = sqrt(clamp(mu, 0.0, 1.0)) * 15.0;
+    uint r0 = min(uint(floor(rf)), 15u);
+    uint r1 = min(r0 + 1u, 15u);
+    uint m0 = min(uint(floor(mf)), 15u);
+    uint m1 = min(m0 + 1u, 15u);
+    float fr = rf - float(r0);
+    float fm = mf - float(m0);
+    return lerp(lerp(kFuzzE[r0][m0], kFuzzE[r0][m1], fm),
+                lerp(kFuzzE[r1][m0], kFuzzE[r1][m1], fm), fr);
+}
+
 // Beer-Lambert volumetric absorption coefficient sigma_a from transmission color & reference distance.
 // The reference distance (sssRadius, cm) is converted to metres where the metre-based minimum
 // applies; the result is per WORLD UNIT (per cm) since callers multiply it by world-space lengths.
@@ -271,7 +310,14 @@ public float3 evalSubsurfaceDiffuse(float3 baseCol, float3 sssTint, float sssRad
                                     float NdotV) {
     float wrap = clamp(sssRadius * 0.35, 0.15, 0.65);
     float wrappedNdotL = saturate((NdotL + wrap) / (1.0 + wrap));
-    float normFactor = 1.0 / (kPi * (1.0 + wrap * 0.5));
+    // Normalisation of what the integrators actually integrate: this lobe times NdotL over the
+    // upper hemisphere (below it the BSDF is the transmission lobe), with the max(NdotL, 0.15)
+    // of the return value. With mu = NdotL, c = 0.15 and w = wrap:
+    //   2 pi / (1 + w) [ int_c^1 (mu + w) dmu + int_0^c (mu + w) mu / c dmu ]
+    //   = 2 pi / (1 + w) [ 1/2 - c^2 / 6 + w (1 - c / 2) ] = pi (0.9925 + 1.85 w) / (1 + w)
+    // The former 1 / (pi (1 + w / 2)) reflected up to 3.5 % too much (w = 0.25); the textbook
+    // (1 + w) / (pi (1 + 2 w)) ignores the 0.15 floor and loses up to 4.6 % (w = 0.65).
+    float normFactor = (1.0 + wrap) / (kPi * (0.9925 + 1.85 * wrap));
     float scatterTintWeight = saturate(1.0 - max(NdotL, 0.0)) * saturate(1.0 - NdotV * 0.5);
     float3 scatterCol = lerp(baseCol, baseCol * sssTint, 0.65 + 0.35 * scatterTintWeight);
     return scatterCol * (wrappedNdotL * normFactor / max(NdotL, 0.15));
@@ -342,6 +388,23 @@ public struct OpenPbrSlab : ISlab {
     }
     float fuzzW() {
         return clamp(mat.fuzzColorWeight.w, 0.0, 1.0);
+    }
+    float fuzzRough() {
+        return clamp(mat.emissionAndFuzzRough.w, 0.08, 1.0);
+    }
+    // Coat colour seen through a coat of weight coatW: no tint without a coat, full tint at 1
+    float3 coatTint() {
+        return lerp(float3(1.0), clamp(mat.coatColorIor.rgb, float3(0.0), float3(1.0)), coatW());
+    }
+    // Share of the light the fuzz lets through to the layers below it (coat and base), by albedo
+    // scaling: 1 - fuzzWeight x the directional albedo of the fuzz lobe (itself capped at 1, see
+    // evalWithSide). Depends on the view cosine only, like the lobe normalisation.
+    float fuzzTransmittance(float muV) {
+        float fw = fuzzW();
+        if (fw <= 1e-4) {
+            return 1.0;
+        }
+        return 1.0 - fw * min(fuzzDirectionalAlbedo(muV, fuzzRough()), 1.0);
     }
 
     // Total directional albedo of the dielectric specular lobe (single + multiple scattering)
@@ -416,7 +479,7 @@ public struct OpenPbrSlab : ISlab {
             E_spec = clamp(max(E_spec, fresnelDielectricSided(mu, iorV(), false) * specWeight()), 0.0, 0.999);
         }
         float E_coat = coatAlbedo(mu);
-        float coatAtten = (1.0 - E_coat) * max(luminanceBsdf(clamp(mat.coatColorIor.rgb, float3(0.0), float3(1.0))), 0.05);
+        float coatAtten = (1.0 - E_coat) * max(luminanceBsdf(coatTint()), 0.05);
 
         float wSpec = ((1.0 - m) * E_spec + m * luminanceBsdf(metalAlbedo(mu, rough))) * coatAtten;
         float wTrans = (1.0 - m) * transW * (1.0 - E_spec) * coatAtten;
@@ -440,7 +503,8 @@ public struct OpenPbrSlab : ISlab {
         return p;
     }
 
-    // Base-layer attenuation applied to everything below the coat and the fuzz (reciprocal).
+    // Base-layer attenuation applied to everything below the coat and the fuzz. The coat term is
+    // reciprocal; the fuzz term is an albedo scaling by the view direction only (not reciprocal).
     float3 upperLayerAttenuation(float muV, float muL) {
         float3 atten = float3(1.0);
         if (coatW() > 1e-4) {
@@ -448,14 +512,11 @@ public struct OpenPbrSlab : ISlab {
             float E_i = coatAlbedo(muL);
             float E_avg = coatAlbedoAvg();
             float coatTrans = (1.0 - E_o) * (1.0 - E_i) / max(1.0 - E_avg, 1e-4);
-            atten *= clamp(coatTrans, 0.0, 1.0) * clamp(mat.coatColorIor.rgb, float3(0.0), float3(1.0));
+            // coatTint(): the colour fades in with the coat weight (it was applied in full as
+            // soon as the weight was above 1e-4, so a 1 % coat tinted the base like a 100 % one)
+            atten *= clamp(coatTrans, 0.0, 1.0) * coatTint();
         }
-        float fw = fuzzW();
-        if (fw > 1e-4) {
-            float E_fuzz = clamp(fw * 0.25 * (1.0 - muV * 0.7), 0.0, 0.5);
-            atten *= (1.0 - E_fuzz);
-        }
-        return atten;
+        return atten * fuzzTransmittance(muV);
     }
 
     // Rough dielectric BTDF (Walter et al. 2007) in local space (radiance scaling omitted, see f).
@@ -555,6 +616,11 @@ public struct OpenPbrSlab : ISlab {
         // 2. Dielectric (Specular + EON Diffuse + optional Thin-Film)
         float F_diel_scalar = fresnelDielectricSided(VdotH, ior, frontFace) * specW;
         float3 F_diel = float3(F_diel_scalar);
+        // Thin film, known limit: it only tints the single-scattering Fresnel of the DIELECTRIC
+        // specular lobe. The metal lobe, the multiple-scattering term (F_avg_d), the albedos
+        // used for the diffuse coupling / lobe selection (dielectricSpecAlbedo) and the
+        // transmission keep the film-free Fresnel, so a film on a metal has no effect and the
+        // energy the film adds to or removes from the reflection is not taken from the base.
         if (mat.absorptionAndThinFilm.w > 1e-4) {
             float3 irid = evalThinFilmIridescence(VdotH, mat.thinFilmParams.x, mat.thinFilmParams.y);
             F_diel = lerp(F_diel, clamp(F_diel * irid * 1.4, float3(0.0), float3(1.0)),
@@ -610,14 +676,19 @@ public struct OpenPbrSlab : ISlab {
         float fw = fuzzW();
         float3 fFuzzTotal = float3(0.0);
         if (fw > 1e-4) {
-            float fuzzR = clamp(mat.emissionAndFuzzRough.w, 0.08, 1.0);
+            float fuzzR = fuzzRough();
             float Df = charlieD(fuzzR, max(H.z, 0.0));
-            float fFuzz = fw * Df / max(4.0 * (V.z + L.z - V.z * L.z), 1e-4);
+            // The lobe's directional albedo exceeds 1 at grazing views for low fuzz roughness:
+            // it is renormalised there, so the lobe never reflects more than fuzzWeight.
+            float fuzzNorm = 1.0 / max(fuzzDirectionalAlbedo(V.z, fuzzR), 1.0);
+            float fFuzz = fw * fuzzNorm * Df / max(4.0 * (V.z + L.z - V.z * L.z), 1e-4);
             fFuzzTotal = mat.fuzzColorWeight.rgb * fFuzz;
         }
 
+        // The fuzz sits on top of the coat: the coat lobe only gets what the fuzz lets through
+        // (it was added in full, on top of the fuzz lobe). baseAtten includes the same factor.
         float3 baseAtten = upperLayerAttenuation(V.z, L.z);
-        outEval.f = fFuzzTotal + fCoatTotal + fBase * baseAtten;
+        outEval.f = fFuzzTotal + fCoatTotal * fuzzTransmittance(V.z) + fBase * baseAtten;
         // Diffuse base share (frame data diffuse / specular split): the transmission hemisphere,
         // the specular, coat and fuzz lobes count as specular.
         outEval.fDiffuse = fDiff * (clamp(diffCouple, 0.0, 1.0) * (1.0 - transW) * (1.0 - metallic)) *
@@ -734,9 +805,10 @@ public struct OpenPbrSlab : ISlab {
         float3 metal = metalAlbedo(mu, rough);
         float3 base = lerp(dielectric, metal, metallic);
         float E_coat = coatAlbedo(mu);
-        float3 coatTint = clamp(mat.coatColorIor.rgb, float3(0.0), float3(1.0));
-        return clamp(float3(E_coat) + base * (1.0 - E_coat) * ((coatW() > 1e-4) ? coatTint : float3(1.0)),
-                     float3(0.0), float3(1.0));
+        float3 coated = float3(E_coat) + base * (1.0 - E_coat) * coatTint();
+        // Fuzz on top (same albedo scaling as evalWithSide): its lobe reflects 1 - fuzzT
+        float fuzzT = fuzzTransmittance(mu);
+        return clamp(mat.fuzzColorWeight.rgb * (1.0 - fuzzT) + coated * fuzzT, float3(0.0), float3(1.0));
     }
 
     public float3 emission() {

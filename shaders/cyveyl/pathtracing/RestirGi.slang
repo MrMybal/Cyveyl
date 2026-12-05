@@ -239,7 +239,12 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
                     if (prevND.w > 0.0 && depthRelErr < 0.10 && normDot > 0.88) {
                         uint prevIdx = uint(prevPx.y) * p.width + uint(prevPx.x);
                         GpuReservoirGi prevGi = p.prevGiReservoirs[prevIdx];
-                        if (prevGi.samplePosAndM.w > 0.0 && prevGi.sampleNormalAndW.w > 0.0) {
+                        if (prevGi.samplePosAndM.w > 0.0 && prevGi.sampleNormalAndW.w == 0.0) {
+                            // History without a usable sample (zero target, or found occluded by
+                            // the final shading): an estimate of zero that still counts with its
+                            // M. Skipping it would average the non-zero frames only.
+                            combined.samplePosAndM.w += min(prevGi.samplePosAndM.w, kTemporalMCap * curM);
+                        } else if (prevGi.samplePosAndM.w > 0.0 && prevGi.sampleNormalAndW.w > 0.0) {
                             float dup = p.duplicationScores[prevIdx];
                             float cap = (dup > 0.0)
                                             ? lerp(kTemporalMCap, kMinTemporalMCap,
@@ -273,7 +278,11 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
                 }
                 GpuPrimarySurface nbSurf = p.surfaces[nbIdx];
                 GpuReservoirGi nbGi = p.curGiReservoirs[nbIdx];
-                if (nbGi.samplePosAndM.w <= 0.0 || nbGi.sampleNormalAndW.w <= 0.0) {
+                if (nbGi.samplePosAndM.w <= 0.0 || nbGi.sampleNormalAndW.w < 0.0) {
+                    continue; // empty, or a delta sample that cannot be reused
+                }
+                if (nbGi.sampleNormalAndW.w == 0.0) {
+                    combined.samplePosAndM.w += nbGi.samplePosAndM.w; // zero estimate: M still counts
                     continue;
                 }
                 float J = reconnectionJacobian(surf.posAndDepth.xyz, nbSurf.posAndDepth.xyz,
@@ -307,12 +316,28 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
                 float side = (dot(t.wi, N) >= 0.0) ? 1.0 : -1.0;
                 float3 origin = surf.posAndDepth.xyz +
                                 N * (side * (1e-3 * kUnitsPerMetre + 1e-5 * surf.posAndDepth.w));
-                bool visible = !traceShadowRay(p.tlasIndex, origin, t.wi, 1e-4 * kUnitsPerMetre, t.maxDist,
-                                               p.rtMeshes, p.rtInstances, p.materials);
+                // t.wi / t.maxDist start at the visible point itself: from the offset origin that
+                // ray reaches the sample's own surface before maxDist (two facing planes H apart:
+                // at d (1 - offset / H), i.e. always occluded for H < 1000 offsets ~ 1 m). Aim at
+                // the sample offset to its lit side instead, as ptShift does (RestirPt.slang).
+                float3 shadowDir = t.wi;
+                float shadowDist = t.maxDist;
+                bool skySample = dot(combined.sampleNormalAndW.xyz, combined.sampleNormalAndW.xyz) < 1e-6;
+                if (!skySample) {
+                    float3 seg = offsetRayOrigin(combined.samplePosAndM.xyz,
+                                                 combined.sampleNormalAndW.xyz, -t.wi) - origin;
+                    shadowDist = length(seg);
+                    shadowDir = seg / max(shadowDist, 1e-12);
+                    if (dot(shadowDir, t.wi) <= 0.0) {
+                        shadowDist = 0.0; // endpoints closer than the offsets: nothing in between
+                    }
+                }
+                bool visible = shadowDist <= 1e-4 * kUnitsPerMetre ||
+                               !traceShadowRay(p.tlasIndex, origin, shadowDir, 1e-4 * kUnitsPerMetre,
+                                               shadowDist, p.rtMeshes, p.rtInstances, p.materials);
                 if (visible) {
                     indirectRad = t.contrib * W;
                     indirectDiffuse = t.diffuseContrib * W;
-                    bool skySample = dot(combined.sampleNormalAndW.xyz, combined.sampleNormalAndW.xyz) < 1e-6;
                     hitDistance = skySample ? 0.0 : length(combined.samplePosAndM.xyz - surf.posAndDepth.xyz);
                 } else {
                     combined.sampleNormalAndW.w = 0.0;
@@ -332,12 +357,20 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
 
     Texture2D<float4> directTex = gSampledTextures[NonUniformResourceIndex(p.directSampledIndex)];
     float3 directRad = directTex.Load(int3(int(tid.x), int(tid.y), 0)).rgb;
-    float3 totalRad = surf.emissionAndMeta.rgb + directRad + indirectRad;
-    if (any(isnan(totalRad)) || any(isinf(totalRad))) {
-        totalRad = float3(0.0);
+    float3 noisyRad = directRad + indirectRad;
+    if (any(isnan(noisyRad)) || any(isinf(noisyRad))) {
+        noisyRad = float3(0.0);
     }
-    // Real-time firefly guard on the final noisy estimate only (denoiser input)
-    outHdr[tid.xy] = float4(min(max(totalRad, float3(0.0)), float3(64.0)), 1.0);
+    // Real-time firefly guard on the final noisy estimate only (denoiser input). The surface
+    // emission is exact (it is also the denoisers' emission guide): it is added after the cap, so
+    // an emitter brighter than the cap keeps its radiance.
+    // Known limit: analytic area lights (sphere / rect) have no geometry, so the camera does not
+    // see them in this mode (ReSTIR PT and the reference tracers intersect them on camera rays).
+    // Showing them needs their radiance in the primary surface record and in the emission guide
+    // (WavefrontPrimary.slang), otherwise the denoisers demodulate and blur it.
+    outHdr[tid.xy] =
+        float4(min(max(noisyRad, float3(0.0)), float3(64.0)) + max(surf.emissionAndMeta.rgb, float3(0.0)),
+               1.0);
 
     if (writeSplit) {
         Texture2D<float4> directDiffTex =

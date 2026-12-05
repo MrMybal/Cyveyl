@@ -145,6 +145,12 @@ struct DeviceCapabilities {
     u32 msaaSampleCounts = 1u;
     // Subgroup ballot and arithmetic operations available in fragment shaders
     bool hasFragmentSubgroupOps = false;
+    // Same operations in compute shaders (MassiveInstancing.slang wave-aggregated atomics)
+    bool hasComputeSubgroupOps = false;
+    // VK_EXT_mesh_shader limits (0 without mesh shaders). The specification only guarantees
+    // 65535 per dimension and 2^22 in total.
+    std::array<u32, 3> maxMeshWorkGroupCount{0u, 0u, 0u};
+    u32 maxMeshWorkGroupTotalCount = 0u;
 };
 
 struct DeviceLostInfo {
@@ -269,6 +275,9 @@ struct SubmitInfo {
     std::vector<TimelineWait> waits;
 };
 
+// Device::resolveTimestampQueries(): a query that has no result yet.
+inline constexpr u64 kUnavailableTimestamp = ~0ull;
+
 class Device {
 public:
     virtual ~Device() = default;
@@ -331,6 +340,8 @@ public:
     // GPU timestamp query pools
     [[nodiscard]] virtual Result<QueryPoolHandle> createTimestampQueryPool(u32 queryCount) = 0;
     virtual void destroyQueryPool(QueryPoolHandle handle) = 0;
+    // Never waits: a query without a result (not written since its reset, or by a command list
+    // that has not completed) is kUnavailableTimestamp.
     [[nodiscard]] virtual Result<std::vector<u64>>
     resolveTimestampQueries(QueryPoolHandle handle, u32 firstQuery, u32 queryCount) = 0;
 
@@ -355,6 +366,7 @@ public:
     [[nodiscard]] virtual Status submitAndWait(std::unique_ptr<CommandList> cmd) = 0;
     [[nodiscard]] virtual u64 queueTimelineValue(QueueType queue) const noexcept = 0;
     [[nodiscard]] virtual bool isTimelineComplete(QueueType queue, u64 value) const noexcept = 0;
+    // StatusCode::Timeout when timeoutNs ran out before `value` completed.
     [[nodiscard]] virtual Status waitTimeline(QueueType queue, u64 value,
                                               u64 timeoutNs = ~0ull) = 0;
     [[nodiscard]] virtual Status waitIdle() = 0;

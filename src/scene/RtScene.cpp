@@ -1,13 +1,14 @@
 #include "debug/Trace.h"
 #include "cyveyl/scene/RtScene.h"
 
+#include "cyveyl/core/Log.h"
+
 #include "MeshletLod.h"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstring>
-#include <set>
 #include <utility>
 
 namespace cyveyl::scene {
@@ -68,10 +69,11 @@ u32 gpuScenePageVertexCount(const cyprisme::CyprismeAsset& asset,
 }
 
 // BLAS geometry expressed in the exact GpuScene vertex order (resident pages concatenated in
-// asset.pages order). Triangles are the ones selected by cyprisme::buildBlasBuildDesc(asset, 0)
-// in the SAME order (DAG LOD-0 meshlets stable-sorted by (material, surface flags)), so OMM
-// per-triangle indices stay valid, but vertices are shared and indexed exactly like the deformed
-// positions written by SkeletalRefitPipeline (vertexCount = sum of page vertex counts).
+// asset.pages order). Triangles are the ones of `cut` (detail::selectResidentRtCut). For a LOD 0
+// cut they are the ones selected by cyprisme::buildBlasBuildDesc(asset, 0) in the SAME order (DAG
+// LOD-0 meshlets stable-sorted by (material, surface flags)), so OMM per-triangle indices stay
+// valid, but vertices are shared and indexed exactly like the deformed positions written by
+// SkeletalRefitPipeline (vertexCount = sum of page vertex counts, whatever the cut).
 struct GpuSceneOrderGeometry {
     std::vector<cyskalyr::Vec4> positions;
     std::vector<cyskalyr::Vec4> normals;
@@ -79,7 +81,8 @@ struct GpuSceneOrderGeometry {
     std::vector<u32> indices;
 };
 
-GpuSceneOrderGeometry buildGpuSceneOrderGeometry(const cyprisme::CyprismeAsset& asset) {
+GpuSceneOrderGeometry buildGpuSceneOrderGeometry(const cyprisme::CyprismeAsset& asset,
+                                                 const detail::ResidentRtCut& cut) {
     GpuSceneOrderGeometry g{};
     std::vector<u32> pageBase(asset.pages.size(), 0u);
     std::vector<u8> hasAttribs;
@@ -114,36 +117,11 @@ GpuSceneOrderGeometry buildGpuSceneOrderGeometry(const cyprisme::CyprismeAsset& 
         u32 surfaceFlags = 0u;
     };
     std::vector<MeshletRef> refs;
-    auto pageSlotOf = [&](const cyprisme::MeshletPageData* page) -> usize {
-        return static_cast<usize>(page - asset.pages.data());
-    };
-    if (!asset.dagNodes.empty()) {
-        const u32 lod = 0u; // == min(targetLod 0, maxLodLevel) used by buildBlasBuildDesc(asset, 0)
-        std::set<std::pair<usize, u32>> seen;
-        for (const auto& node : asset.dagNodes) {
-            if (node.lodLevel != lod) {
-                continue;
-            }
-            const auto* page = asset.findResidentPage(node.pageIndex);
-            if (page == nullptr || node.childOffset >= page->meshlets.size()) {
-                continue;
-            }
-            const usize slot = pageSlotOf(page);
-            if (!seen.insert({slot, node.childOffset}).second) {
-                continue;
-            }
-            const auto& m = page->meshlets[node.childOffset];
-            refs.push_back({slot, node.childOffset, static_cast<u32>(m.materialIndex),
-                            static_cast<u32>(m.flags)});
-        }
-    } else {
-        for (usize p = 0u; p < asset.pages.size(); ++p) {
-            const auto& page = asset.pages[p];
-            for (u32 mi = 0u; mi < static_cast<u32>(page.meshlets.size()); ++mi) {
-                refs.push_back({p, mi, static_cast<u32>(page.meshlets[mi].materialIndex),
-                                static_cast<u32>(page.meshlets[mi].flags)});
-            }
-        }
+    refs.reserve(cut.meshlets.size());
+    for (const auto& c : cut.meshlets) {
+        const auto& m = asset.pages[c.pageSlot].meshlets[c.localMeshletIndex];
+        refs.push_back({c.pageSlot, c.localMeshletIndex, static_cast<u32>(m.materialIndex),
+                        static_cast<u32>(m.flags)});
     }
     std::stable_sort(refs.begin(), refs.end(), [](const MeshletRef& a, const MeshletRef& b) {
         if (a.materialIndex != b.materialIndex) {
@@ -248,6 +226,9 @@ void RtScene::clear() {
     lastTlasInstances_.clear();
     tlasInstancesScratch_ = {};
     rtInstancesScratch_ = {};
+    lastCompactInstanceKeys_.clear();
+    compactInstanceKeysScratch_ = {};
+    ++instanceIndexVersion_;
     tlasDirty_ = true;
     ++contentVersion_;
     lastInstanceCount_ = 0u;
@@ -280,25 +261,53 @@ Status RtScene::ensureSlotBuffer(rhi::BufferHandle& buf, u64 bytes, const char* 
 
 Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshIndex) {
     CYVEYL_TRACE_SCOPE("Cyveyl.RtScene.buildBlasForMesh");
-    // Cyprisme API-agnostic descriptors: flags / dynamic-update policy / CLAS / OMM metadata.
-    auto blasDescRes = cyprisme::buildBlasBuildDesc(asset, 0u);
-    if (!blasDescRes) {
-        return Status::error(StatusCode::InvalidArgument,
-                             "cyprisme::buildBlasBuildDesc failed: " +
-                                 blasDescRes.status().message);
+    // Source surface: LOD 0, or the finest resident cut of a streamed mesh whose LOD 0 pages are
+    // not (all) loaded. cyprisme::buildBlasBuildDesc only extracts whole LOD levels and fails
+    // (or leaves holes) there.
+    const detail::ResidentRtCut cut = detail::selectResidentRtCut(asset);
+    if (cut.meshlets.empty()) {
+        return Status::error(StatusCode::NotFound,
+                             "No resident crack-free cut to build the BLAS from");
     }
-    const auto& cBlas = blasDescRes.value();
+
+    // Cyprisme API-agnostic descriptors: flags / dynamic-update policy / CLAS / OMM metadata.
+    cyprisme::BlasBuildDesc cBlas{};
+    if (cut.isLod0) {
+        auto blasDescRes = cyprisme::buildBlasBuildDesc(asset, 0u);
+        if (!blasDescRes) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 "cyprisme::buildBlasBuildDesc failed: " +
+                                     blasDescRes.status().message);
+        }
+        cBlas = blasDescRes.takeValue();
+        if (cBlas.positions.empty() || cBlas.indices.size() < 3u) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 "Cyprisme BlasBuildDesc has empty geometry");
+        }
+    } else {
+        // Same policy and surface flags as buildBlasBuildDesc, for the meshlets of the cut. No
+        // index stream: the OMM per-triangle indices only match the LOD 0 triangle order.
+        cBlas.allowUpdate =
+            asset.rtMetadata.allowDynamicUpdate != 0u ||
+            cyprisme::hasFlag(asset.meshFlags, cyprisme::MeshFlags::DynamicPositions) ||
+            cyprisme::hasFlag(asset.meshFlags, cyprisme::MeshFlags::HasSkinning);
+        cBlas.preferFastTrace = !cBlas.allowUpdate;
+        for (const auto& c : cut.meshlets) {
+            const auto& m = asset.pages[c.pageSlot].meshlets[c.localMeshletIndex];
+            if (m.triangleCount > 0u) {
+                cyprisme::BlasGeometrySlice slice{};
+                slice.materialIndex = m.materialIndex;
+                slice.surfaceFlags = static_cast<cyprisme::SurfaceFlags>(m.flags);
+                cBlas.geometries.push_back(slice);
+            }
+        }
+    }
     const auto clusterGroupDescs = cyprisme::buildClusterGroupBlasDescs(asset);
     const auto clasDescs = cyprisme::buildClusterAccelerationDescs(asset);
     const auto refitDesc = cyprisme::buildDynamicBlasRefitDesc(asset);
 
-    if (cBlas.positions.empty() || cBlas.indices.size() < 3u) {
-        return Status::error(StatusCode::InvalidArgument,
-                             "Cyprisme BlasBuildDesc has empty geometry");
-    }
-
     // Geometry in GpuScene vertex order (build and refit MUST share vertex source/order/count).
-    GpuSceneOrderGeometry geo = buildGpuSceneOrderGeometry(asset);
+    GpuSceneOrderGeometry geo = buildGpuSceneOrderGeometry(asset, cut);
     if (geo.positions.empty() || geo.indices.size() < 3u) {
         return Status::error(StatusCode::InvalidArgument, "RT BLAS geometry is empty");
     }
@@ -396,7 +405,7 @@ Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshI
     // Hardware VK_NV_cluster_acceleration_structure (CLAS) path for static LOD-0 cluster meshes
     // (never used for dynamic meshes: CLAS BLASes cannot be refit).
     bool builtWithHardwareClas = false;
-    if (!ommInput.enabled && !allowDynamicUpdate &&
+    if (cut.isLod0 && !ommInput.enabled && !allowDynamicUpdate &&
         device_.capabilities().hasClusterAccelerationStructure && !clasDescs.empty() &&
         !asset.pages.empty()) {
         std::vector<cyskalyr::Vec4> clasPos4;
@@ -591,9 +600,12 @@ Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshI
         entry.gpuData.clusterCount = 0u;
     }
 
+    entry.builtFromResidentCut = !cut.isLod0;
     if (meshIndex >= blasEntries_.size()) {
         blasEntries_.resize(meshIndex + 1u);
     }
+    // Only now: a failed build leaves the BLAS it was meant to replace in the TLAS.
+    retireEntry(blasEntries_[meshIndex]);
     blasEntries_[meshIndex] = std::move(entry);
     return Status::ok();
 }
@@ -619,24 +631,49 @@ Status RtScene::syncFromScene(const GpuScene& scene, const Camera& camera) {
         tlasDirty_ = true;
     }
     for (u32 mi = 0u; mi < meshCount; ++mi) {
-        const MeshHandle mh{mi, 1u};
+        const MeshHandle mh = scene.meshHandleAt(mi);
         const u64 version = scene.meshGeometryVersion(mh);
-        if (mi < blasEntries_.size() && blasEntries_[mi].blas.valid() &&
-            blasEntries_[mi].geometryVersion == version) {
+        const u64 meshUid = scene.meshUid(mh);
+        if (mi >= blasEntries_.size()) {
+            blasEntries_.resize(mi + 1u);
+        }
+        if (blasEntries_[mi].meshUid != meshUid) {
+            // Another mesh took this index (other scene, rollback then upload): the BLAS found
+            // here is not a previous state of this mesh, never keep it as a stand-in.
+            if (blasEntries_[mi].blas.valid()) {
+                ++rtMeshesVersion_;
+                ++contentVersion_;
+                tlasDirty_ = true;
+            }
+            retireEntry(blasEntries_[mi]);
+            blasEntries_[mi].meshUid = meshUid;
+        }
+        if (blasEntries_[mi].blas.valid() && blasEntries_[mi].geometryVersion == version) {
             continue;
+        }
+        if (blasEntries_[mi].failedGeometryVersion == version) {
+            continue; // this geometry already failed: no rebuild (and no log) every frame
         }
         const auto* asset = scene.meshAssetSnapshot(mh);
         if (asset == nullptr) {
             continue;
         }
-        if (mi < blasEntries_.size()) {
-            retireEntry(blasEntries_[mi]);
-        }
         Status st = buildBlasForMesh(*asset, mi);
         if (!st.isOk()) {
-            return st;
+            // One faulty mesh must not fail the frame: it keeps its previous BLAS (streamed
+            // swap) or stays out of the TLAS until its geometry changes.
+            blasEntries_[mi].failedGeometryVersion = version;
+            if (!blasEntries_[mi].buildFailureLogged) {
+                blasEntries_[mi].buildFailureLogged = true; // not again at every streamed swap
+                cyveyl::detail::log(LogLevel::Warning, "RtScene: no BLAS for mesh %u (%s), %s", mi,
+                                    st.message.c_str(),
+                                    blasEntries_[mi].blas.valid() ? "previous BLAS kept"
+                                                                  : "mesh left out of ray tracing");
+            }
+            continue;
         }
         blasEntries_[mi].geometryVersion = version;
+        blasEntries_[mi].meshUid = meshUid;
         ++rtMeshesVersion_;
         ++contentVersion_;
         tlasDirty_ = true;
@@ -672,6 +709,8 @@ Status RtScene::syncFromScene(const GpuScene& scene, const Camera& camera) {
     std::vector<GpuRtInstanceData>& gpuInstances = rtInstancesScratch_;
     gpuInstances.clear();
     gpuInstances.reserve(std::max<usize>(1u, instCount));
+    std::vector<u64>& compactKeys = compactInstanceKeysScratch_;
+    compactKeys.clear();
 
     for (u32 i = 0u; i < instCount; ++i) {
         const auto* desc = scene.instanceAt(i); // nullptr for a removed instance
@@ -705,7 +744,19 @@ Status RtScene::syncFromScene(const GpuScene& scene, const Camera& camera) {
         gi.materialIndex = desc->materialIndex;
         gi.surfaceFlags = blasEntry.gpuData.surfaceFlags;
         gpuInstances.push_back(gi);
+        compactKeys.push_back((static_cast<u64>(desc->mesh.index) << 32u) | i);
     }
+
+    // instanceCustomIndex is the position in this compact list. An index that now names another
+    // instance slot (or mesh) invalidates what earlier frames stored about it; appending or
+    // dropping the tail does not (readers bound-check the index).
+    const usize keptCount = std::min(compactKeys.size(), lastCompactInstanceKeys_.size());
+    if (!std::equal(compactKeys.begin(),
+                    compactKeys.begin() + static_cast<std::ptrdiff_t>(keptCount),
+                    lastCompactInstanceKeys_.begin())) {
+        ++instanceIndexVersion_;
+    }
+    lastCompactInstanceKeys_.swap(compactKeys);
 
     if (gpuInstances.empty()) {
         gpuInstances.push_back(GpuRtInstanceData{});
@@ -810,9 +861,15 @@ Status RtScene::refitMeshBlas(u32 meshIndex, rhi::BufferHandle deformedPositions
 
 RtSceneStats RtScene::stats() const noexcept {
     RtSceneStats s{};
-    s.blasCount = static_cast<u32>(blasEntries_.size());
     s.instanceCount = lastInstanceCount_;
     for (const auto& e : blasEntries_) {
+        if (!e.blas.valid()) {
+            continue; // mesh whose BLAS could not be built
+        }
+        ++s.blasCount;
+        if (e.builtFromResidentCut) {
+            ++s.residentCutBlasCount;
+        }
         s.clusterGroupCount += e.clusterGroupCount;
         s.clasClusterCount += e.clasClusterCount;
         if (e.usedHardwareClas) {

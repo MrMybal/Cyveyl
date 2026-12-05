@@ -26,15 +26,18 @@ namespace cyveyl::scene {
 // Consumes cyprisme::gpu::GpuSkinWeights directly with zero format duplication.
 //
 // Frame pipelining: every evaluateAndRefit() writes a distinct set of output buffers (deformed
-// positions / normals, refitted meshlets, bounds and the host-written parameters), cycling through
-// kDeformSlots sets, so frames still in flight keep reading the outputs bound when they were
-// recorded. No CPU wait is performed in the common case (only when the caller runs more than
+// positions / normals / tangents, refitted meshlets, bounds and the host-written parameters),
+// cycling through kDeformSlots sets, so frames still in flight keep reading the outputs bound when
+// they were recorded. The slot of the previous evaluation stays bound as the "previous positions"
+// of the mesh (motion vectors of the skeletal deformation) until the next evaluation, so a slot is
+// read by frames recorded while it is either the current or the previous deformation. No CPU wait is performed in the common case (only when the caller runs more than
 // kDeformSlots evaluations ahead of the GPU, or when an RT BLAS refit is requested since
 // Device::refitBlas consumes the deformed positions from a separate synchronous submission).
 class SkeletalRefitPipeline {
 public:
-    // GpuScene::kMaxFrameSlots frames in flight + the one being recorded.
-    static constexpr u32 kDeformSlots = GpuScene::kMaxFrameSlots + 1u;
+    // GpuScene::kMaxFrameSlots frames in flight + the one being recorded + the previous
+    // deformation (still read as previous positions by the frames recorded after the evaluation).
+    static constexpr u32 kDeformSlots = GpuScene::kMaxFrameSlots + 2u;
 
     SkeletalRefitPipeline() = default;
     ~SkeletalRefitPipeline();
@@ -69,6 +72,7 @@ private:
         rhi::BufferHandle boneMatricesBuf{};
         rhi::BufferHandle deformedPositionsBuf{};
         rhi::BufferHandle deformedNormalsBuf{};
+        rhi::BufferHandle deformedTangentsBuf{}; // u32 octahedral SNORM16x2 per vertex
         rhi::BufferHandle meshletsBuf{}; // private copy of the mesh meshlets (refitted bounds)
         rhi::BufferHandle refittedBoundsBuf{};
         rhi::BufferHandle skinParamsBuf{};
@@ -76,8 +80,9 @@ private:
         // Timeline values of the GPU work that wrote this slot.
         u64 writeGraphicsTimeline = 0ull;
         u64 writeComputeTimeline = 0ull;
-        // Last submitted timeline values when this slot stopped being the bound one: every frame
-        // that read it was submitted at or before these values.
+        // Last submitted timeline values when this slot stopped being bound (neither the current
+        // nor the previous deformation): every frame that read it was submitted at or before
+        // these values.
         u64 lastUseGraphicsTimeline = 0ull;
         u64 lastUseComputeTimeline = 0ull;
     };
@@ -92,6 +97,7 @@ private:
         std::array<DeformSlot, kDeformSlots> slots{};
         u32 nextSlot = 0u;
         u32 latestSlot = kInvalidIndex;
+        u32 prevSlot = kInvalidIndex; // bound as previous positions of latestSlot
     };
 
     SkinnedEntry* findEntry(MeshHandle mesh) noexcept;

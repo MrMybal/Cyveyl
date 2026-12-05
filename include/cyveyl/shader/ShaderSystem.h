@@ -34,6 +34,7 @@ struct ShaderCompileRequest {
     std::filesystem::path sourcePath;
     std::string entryPoint = "main";
     rhi::ShaderStage stage = rhi::ShaderStage::Compute;
+    // Searched before the ShaderSystem's default include directories.
     std::vector<std::filesystem::path> includeDirs;
     // Preprocessor defines "NAME" or "NAME=VALUE" (honoured by both slangc and in-process libslang).
     std::vector<std::string> defines;
@@ -81,7 +82,12 @@ public:
     // Compile a .slang source file to SPIR-V (uses libslang if compiled in, else slangc CLI)
     [[nodiscard]] Result<CompiledShader> compileSlangFile(const ShaderCompileRequest& request) const;
 
-    // Register a shader with the RHI Device and optionally watch its .slang source for hot-reload
+    // Register a shader with the RHI Device and optionally watch its .slang source for hot-reload.
+    // A reload only replaces the shader module behind the key (getShader()): a pipeline already
+    // created from the old module keeps it. Rebuilding pipelines is the job of `onReload`.
+    // Cyveyl's own pipelines (Renderer, VisibilityBufferPipeline, built-in hooks...) register
+    // their shaders without a callback, by design: editing an engine shader while the renderer
+    // runs changes nothing on screen until the renderer is initialized again.
     [[nodiscard]] Result<rhi::ShaderHandle>
     registerShader(std::string key, const ShaderCompileRequest& request,
                    ShaderReloadCallback onReload = {});
@@ -95,6 +101,10 @@ public:
     // previous handle and does not stop the other reloads; its diagnostics are available through
     // lastHotReloadErrors(). Returns the number of shaders successfully reloaded (an error only
     // when every attempted reload failed).
+    // All modified shaders are compiled and replaced first (a single Device::waitIdle() for the
+    // batch), then the callbacks run: each one sees every reloaded handle. A callback may call
+    // registerShader() / unregisterShader(), also for its own key; the callback of an entry that
+    // an earlier callback removed or registered again is not called.
     [[nodiscard]] Result<u32> pollHotReload();
     [[nodiscard]] const std::vector<std::string>& lastHotReloadErrors() const noexcept {
         return lastHotReloadErrors_;

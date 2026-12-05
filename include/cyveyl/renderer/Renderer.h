@@ -33,6 +33,10 @@ struct RendererDesc {
     std::filesystem::path shaderSourceRoot;
     std::filesystem::path precompiledSpvDir;
     u32 shadowMapResolution = 1024u;
+    // Upper bound of the X group count of the 1D wavefront dispatches (ray sort and trace), on
+    // top of the device's maxComputeWorkGroupCount[0]. 0 = device limit only. Tests lower it to
+    // exercise the multi-row dispatch that large resolutions need.
+    u32 maxWavefrontDispatchGroupsX = 0u;
 };
 
 struct FrameGraphStats {
@@ -159,6 +163,8 @@ public:
     // swapchain image). Supports 1..3 pipelined Frames-in-Flight via `settings.framesInFlight`.
     // Temporal state (TAA/upscaler/denoiser history, Hi-Z, DDGI, PT accumulation, frame counter,
     // camera previous-frame matrices) is only committed when the frame executed successfully.
+    // A zero-sized target (minimized window) returns InvalidArgument before any work or side
+    // effect: skip the frame.
     [[nodiscard]] Status renderFrame(scene::GpuScene& scene, scene::Camera& camera,
                                      const RenderTargetDesc& target,
                                      const RenderSettings& settings,
@@ -166,9 +172,13 @@ public:
 
     // Renders a VR stereo pair (Left + Right eyes) in a single VK_KHR_multiview graphics pass
     // (+ optional dynamic VK_KHR_fragment_shading_rate) into a 2-layer Texture2DArray.
-    // Supported settings: exposureBias (manual exposure), enableMultiScaleAtmosphere and every
-    // extension stage. NOT supported in stereo (ignored): shadows, GTAO, TAA/upscaler, bloom,
-    // auto-exposure, tone-mapper selection (always AgX), DoF, motion blur, fog, WBOIT, SSR.
+    // Supported settings: exposureBias (manual exposure), toneMapper, enableMultiScaleAtmosphere
+    // and every extension stage; with RenderMode::RasterForward (Forward+ multiview) also the
+    // cascaded and local shadows, the culled light lists and MSAA. NOT supported in stereo
+    // (ignored): shadows in the other modes, GTAO, TAA/upscaler/reconstruction hook, bloom,
+    // auto-exposure, DoF, motion blur, fog, WBOIT, SSR, ray tracing (no TLAS is exposed).
+    // A stereo frame invalidates the temporal histories of renderFrame() (TAA, upscaler,
+    // reconstruction, realtime path tracing, Hi-Z): the scene and the frame counter advance.
     [[nodiscard]] Status renderStereoFrame(scene::GpuScene& scene, scene::Camera& leftEye,
                                            scene::Camera& rightEye,
                                            const StereoRenderTargetDesc& target,
@@ -210,9 +220,9 @@ public:
     }
 
     // Optional external denoiser hook (e.g. NRD / OIDN); nullptr uses Cyveyl's native SVGF denoiser.
-    void setDenoiserHook(DenoiserHook* hook) noexcept {
-        denoiserHook_ = hook;
-    }
+    // Not owned; set it between frames. Changing the hook waits for the frames in flight (they
+    // may still run the previous hook's passes), so the previous hook can be destroyed afterwards.
+    void setDenoiserHook(DenoiserHook* hook) noexcept;
     [[nodiscard]] DenoiserHook* denoiserHook() const noexcept {
         return denoiserHook_;
     }
@@ -228,9 +238,8 @@ public:
     }
 
     // Optional external upscaler hook (e.g. DLSS-RR / FSR / XeSS); nullptr uses native TAA.
-    void setUpscalerHook(UpscalerHook* hook) noexcept {
-        upscalerHook_ = hook;
-    }
+    // Not owned; set it between frames. Changing the hook waits for the frames in flight.
+    void setUpscalerHook(UpscalerHook* hook) noexcept;
     [[nodiscard]] UpscalerHook* upscalerHook() const noexcept {
         return upscalerHook_;
     }
@@ -238,9 +247,8 @@ public:
     // Optional reconstruction hook (denoising + upscaling in one step, every visibility-buffer
     // mode; cyveyl/renderer/ReconstructionHook.h). When set, it replaces SVGF, the DenoiserHook,
     // native TAA and the UpscalerHook. nullptr restores them. Not owned; set it between frames.
-    void setReconstructionHook(ReconstructionHook* hook) noexcept {
-        reconstructionHook_ = hook;
-    }
+    // Changing the hook waits for the frames in flight.
+    void setReconstructionHook(ReconstructionHook* hook) noexcept;
     [[nodiscard]] ReconstructionHook* reconstructionHook() const noexcept {
         return reconstructionHook_;
     }
@@ -263,9 +271,11 @@ public:
 
     // External render extensions (VFX/Particles, Procedural Terrain, HUD, Cyphys/CyPhonyr Debug
     // Draw, CyFold GPU decompression, CyUI/ImGui). Lower priority executes earlier per RenderStage.
-    // Thread-safe. Calls made while a frame is being built (e.g. from recordPasses()) are queued
-    // and applied once that frame has been executed; onRegister() errors of a deferred
-    // registration are then reported by the next renderFrame().
+    // Thread-safe. Calls made while a frame is being rendered (from recordPasses() or from
+    // another thread, from the entry of renderFrame() / renderStereoFrame() to its return) are
+    // queued and applied once that frame has been executed; onRegister() errors of a deferred
+    // registration are then reported by the next renderFrame() / renderStereoFrame().
+    // onRegister() / onUnregister() may themselves register or unregister other extensions.
     // Raw-pointer overloads: the caller keeps ownership and the object must stay alive until it
     // is unregistered or the Renderer is destroyed.
     [[nodiscard]] Status registerExtension(IRenderExtension* extension, i32 priority = 0);
@@ -344,7 +354,8 @@ private:
     [[nodiscard]] Status ensureTaskDrawArgs(u32 taskCount);
     [[nodiscard]] Status ensureVsmPool();
     void releaseRealtimePtResources(bool immediate) noexcept;
-    void computeCsmCascades(const scene::GpuScene& scene, std::array<cyskalyr::Mat4, 4>& outViewProj,
+    void computeCsmCascades(const scene::GpuScene& scene, const scene::Camera& camera,
+                            u32 tileResolution, std::array<cyskalyr::Mat4, 4>& outViewProj,
                             cyskalyr::Vec4& outSplits) const noexcept;
     u32 computeLocalShadowMatrices(const scene::GpuScene& scene, const scene::Camera& camera,
                                    std::array<cyskalyr::Mat4, 4>& outViewProj) const noexcept;
@@ -413,6 +424,7 @@ private:
     bool removeExtensionLocked(IRenderExtension* extension);
     [[nodiscard]] Status applyPendingExtensionOps();
     void rebuildExtensionStageOrder();
+    void endFrameInProgress();
     [[nodiscard]] ExtensionContext makeExtensionContext() const;
     [[nodiscard]] Status dispatchExtensions(RenderStage stage, graph::RenderGraph& rg,
                                             const FrameBlackboard& blackboard,
@@ -460,14 +472,22 @@ private:
     std::array<std::vector<u32>, static_cast<usize>(RenderStage::Count)> extensionStageOrder_{};
     std::vector<PendingExtensionOp> pendingExtensionOps_;
     Status deferredExtensionError_ = Status::ok();
+    // True from the entry of renderFrame() / renderStereoFrame() to their return (set and
+    // cleared under extensionsMutex_): extension (un)registrations are queued meanwhile.
     bool frameInProgress_ = false;
     u64 nextExtensionOrder_ = 1ull;
 
     VisibilityBufferPipeline visPipeline_{};
     std::unique_ptr<scene::RtScene> rtScene_;
     DenoiserHook* denoiserHook_ = nullptr;
+    // DenoiserHook that ran in the last committed frame (nullptr: none): its history is only
+    // continuous when the same hook runs again on the very next frame.
+    DenoiserHook* denoiserHistoryHook_ = nullptr;
     UpscalerHook* upscalerHook_ = nullptr;
     ReconstructionHook* reconstructionHook_ = nullptr;
+    // The last frame synchronized RtScene (ray-traced mode or DDGI): its TLAS is current
+    bool tlasSyncedLastFrame_ = false;
+    u32 maxWavefrontDispatchGroupsX_ = 0u;
     u64 pathHookData_ = 0ull;
     bool pathTracerCoopVec_ = false;
 
@@ -587,6 +607,9 @@ private:
     rhi::TextureHandle ddgiIrradianceTex_{};
     rhi::TextureHandle ddgiVisibilityTex_{};
     bool ddgiHistoryValid_ = false;
+    // Volume (world origin xyz, probe spacing) the probe atlases were last updated for: the
+    // probes of a moved or rescaled volume are restarted
+    std::array<f32, 4> ddgiHistoryVolume_{};
     rhi::BufferHandle exposureBuf_{};
     // Immutable draw(124*3, 1, 0, i) argument array for per-cluster indirect draws (stereo)
     rhi::BufferHandle taskDrawArgsBuf_{};
@@ -598,8 +621,9 @@ private:
     std::vector<rhi::TimelineWait> crossFrameWaits_; // reused every frame
 
     // Wavefront + ReSTIR DI/GI + SVGF persistent resources (resized on viewport change).
-    // Not duplicated per frame slot (pixel-sized, >100 MB at 1080p): inter-frame hazards are
-    // prevented by the cross-frame timeline waits applied to both queues.
+    // Not duplicated per frame slot (pixel-sized: about 456 bytes per pixel of buffers plus 80
+    // bytes per pixel of SVGF history textures with ReSTIR DI/GI, i.e. more than 1 GB at 1080p):
+    // inter-frame hazards are prevented by the cross-frame timeline waits applied to both queues.
     rhi::BufferHandle wfSurfacesBuf_{};
     rhi::BufferHandle wfRayQueueBuf_{};
     rhi::BufferHandle wfSortedRayQueueBuf_{};
@@ -633,6 +657,8 @@ private:
     bool rtPtUsesRestirPt_ = false; // technique the realtime PT resources were allocated for
     Extent2D rtPtExtent_{0u, 0u};
     bool rtPtHistoryValid_ = false;   // normal/depth + ReSTIR reservoir history of prev slot
+    // RtScene::instanceIndexVersion() the ReSTIR PT reservoir history was written with
+    u64 restirPtInstanceIndexVersion_ = 0ull;
     bool svgfHistoryValid_ = false;   // SVGF color/moments history of prev slot
     u32 rtPtPingPong_ = 0u;
 

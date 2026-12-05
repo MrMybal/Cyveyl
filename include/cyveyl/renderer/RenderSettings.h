@@ -59,7 +59,9 @@ struct RenderSettings {
 
     // Geometry / Visibility Buffer options
     bool enableFrustumCull = true;
-    bool enableNormalConeCull = true;
+    // Only correct when every mesh is closed: back faces are rasterized (CullMode::None), so an
+    // open or single-walled mesh seen from behind would lose whole meshlets. Off by default.
+    bool enableNormalConeCull = false;
     bool enableHizOcclusionCull = true;
     bool preferMeshShaders = true;
 
@@ -174,7 +176,9 @@ struct RenderSettings {
     bool enableWboit = false;             // Multi-layer order-independent transparency (supersedes SSR)
     f32 wboitDepthWeightScale = 1.0f;     // Depth-weight falloff multiplier for WBOIT accumulation
 
-    // Frame timing passed to external RenderExtensions via FrameBlackboard::cameraUniforms.deltaTime
+    // Frame time in seconds: passed to external RenderExtensions via
+    // FrameBlackboard::cameraUniforms.deltaTime, and drives the auto-exposure adaptation
+    // (frame-rate independent; 0 freezes the exposure).
     f32 deltaTime = 1.0f / 60.0f;
 
     // v0.7 AAA Production Features: Two-Pass Hi-Z, Hi-Z SSR, GPU Mip-Feedback, Histogram AE,

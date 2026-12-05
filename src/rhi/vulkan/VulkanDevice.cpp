@@ -523,6 +523,8 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_NV};
     VkPhysicalDeviceAccelerationStructurePropertiesKHR propsAccel{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+    VkPhysicalDeviceMeshShaderPropertiesEXT propsMesh{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT};
     {
         VkPhysicalDeviceProperties2 extProps2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         void** pTail = &extProps2.pNext;
@@ -537,6 +539,9 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
         }
         if (extRtPipeline) {
             appendProp(&propsRtPipeline, propsRtPipeline.pNext);
+        }
+        if (extMeshShader) {
+            appendProp(&propsMesh, propsMesh.pNext);
         }
         if (extOmm) {
             appendProp(&propsOmm, propsOmm.pNext);
@@ -659,6 +664,12 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     }
     capabilities_.hasMeshShaders =
         extMeshShader && queryMesh.meshShader == VK_TRUE && queryMesh.taskShader == VK_TRUE;
+    if (capabilities_.hasMeshShaders) {
+        capabilities_.maxMeshWorkGroupCount = {propsMesh.maxMeshWorkGroupCount[0],
+                                               propsMesh.maxMeshWorkGroupCount[1],
+                                               propsMesh.maxMeshWorkGroupCount[2]};
+        capabilities_.maxMeshWorkGroupTotalCount = propsMesh.maxMeshWorkGroupTotalCount;
+    }
     capabilities_.hasClusterAccelerationStructure =
         extClas && capabilities_.hasRayQuery &&
         queryClas.clusterAccelerationStructure == VK_TRUE;
@@ -770,6 +781,9 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
             VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
         capabilities_.hasFragmentSubgroupOps =
             (props11.subgroupSupportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0u &&
+            (props11.subgroupSupportedOperations & kFragmentOps) == kFragmentOps;
+        capabilities_.hasComputeSubgroupOps =
+            (props11.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u &&
             (props11.subgroupSupportedOperations & kFragmentOps) == kFragmentOps;
     }
     capabilities_.timestampPeriodNs = props2.properties.limits.timestampPeriod;
@@ -888,6 +902,19 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     enable2.features.drawIndirectFirstInstance = query2.features.drawIndirectFirstInstance;
     enable2.features.textureCompressionBC = query2.features.textureCompressionBC;
     enable2.features.textureCompressionASTC_LDR = query2.features.textureCompressionASTC_LDR;
+    // TexCube with more than 6 layers gets a CUBE_ARRAY view.
+    enable2.features.imageCubeArray = query2.features.imageCubeArray;
+    imageCubeArrayEnabled_ = (query2.features.imageCubeArray == VK_TRUE);
+    // The bindless heap is arrays of sampled images, storage images and storage buffers that the
+    // shaders index with values read at run time: without these features such an array "must be
+    // indexed only by constant integral expressions" (Vulkan spec, features). Every desktop and
+    // Quest driver has them; they stay off where they are not supported, as before.
+    enable2.features.shaderSampledImageArrayDynamicIndexing =
+        query2.features.shaderSampledImageArrayDynamicIndexing;
+    enable2.features.shaderStorageBufferArrayDynamicIndexing =
+        query2.features.shaderStorageBufferArrayDynamicIndexing;
+    enable2.features.shaderStorageImageArrayDynamicIndexing =
+        query2.features.shaderStorageImageArrayDynamicIndexing;
 
     VkPhysicalDeviceVulkan11Features& enable11 = ef.vulkan11;
     enable11.storageBuffer16BitAccess = query11.storageBuffer16BitAccess;
@@ -1549,6 +1576,12 @@ Result<BufferHandle> VulkanDevice::createBuffer(const BufferDesc& desc) {
     if (desc.registerBindless && hasAnyFlag(desc.usage, BufferUsage::Storage)) {
         vkBuf.info.bindlessIndex =
             bindlessHeap_.registerStorageBuffer(vkBuf.buffer, 0ull, desc.size);
+        if (vkBuf.info.bindlessIndex == kInvalidBindlessIndex) {
+            // The caller would hand kInvalidBindlessIndex to its shaders as a slot.
+            destroyBufferNative(vkBuf);
+            return Result<BufferHandle>::error(StatusCode::OutOfBounds,
+                                               "createBuffer: bindless storage buffer heap full");
+        }
     }
 
     ResourceWriteLock lock(resourceMutex_);
@@ -1733,8 +1766,16 @@ Status VulkanDevice::uploadBuffer(BufferHandle handle, const void* data, u64 siz
             stagingPtr = static_cast<u8*>(sb->info.mappedData);
         }
     }
+    // Set when the copy was submitted and its wait failed: it may still read the staging buffer,
+    // which is then retired (destroyed once the queues caught up) instead of destroyed under it.
+    bool copyMayBeRunning = false;
     ScopeExit releaseTemp([&]() {
-        if (temporary) {
+        if (!temporary) {
+            return;
+        }
+        if (copyMayBeRunning) {
+            retireBuffer(staging);
+        } else {
             destroyBuffer(staging);
         }
     });
@@ -1753,7 +1794,9 @@ Status VulkanDevice::uploadBuffer(BufferHandle handle, const void* data, u64 siz
         return cmdRes.status();
     }
     cmdRes.value()->copyBuffer(staging, handle, sizeBytes, 0ull, dstOffset);
-    return submitAndWait(cmdRes.takeValue());
+    Status st = submitAndWait(cmdRes.takeValue());
+    copyMayBeRunning = !st.isOk();
+    return st;
 }
 
 Status VulkanDevice::ensureUploadStagingLocked(u64 sizeBytes) {
@@ -1841,6 +1884,19 @@ Result<TextureHandle> VulkanDevice::finalizeTextureCreation(VkImage image,
     tex.info.usage = desc.usage;
     tex.info.sampleCount = std::max(1u, desc.sampleCount);
 
+    // A view or a requested bindless slot is missing: the texture was never handed to the GPU, so
+    // its slots are released immediately.
+    auto abandon = [&]() {
+        bindlessHeap_.releaseSlot(BindlessSlotKind::SampledTexture, tex.info.bindlessSampledIndex);
+        for (const u32 slot : tex.info.bindlessMipStorageIndices) {
+            bindlessHeap_.releaseSlot(BindlessSlotKind::StorageTexture, slot);
+        }
+        tex.info.bindlessSampledIndex = kInvalidBindlessIndex;
+        tex.info.bindlessStorageIndex = kInvalidBindlessIndex;
+        tex.info.bindlessMipStorageIndices.clear();
+        destroyTextureNative(tex);
+    };
+
     // Multisampled images are attachments only (the bindless arrays hold single-sampled views)
     if (desc.registerBindless && tex.info.sampleCount == 1u) {
         if (hasAnyFlag(desc.usage, TextureUsage::Sampled)) {
@@ -1849,10 +1905,21 @@ Result<TextureHandle> VulkanDevice::finalizeTextureCreation(VkImage image,
                                                     : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             tex.info.bindlessSampledIndex =
                 bindlessHeap_.registerSampledTexture(view, sampledLayout);
+            if (tex.info.bindlessSampledIndex == kInvalidBindlessIndex) {
+                abandon();
+                return Result<TextureHandle>::error(
+                    StatusCode::OutOfBounds, "createTexture: bindless sampled texture heap full");
+            }
         }
         if (hasAnyFlag(desc.usage, TextureUsage::Storage)) {
             if (tex.info.mipLevels == 1u) {
                 tex.info.bindlessStorageIndex = bindlessHeap_.registerStorageTexture(view);
+                if (tex.info.bindlessStorageIndex == kInvalidBindlessIndex) {
+                    abandon();
+                    return Result<TextureHandle>::error(
+                        StatusCode::OutOfBounds,
+                        "createTexture: bindless storage texture heap full");
+                }
                 tex.info.bindlessMipStorageIndices.push_back(tex.info.bindlessStorageIndex);
             } else {
                 tex.mipViews.reserve(tex.info.mipLevels);
@@ -1864,23 +1931,18 @@ Result<TextureHandle> VulkanDevice::finalizeTextureCreation(VkImage image,
                     VkImageView mv = VK_NULL_HANDLE;
                     const VkResult mvRes = vkCreateImageView(device_, &mvInfo, allocationCallbacks(), &mv);
                     if (mvRes != VK_SUCCESS) {
-                        // Never handed to the GPU: slots can be released immediately.
-                        if (tex.info.bindlessSampledIndex != kInvalidBindlessIndex) {
-                            bindlessHeap_.releaseSlot(BindlessSlotKind::SampledTexture,
-                                                      tex.info.bindlessSampledIndex);
-                        }
-                        for (const u32 slot : tex.info.bindlessMipStorageIndices) {
-                            bindlessHeap_.releaseSlot(BindlessSlotKind::StorageTexture, slot);
-                        }
-                        tex.info.bindlessSampledIndex = kInvalidBindlessIndex;
-                        tex.info.bindlessStorageIndex = kInvalidBindlessIndex;
-                        tex.info.bindlessMipStorageIndices.clear();
-                        destroyTextureNative(tex);
+                        abandon();
                         return vkErrorStatus(StatusCode::AllocationFailed, mvRes,
                                              "vkCreateImageView(MipStorageView)");
                     }
                     tex.mipViews.push_back(mv);
                     const u32 slot = bindlessHeap_.registerStorageTexture(mv);
+                    if (slot == kInvalidBindlessIndex) {
+                        abandon();
+                        return Result<TextureHandle>::error(
+                            StatusCode::OutOfBounds,
+                            "createTexture: bindless storage texture heap full");
+                    }
                     tex.info.bindlessMipStorageIndices.push_back(slot);
                     if (mip == 0u) {
                         tex.info.bindlessStorageIndex = slot;
@@ -1894,11 +1956,35 @@ Result<TextureHandle> VulkanDevice::finalizeTextureCreation(VkImage image,
     return textures_.insert(tex);
 }
 
+Status VulkanDevice::checkTextureSupport(const TextureDesc& desc) const {
+    // Reported here: vkCreateImage(View) on a format or view type whose feature is off is
+    // undefined behavior, which only the validation layers would name.
+    if (isBcFormat(desc.format) && !capabilities_.hasTextureCompressionBc) {
+        return Status::error(StatusCode::UnsupportedFeature,
+                             "BC texture format without textureCompressionBC "
+                             "(DeviceCapabilities::hasTextureCompressionBc)");
+    }
+    if (isAstcFormat(desc.format) && !capabilities_.hasTextureCompressionAstc) {
+        return Status::error(StatusCode::UnsupportedFeature,
+                             "ASTC texture format without textureCompressionASTC_LDR "
+                             "(DeviceCapabilities::hasTextureCompressionAstc)");
+    }
+    if (desc.dimension == TextureDimension::TexCube && desc.arrayLayers > 6u &&
+        !imageCubeArrayEnabled_) {
+        return Status::error(StatusCode::UnsupportedFeature,
+                             "Cube array texture without imageCubeArray");
+    }
+    return Status::ok();
+}
+
 Result<TextureHandle> VulkanDevice::createTexture(const TextureDesc& desc) {
     CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.createTexture");
     if (desc.format == Format::Undefined || desc.extent.width == 0u || desc.extent.height == 0u) {
         return Result<TextureHandle>::error(StatusCode::InvalidArgument,
                                             "Invalid texture format or zero extent");
+    }
+    if (Status supported = checkTextureSupport(desc); !supported.isOk()) {
+        return supported;
     }
 
     const VkImageCreateInfo imgInfo = makeVkImageCreateInfo(desc, false, uniqueRenderQueueFamilies_);
@@ -1998,6 +2084,9 @@ Result<TextureHandle> VulkanDevice::createAliasedTexture(const TextureDesc& desc
         mb = *found;
     }
 
+    if (Status supported = checkTextureSupport(desc); !supported.isOk()) {
+        return supported;
+    }
     const VkImageCreateInfo imgInfo = makeVkImageCreateInfo(desc, true, uniqueRenderQueueFamilies_);
     VkImage image = VK_NULL_HANDLE;
     VkResult res = vkCreateImage(device_, &imgInfo, allocationCallbacks(), &image);
@@ -2007,10 +2096,21 @@ Result<TextureHandle> VulkanDevice::createAliasedTexture(const TextureDesc& desc
 
     VkMemoryRequirements memReq{};
     vkGetImageMemoryRequirements(device_, image, &memReq);
-    if (offsetBytes + memReq.size > mb.size || (offsetBytes % memReq.alignment) != 0ull) {
+    // Overflow-safe bounds check (offsetBytes + memReq.size may wrap in u64)
+    if (offsetBytes > mb.size || memReq.size > mb.size - offsetBytes ||
+        (offsetBytes % memReq.alignment) != 0ull) {
         vkDestroyImage(device_, image, allocationCallbacks());
         return Result<TextureHandle>::error(StatusCode::OutOfBounds,
                                             "Aliased texture offset/size invalid for memory block");
+    }
+    // The block was allocated for a mask of memory types; the image must accept the one it got.
+    VmaAllocationInfo blockInfo{};
+    vmaGetAllocationInfo(allocator_, mb.allocation, &blockInfo);
+    if ((memReq.memoryTypeBits & (1u << blockInfo.memoryType)) == 0u) {
+        vkDestroyImage(device_, image, allocationCallbacks());
+        return Result<TextureHandle>::error(
+            StatusCode::InvalidArgument,
+            "Aliased texture cannot be bound to the memory type of this memory block");
     }
 
     res = vmaBindImageMemory2(allocator_, mb.allocation, offsetBytes, image, nullptr);
@@ -2053,9 +2153,14 @@ Result<TextureHandle> VulkanDevice::importHostTexture(VkImage image, VkImageView
     }
     if (hasAnyFlag(usage, TextureUsage::Storage) && tex.info.mipLevels == 1u) {
         tex.info.bindlessStorageIndex = bindlessHeap_.registerStorageTexture(view);
-        if (tex.info.bindlessStorageIndex != kInvalidBindlessIndex) {
-            tex.info.bindlessMipStorageIndices.push_back(tex.info.bindlessStorageIndex);
+        if (tex.info.bindlessStorageIndex == kInvalidBindlessIndex) {
+            // Never handed to the GPU: the sampled slot is released immediately.
+            bindlessHeap_.releaseSlot(BindlessSlotKind::SampledTexture,
+                                      tex.info.bindlessSampledIndex);
+            return Result<TextureHandle>::error(StatusCode::OutOfBounds,
+                                                "importHostTexture: bindless storage heap full");
         }
+        tex.info.bindlessMipStorageIndices.push_back(tex.info.bindlessStorageIndex);
     }
     ResourceWriteLock lock(resourceMutex_);
     return textures_.insert(tex);
@@ -2215,8 +2320,15 @@ Status VulkanDevice::uploadTextureMips(TextureHandle handle, std::span<const Tex
             dstPtr = static_cast<u8*>(sb->info.mappedData);
         }
     }
+    // Set when the copies were submitted and their wait failed: see uploadBuffer().
+    bool copyMayBeRunning = false;
     ScopeExit releaseTemp([&]() {
-        if (temporary) {
+        if (!temporary) {
+            return;
+        }
+        if (copyMayBeRunning) {
+            retireBuffer(staging);
+        } else {
             destroyBuffer(staging);
         }
     });
@@ -2286,7 +2398,9 @@ Status VulkanDevice::uploadTextureMips(TextureHandle handle, std::span<const Tex
     toFinal.textureBarriers.push_back(tb1);
     cmd->pipelineBarrier(toFinal);
 
-    return submitAndWait(std::move(cmd));
+    Status st = submitAndWait(std::move(cmd));
+    copyMayBeRunning = !st.isOk();
+    return st;
 }
 
 Result<SamplerHandle> VulkanDevice::createSampler(const SamplerDesc& desc) {
@@ -2313,6 +2427,12 @@ Result<SamplerHandle> VulkanDevice::createSampler(const SamplerDesc& desc) {
     setVkObjectName(device_, VK_OBJECT_TYPE_SAMPLER, reinterpret_cast<u64>(s.sampler),
                     desc.debugName);
     s.bindlessIndex = bindlessHeap_.registerSampler(s.sampler);
+    if (s.bindlessIndex == kInvalidBindlessIndex) {
+        // A sampler is only reachable through its bindless slot.
+        vkDestroySampler(device_, s.sampler, allocationCallbacks());
+        return Result<SamplerHandle>::error(StatusCode::OutOfBounds,
+                                            "createSampler: bindless sampler heap full");
+    }
 
     ResourceWriteLock lock(resourceMutex_);
     return samplers_.insert(s);
@@ -2440,6 +2560,11 @@ Result<PipelineHandle> VulkanDevice::createComputePipeline(const ComputePipeline
 
 Result<PipelineHandle> VulkanDevice::createGraphicsPipeline(const GraphicsPipelineDesc& desc) {
     CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.createGraphicsPipeline");
+    if (desc.viewMask != 0u && !capabilities_.hasMultiview) {
+        return Result<PipelineHandle>::error(StatusCode::UnsupportedFeature,
+                                             "createGraphicsPipeline: viewMask needs multiview "
+                                             "(DeviceCapabilities::hasMultiview)");
+    }
     const bool isMeshPipeline = desc.meshShader.valid();
     VulkanShader vs{};
     VulkanShader ts{};
@@ -2946,17 +3071,28 @@ Result<std::vector<u64>> VulkanDevice::resolveTimestampQueries(QueryPoolHandle h
         }
         qp = *found;
     }
-    if (queryCount == 0u || firstQuery + queryCount > qp.queryCount) {
+    // Overflow-safe bounds check (firstQuery + queryCount may wrap in u32)
+    if (queryCount == 0u || firstQuery >= qp.queryCount ||
+        queryCount > qp.queryCount - firstQuery) {
         return Result<std::vector<u64>>::error(StatusCode::OutOfBounds,
                                                "Timestamp query range out of bounds");
     }
 
-    std::vector<u64> timestamps(queryCount, 0ull);
+    // {value, availability} per query, without VK_QUERY_RESULT_WAIT_BIT: waiting for a query that
+    // was reset and never written (its command list was not submitted) never returns.
+    std::vector<u64> raw(static_cast<usize>(queryCount) * 2u, 0ull);
     const VkResult res = vkGetQueryPoolResults(
-        device_, qp.pool, firstQuery, queryCount, timestamps.size() * sizeof(u64),
-        timestamps.data(), sizeof(u64), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-    if (res != VK_SUCCESS) {
+        device_, qp.pool, firstQuery, queryCount, raw.size() * sizeof(u64), raw.data(),
+        2u * sizeof(u64), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    // VK_NOT_READY: some queries have no result; their availability word says which.
+    if (res != VK_SUCCESS && res != VK_NOT_READY) {
         return vkErrorStatus(StatusCode::InternalError, res, "vkGetQueryPoolResults");
+    }
+    std::vector<u64> timestamps(queryCount, kUnavailableTimestamp);
+    for (usize i = 0u; i < timestamps.size(); ++i) {
+        if (raw[i * 2u + 1u] != 0ull) {
+            timestamps[i] = raw[i * 2u];
+        }
     }
     return timestamps;
 }
@@ -3029,30 +3165,52 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
     primCounts.reserve(geomCount);
 
     bool succeeded = false;
+    // The build was submitted and its wait failed: it may still be running, so what it uses is
+    // retired (destroyed once the queues caught up) instead of destroyed under it.
+    bool buildMayBeRunning = false;
+    auto releaseBuffer = [&](BufferHandle b) {
+        if (buildMayBeRunning) {
+            retireBuffer(b);
+        } else {
+            destroyBuffer(b);
+        }
+    };
     // RAII cleanup: persistent objects are only released when the build fails; temporaries always.
     ScopeExit cleanupOnFailure([&]() {
         if (succeeded) {
             return;
         }
         if (vkAs != VK_NULL_HANDLE) {
-            vkDestroyAccelerationStructureKHR(device_, vkAs, allocationCallbacks());
+            if (buildMayBeRunning) {
+                retireNative([this, vkAs]() {
+                    vkDestroyAccelerationStructureKHR(device_, vkAs, allocationCallbacks());
+                });
+            } else {
+                vkDestroyAccelerationStructureKHR(device_, vkAs, allocationCallbacks());
+            }
         }
         if (storageBuf.valid()) {
-            destroyBuffer(storageBuf);
+            releaseBuffer(storageBuf);
         }
         if (builtMicromap != VK_NULL_HANDLE && vkDestroyMicromapEXT != nullptr) {
-            vkDestroyMicromapEXT(device_, builtMicromap, allocationCallbacks());
+            if (buildMayBeRunning) {
+                retireNative([this, builtMicromap]() {
+                    vkDestroyMicromapEXT(device_, builtMicromap, allocationCallbacks());
+                });
+            } else {
+                vkDestroyMicromapEXT(device_, builtMicromap, allocationCallbacks());
+            }
         }
         if (micromapStorageBuf.valid()) {
-            destroyBuffer(micromapStorageBuf);
+            releaseBuffer(micromapStorageBuf);
         }
         for (const BufferHandle b : ommIndexBuffers) {
-            destroyBuffer(b);
+            releaseBuffer(b);
         }
     });
     ScopeExit cleanupTemps([&]() {
         for (const BufferHandle b : tempBuffers) {
-            destroyBuffer(b);
+            releaseBuffer(b);
         }
     });
 
@@ -3355,6 +3513,7 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
 
         Status st = submitAndWait(cmdRes.takeValue());
         if (!st.isOk()) {
+            buildMayBeRunning = true;
             return st;
         }
     }
@@ -3519,14 +3678,23 @@ Result<AccelerationStructureHandle> VulkanDevice::createClasBlas(const ClasBlasD
         }
         return r;
     };
+    // The build was submitted and its wait failed: see createBlas().
+    bool buildMayBeRunning = false;
+    auto releaseBuffer = [&](BufferHandle b) {
+        if (buildMayBeRunning) {
+            retireBuffer(b);
+        } else {
+            destroyBuffer(b);
+        }
+    };
     auto cleanupAll = [&](bool destroyPersistent) {
         for (const auto b : temps) {
-            destroyBuffer(b);
+            releaseBuffer(b);
         }
         temps.clear();
         if (destroyPersistent) {
-            destroyBuffer(clusterStoreRes.value());
-            destroyBuffer(blasStoreRes.value());
+            releaseBuffer(clusterStoreRes.value());
+            releaseBuffer(blasStoreRes.value());
         }
     };
 
@@ -3593,18 +3761,28 @@ Result<AccelerationStructureHandle> VulkanDevice::createClasBlas(const ClasBlasD
         dst.indexBuffer = iBaseAddr + static_cast<u64>(cl.triangleOffset) * desc.indexStrideBytes;
         dst.vertexBuffer = vBaseAddr + static_cast<u64>(cl.vertexOffset) * desc.vertexStride;
     }
-    (void)uploadBuffer(clusterInfosBuf.value(), vkClusterInfos.data(),
-                       vkClusterInfos.size() *
-                           sizeof(VkClusterAccelerationStructureBuildTriangleClusterInfoNV));
+    // A failed upload would have the GPU build from uninitialized cluster infos and counts.
+    Status inputSt =
+        uploadBuffer(clusterInfosBuf.value(), vkClusterInfos.data(),
+                     vkClusterInfos.size() *
+                         sizeof(VkClusterAccelerationStructureBuildTriangleClusterInfoNV));
 
     const u32 countsData[2] = {clusterCount, 1u};
-    (void)uploadBuffer(countsBuf.value(), countsData, sizeof(countsData));
+    if (inputSt.isOk()) {
+        inputSt = uploadBuffer(countsBuf.value(), countsData, sizeof(countsData));
+    }
 
     VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV blasInfo{};
     blasInfo.clusterReferencesCount = clusterCount;
     blasInfo.clusterReferencesStride = sizeof(u64);
     blasInfo.clusterReferences = getBufferDeviceAddress(clusterAddrsBuf.value());
-    (void)uploadBuffer(blasInfoBuf.value(), &blasInfo, sizeof(blasInfo));
+    if (inputSt.isOk()) {
+        inputSt = uploadBuffer(blasInfoBuf.value(), &blasInfo, sizeof(blasInfo));
+    }
+    if (!inputSt.isOk()) {
+        cleanupAll(true);
+        return inputSt;
+    }
 
     const u64 scratchAddr =
         alignUp(getBufferDeviceAddress(scratchBuf.value()), clasScratchByteAlignment_);
@@ -3670,6 +3848,7 @@ Result<AccelerationStructureHandle> VulkanDevice::createClasBlas(const ClasBlasD
 
     Status st = submitAndWait(cmdRes.takeValue());
     if (!st.isOk()) {
+        buildMayBeRunning = true;
         cleanupAll(true);
         return st;
     }
@@ -3859,7 +4038,16 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
         return instBufRes.status();
     }
     const BufferHandle instBuf = instBufRes.value();
-    ScopeExit destroyInstances([&]() { destroyBuffer(instBuf); });
+    // The build was submitted and its wait failed: see createBlas().
+    bool buildMayBeRunning = false;
+    auto releaseBuffer = [&](BufferHandle b) {
+        if (buildMayBeRunning) {
+            retireBuffer(b);
+        } else {
+            destroyBuffer(b);
+        }
+    };
+    ScopeExit destroyInstances([&]() { releaseBuffer(instBuf); });
     if (!vkInstances.empty()) {
         Status upSt = uploadBuffer(instBuf, vkInstances.data(),
                                    vkInstances.size() * sizeof(VkAccelerationStructureInstanceKHR));
@@ -3911,9 +4099,15 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
             return;
         }
         if (vkAs != VK_NULL_HANDLE) {
-            vkDestroyAccelerationStructureKHR(device_, vkAs, allocationCallbacks());
+            if (buildMayBeRunning) {
+                retireNative([this, vkAs]() {
+                    vkDestroyAccelerationStructureKHR(device_, vkAs, allocationCallbacks());
+                });
+            } else {
+                vkDestroyAccelerationStructureKHR(device_, vkAs, allocationCallbacks());
+            }
         }
-        destroyBuffer(storageBuf);
+        releaseBuffer(storageBuf);
     });
 
     const VulkanBuffer* storageVk = getBuffer(storageBuf);
@@ -3957,6 +4151,7 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
         vkCmdBuildAccelerationStructuresKHR(vkCmd->vkCommandBuffer(), 1u, &buildInfo, &pRange);
         Status st = submitAndWait(cmdRes.takeValue());
         if (!st.isOk()) {
+            buildMayBeRunning = true;
             return st;
         }
     }
@@ -3970,6 +4165,12 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
     out.storageBuffer = storageBuf;
     out.deviceAddress = vkGetAccelerationStructureDeviceAddressKHR(device_, &addrInfo);
     out.bindlessIndex = bindlessHeap_.registerAccelerationStructure(vkAs);
+    if (out.bindlessIndex == kInvalidBindlessIndex &&
+        bindlessHeap_.hasAccelerationStructureBinding()) {
+        // cleanupOnFailure destroys the TLAS: its build completed, nothing references it.
+        return Result<AccelerationStructureHandle>::error(
+            StatusCode::OutOfBounds, "createTlas: bindless acceleration structure heap full");
+    }
     out.isTlas = true;
     out.allowUpdate = desc.allowUpdate;
     out.buildFlags = buildInfo.flags;
@@ -4136,6 +4337,11 @@ Result<u64> VulkanDevice::submit(std::unique_ptr<CommandList> cmd, const SubmitI
         return Result<u64>::error(StatusCode::InvalidArgument, "CommandList is null");
     }
     auto* vkCmd = static_cast<VulkanCommandList*>(cmd.get());
+    // A command was dropped while recording (invalid handle...): the list is not submitted, its
+    // destructor recycles the command buffer.
+    if (!vkCmd->recordingError().isOk()) {
+        return vkCmd->recordingError();
+    }
     Status endSt = vkCmd->endRecording();
     if (!endSt.isOk()) {
         return endSt;
@@ -4369,6 +4575,10 @@ Status VulkanDevice::waitTimeline(QueueType queue, u64 value, u64 timeoutNs) {
     waitInfo.pValues = &value;
 
     const VkResult res = vkWaitSemaphores(device_, &waitInfo, timeoutNs);
+    if (res == VK_TIMEOUT) {
+        // Not a failure of the device: the caller's bounded wait ended first.
+        return Status::error(StatusCode::Timeout, "waitTimeline: timeout");
+    }
     if (res != VK_SUCCESS) {
         if (res == VK_ERROR_DEVICE_LOST) {
             notifyDeviceLost("vkWaitSemaphores");
@@ -4729,8 +4939,23 @@ Result<u64> VulkanDevice::enqueueAsyncBufferUploads(std::span<const AsyncBufferU
             return Status::ok();
         }
         if (const VulkanBuffer* ringBuf = getBuffer(stagingRingBuffer_)) {
+            // Only the slices this batch wrote, not the whole ring.
+            std::vector<VmaAllocation> flushAllocs;
+            std::vector<VkDeviceSize> flushOffsets;
+            std::vector<VkDeviceSize> flushSizes;
+            for (const auto& pc : planned) {
+                if (pc.srcBuf == stagingRingBuffer_) {
+                    flushAllocs.push_back(ringBuf->allocation);
+                    flushOffsets.push_back(pc.srcOffset);
+                    flushSizes.push_back(pc.size);
+                }
+            }
             const VkResult flushRes =
-                vmaFlushAllocation(allocator_, ringBuf->allocation, 0ull, VK_WHOLE_SIZE);
+                flushAllocs.empty()
+                    ? VK_SUCCESS
+                    : vmaFlushAllocations(allocator_, static_cast<u32>(flushAllocs.size()),
+                                          flushAllocs.data(), flushOffsets.data(),
+                                          flushSizes.data());
             if (flushRes != VK_SUCCESS) {
                 rollbackPending();
                 return vkErrorStatus(StatusCode::InternalError, flushRes,
@@ -5001,6 +5226,14 @@ void VulkanDevice::reclaimRetired(bool force) {
             fn();
         }
     }
+}
+
+void VulkanDevice::retireNative(std::function<void()> destroy) {
+    {
+        std::lock_guard<std::mutex> lock(retireMutex_);
+        retiredObjects_.push_back({currentTicketLocked(), std::move(destroy)});
+    }
+    reclaimRetired(false);
 }
 
 void VulkanDevice::retireBuffer(BufferHandle handle) {
@@ -5313,23 +5546,18 @@ u32 VulkanDevice::readLastGpuBreadcrumb(QueueType queue) const noexcept {
 
 void VulkanDevice::registerBreadcrumbLabel(u32 markerId, std::string_view label) {
     std::lock_guard<std::mutex> lock(breadcrumbMutex_);
-    for (auto& kv : breadcrumbLabels_) {
-        if (kv.first == markerId) {
-            kv.second = std::string(label);
-            return;
-        }
+    // Called for every pass of every frame: no scan, and nothing is written (no allocation) while
+    // the pass keeps its name.
+    const auto [it, inserted] = breadcrumbLabels_.try_emplace(markerId);
+    if (inserted || it->second != label) {
+        it->second.assign(label);
     }
-    breadcrumbLabels_.emplace_back(markerId, std::string(label));
 }
 
 std::string VulkanDevice::breadcrumbLabel(u32 markerId) const {
     std::lock_guard<std::mutex> lock(breadcrumbMutex_);
-    for (const auto& kv : breadcrumbLabels_) {
-        if (kv.first == markerId) {
-            return kv.second;
-        }
-    }
-    return {};
+    const auto it = breadcrumbLabels_.find(markerId);
+    return it != breadcrumbLabels_.end() ? it->second : std::string{};
 }
 
 void VulkanDevice::notifyDeviceLost(std::string_view context) {

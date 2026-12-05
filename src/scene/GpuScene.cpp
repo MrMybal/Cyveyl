@@ -172,6 +172,7 @@ void GpuScene::clear() {
     for (auto& m : meshes_) {
         retireUploadedMesh(m);
     }
+    retireMeshSlots(0u);
     meshes_.clear();
     instances_.clear();
     freeInstanceSlots_.clear();
@@ -432,7 +433,9 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMeshAsync(
     // Enqueue ALL 6 buffers in ONE zero-waitIdle Transfer queue staging ring-buffer submission!
     auto tlRes = device_.enqueueAsyncBufferUploads(batchUploads);
     if (!tlRes) {
-        cleanup();
+        // Part of the batch may already be on the Transfer queue: the buffers cannot be destroyed
+        // under it.
+        retireUploadedMesh(um);
         return tlRes.status();
     }
     outTransferTimeline = tlRes.value();
@@ -466,14 +469,37 @@ Result<MeshHandle> GpuScene::uploadAsset(const cyprisme::CyprismeAsset& asset,
     }
     const u32 idx = static_cast<u32>(meshes_.size());
     meshes_.push_back(res.takeValue());
+    meshes_.back().uid = meshes_.back().geometryVersion; // first version: unique, then kept
+    if (idx >= meshGenerations_.size()) {
+        meshGenerations_.resize(idx + 1u, 1u);
+    }
     ++meshesVersion_;
     ++contentVersion_;
-    return MeshHandle{idx, 1u};
+    return MeshHandle{idx, meshGenerations_[idx]};
+}
+
+bool GpuScene::isMeshAlive(MeshHandle handle) const noexcept {
+    return handle.valid() && handle.index < meshes_.size() &&
+           meshGenerations_[handle.index] == handle.generation;
+}
+
+MeshHandle GpuScene::meshHandleAt(u32 index) const noexcept {
+    return index < meshes_.size() ? MeshHandle{index, meshGenerations_[index]} : MeshHandle{};
+}
+
+void GpuScene::retireMeshSlots(u32 firstIndex) noexcept {
+    // The next mesh uploaded into one of these slots gets another generation: handles of the
+    // removed meshes are refused from now on.
+    for (usize i = firstIndex; i < meshes_.size(); ++i) {
+        if (++meshGenerations_[i] == 0u) {
+            meshGenerations_[i] = 1u; // 0 marks an invalid handle
+        }
+    }
 }
 
 Status GpuScene::updateStreamedMesh(MeshHandle handle, const cyprisme::CyprismeAsset& asset,
                                     std::string_view debugName) {
-    if (!handle.valid() || handle.index >= meshes_.size()) {
+    if (!isMeshAlive(handle)) {
         return Status::error(StatusCode::NotFound, "Invalid MeshHandle for updateStreamedMesh");
     }
     // No CPU wait on the Transfer timeline: the swap is performed by pollAsyncMeshUploads().
@@ -489,7 +515,7 @@ Result<u64> GpuScene::beginAsyncStreamedMeshUpload(MeshHandle handle,
                                                    const cyprisme::CyprismeAsset& asset,
                                                    std::string_view debugName) {
     CYVEYL_TRACE_SCOPE("Cyveyl.GpuScene.beginAsyncStreamedMeshUpload");
-    if (!handle.valid() || handle.index >= meshes_.size()) {
+    if (!isMeshAlive(handle)) {
         return Result<u64>::error(StatusCode::NotFound,
                                   "Invalid MeshHandle for beginAsyncStreamedMeshUpload");
     }
@@ -548,9 +574,16 @@ void GpuScene::swapInMesh(u32 meshIndex, UploadedMesh&& newMesh) {
     UploadedMesh& old = meshes_[meshIndex];
     newMesh.requestedCutRefs = std::move(old.requestedCutRefs);
     newMesh.resolvedCutRefs = std::move(old.resolvedCutRefs);
+    newMesh.uid = old.uid;
     retireUploadedMesh(old);
     old = std::move(newMesh);
     reresolveCutAfterSwap(old);
+    // The meshlet layout changed: the LOD ranges of the batches drawing this mesh index it.
+    for (auto& batch : massiveBatches_) {
+        if (batch.desc.mesh.index == meshIndex) {
+            updateMassiveBatchLodRanges(batch, old);
+        }
+    }
     ++meshesVersion_;
     clusterTasksDirty_ = true;
     ++contentVersion_;
@@ -574,8 +607,7 @@ u32 GpuScene::pollAsyncMeshUploads() {
                 break;
             }
         }
-        if (!supersededByCompletedLater && pending.mesh.valid() &&
-            pending.mesh.index < meshes_.size()) {
+        if (!supersededByCompletedLater && isMeshAlive(pending.mesh)) {
             swapInMesh(pending.mesh.index, std::move(pending.stagedMesh));
             ++swappedCount;
         } else {
@@ -589,7 +621,7 @@ u32 GpuScene::pollAsyncMeshUploads() {
 
 void GpuScene::setMeshActiveCut(MeshHandle handle,
                                 std::span<const cyprisme::SelectedClusterRef> cut) {
-    if (!handle.valid() || handle.index >= meshes_.size()) {
+    if (!isMeshAlive(handle)) {
         return;
     }
     auto& mesh = meshes_[handle.index];
@@ -619,22 +651,32 @@ void GpuScene::setMeshActiveCut(MeshHandle handle,
 
 void GpuScene::bindDeformedPositions(MeshHandle handle,
                                      rhi::BufferHandle deformedPositionsFloat4Buf,
-                                     rhi::BufferHandle deformedMeshletsBuf) {
+                                     rhi::BufferHandle deformedMeshletsBuf,
+                                     rhi::BufferHandle deformedNormalsFloat4Buf,
+                                     rhi::BufferHandle deformedTangentsBuf,
+                                     rhi::BufferHandle prevPositionsFloat4Buf) {
     if (!handle.valid() || handle.index >= meshes_.size() || !deformedPositionsFloat4Buf.valid()) {
         return;
     }
     auto& mesh = meshes_[handle.index];
+    auto addrOrZero = [this](rhi::BufferHandle h) {
+        return h.valid() ? device_.getBufferDeviceAddress(h) : 0ull;
+    };
     mesh.header.positionsAddr = device_.getBufferDeviceAddress(deformedPositionsFloat4Buf);
     mesh.header.quantOriginPad.w = 0.0f; // Float32 (GpuPositionFloat4)
     mesh.header.meshletsAddr = deformedMeshletsBuf.valid()
                                    ? device_.getBufferDeviceAddress(deformedMeshletsBuf)
                                    : mesh.bindPoseHeader.meshletsAddr;
+    mesh.header.deformedNormalsAddr = addrOrZero(deformedNormalsFloat4Buf);
+    mesh.header.deformedTangentsAddr = addrOrZero(deformedTangentsBuf);
+    // 0 = no previous deformation: zero deformation motion (shaders use the current positions).
+    mesh.header.prevPositionsAddr = addrOrZero(prevPositionsFloat4Buf);
     ++meshesVersion_;
     ++contentVersion_; // new skin deformation
 }
 
 Result<InstanceHandle> GpuScene::addInstance(const InstanceDesc& desc) {
-    if (!desc.mesh.valid() || desc.mesh.index >= meshes_.size()) {
+    if (!isMeshAlive(desc.mesh)) {
         return Result<InstanceHandle>::error(StatusCode::InvalidArgument, "Invalid MeshHandle");
     }
     SceneInstance inst{};
@@ -724,7 +766,7 @@ void GpuScene::setInstanceMaterial(InstanceHandle handle, u32 materialIndex) {
 
 Result<u32> GpuScene::addMassiveInstanceBatch(const MassiveInstanceBatchDesc& desc,
                                               std::span<const CompactInstanceData> instances) {
-    if (!desc.mesh.valid() || desc.mesh.index >= meshes_.size()) {
+    if (!isMeshAlive(desc.mesh)) {
         return Result<u32>::error(StatusCode::InvalidArgument,
                                   "Invalid MeshHandle for addMassiveInstanceBatch");
     }
@@ -752,8 +794,21 @@ Result<u32> GpuScene::addMassiveInstanceBatch(const MassiveInstanceBatchDesc& de
         return upSt;
     }
 
+    MassiveBatch batch{};
+    batch.desc = desc;
+    batch.compactInstancesBuf = bufRes.value();
+    batch.instanceCount = static_cast<u32>(instances.size());
+    updateMassiveBatchLodRanges(batch, meshes_[desc.mesh.index]);
+
+    const u32 batchIdx = static_cast<u32>(massiveBatches_.size());
+    massiveBatches_.push_back(std::move(batch));
+    massiveTotalInstances_ += static_cast<u32>(instances.size());
+    ++contentVersion_;
+    return batchIdx;
+}
+
+void GpuScene::updateMassiveBatchLodRanges(MassiveBatch& batch, const UploadedMesh& mesh) {
     // Identify contiguous LOD0 and LOD1 meshlet spans inside the uploaded Cyprisme mesh
-    const auto& mesh = meshes_[desc.mesh.index];
     u32 lod0First = 0u;
     u32 lod0Count = 0u;
     u32 lod1First = 0u;
@@ -777,21 +832,10 @@ Result<u32> GpuScene::addMassiveInstanceBatch(const MassiveInstanceBatchDesc& de
         lod0First = 0u;
         lod0Count = mesh.header.meshletCount;
     }
-
-    MassiveBatch batch{};
-    batch.desc = desc;
-    batch.compactInstancesBuf = bufRes.value();
-    batch.instanceCount = static_cast<u32>(instances.size());
     batch.lod0FirstMeshlet = lod0First;
     batch.lod0MeshletCount = lod0Count;
     batch.lod1FirstMeshlet = lod1First;
     batch.lod1MeshletCount = lod1Count;
-
-    const u32 batchIdx = static_cast<u32>(massiveBatches_.size());
-    massiveBatches_.push_back(std::move(batch));
-    massiveTotalInstances_ += static_cast<u32>(instances.size());
-    ++contentVersion_;
-    return batchIdx;
 }
 
 void GpuScene::clearMassiveInstanceBatches() {
@@ -1047,8 +1091,11 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
             hdr.instancesAddr = device_.getBufferDeviceAddress(mb.compactInstancesBuf);
             hdr.instanceCount = mb.instanceCount;
             hdr.meshIndex = mb.desc.mesh.index;
-            hdr.batchOriginCamRelAndRadius = {originCamRel.x, originCamRel.y, originCamRel.z,
-                                              mesh.localSphere.radius};
+            // The GPU culling sphere is centred on the instance pivot (it never sees
+            // localSphere.center): the radius has to reach the far side of the mesh from there.
+            hdr.batchOriginCamRelAndRadius = {
+                originCamRel.x, originCamRel.y, originCamRel.z,
+                cyskalyr::length(mesh.localSphere.center) + mesh.localSphere.radius};
             hdr.prevBatchOriginCamRelAndLod1 = {prevOriginCamRel.x, prevOriginCamRel.y,
                                                 prevOriginCamRel.z, mb.desc.lod1Distance};
             hdr.windAndDist = {mb.desc.maxDrawDistance, mb.desc.windStrength,
@@ -1225,6 +1272,15 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
         inst.prevScale = inst.desc.scale;
         inst.hasPrev = true;
     }
+    //    Same for GPU-deformed meshes: the previous deformation was consumed by this frame, the
+    //    next one has zero deformation motion unless a new evaluation is bound before it. The
+    //    header copy uploaded into this frame slot keeps its own previous positions.
+    for (auto& m : meshes_) {
+        if (m.header.prevPositionsAddr != 0ull) {
+            m.header.prevPositionsAddr = 0ull;
+            ++meshesVersion_;
+        }
+    }
     return Status::ok();
 }
 
@@ -1257,10 +1313,17 @@ GpuSceneBuffers GpuScene::gpuBuffers() const noexcept {
 }
 
 u64 GpuScene::meshGeometryVersion(MeshHandle handle) const noexcept {
-    if (!handle.valid() || handle.index >= meshes_.size()) {
+    if (!isMeshAlive(handle)) {
         return 0ull;
     }
     return meshes_[handle.index].geometryVersion;
+}
+
+u64 GpuScene::meshUid(MeshHandle handle) const noexcept {
+    if (!isMeshAlive(handle)) {
+        return 0ull;
+    }
+    return meshes_[handle.index].uid;
 }
 
 GpuSceneCheckpoint GpuScene::checkpoint() const noexcept {
@@ -1298,9 +1361,23 @@ void GpuScene::rollbackTo(const GpuSceneCheckpoint& cp) {
                 ++i;
             }
         }
+        // Batches of a dropped mesh go with it (syncToGpu reads the mesh of every batch).
+        for (usize i = 0u; i < massiveBatches_.size();) {
+            MassiveBatch& batch = massiveBatches_[i];
+            if (batch.desc.mesh.index < cp.meshCount) {
+                ++i;
+                continue;
+            }
+            if (batch.compactInstancesBuf.valid()) {
+                device_.retireBuffer(batch.compactInstancesBuf);
+            }
+            massiveTotalInstances_ -= batch.instanceCount;
+            massiveBatches_.erase(massiveBatches_.begin() + static_cast<std::ptrdiff_t>(i));
+        }
         for (usize i = cp.meshCount; i < meshes_.size(); ++i) {
             retireUploadedMesh(meshes_[i]);
         }
+        retireMeshSlots(cp.meshCount);
         meshes_.resize(cp.meshCount);
         ++meshesVersion_;
         clusterTasksDirty_ = true;
@@ -1312,35 +1389,35 @@ void GpuScene::rollbackTo(const GpuSceneCheckpoint& cp) {
 }
 
 const cyprisme::CyprismeAsset* GpuScene::meshAssetSnapshot(MeshHandle handle) const noexcept {
-    if (!handle.valid() || handle.index >= meshes_.size()) {
+    if (!isMeshAlive(handle)) {
         return nullptr;
     }
     return &meshes_[handle.index].assetCopy;
 }
 
 const GpuMeshHeader* GpuScene::meshHeader(MeshHandle handle) const noexcept {
-    if (!handle.valid() || handle.index >= meshes_.size()) {
+    if (!isMeshAlive(handle)) {
         return nullptr;
     }
     return &meshes_[handle.index].header;
 }
 
 rhi::BufferHandle GpuScene::meshletsBuffer(MeshHandle handle) const noexcept {
-    if (!handle.valid() || handle.index >= meshes_.size()) {
+    if (!isMeshAlive(handle)) {
         return {};
     }
     return meshes_[handle.index].meshletsBuf;
 }
 
 rhi::BufferHandle GpuScene::meshletVerticesBuffer(MeshHandle handle) const noexcept {
-    if (!handle.valid() || handle.index >= meshes_.size()) {
+    if (!isMeshAlive(handle)) {
         return {};
     }
     return meshes_[handle.index].meshletVerticesBuf;
 }
 
 rhi::BufferHandle GpuScene::dagNodesBuffer(MeshHandle handle) const noexcept {
-    if (!handle.valid() || handle.index >= meshes_.size()) {
+    if (!isMeshAlive(handle)) {
         return {};
     }
     return meshes_[handle.index].dagNodesBuf;

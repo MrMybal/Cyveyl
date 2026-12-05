@@ -38,13 +38,26 @@ void csGtao(uint3 tid : SV_DispatchThreadID) {
     float2 uv = (float2(tid.xy) + 0.5) * invSize;
     float3 centerPos = reconstructCameraRelativePos(uv, centerDepth, cam);
 
-    // Estimate view-space normal from neighboring depth samples
+    // Estimate the normal from neighboring depth samples. On each axis the neighbour whose depth
+    // is closest to the centre is used (forward or backward difference): a difference taken
+    // across a silhouette gives a normal that belongs to no surface.
     int2 maxCoord = int2(int(pc.width) - 1, int(pc.height) - 1);
-    float dR = depthTex.Load(int3(min(int2(tid.xy) + int2(1, 0), maxCoord), 0)).x;
-    float dU = depthTex.Load(int3(min(int2(tid.xy) + int2(0, 1), maxCoord), 0)).x;
-    float3 pR = reconstructCameraRelativePos(uv + float2(invSize.x, 0.0), max(dR, 1e-6), cam);
-    float3 pU = reconstructCameraRelativePos(uv + float2(0.0, invSize.y), max(dU, 1e-6), cam);
-    float3 nEst = normalize(cross(pR - centerPos, pU - centerPos));
+    int2 pix = int2(tid.xy);
+    float dR = depthTex.Load(int3(min(pix + int2(1, 0), maxCoord), 0)).x;
+    float dL = depthTex.Load(int3(max(pix - int2(1, 0), int2(0, 0)), 0)).x;
+    float dU = depthTex.Load(int3(min(pix + int2(0, 1), maxCoord), 0)).x;
+    float dD = depthTex.Load(int3(max(pix - int2(0, 1), int2(0, 0)), 0)).x;
+    // At a screen border the clamped neighbour is the centre itself: keep the other side
+    bool useR = pix.x < maxCoord.x &&
+                (pix.x == 0 || abs(dR - centerDepth) <= abs(dL - centerDepth));
+    bool useU = pix.y < maxCoord.y &&
+                (pix.y == 0 || abs(dU - centerDepth) <= abs(dD - centerDepth));
+    float2 uvX = uv + float2(useR ? invSize.x : -invSize.x, 0.0);
+    float2 uvY = uv + float2(0.0, useU ? invSize.y : -invSize.y);
+    float3 pX = reconstructCameraRelativePos(uvX, max(useR ? dR : dL, 1e-6), cam);
+    float3 pY = reconstructCameraRelativePos(uvY, max(useU ? dU : dD, 1e-6), cam);
+    // Oriented towards the camera just below, so the sign of each difference does not matter
+    float3 nEst = normalize(cross(pX - centerPos, pY - centerPos));
     if (dot(nEst, -centerPos) < 0.0) {
         nEst = -nEst;
     }
@@ -56,8 +69,11 @@ void csGtao(uint3 tid : SV_DispatchThreadID) {
     const uint kDirs = 4u;
     const uint kSteps = 3u;
     float linZ = linearizeReversedZ(centerDepth, cam.cameraDeltaAndNear.w);
+    // World radius -> pixels: height / (2 tan(fovY / 2)) pixels per unit of tangent. The vertical
+    // scale 1 / tan(fovY / 2) of the projection is its clip.y <- view.Z (up) term.
+    float pixelsPerTan = 0.5 * float(pc.height) * abs(cam.proj.c2.y);
     float radiusPx =
-        clamp((pc.radiusWorld / max(linZ, 0.25 * kUnitsPerMetre)) * float(pc.height) * 0.4, 2.0, 24.0);
+        clamp((pc.radiusWorld / max(linZ, 0.25 * kUnitsPerMetre)) * pixelsPerTan, 2.0, 24.0);
 
     for (uint d = 0u; d < kDirs; ++d) {
         float ang = rotAngle + (float(d) / float(kDirs)) * kTwoPi;

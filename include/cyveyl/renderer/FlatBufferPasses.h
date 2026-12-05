@@ -15,9 +15,12 @@
 // Cyveyl's own images are written where those images are exposed (FrameBlackboard).
 //
 // Textures are 2D, mip 0. The texture -> buffer pass reads the texture as a sampled image
-// (ShaderReadOnly layout); the buffer -> texture pass writes it as a storage image (General
-// layout; formats the shader can write without a declared format: RGBA16F, RG16F, R32F, RGBA32F,
-// R16F, RG32F...). Both run on the Graphics or the AsyncCompute queue.
+// (ShaderReadOnly layout, DepthStencilReadOnly for a depth format: the format is the one of the
+// description given to the render graph); the buffer -> texture pass writes it as a storage image
+// (General layout; formats the shader can write without a declared format: RGBA16F, RG16F, R32F,
+// RGBA32F, R16F, RG32F...). Integer formats are refused (texels are floats), and so is a
+// converted range ending beyond 4 GiB in the buffer. Both run on the Graphics or the
+// AsyncCompute queue.
 
 #include "cyveyl/core/Status.h"
 #include "cyveyl/core/Types.h"

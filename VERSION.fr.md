@@ -4,7 +4,7 @@
 
 ## Distribution actuelle
 
-La version **2.3.0** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **28 suites de tests CTest automatisées** (30 avec la bibliothèque neuronale gelée). Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
+La version **2.4.0** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **40 suites de tests CTest automatisées** (42 avec la bibliothèque neuronale gelée). Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
 
 ### Périmètre & notes
 
@@ -13,6 +13,48 @@ La version **2.3.0** est distribuée sous forme de sources avec export CMake com
 - Les toolchains externes `Cyprisme` et `Slang` doivent être installées avant une compilation hors ligne (zéro téléchargement pendant le configure CMake).
 
 Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pour les signalements.
+
+## 2.4.0 — Corrections de l'audit du 05/12/2026
+
+- **Recompiler tous les consommateurs** : `GpuMeshHeader` passe de 96 à 128 octets,
+  `DeviceCapabilities`, `RendererDesc`, `RenderSettings`, `rhi::Swapchain` (nouvelle méthode
+  virtuelle `surfaceLost()`) et les statistiques de streaming et de culling gagnent des membres,
+  et plusieurs blocs de paramètres GPU changent de taille.
+- **Path tracing et ReSTIR** : les réservoirs de poids nul gardent leur nombre d'échantillons
+  (l'éclairage direct était trop clair avec beaucoup de lumières), le rayon de visibilité du
+  ReSTIR GI ne touche plus la surface de son propre échantillon, le dispatch wavefront respecte la
+  limite de groupes de l'appareil, le soleil est trouvé à n'importe quel indice de la liste de
+  lumières, les lobes fuzz et subsurface conservent l'énergie.
+- **Éclairage raster** : le lobe spéculaire LTC des lumières de surface pointe du bon côté, les
+  cascades d'ombre sont choisies par contenance (plus de trous entre cascades), les occulteurs
+  lointains vers le soleil projettent leur ombre, les biais de profondeur suivent la taille du
+  texel, les cartes d'environnement sont préfiltrées depuis une chaîne de mips complète, le bruit
+  du brouillard volumétrique est ancré au monde et le brouillard continue au-delà des froxels.
+- **Maillages skinnés en raster** : normales, tangentes et positions précédentes déformées
+  (l'éclairage et les vecteurs de mouvement suivent l'animation).
+- **Visibilité** : toutes les tâches de clusters sont testées (seule la sortie est plafonnée, les
+  pertes sont comptées), le test Hi-Z utilise les matrices de la frame précédente, les grilles de
+  mesh tasks respectent les limites de l'appareil, `DagCutGpu` choisit la même coupe que le CPU.
+  `enableNormalConeCull` vaut désormais `false` par défaut (faux sur des maillages ouverts
+  dessinés sans culling de faces).
+- **Scène et streaming** : le BLAS d'un maillage streamé est construit depuis sa coupe résidente,
+  l'éviction des textures a une hystérésis, le feedback de mips couvre tout le tas bindless, les
+  chargements de pages en échec sont comptés et retentés, `MeshHandle` porte une vraie génération.
+- **RHI** : écriture hors limites dans la fusion de la chaîne de features de l'hôte, un handle
+  invalide dans une liste de commandes fait échouer `submit`, un tas bindless plein fait échouer
+  la création, les requêtes de timestamps n'attendent plus sans fin, `waitTimeline` renvoie
+  `Timeout`.
+- **Renderer, graphe de rendu, système de shaders, post-traitement** : durée de vie des
+  extensions et des hooks, extent nul, vivacité du culling, exceptions dans les callbacks de
+  passes, lancement de slangc et fichiers temporaires, auto-exposition indépendante du framerate,
+  rayon de la profondeur de champ, FXAA avec aberration chromatique, SSR, rayon du GTAO, vecteurs
+  de mouvement du ciel.
+- **Tests** : 12 nouvelles suites de régression (40 au total, 42 avec la bibliothèque neuronale),
+  toutes vertes sous Windows avec la validation Vulkan propre. Non refaits pour cette version :
+  Linux (llvmpipe), Android, Quest 3 et la comparaison des empreintes. Le manuel HTML de
+  `Documentation/` n'a pas été régénéré.
+- Le détail de chaque constat, y compris ceux laissés ouverts, est dans
+  [`AUDIT-2026-12-05.md`](AUDIT-2026-12-05.md).
 
 ## 2.3.0 — Forward+, ReSTIR PT et rendu neuronal par l'hôte
 

@@ -39,10 +39,24 @@ void fillMap(FlatConvertPushGpu& pc, const FlatMap& map) noexcept {
     }
 }
 
+// The shaders read and write the texture as float4: integer formats are refused.
+constexpr bool isIntegerFormat(rhi::Format format) noexcept {
+    return format == rhi::Format::R32_UINT || format == rhi::Format::RG32_UINT ||
+           format == rhi::Format::RGBA32_UINT || format == rhi::Format::R16_UINT;
+}
+
+// Layout a texture is sampled with: depth textures are registered in the bindless heap with the
+// depth read-only layout, every other one with ShaderReadOnly.
+constexpr rhi::TextureLayout sampledLayout(rhi::Format format) noexcept {
+    return rhi::isDepthFormat(format) ? rhi::TextureLayout::DepthStencilReadOnly
+                                      : rhi::TextureLayout::ShaderReadOnly;
+}
+
 // Checks what the pass needs once the graph resolved the resources; false records nothing.
+// `declaredFormat` is the format the graph knew when the pass declared its accesses.
 bool resolve(rhi::Device& device, const char* what, rhi::TextureHandle texture, bool storage,
-             rhi::BufferHandle buffer, u64 offset, u32 components, Extent2D extent,
-             FlatConvertPushGpu& pc) {
+             rhi::Format declaredFormat, rhi::BufferHandle buffer, u64 offset, u32 components,
+             Extent2D extent, FlatConvertPushGpu& pc) {
     auto fail = [&](const char* why) {
         cyveyl::detail::log(LogLevel::Error, "%s: %s, nothing recorded", what, why);
         return false;
@@ -64,9 +78,19 @@ bool resolve(rhi::Device& device, const char* what, rhi::TextureHandle texture, 
     if (ti.value().extent.width < extent.width || ti.value().extent.height < extent.height) {
         return fail("extent larger than the texture");
     }
+    if (isIntegerFormat(ti.value().format)) {
+        return fail("integer texture formats are not supported (texels are read as floats)");
+    }
+    if (!storage && sampledLayout(ti.value().format) != sampledLayout(declaredFormat)) {
+        // The read layout was chosen from the description given to the graph
+        return fail("texture format differs from the one given to the render graph");
+    }
     const u64 needed = offset + u64(extent.width) * extent.height * components * 4ull;
     if (bi.value().size < needed) {
         return fail("buffer too small for the extent");
+    }
+    if (needed > (1ull << 32u)) {
+        return fail("the converted range must end below 4 GiB (32-bit offsets in the shader)");
     }
     pc.textureIndex = storage ? ti.value().bindlessStorageIndex : ti.value().bindlessSampledIndex;
     pc.bufferIndex = bi.value().bindlessIndex;
@@ -141,20 +165,22 @@ u32 FlatBufferPasses::addTextureToBuffer(graph::RenderGraph& rg, std::string nam
                                          rhi::QueueType queue) const {
     rhi::Device* device = device_;
     const rhi::PipelineHandle pipeline = toBuffer_;
+    const rhi::Format format = rg.textureFormat(desc.texture);
     return rg.addPass(
         std::move(name), queue,
-        [&desc](graph::PassBuilder& b) {
+        [&desc, format](graph::PassBuilder& b) {
             b.readTexture(desc.texture, rhi::PipelineStage::ComputeShader,
-                          rhi::AccessFlags::ShaderRead, rhi::TextureLayout::ShaderReadOnly);
+                          rhi::AccessFlags::ShaderRead, sampledLayout(format));
             b.writeBuffer(desc.buffer, rhi::PipelineStage::ComputeShader,
                           rhi::AccessFlags::ShaderWrite);
         },
-        [device, pipeline, desc](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+        [device, pipeline, desc, format](const graph::RenderGraphContext& ctx,
+                                         rhi::CommandList& cmd) {
             FlatConvertPushGpu pc{};
             if (device == nullptr ||
                 !resolve(*device, "FlatBufferPasses::addTextureToBuffer", ctx.texture(desc.texture),
-                         false, ctx.buffer(desc.buffer), desc.bufferOffsetBytes, desc.components,
-                         desc.extent, pc)) {
+                         false, format, ctx.buffer(desc.buffer), desc.bufferOffsetBytes,
+                         desc.components, desc.extent, pc)) {
                 return;
             }
             fillMap(pc, desc.map);
@@ -181,8 +207,8 @@ u32 FlatBufferPasses::addBufferToTexture(graph::RenderGraph& rg, std::string nam
             FlatConvertPushGpu pc{};
             if (device == nullptr ||
                 !resolve(*device, "FlatBufferPasses::addBufferToTexture", ctx.texture(desc.texture),
-                         true, ctx.buffer(desc.buffer), desc.bufferOffsetBytes, desc.components,
-                         desc.extent, pc)) {
+                         true, rhi::Format::Undefined, ctx.buffer(desc.buffer),
+                         desc.bufferOffsetBytes, desc.components, desc.extent, pc)) {
                 return;
             }
             fillMap(pc, desc.map);

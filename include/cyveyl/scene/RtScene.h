@@ -54,6 +54,8 @@ struct RtSceneStats {
     u32 clasClusterCount = 0u;
     u32 clasHardwareBlasCount = 0u;
     u32 ommHardwareBlasCount = 0u;
+    // BLASes of streamed meshes built from a coarser resident cut (LOD 0 pages not all loaded)
+    u32 residentCutBlasCount = 0u;
     bool clasHardwareSupported = false;
     bool ommHardwareSupported = false;
     bool serHardwareSupported = false;
@@ -69,7 +71,12 @@ public:
     RtScene& operator=(const RtScene&) = delete;
 
     // Synchronizes BLASes (built from the GpuScene vertex order, see buildBlasForMesh) and the
-    // camera-relative TLAS for all active instances in `scene`. Never waits for the GPU:
+    // camera-relative TLAS for all active instances in `scene`. A BLAS covers LOD 0, or, for a
+    // streamed mesh whose LOD 0 pages are not all resident, the finest crack-free cut of the
+    // resident clusters (asset.rtMetadata.fallbackLodLevel is not used: a whole LOD level is not
+    // a closed surface when root clusters stop below it). A mesh whose BLAS cannot be built does
+    // not fail the call: it keeps its previous BLAS, or is left out of the TLAS, and is logged
+    // once. Never waits for the GPU:
     //  - BLASes are invalidated per mesh (GpuScene::meshGeometryVersion) and retired GPU-safely;
     //  - the TLAS is rebuilt only when instances / transforms / BLASes changed, the replaced TLAS
     //    is retired (Device::retireAccelerationStructure);
@@ -110,6 +117,14 @@ public:
     [[nodiscard]] u64 contentVersion() const noexcept {
         return contentVersion_;
     }
+    // Bumped when an instanceCustomIndex (the index into the RT instance table, compact over the
+    // instances that have a BLAS) names another instance slot or mesh than at the previous
+    // syncFromScene(): data of earlier frames keyed by this index (ReSTIR PT reconnection
+    // vertices) must be dropped. Indices appended or removed at the end do not bump it. A BLAS
+    // rebuild (new triangle order of a streamed mesh) does not either.
+    [[nodiscard]] u64 instanceIndexVersion() const noexcept {
+        return instanceIndexVersion_;
+    }
 
     void clear();
 
@@ -123,6 +138,11 @@ private:
         rhi::BufferHandle clusterTriOffsetsBuf{};
         GpuRtMeshData gpuData{};
         u64 geometryVersion = 0ull; // GpuScene::meshGeometryVersion() the BLAS was built from
+        u64 meshUid = 0ull;         // GpuScene::meshUid() of the mesh this entry belongs to
+        // Geometry version whose build failed (0 = none): not retried until the geometry changes.
+        u64 failedGeometryVersion = 0ull;
+        bool buildFailureLogged = false;
+        bool builtFromResidentCut = false; // not LOD 0 (streamed mesh, see syncFromScene)
         cyprisme::DynamicBlasRefitDesc refitDesc{};
         // Build state replayed by refits (same geometry, flags and maxVertex as the build).
         rhi::OmmInputDesc buildOmm{};
@@ -157,6 +177,10 @@ private:
     // lastTlasInstances_ when the TLAS is rebuilt.
     std::vector<rhi::TlasInstanceDesc> tlasInstancesScratch_;
     std::vector<GpuRtInstanceData> rtInstancesScratch_;
+    // (mesh index << 32 | instance slot) of every instanceCustomIndex, last sync and scratch.
+    std::vector<u64> lastCompactInstanceKeys_;
+    std::vector<u64> compactInstanceKeysScratch_;
+    u64 instanceIndexVersion_ = 1ull;
     bool tlasDirty_ = true;
     u32 lastInstanceCount_ = 0u;
     u64 contentVersion_ = 1ull;

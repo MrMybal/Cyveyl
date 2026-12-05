@@ -140,6 +140,20 @@ void testShapes() {
     bad = d;
     bad.cout = 0u;
     CYVEYL_CHECK(!validateConv2d(bad).isOk());
+    // 3 * 3 * 477218589 = 2^32 + 5: in 32 bits kTotal() was 5 and the description was accepted.
+    bad = d;
+    bad.cin = 477218589u;
+    CYVEYL_CHECK(bad.kTotal64() == 4294967301ull);
+    CYVEYL_CHECK(bad.weightCount() == 24ull * 4294967301ull);
+    CYVEYL_CHECK(validateConv2d(bad).code == StatusCode::InvalidArgument);
+    // kTotal fits in 32 bits, the weight count does not.
+    bad = d;
+    bad.cin = 65536u;
+    bad.cout = 65536u;
+    CYVEYL_CHECK(!validateConv2d(bad).isOk());
+    bad.kernelSize = 1u;
+    bad.cout = 65535u; // 65536 * 65535 weights: the largest accepted sizes still pass
+    CYVEYL_CHECK(validateConv2d(bad).isOk());
 
     const TensorShape a{4u, 6u, 8u};
     CYVEYL_CHECK((eltwiseOutputShape(EltwiseOp::Add, a, a).value() == a));
@@ -158,6 +172,15 @@ void testShapes() {
     CYVEYL_CHECK((eltwiseOutputShape(EltwiseOp::AvgPool2x2, TensorShape{5u, 7u, 3u}).value() ==
                   TensorShape{2u, 3u, 3u}));
     CYVEYL_CHECK(!eltwiseOutputShape(EltwiseOp::MaxPool2x2, TensorShape{1u, 7u, 3u}));
+    // Valid inputs whose output dimension or element count leaves 32 bits: 2 * (2^31 + 1) wrapped
+    // to 2 and 2^31 + 2^31 to 0.
+    CYVEYL_CHECK(!eltwiseOutputShape(EltwiseOp::UpsampleBilinear2x, TensorShape{0x80000001u, 1u, 1u}));
+    CYVEYL_CHECK(!eltwiseOutputShape(EltwiseOp::Concat, TensorShape{1u, 1u, 0x80000000u},
+                                     TensorShape{1u, 1u, 0x80000000u}));
+    // 65536 x 32768 x 1 is valid, twice as many rows and columns is not.
+    CYVEYL_CHECK(!eltwiseOutputShape(EltwiseOp::UpsampleBilinear2x, TensorShape{65536u, 32768u, 1u}));
+    CYVEYL_CHECK((eltwiseOutputShape(EltwiseOp::UpsampleBilinear2x, TensorShape{32768u, 16384u, 1u})
+                      .value() == TensorShape{65536u, 32768u, 1u}));
     CYVEYL_CHECK(!validateShape(TensorShape{0u, 4u, 4u}));
     CYVEYL_CHECK(!validateShape(TensorShape{65536u, 65536u, 2u}));
     CYVEYL_CHECK((TensorShape{2u, 3u, 4u}.index(1u, 2u, 3u) == 23u));

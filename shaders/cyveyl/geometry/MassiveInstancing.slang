@@ -2,6 +2,7 @@ import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Units;
 #include "cyveyl/common/SceneData.slang"
+#include "cyveyl/geometry/ClusterCullCommon.slang"
 
 // 32-byte compact instance record (100,000 instances = 3.2 MB uploaded ONCE to GPU VRAM!)
 struct CompactInstanceData {
@@ -39,7 +40,7 @@ struct MassiveCullPushConstants {
     GpuVisibleCluster* outVisibleClusters;
     VkDrawIndirectCommandGpu* outDrawArgs;
     VkDrawMeshTasksIndirectCommandGpu* outMeshArgs;
-    uint* outVisibleClusterCount;
+    uint* outVisibleClusterCount; // [0] = visible clusters (never left above the capacity), [1] = dropped
     uint* outMassiveStats; // [0]=processed, [1]=visibleInstances, [2]=frustumDistCulled, [3]=hizCulled
     uint baseInstanceOffset;
     uint maxMassiveVisibleInstances;
@@ -47,7 +48,8 @@ struct MassiveCullPushConstants {
     uint hizSampledIndex;
     uint hizSamplerIndex;
     uint cullFlags; // bit0=frustum, bit1=normalCone, bit2=hiz
-    uint pad0;
+    uint firstInstance; // first batch instance of this dispatch (a batch may need several)
+    uint meshGridWidth; // mesh-task grid width (see growMeshTaskGrid)
 };
 
 [[vk::push_constant]]
@@ -62,57 +64,6 @@ bool isMassiveSphereInFrustum(float3 center, float radius, GpuCameraData cam) {
         }
     }
     return true;
-}
-
-bool isMassiveSphereOccludedByHiz(float3 centerCamRel, float radius, GpuCameraData cam,
-                                  uint hizSampledIdx, uint hizSamplerIdx) {
-    float3 viewPos = mulMat4Point(cam.view, centerCamRel);
-    float distToCam = viewPos.x; // view +X = linear depth
-    if (distToCam - radius <= cam.cameraDeltaAndNear.w * 1.05) {
-        return false;
-    }
-
-    float nearZ = max(distToCam - radius, cam.cameraDeltaAndNear.w);
-    float sphereMaxDepth = cam.cameraDeltaAndNear.w / nearZ;
-
-    float3 bmin = viewPos - float3(radius, radius, radius);
-    float3 bmax = viewPos + float3(radius, radius, radius);
-    bmin.x = max(bmin.x, cam.cameraDeltaAndNear.w); // keep the box in front of the near plane
-
-    float2 uvMin = float2(1.0, 1.0);
-    float2 uvMax = float2(0.0, 0.0);
-    [unroll]
-    for (int i = 0; i < 8; ++i) {
-        float3 corner = float3(
-            (i & 1) != 0 ? bmax.x : bmin.x,
-            (i & 2) != 0 ? bmax.y : bmin.y,
-            (i & 4) != 0 ? bmax.z : bmin.z);
-        float4 clip = mulMat4(cam.proj, float4(corner, 1.0));
-        float2 ndc = clip.xy / max(abs(clip.w), 1e-6);
-        float2 uv = ndc * 0.5 + 0.5;
-        uvMin = min(uvMin, uv);
-        uvMax = max(uvMax, uv);
-    }
-
-    uvMin = clamp(uvMin, float2(0.0, 0.0), float2(1.0, 1.0));
-    uvMax = clamp(uvMax, float2(0.0, 0.0), float2(1.0, 1.0));
-    if (uvMin.x >= uvMax.x || uvMin.y >= uvMax.y) {
-        return false;
-    }
-
-    float2 rectPx = (uvMax - uvMin) * cam.viewportAndInv.xy;
-    float maxDim = max(rectPx.x, rectPx.y);
-    float mip = clamp(ceil(log2(max(maxDim, 1.0))), 0.0, float(max(cam.hizMipCount, 1u) - 1u));
-
-    Texture2D<float4> hizTex = gSampledTextures[NonUniformResourceIndex(hizSampledIdx)];
-    SamplerState hizSamp = gSamplers[NonUniformResourceIndex(hizSamplerIdx)];
-    float d0 = hizTex.SampleLevel(hizSamp, float2(uvMin.x, uvMin.y), mip).x;
-    float d1 = hizTex.SampleLevel(hizSamp, float2(uvMax.x, uvMin.y), mip).x;
-    float d2 = hizTex.SampleLevel(hizSamp, float2(uvMin.x, uvMax.y), mip).x;
-    float d3 = hizTex.SampleLevel(hizSamp, float2(uvMax.x, uvMax.y), mip).x;
-    float d4 = hizTex.SampleLevel(hizSamp, 0.5 * (uvMin + uvMax), mip).x;
-    float hizMinDepth = min(min(min(d0, d1), min(d2, d3)), d4);
-    return sphereMaxDepth < hizMinDepth - 1e-4;
 }
 
 // Instance rotation. Authoring convention (unchanged values): R = Ry(yaw) * Rx(pitch) * Rz(swayZ)
@@ -160,7 +111,9 @@ Mat4Col buildInstanceMat4(float3 pos, float scale, float yaw, float pitch, float
 }
 
 Mat4Col buildInvInstanceMat4(float3 pos, float scale, float yaw, float pitch, float swayZ) {
-    float invS = 1.0 / max(abs(scale), 1e-5);
+    // buildInstanceMat4 applies the SIGNED scale, so must its inverse: abs() mirrored the
+    // camera position of a negatively scaled instance (inverted cone culling, flipped normals).
+    float invS = 1.0 / (abs(scale) >= 1e-5 ? scale : (scale < 0.0 ? -1e-5 : 1e-5));
     float3 r0;
     float3 r1;
     float3 r2;
@@ -188,11 +141,32 @@ uint waveAtomicAdd(uint* counter, uint value) {
     return WaveReadLaneFirst(base) + prefix;
 }
 
+// Reserves `value` consecutive slots of the visible-cluster list per lane with ONE atomic per
+// wave and returns the lane's first slot (`waveEnd` = end of the wave's range, 0 when empty).
+// What exceeds `maxSlots` is given back, so the counter is never left above the capacity (it is
+// a draw count and a mesh-task count), and is counted as dropped in counter[1].
+uint waveReserveClusters(uint* counter, uint value, uint maxSlots, out uint waveEnd) {
+    uint total = WaveActiveSum(value);
+    uint prefix = WavePrefixSum(value);
+    uint base = 0u;
+    if (total > 0u && WaveIsFirstLane()) {
+        InterlockedAdd(counter[0], total, base);
+        if (base + total > maxSlots) {
+            uint over = min(total, base + total - maxSlots);
+            InterlockedAdd(counter[0], 0u - over);
+            InterlockedAdd(counter[1], over);
+        }
+    }
+    base = WaveReadLaneFirst(base);
+    waveEnd = (total > 0u) ? (base + total) : 0u;
+    return base + prefix;
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void csMassiveInstanceCull(uint3 tid : SV_DispatchThreadID) {
     GpuMassiveBatchHeader b = pc.batch[0];
-    uint instLocalIdx = tid.x;
+    uint instLocalIdx = pc.firstInstance + tid.x;
     bool active = (instLocalIdx < b.instanceCount);
 
     // Per-thread culling decisions first, then ONE wave-aggregated atomic per counter.
@@ -214,9 +188,10 @@ void csMassiveInstanceCull(uint3 tid : SV_DispatchThreadID) {
         } else if ((pc.cullFlags & 1u) != 0u && !isMassiveSphereInFrustum(posCamRel, radiusWorld, cam)) {
             culledFrustumOrDist = true;
         } else if ((pc.cullFlags & 4u) != 0u && pc.hizSampledIndex != 0xFFFFFFFFu &&
-                   isMassiveSphereOccludedByHiz(posCamRel, radiusWorld, cam, pc.hizSampledIndex,
-                                                pc.hizSamplerIndex)) {
-            // 3. Hi-Z Occlusion Culling (previous frame pyramid)
+                   isSphereOccludedByPrevHiz(posCamRel, radiusWorld, cam, pc.hizSampledIndex,
+                                             pc.hizSamplerIndex)) {
+            // 3. Hi-Z Occlusion Culling (previous frame pyramid, in the previous frame's screen
+            //    space). Never re-tested, even with two-pass culling of the cluster tasks.
             culledOcclusion = true;
         }
     }
@@ -296,8 +271,9 @@ void csMassiveInstanceCull(uint3 tid : SV_DispatchThreadID) {
         }
         ++keptCount;
     }
-    uint outBase = waveAtomicAdd(pc.outVisibleClusterCount, keptCount);
-    uint waveEnd = WaveActiveMax(keptCount > 0u ? (outBase + keptCount) : 0u);
+    uint waveEnd = 0u;
+    uint outBase = waveReserveClusters(pc.outVisibleClusterCount, keptCount, pc.maxVisibleClusters,
+                                       waveEnd);
 
     uint outIdx = outBase;
     for (uint mi = 0u; mi < mCount; ++mi) {
@@ -326,11 +302,8 @@ void csMassiveInstanceCull(uint3 tid : SV_DispatchThreadID) {
         pc.outDrawArgs[slot] = drawCmd;
     }
 
-    // Mesh-task group count = highest written slot + 1 (one InterlockedMax per wave)
+    // Mesh-task dispatch covers up to the highest written slot (one update per wave)
     if (waveEnd > 0u && WaveIsFirstLane()) {
-        uint prevMax = 0u;
-        InterlockedMax(pc.outMeshArgs[0].groupCountX, min(waveEnd, pc.maxVisibleClusters), prevMax);
-        pc.outMeshArgs[0].groupCountY = 1u;
-        pc.outMeshArgs[0].groupCountZ = 1u;
+        growMeshTaskGrid(pc.outMeshArgs, min(waveEnd, pc.maxVisibleClusters), pc.meshGridWidth);
     }
 }

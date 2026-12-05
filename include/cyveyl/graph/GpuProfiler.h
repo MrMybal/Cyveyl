@@ -56,7 +56,9 @@ public:
         return queryPool_.valid() && maxQueries_ > 0u;
     }
 
-    // Call after the submitted CommandList has completed execution on the GPU.
+    // Call after the submitted CommandList has completed execution on the GPU. Never waits: a
+    // pass whose timestamps have no result (its command list was not submitted, or has not
+    // completed) is left out.
     [[nodiscard]] Result<std::vector<GpuPassTiming>> resolve();
 
     [[nodiscard]] const std::vector<GpuPassTiming>& lastTimings() const noexcept {

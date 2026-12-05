@@ -1,6 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 #include "cyveyl/common/SceneData.slang"
+#include "cyveyl/geometry/ClusterCullCommon.slang"
 
 struct ClusterCullPushConstants {
     GpuCameraData* camera;
@@ -10,11 +11,15 @@ struct ClusterCullPushConstants {
     GpuVisibleCluster* outVisibleClusters;
     VkDrawIndirectCommandGpu* outDrawArgs;
     VkDrawMeshTasksIndirectCommandGpu* outMeshArgs;
-    uint* outVisibleCount;
+    uint* outVisibleCount; // [0] = visible clusters (never left above maxClusters), [1] = dropped
     uint taskCount;
     uint hizSampledIndex;
     uint hizSamplerIndex;
     uint cullFlags; // bit0=frustum, bit1=normalCone, bit2=hiz
+    uint taskStride;    // threads of the dispatch: thread t handles tasks t, t + stride, ...
+    uint maxClusters;   // capacity of outVisibleClusters / outDrawArgs
+    uint meshGridWidth; // mesh-task grid width: cluster index = groupId.y * width + groupId.x
+    uint pad0;
 };
 
 [[vk::push_constant]]
@@ -31,74 +36,7 @@ bool isSphereInFrustum(float3 center, float radius, GpuCameraData cam) {
     return true;
 }
 
-bool isSphereOccludedByHiz(float3 centerCamRel, float radius, GpuCameraData cam,
-                           uint hizSampledIdx, uint hizSamplerIdx) {
-    float3 viewPos = mulMat4Point(cam.view, centerCamRel);
-    float distToCam = viewPos.x; // view +X = linear depth
-    // Sphere intersects or is behind near plane -> conservatively visible
-    if (distToCam - radius <= cam.cameraDeltaAndNear.w * 1.05) {
-        return false;
-    }
-
-    // Frontmost depth of sphere in Reversed-Z (larger = closer)
-    float nearZ = max(distToCam - radius, cam.cameraDeltaAndNear.w);
-    float sphereMaxDepth = cam.cameraDeltaAndNear.w / nearZ;
-
-    // Project conservative bounding box of the sphere in view space (+X forward, +Y right, +Z up)
-    float3 bmin = viewPos - float3(radius, radius, radius);
-    float3 bmax = viewPos + float3(radius, radius, radius);
-    bmin.x = max(bmin.x, cam.cameraDeltaAndNear.w); // keep the box in front of the near plane
-
-    float2 uvMin = float2(1.0, 1.0);
-    float2 uvMax = float2(0.0, 0.0);
-    [unroll]
-    for (int i = 0; i < 8; ++i) {
-        float3 corner = float3(
-            (i & 1) != 0 ? bmax.x : bmin.x,
-            (i & 2) != 0 ? bmax.y : bmin.y,
-            (i & 4) != 0 ? bmax.z : bmin.z);
-        float4 clip = mulMat4(cam.proj, float4(corner, 1.0));
-        float2 ndc = clip.xy / max(abs(clip.w), 1e-6);
-        float2 uv = ndc * 0.5 + 0.5;
-        uvMin = min(uvMin, uv);
-        uvMax = max(uvMax, uv);
-    }
-
-    uvMin = clamp(uvMin, float2(0.0, 0.0), float2(1.0, 1.0));
-    uvMax = clamp(uvMax, float2(0.0, 0.0), float2(1.0, 1.0));
-    if (uvMin.x >= uvMax.x || uvMin.y >= uvMax.y) {
-        return false;
-    }
-
-    float2 rectPx = (uvMax - uvMin) * cam.viewportAndInv.xy;
-    float maxDim = max(rectPx.x, rectPx.y);
-    float mip = clamp(ceil(log2(max(maxDim, 1.0))), 0.0, float(max(cam.hizMipCount, 1u) - 1u));
-
-    float2 centerUv = 0.5 * (uvMin + uvMax);
-    Texture2D<float4> hizTex = gSampledTextures[NonUniformResourceIndex(hizSampledIdx)];
-    SamplerState hizSamp = gSamplers[NonUniformResourceIndex(hizSamplerIdx)];
-
-    // Conservative min depth across 4 corners + center (Reversed-Z: min = farthest occluder)
-    float d0 = hizTex.SampleLevel(hizSamp, float2(uvMin.x, uvMin.y), mip).x;
-    float d1 = hizTex.SampleLevel(hizSamp, float2(uvMax.x, uvMin.y), mip).x;
-    float d2 = hizTex.SampleLevel(hizSamp, float2(uvMin.x, uvMax.y), mip).x;
-    float d3 = hizTex.SampleLevel(hizSamp, float2(uvMax.x, uvMax.y), mip).x;
-    float d4 = hizTex.SampleLevel(hizSamp, centerUv, mip).x;
-    float hizMinDepth = min(min(min(d0, d1), min(d2, d3)), d4);
-
-    // Occluded if the sphere's closest point is strictly farther (smaller Reversed-Z) than Hi-Z min
-    return sphereMaxDepth < hizMinDepth - 1e-4;
-}
-
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void csClusterCull(uint3 tid : SV_DispatchThreadID) {
-    uint taskIdx = tid.x;
-    if (taskIdx >= pc.taskCount) {
-        return;
-    }
-
-    GpuCameraData cam = pc.camera[0];
+void cullClusterTask(uint taskIdx, GpuCameraData cam) {
     GpuClusterTask task = pc.tasks[taskIdx];
     GpuInstanceData inst = pc.instances[task.instanceIndex];
     GpuMeshHeader mesh = pc.meshes[task.meshIndex];
@@ -127,16 +65,18 @@ void csClusterCull(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    // 3. Hi-Z Occlusion Culling
+    // 3. Hi-Z Occlusion Culling (pyramid of the previous frame)
     if ((pc.cullFlags & 4u) != 0u && pc.hizSampledIndex != 0xFFFFFFFFu) {
-        if (isSphereOccludedByHiz(centerCamRel, radiusWorld, cam, pc.hizSampledIndex,
-                                  pc.hizSamplerIndex)) {
+        if (isSphereOccludedByPrevHiz(centerCamRel, radiusWorld, cam, pc.hizSampledIndex,
+                                      pc.hizSamplerIndex)) {
             return;
         }
     }
 
     uint outIdx = 0u;
-    InterlockedAdd(pc.outVisibleCount[0], 1u, outIdx);
+    if (!reserveVisibleCluster(pc.outVisibleCount, pc.maxClusters, outIdx)) {
+        return;
+    }
 
     GpuVisibleCluster vc;
     vc.instanceIndex = task.instanceIndex;
@@ -152,11 +92,30 @@ void csClusterCull(uint3 tid : SV_DispatchThreadID) {
     drawCmd.firstInstance = outIdx;
     pc.outDrawArgs[outIdx] = drawCmd;
 
-    // Update single mesh-shader indirect dispatch command (groupCountX = visibleClusterCount)
-    uint prevMax = 0u;
-    InterlockedMax(pc.outMeshArgs[0].groupCountX, outIdx + 1u, prevMax);
-    pc.outMeshArgs[0].groupCountY = 1u;
-    pc.outMeshArgs[0].groupCountZ = 1u;
+    // Update the single mesh-shader indirect dispatch command (covers every visible cluster)
+    growMeshTaskGrid(pc.outMeshArgs, outIdx + 1u, pc.meshGridWidth);
+}
+
+// Every cluster task is tested, whatever their number: the dispatch is bounded by
+// maxComputeWorkGroupCount and each thread walks the tasks with a stride (one task per thread
+// while the task count fits in the dispatch). Only the OUTPUT is bounded by maxClusters.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csClusterCull(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= pc.taskCount) {
+        return;
+    }
+    GpuCameraData cam = pc.camera[0];
+    uint stride = max(pc.taskStride, 64u);
+    uint taskIdx = tid.x;
+    while (true) {
+        cullClusterTask(taskIdx, cam);
+        // Bounded: at most taskCount / stride more steps, and no 32-bit wrap of the index
+        if (pc.taskCount - taskIdx <= stride) {
+            break;
+        }
+        taskIdx += stride;
+    }
 }
 
 struct HizDownsamplePushConstants {
@@ -211,9 +170,11 @@ void csHizDownsample(uint3 tid : SV_DispatchThreadID) {
 }
 
 // ---------------------------------------------------------------------------
-// Two-Pass Exact Intra-Frame Hi-Z Occlusion Culling (Zero Popping!)
+// Two-Pass Exact Intra-Frame Hi-Z Occlusion Culling of the cluster tasks
 //   Pass 1: Frustum + Cone + Hi-Z(N-1); emits visible clusters AND records Hi-Z-occluded candidates
 //   Pass 2: Re-tests occluded candidates against freshly built Hi-Z(N) to rescue false negatives!
+// Massive-instancing batches (MassiveInstancing.slang) are NOT re-tested: an instance rejected
+// against Hi-Z(N-1) stays hidden for this frame.
 // ---------------------------------------------------------------------------
 struct TwoPassCullParams {
     GpuCameraData* camera;
@@ -223,8 +184,9 @@ struct TwoPassCullParams {
     GpuVisibleCluster* outVisibleClusters;
     VkDrawIndirectCommandGpu* outDrawArgs;
     VkDrawMeshTasksIndirectCommandGpu* outMeshArgs;
-    uint* outVisibleCount;
+    uint* outVisibleCount; // [0] = visible clusters (never left above maxClusters), [1] = dropped
     uint* occludedTaskIndices;
+    // [0] = candidate count, [1..3] = VkDispatchIndirectCommand of pass 2 (y = z = 1)
     uint* occludedCount;
     uint* pass2Stats; // [0]=pass1Visible, [1]=pass1OccludedCandidates, [2]=pass2Rescued, [3]=pass2TrueOccluded
     // Pass 2 only: main per-visible-cluster indirect draw array (indexed by global visible cluster
@@ -236,6 +198,11 @@ struct TwoPassCullParams {
     uint hizSampledIndex;
     uint hizSamplerIndex;
     uint cullFlags; // bit0=frustum, bit1=normalCone, bit2=hiz
+    uint taskStride;       // pass 1: stride over the tasks, pass 2: stride over the candidates
+    uint maxOccludedTasks; // capacity of occludedTaskIndices
+    uint meshGridWidth;    // mesh-task grid width (see growMeshTaskGrid)
+    uint retestMaxGroups;  // upper bound of the pass-2 dispatch group count
+    uint pad0;
 };
 
 struct TwoPassCullPush {
@@ -245,16 +212,7 @@ struct TwoPassCullPush {
 [[vk::push_constant]]
 ConstantBuffer<TwoPassCullPush> tpPc;
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void csClusterCullPass1(uint3 tid : SV_DispatchThreadID) {
-    TwoPassCullParams p = tpPc.params[0];
-    uint taskIdx = tid.x;
-    if (taskIdx >= p.taskCount) {
-        return;
-    }
-
-    GpuCameraData cam = p.camera[0];
+void cullClusterTaskPass1(TwoPassCullParams p, uint taskIdx, GpuCameraData cam) {
     GpuClusterTask task = p.tasks[taskIdx];
     GpuInstanceData inst = p.instances[task.instanceIndex];
     GpuMeshHeader mesh = p.meshes[task.meshIndex];
@@ -276,12 +234,16 @@ void csClusterCullPass1(uint3 tid : SV_DispatchThreadID) {
     }
 
     if ((p.cullFlags & 4u) != 0u && p.hizSampledIndex != 0xFFFFFFFFu) {
-        if (isSphereOccludedByHiz(centerCamRel, radiusWorld, cam, p.hizSampledIndex,
-                                  p.hizSamplerIndex)) {
+        if (isSphereOccludedByPrevHiz(centerCamRel, radiusWorld, cam, p.hizSampledIndex,
+                                      p.hizSamplerIndex)) {
             uint occIdx = 0u;
             InterlockedAdd(p.occludedCount[0], 1u, occIdx);
-            if (occIdx < p.maxClusters) {
+            if (occIdx < p.maxOccludedTasks) {
                 p.occludedTaskIndices[occIdx] = taskIdx;
+                // Pass 2 is dispatched indirectly on the candidates only
+                uint prevGroups = 0u;
+                InterlockedMax(p.occludedCount[1], min(occIdx / 64u + 1u, p.retestMaxGroups),
+                               prevGroups);
             }
             InterlockedAdd(p.pass2Stats[1], 1u);
             return;
@@ -289,8 +251,7 @@ void csClusterCullPass1(uint3 tid : SV_DispatchThreadID) {
     }
 
     uint outIdx = 0u;
-    InterlockedAdd(p.outVisibleCount[0], 1u, outIdx);
-    if (outIdx >= p.maxClusters) {
+    if (!reserveVisibleCluster(p.outVisibleCount, p.maxClusters, outIdx)) {
         return;
     }
     InterlockedAdd(p.pass2Stats[0], 1u);
@@ -309,23 +270,30 @@ void csClusterCullPass1(uint3 tid : SV_DispatchThreadID) {
     drawCmd.firstInstance = outIdx;
     p.outDrawArgs[outIdx] = drawCmd;
 
-    uint prevMax = 0u;
-    InterlockedMax(p.outMeshArgs[0].groupCountX, outIdx + 1u, prevMax);
-    p.outMeshArgs[0].groupCountY = 1u;
-    p.outMeshArgs[0].groupCountZ = 1u;
+    growMeshTaskGrid(p.outMeshArgs, outIdx + 1u, p.meshGridWidth);
 }
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
-void csClusterCullPass2Retest(uint3 tid : SV_DispatchThreadID) {
+void csClusterCullPass1(uint3 tid : SV_DispatchThreadID) {
     TwoPassCullParams p = tpPc.params[0];
-    uint candCount = min(p.occludedCount[0], p.maxClusters);
-    if (tid.x >= candCount) {
+    if (tid.x >= p.taskCount) {
         return;
     }
-
-    uint taskIdx = p.occludedTaskIndices[tid.x];
     GpuCameraData cam = p.camera[0];
+    uint stride = max(p.taskStride, 64u);
+    uint taskIdx = tid.x;
+    while (true) {
+        cullClusterTaskPass1(p, taskIdx, cam);
+        // Bounded: at most taskCount / stride more steps, and no 32-bit wrap of the index
+        if (p.taskCount - taskIdx <= stride) {
+            break;
+        }
+        taskIdx += stride;
+    }
+}
+
+void retestOccludedTask(TwoPassCullParams p, uint taskIdx, GpuCameraData cam) {
     GpuClusterTask task = p.tasks[taskIdx];
     GpuInstanceData inst = p.instances[task.instanceIndex];
     GpuMeshHeader mesh = p.meshes[task.meshIndex];
@@ -338,16 +306,15 @@ void csClusterCullPass2Retest(uint3 tid : SV_DispatchThreadID) {
 
     // Re-test against current frame's freshly built Hi-Z pyramid
     if (p.hizSampledIndex != 0xFFFFFFFFu &&
-        isSphereOccludedByHiz(centerCamRel, radiusWorld, cam, p.hizSampledIndex,
-                              p.hizSamplerIndex)) {
+        isSphereOccludedByCurrentHiz(centerCamRel, radiusWorld, cam, p.hizSampledIndex,
+                                     p.hizSamplerIndex)) {
         InterlockedAdd(p.pass2Stats[3], 1u);
         return;
     }
 
     // False negative rescued! Append to visible cluster list and emit Pass-2 indirect draw!
     uint globalClusterIdx = 0u;
-    InterlockedAdd(p.outVisibleCount[0], 1u, globalClusterIdx);
-    if (globalClusterIdx >= p.maxClusters) {
+    if (!reserveVisibleCluster(p.outVisibleCount, p.maxClusters, globalClusterIdx)) {
         return;
     }
     uint pass2DrawIdx = 0u;
@@ -369,8 +336,27 @@ void csClusterCullPass2Retest(uint3 tid : SV_DispatchThreadID) {
     p.outAllDrawArgs[globalClusterIdx] = drawCmd; // global list (WBOIT / translucent consumers)
 
     // Keep the single mesh-shader dispatch covering rescued clusters too (translucent mesh path)
-    uint prevMax = 0u;
-    InterlockedMax(p.outMeshArgs[0].groupCountX, globalClusterIdx + 1u, prevMax);
-    p.outMeshArgs[0].groupCountY = 1u;
-    p.outMeshArgs[0].groupCountZ = 1u;
+    growMeshTaskGrid(p.outMeshArgs, globalClusterIdx + 1u, p.meshGridWidth);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csClusterCullPass2Retest(uint3 tid : SV_DispatchThreadID) {
+    TwoPassCullParams p = tpPc.params[0];
+    uint candCount = min(p.occludedCount[0], p.maxOccludedTasks);
+    if (tid.x >= candCount) {
+        return;
+    }
+    GpuCameraData cam = p.camera[0];
+    uint stride = max(p.taskStride, 64u);
+    uint candIdx = tid.x;
+    while (true) {
+        retestOccludedTask(p, p.occludedTaskIndices[candIdx], cam);
+        // Bounded: at most candCount / stride more steps, and no 32-bit wrap of the index (the
+        // stride is close to 2^32 when the device accepts that many groups)
+        if (candCount - candIdx <= stride) {
+            break;
+        }
+        candIdx += stride;
+    }
 }

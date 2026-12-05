@@ -1,12 +1,6 @@
-import cyveyl.common.Bindless;
-import cyveyl.common.Camera;
-import cyveyl.common.Sampling;
-import cyveyl.common.Units;
-import cyveyl.material.SlabInterface;
-import cyveyl.material.OpenPbrBsdf;
-import cyveyl.material.MaterialSampling;
-import cyveyl.atmosphere.SkyAndMultiScale;
-#include "cyveyl/material/MaterialEval.slang"
+// ResolveScenePointers, decals and the modules of the opaque shading whose IBL specular the SSR
+// replaces
+#include "cyveyl/raster/OpaqueShading.slang"
 
 struct HizSsrParams {
     GpuCameraData* camera;
@@ -20,7 +14,7 @@ struct HizSsrParams {
     GpuSkyParams* sky;
     uint visBufferSampledIndex;
     uint depthSampledIndex;
-    uint hizSampledIndex;
+    uint hizSampledIndex; // unused: the march reads the full-resolution depth (see csHizSsr)
     uint hdrInSampledIndex;
     uint linearSamplerIndex;
     uint hdrOutStorageIndex;
@@ -30,6 +24,10 @@ struct HizSsrParams {
     float maxRoughness;
     float maxDistance; // cm
     float thickness;   // cm
+    // Parameters of the opaque shading that produced hdrIn (visibility resolve or Forward+). The
+    // IBL specular it added is re-evaluated from them (decals, GTAO, atmosphere flags, cloud
+    // coverage) so the SSR removes exactly that term; nullptr keeps the additive behaviour.
+    ResolveScenePointers* resolve;
 };
 
 struct HizSsrPush {
@@ -38,6 +36,24 @@ struct HizSsrPush {
 
 [[vk::push_constant]]
 ConstantBuffer<HizSsrPush> pcSsr;
+
+// IBL specular added to hdrIn by evaluateOpaqueAmbient() (raster/OpaqueShading.slang) for this
+// surface: same Fresnel, roughness clamp, atmosphere flags, cloud coverage and ambient occlusion.
+// Keep both in sync. `mat` has the decals applied, `ao` is the material AO times the GTAO.
+float3 resolvedIblSpecular(GpuMaterial mat, float3 N, float3 V, float ao, GpuSkyParams sky,
+                           ResolveScenePointers rp) {
+    float3 R = reflect(-V, N);
+    float NdotV = max(dot(N, V), 1e-4);
+    float3 baseCol = mat.baseColorWeight.rgb * mat.baseColorWeight.w;
+    float metallic = clamp(mat.baseParams.x, 0.0, 1.0);
+    float rough = clamp(mat.baseParams.y, 0.04, 1.0);
+    float cloudCov = ((rp.flags & 8u) != 0u) ? rp.cloudCoverage : 0.0;
+    float3 specIbl = evaluateIblSpecular(R, rough, sky, (rp.flags & 4u) != 0u, cloudCov);
+    float3 F = lerp(float3(fresnelDielectric(NdotV, max(mat.baseParams.z, 1.01))), baseCol,
+                    metallic);
+    float iblScale = (sky.iblEnvSampledIndex != 0xFFFFFFFFu) ? 1.0 : 0.35;
+    return F * specIbl * iblScale * ao;
+}
 
 // Mode 1 Pure Raster — Hierarchical Hi-Z Screen-Space Reflections (Reversed-Z)
 [shader("compute")]
@@ -50,7 +66,6 @@ void csHizSsr(uint3 tid : SV_DispatchThreadID) {
 
     Texture2D<uint> visTex = gSampledTexturesUint[NonUniformResourceIndex(p.visBufferSampledIndex)];
     Texture2D<float4> depthTex = gSampledTextures[NonUniformResourceIndex(p.depthSampledIndex)];
-    Texture2D<float4> hizTex = gSampledTextures[NonUniformResourceIndex(p.hizSampledIndex)];
     Texture2D<float4> hdrIn = gSampledTextures[NonUniformResourceIndex(p.hdrInSampledIndex)];
     SamplerState linSamp = gSamplers[NonUniformResourceIndex(p.linearSamplerIndex)];
     RWTexture2D<float4> hdrOut = gStorageTextures[NonUniformResourceIndex(p.hdrOutStorageIndex)];
@@ -75,9 +90,20 @@ void csHizSsr(uint3 tid : SV_DispatchThreadID) {
         flipShadingFrame(N, hit.tangent, hit.bitangent);
     }
     ResolvedSurfaceMaterial rm =
-        resolveMaterialTextures(rawMat, hit.uv, N, hit.tangent, hit.bitangent, 0.0);
+        resolveMaterialTexturesForView(rawMat, hit.uv, N, hit.tangent, hit.bitangent, 0.0, V);
     GpuMaterial mat = rm.mat;
     N = rm.normal;
+    bool replaceIbl = p.sky != nullptr && p.resolve != nullptr;
+    if (replaceIbl) {
+        // Material debug views (albedo, roughness/metallic, normals) replaced the shaded radiance
+        uint debugView = p.resolve[0].debugViewMode;
+        if (debugView == 7u || debugView == 8u || debugView == 4u) {
+            hdrOut[tid.xy] = baseHdr;
+            return;
+        }
+        // The surface was shaded with its decals: reflect with the same material
+        applyProjectedDecals(hit.posCamRel, p.resolve[0], mat);
+    }
 
     float rough = clamp(mat.baseParams.y, 0.02, 1.0);
     if (rough > p.maxRoughness) {
@@ -98,13 +124,16 @@ void csHizSsr(uint3 tid : SV_DispatchThreadID) {
     // All march lengths below are world-space (metres x kUnitsPerMetre)
     float3 rayStart = hit.posCamRel + N * (0.035 * kUnitsPerMetre);
     float nearP = max(cam.cameraDeltaAndNear.w, 0.01 * kUnitsPerMetre);
-    uint maxMip = (cam.hizMipCount > 1u) ? min(cam.hizMipCount - 1u, 3u) : 0u;
+    uint maxMip = 3u; // coarsest refinement level of the march
 
-    // Hierarchical Reversed-Z ray-march over the Hi-Z (min = farthest) pyramid.
-    //  * point loads (Load) at the current mip: bilinear filtering of a min pyramid is not
-    //    conservative,
-    //  * the march climbs back up a level after consecutive misses and drops down on a
-    //    potential hit (classic stackless Hi-Z traversal),
+    // Coarse-to-fine Reversed-Z ray-march against the full-resolution depth.
+    //  * every sample is tested against the depth of the pixel under it (point load). The Hi-Z
+    //    pyramid of the culling keeps the FARTHEST depth of each cell (min in reversed Z): a ray
+    //    is behind it only once it is behind everything in the cell, so marching it skipped thin
+    //    objects and silhouettes in front of the sky. A ray-march needs the nearest depth (max),
+    //    which the engine does not build;
+    //  * `mip` is the refinement level: it only drives the step length. The march steps back
+    //    and halves the step on a potential hit, and lengthens it after consecutive misses,
     //  * hitUv is the refined hit, initialised from the detected hit sample.
     bool foundHit = false;
     float2 hitUv = uv;
@@ -132,26 +161,15 @@ void csHizSsr(uint3 tid : SV_DispatchThreadID) {
             break;
         }
 
-        float sceneZ;
-        if (mip > 0) {
-            uint mw;
-            uint mh;
-            uint levels;
-            hizTex.GetDimensions(uint(mip), mw, mh, levels);
-            int2 texel = clamp(int2(suv * float2(float(mw), float(mh))), int2(0),
-                               int2(int(mw) - 1, int(mh) - 1));
-            sceneZ = hizTex.Load(int3(texel, mip)).x;
-        } else {
-            int2 texel = clamp(int2(suv * float2(float(depthW), float(depthH))), int2(0),
-                               int2(int(depthW) - 1, int(depthH) - 1));
-            sceneZ = depthTex.Load(int3(texel, 0)).x;
-        }
+        int2 texel = clamp(int2(suv * float2(float(depthW), float(depthH))), int2(0),
+                           int2(int(depthW) - 1, int(depthH) - 1));
+        float sceneZ = depthTex.Load(int3(texel, 0)).x;
 
         // Reversed-Z: smaller ndc.z means farther behind the scene surface
         if (sceneZ > 1e-5 && ndc.z < sceneZ) {
             missStreak = 0u;
             if (mip > 0) {
-                // Step back and drop down a Hi-Z mip level for finer intersection
+                // Step back and refine one level for a finer intersection
                 tCur = tPrev;
                 stepLen = max(stepLen * 0.5, 0.02 * kUnitsPerMetre);
                 mip -= 1;
@@ -191,7 +209,7 @@ void csHizSsr(uint3 tid : SV_DispatchThreadID) {
             tPrev = tCur;
             tCur += stepLen;
             stepLen = min(stepLen * 1.18, 1.25 * kUnitsPerMetre);
-            // Climb back up the pyramid after a run of empty steps (coarser, longer steps)
+            // Coarsen again after a run of empty steps (longer steps)
             if (++missStreak >= 3u && mip < int(maxMip)) {
                 mip += 1;
                 missStreak = 0u;
@@ -210,13 +228,16 @@ void csHizSsr(uint3 tid : SV_DispatchThreadID) {
     float3 reflColor = hdrIn.SampleLevel(linSamp, hitUv, 0.0).rgb;
     float weight = saturate(p.intensity * roughFade * edgeFade);
     float3 finalRgb;
-    if (p.sky != nullptr) {
-        // Replace (not add) the IBL specular estimate of the resolve pass by the traced
-        // reflection, proportionally to the SSR confidence (same IBL term as VisibilityResolve)
-        GpuSkyParams sky = p.sky[0];
-        float iblScale = (sky.iblEnvSampledIndex != 0xFFFFFFFFu) ? 1.0 : 0.35;
-        float3 iblSpec = evaluateIblSpecular(R, rough, sky, false, 0.0) * iblScale;
-        finalRgb = baseHdr.rgb + F * (reflColor - iblSpec) * weight;
+    if (replaceIbl) {
+        // Replace (not add) the IBL specular of the opaque shading by the traced reflection,
+        // proportionally to the SSR confidence
+        ResolveScenePointers rp = p.resolve[0];
+        float ao = rm.ao;
+        if ((rp.flags & 2u) != 0u && rp.gtaoSampledIndex != 0xFFFFFFFFu) {
+            ao *= gSampledTextures[NonUniformResourceIndex(rp.gtaoSampledIndex)].Load(coord).x;
+        }
+        float3 iblSpec = resolvedIblSpecular(mat, N, V, ao, p.sky[0], rp);
+        finalRgb = baseHdr.rgb + (F * reflColor - iblSpec) * weight;
     } else {
         finalRgb = baseHdr.rgb + F * reflColor * weight;
     }

@@ -98,6 +98,20 @@ float hashGrain(uint2 p, uint frame) {
     return float(h & 0x00FFFFFFu) / 16777216.0 - 0.5;
 }
 
+// Source colour with the radial chromatic aberration applied: red and blue are fetched at
+// radially shifted positions.
+float3 fetchLensSource(Texture2D<float4> srcTex, SamplerState linSamp, float2 uv, bool chromatic) {
+    float3 c = srcTex.SampleLevel(linSamp, uv, 0.0).rgb;
+    if (chromatic) {
+        float2 centered = uv - float2(0.5, 0.5);
+        float dist2 = dot(centered, centered);
+        float2 caOffset = centered * (fxPc.chromaticAberration * dist2);
+        c.r = srcTex.SampleLevel(linSamp, clamp(uv + caOffset, float2(0.001), float2(0.999)), 0.0).r;
+        c.b = srcTex.SampleLevel(linSamp, clamp(uv - caOffset, float2(0.001), float2(0.999)), 0.0).b;
+    }
+    return c;
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csFxaaAndLensFx(uint3 tid : SV_DispatchThreadID) {
@@ -111,14 +125,18 @@ void csFxaaAndLensFx(uint3 tid : SV_DispatchThreadID) {
 
     float2 invRes = 1.0 / float2(float(fxPc.width), float(fxPc.height));
     float2 uv = (float2(tid.xy) + 0.5) * invRes;
-    float3 col = srcTex.SampleLevel(linSamp, uv, 0.0).rgb;
+    // 1. Radial Chromatic Aberration: applied by every source fetch, so it comes BEFORE the FXAA.
+    //    (Shifting red and blue after the FXAA re-read them from the aliased source and undid the
+    //    anti-aliasing on two channels out of three.)
+    bool chromatic = (fxPc.flags & 2u) != 0u && fxPc.chromaticAberration > 1e-5;
+    float3 col = fetchLensSource(srcTex, linSamp, uv, chromatic);
 
-    // 1. Morphological FXAA 3.11 edge smoothing (when enabled)
+    // 2. Morphological FXAA 3.11 edge smoothing (when enabled)
     if ((fxPc.flags & 1u) != 0u) {
-        float3 rgbNW = srcTex.SampleLevel(linSamp, uv + float2(-1.0, -1.0) * invRes, 0.0).rgb;
-        float3 rgbNE = srcTex.SampleLevel(linSamp, uv + float2( 1.0, -1.0) * invRes, 0.0).rgb;
-        float3 rgbSW = srcTex.SampleLevel(linSamp, uv + float2(-1.0,  1.0) * invRes, 0.0).rgb;
-        float3 rgbSE = srcTex.SampleLevel(linSamp, uv + float2( 1.0,  1.0) * invRes, 0.0).rgb;
+        float3 rgbNW = fetchLensSource(srcTex, linSamp, uv + float2(-1.0, -1.0) * invRes, chromatic);
+        float3 rgbNE = fetchLensSource(srcTex, linSamp, uv + float2( 1.0, -1.0) * invRes, chromatic);
+        float3 rgbSW = fetchLensSource(srcTex, linSamp, uv + float2(-1.0,  1.0) * invRes, chromatic);
+        float3 rgbSE = fetchLensSource(srcTex, linSamp, uv + float2( 1.0,  1.0) * invRes, chromatic);
 
         float lumaM = fxaaLuma(col);
         float lumaNW = fxaaLuma(rgbNW);
@@ -138,25 +156,14 @@ void csFxaaAndLensFx(uint3 tid : SV_DispatchThreadID) {
             float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
             dir = clamp(dir * rcpDirMin, float2(-8.0), float2(8.0)) * invRes;
 
-            float3 rgbA = 0.5 * (srcTex.SampleLevel(linSamp, uv + dir * (1.0 / 3.0 - 0.5), 0.0).rgb +
-                                 srcTex.SampleLevel(linSamp, uv + dir * (2.0 / 3.0 - 0.5), 0.0).rgb);
+            float3 rgbA = 0.5 * (fetchLensSource(srcTex, linSamp, uv + dir * (1.0 / 3.0 - 0.5), chromatic) +
+                                 fetchLensSource(srcTex, linSamp, uv + dir * (2.0 / 3.0 - 0.5), chromatic));
             float3 rgbB = rgbA * 0.5 + 0.25 * (
-                srcTex.SampleLevel(linSamp, uv + dir * -0.5, 0.0).rgb +
-                srcTex.SampleLevel(linSamp, uv + dir *  0.5, 0.0).rgb);
+                fetchLensSource(srcTex, linSamp, uv + dir * -0.5, chromatic) +
+                fetchLensSource(srcTex, linSamp, uv + dir *  0.5, chromatic));
             float lumaB = fxaaLuma(rgbB);
             col = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
         }
-    }
-
-    // 2. Radial Chromatic Aberration
-    if ((fxPc.flags & 2u) != 0u && fxPc.chromaticAberration > 1e-5) {
-        float2 centered = uv - float2(0.5, 0.5);
-        float dist2 = dot(centered, centered);
-        float2 caOffset = centered * (fxPc.chromaticAberration * dist2);
-        float rShift = srcTex.SampleLevel(linSamp, clamp(uv + caOffset, float2(0.001), float2(0.999)), 0.0).r;
-        float bShift = srcTex.SampleLevel(linSamp, clamp(uv - caOffset, float2(0.001), float2(0.999)), 0.0).b;
-        col.r = rShift;
-        col.b = bShift;
     }
 
     // 3. Natural Optical Vignette

@@ -1,5 +1,6 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
+import cyveyl.raster.ShadowCommon;
 #include "cyveyl/common/SceneData.slang"
 
 // Virtual Shadow Maps (VSM) — 4 Clipmaps x 8x8 Virtual Pages (256 virtual pages @ 256x256 px =
@@ -11,6 +12,11 @@ static const uint kVsmTotalVirtualPages = 256u;
 static const uint kVsmPhysicalGrid = 8u;
 static const uint kVsmMaxPhysicalPages = 64u;
 static const uint kVsmPageValidBit = 0x80000000u;
+static const float kVsmVirtualRes = 2048.0;
+// uv margin of the samplers' box test (OpaqueShading / VolumetricFog): 2 virtual texels
+static const float kVsmSampleMarginUv = 2.0 / kVsmVirtualRes;
+// uv reach of the receiver's normal offset around its unoffset position (+ half a texel)
+static const float kVsmFootprintUv = (kShadowNormalOffsetTexels + 0.5) / kVsmVirtualRes;
 
 struct VsmActivePageDesc {
     Mat4Col pageViewProj; // Zoomed orthographic light ViewProj for this virtual page's sub-frustum
@@ -41,7 +47,7 @@ struct VsmParams {
     uint* vsmStats;               // [0]=requestedPages, [1]=allocatedPhysicalPages, [2]=emittedDraws
     uint64_t padPtr;              // 16-byte alignment before Mat4Col[4]
     Mat4Col clipmapViewProj[4];
-    float4 clipmapSplits;
+    float4 clipmapSplits; // informative: the clipmap is selected by box containment
     uint depthSampledIndex;
     uint width;
     uint height;
@@ -77,25 +83,33 @@ void csVsmMarkPages(uint3 tid : SV_DispatchThreadID) {
     GpuCameraData cam = p.camera[0];
     float2 uv = (float2(tid.xy) + 0.5) * cam.viewportAndInv.zw;
     float3 posCamRel = reconstructCameraRelativePos(uv, ndcZ, cam);
-    float linearDepth = length(posCamRel);
 
-    uint c = 3u;
-    if (linearDepth < p.clipmapSplits.x) c = 0u;
-    else if (linearDepth < p.clipmapSplits.y) c = 1u;
-    else if (linearDepth < p.clipmapSplits.z) c = 2u;
-
-    float4 lClip = mulMat4(p.clipmapViewProj[c], float4(posCamRel, 1.0));
-    float3 lNdc = lClip.xyz / max(abs(lClip.w), 1e-6);
-    float2 lUv = lNdc.xy * 0.5 + 0.5;
-    if (lUv.x < 0.0 || lUv.x >= 1.0 || lUv.y < 0.0 || lUv.y >= 1.0) {
+    // Finest clipmap whose box contains the receiver, like the samplers (ShadowCommon). They
+    // offset the receiver along its normal, which is unknown here: request every page the
+    // offset position can land on, in the finest clipmap holding that whole footprint. The
+    // samplers may still select a finer clipmap; if its page is unmapped they fall back here.
+    for (uint c = 0u; c < kVsmClipmaps; ++c) {
+        Mat4Col vp = p.clipmapViewProj[c];
+        float3 lNdc;
+        float zSlack = (kShadowNormalOffsetTexels + 0.5) *
+                       orthoShadowTexelWorld(vp, kVsmVirtualRes) * orthoShadowDepthScale(vp);
+        if (!projectToShadowCascade(vp, posCamRel, kVsmSampleMarginUv + kVsmFootprintUv, lNdc) ||
+            lNdc.z <= zSlack || lNdc.z >= 1.0 - zSlack) {
+            continue;
+        }
+        float2 lUv = lNdc.xy * 0.5 + 0.5;
+        float grid = float(kVsmVirtualGrid);
+        uint2 p0 = min(uint2((lUv - kVsmFootprintUv) * grid), kVsmVirtualGrid - 1u);
+        uint2 p1 = min(uint2((lUv + kVsmFootprintUv) * grid), kVsmVirtualGrid - 1u);
+        for (uint py = p0.y; py <= p1.y; ++py) {
+            for (uint px = p0.x; px <= p1.x; ++px) {
+                uint oldVal = 0u;
+                InterlockedOr(p.pageRequests[c * kVsmPagesPerClipmap + py * kVsmVirtualGrid + px],
+                              1u, oldVal);
+            }
+        }
         return;
     }
-
-    uint px = min(uint(lUv.x * float(kVsmVirtualGrid)), kVsmVirtualGrid - 1u);
-    uint py = min(uint(lUv.y * float(kVsmVirtualGrid)), kVsmVirtualGrid - 1u);
-    uint vpIdx = c * kVsmPagesPerClipmap + py * kVsmVirtualGrid + px;
-    uint oldVal = 0u;
-    InterlockedOr(p.pageRequests[vpIdx], 1u, oldVal);
 }
 
 // Compute zoomed orthographic projection matrix for virtual tile (px, py) inside an 8x8 clipmap
@@ -123,48 +137,135 @@ Mat4Col buildVirtualPageViewProj(Mat4Col clipVP, uint px, uint py) {
     return m;
 }
 
-// Pass 2: Allocate physical tiles in the 8x8 Physical Page Pool for every requested virtual page
+// Distance of a virtual page to the clipmap centre (the camera), in rings of pages: 0..3
+uint vsmPageRing(uint localIdx) {
+    int px = int(localIdx % kVsmVirtualGrid);
+    int py = int(localIdx / kVsmVirtualGrid);
+    return uint(max(abs(2 * px - 7), abs(2 * py - 7)) - 1) / 2u;
+}
+
+// Pass 2: maps the requested virtual pages to the 8x8 Physical Page Pool. ONE invocation walks
+// the 256 requests, so the mapping never depends on thread scheduling.
+// When more pages are requested than the pool holds, the finest clipmaps are demoted: their
+// requests are forwarded to the pages of the next clipmap covering the same area, until
+// everything fits. Every receiver then keeps a (coarser) shadow, where a first-come allocation
+// left random unshadowed blocks. The tiles left over go back to the demoted clipmaps, closest
+// pages to the camera first.
 [shader("compute")]
-[numthreads(64, 1, 1)]
+[numthreads(1, 1, 1)]
 void csVsmAllocatePages(uint3 tid : SV_DispatchThreadID) {
     VsmParams p = pc.params[0];
-    uint vpIdx = tid.x;
-    if (vpIdx >= kVsmTotalVirtualPages) {
+    if (tid.x != 0u || tid.y != 0u || tid.z != 0u) {
         return;
     }
 
-    if (p.pageRequests[vpIdx] == 0u) {
-        p.pageTable[vpIdx] = 0u;
-        return;
+    uint want[kVsmTotalVirtualPages];
+    uint perClipmap[kVsmClipmaps];
+    for (uint c = 0u; c < kVsmClipmaps; ++c) {
+        perClipmap[c] = 0u;
+    }
+    uint requested = 0u;
+    for (uint i = 0u; i < kVsmTotalVirtualPages; ++i) {
+        want[i] = (p.pageRequests[i] != 0u) ? 1u : 0u;
+        perClipmap[i / kVsmPagesPerClipmap] += want[i];
+        requested += want[i];
     }
 
-    uint dummyReq = 0u;
-    InterlockedAdd(p.vsmStats[0], 1u, dummyReq);
-
-    uint physSlot = 0u;
-    InterlockedAdd(p.vsmStats[1], 1u, physSlot);
-    if (physSlot >= kVsmMaxPhysicalPages) {
-        p.pageTable[vpIdx] = 0u;
-        return;
+    // Finest clipmap mapped in full
+    uint base = 0u;
+    uint total = requested;
+    while (total > kVsmMaxPhysicalPages && base + 1u < kVsmClipmaps) {
+        // Clipmaps share their lateral axes: uv(next) = (uv(base) - 0.5) * ratio + 0.5 + offset
+        Mat4Col a = p.clipmapViewProj[base];
+        Mat4Col b = p.clipmapViewProj[base + 1u];
+        float2 scaleA = float2(length(float3(a.c0.x, a.c1.x, a.c2.x)),
+                               length(float3(a.c0.y, a.c1.y, a.c2.y)));
+        float2 scaleB = float2(length(float3(b.c0.x, b.c1.x, b.c2.x)),
+                               length(float3(b.c0.y, b.c1.y, b.c2.y)));
+        float2 ratio = scaleB / max(scaleA, float2(1e-20));
+        float2 offset = (b.c3.xy - a.c3.xy * ratio) * 0.5;
+        for (uint i = 0u; i < kVsmPagesPerClipmap; ++i) {
+            if (want[base * kVsmPagesPerClipmap + i] == 0u) {
+                continue;
+            }
+            float2 page = float2(float(i % kVsmVirtualGrid), float(i / kVsmVirtualGrid));
+            // Widened by the reach of the receiver's normal offset in the coarser clipmap
+            float2 uv0 = (page / float(kVsmVirtualGrid) - 0.5) * ratio + 0.5 + offset -
+                         kVsmFootprintUv;
+            float2 uv1 = ((page + 1.0) / float(kVsmVirtualGrid) - 0.5) * ratio + 0.5 + offset +
+                         kVsmFootprintUv;
+            uint2 q0 = min(uint2(max(uv0, 0.0) * float(kVsmVirtualGrid)), kVsmVirtualGrid - 1u);
+            uint2 q1 = min(uint2(max(uv1, 0.0) * float(kVsmVirtualGrid)), kVsmVirtualGrid - 1u);
+            for (uint qy = q0.y; qy <= q1.y; ++qy) {
+                for (uint qx = q0.x; qx <= q1.x; ++qx) {
+                    uint idx = (base + 1u) * kVsmPagesPerClipmap + qy * kVsmVirtualGrid + qx;
+                    perClipmap[base + 1u] += 1u - want[idx];
+                    want[idx] = 1u;
+                }
+            }
+        }
+        ++base;
+        total = 0u;
+        for (uint c = base; c < kVsmClipmaps; ++c) {
+            total += perClipmap[c];
+        }
     }
 
-    uint clipIdx = vpIdx / kVsmPagesPerClipmap;
-    uint localIdx = vpIdx % kVsmPagesPerClipmap;
-    uint vpx = localIdx % kVsmVirtualGrid;
-    uint vpy = localIdx / kVsmVirtualGrid;
+    uint slotOf[kVsmTotalVirtualPages];
+    for (uint i = 0u; i < kVsmTotalVirtualPages; ++i) {
+        slotOf[i] = 0xFFFFFFFFu;
+    }
+    uint slotCount = 0u;
+    for (uint i = base * kVsmPagesPerClipmap; i < kVsmTotalVirtualPages; ++i) {
+        if (want[i] != 0u && slotCount < kVsmMaxPhysicalPages) {
+            slotOf[i] = slotCount++;
+        }
+    }
+    // Left-over tiles: demoted clipmaps, finest first, whole rings around the camera
+    bool poolFull = false;
+    for (uint c = 0u; c < base && !poolFull; ++c) {
+        for (uint ring = 0u; ring < kVsmVirtualGrid / 2u && !poolFull; ++ring) {
+            uint ringPages = 0u;
+            for (uint i = 0u; i < kVsmPagesPerClipmap; ++i) {
+                ringPages += (vsmPageRing(i) == ring) ? want[c * kVsmPagesPerClipmap + i] : 0u;
+            }
+            if (slotCount + ringPages > kVsmMaxPhysicalPages) {
+                poolFull = true;
+                break;
+            }
+            for (uint i = 0u; i < kVsmPagesPerClipmap; ++i) {
+                uint idx = c * kVsmPagesPerClipmap + i;
+                if (vsmPageRing(i) == ring && want[idx] != 0u) {
+                    slotOf[idx] = slotCount++;
+                }
+            }
+        }
+    }
 
-    uint physX = physSlot % kVsmPhysicalGrid;
-    uint physY = physSlot / kVsmPhysicalGrid;
+    for (uint vpIdx = 0u; vpIdx < kVsmTotalVirtualPages; ++vpIdx) {
+        uint physSlot = slotOf[vpIdx];
+        if (physSlot == 0xFFFFFFFFu) {
+            p.pageTable[vpIdx] = 0u;
+            continue;
+        }
+        uint clipIdx = vpIdx / kVsmPagesPerClipmap;
+        uint localIdx = vpIdx % kVsmPagesPerClipmap;
+        uint physX = physSlot % kVsmPhysicalGrid;
+        uint physY = physSlot / kVsmPhysicalGrid;
+        p.pageTable[vpIdx] = kVsmPageValidBit | (physY << 8u) | physX;
 
-    p.pageTable[vpIdx] = kVsmPageValidBit | (physY << 8u) | physX;
-
-    VsmActivePageDesc desc;
-    desc.pageViewProj = buildVirtualPageViewProj(p.clipmapViewProj[clipIdx], vpx, vpy);
-    desc.physTileX = physX;
-    desc.physTileY = physY;
-    desc.clipmapIdx = clipIdx;
-    desc.virtualPageIdx = vpIdx;
-    p.activePages[physSlot] = desc;
+        VsmActivePageDesc desc;
+        desc.pageViewProj = buildVirtualPageViewProj(p.clipmapViewProj[clipIdx],
+                                                     localIdx % kVsmVirtualGrid,
+                                                     localIdx / kVsmVirtualGrid);
+        desc.physTileX = physX;
+        desc.physTileY = physY;
+        desc.clipmapIdx = clipIdx;
+        desc.virtualPageIdx = vpIdx;
+        p.activePages[physSlot] = desc;
+    }
+    p.vsmStats[0] = requested;  // pages requested by the visible receivers (may exceed the pool)
+    p.vsmStats[1] = slotCount;  // mapped pages, never more than the pool capacity
 }
 
 // Pass 3: GPU-driven indirect draw builder.
@@ -263,6 +364,16 @@ VsmVsOut vsVsmShadowDepth(uint vertexId : SV_VertexID, uint instanceId : SV_Star
     float3 camRelPos = mulMat4Point(inst.modelMatrix, localPos);
 
     float4 pageClip = mulMat4(page.pageViewProj, float4(camRelPos, 1.0));
+    // Pancaking, as in Shadows.slang: a cluster entirely in front of the light near plane would
+    // be clipped away although it shadows the whole slab; flatten it onto the near plane.
+    float3 centerCamRel = mulMat4Point(inst.modelMatrix, m.boundingSphere.xyz);
+    float radiusWorld = m.boundingSphere.w *
+                        max(length(inst.modelMatrix.c0.xyz),
+                            max(length(inst.modelMatrix.c1.xyz), length(inst.modelMatrix.c2.xyz)));
+    float centerZ = mulMat4(page.pageViewProj, float4(centerCamRel, 1.0)).z;
+    if (centerZ - radiusWorld * orthoShadowDepthScale(page.pageViewProj) > 1.0) {
+        pageClip.z = pageClip.w;
+    }
     float2 tileUv = (pageClip.xy / max(abs(pageClip.w), 1e-6)) * 0.5 + 0.5;
     float2 atlasUv = (float2(float(page.physTileX), float(page.physTileY)) + tileUv) /
                      float(kVsmPhysicalGrid);

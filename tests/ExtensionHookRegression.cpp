@@ -127,6 +127,72 @@ private:
     std::vector<std::string>& log_;
 };
 
+// Extension whose lifecycle callbacks re-enter the registry: onRegister() registers another
+// extension, onUnregister() unregisters another one (outside of a frame, so nothing is deferred).
+class ReentrantExtension final : public renderer::IRenderExtension {
+public:
+    explicit ReentrantExtension(std::string name) : name_(std::move(name)) {}
+
+    [[nodiscard]] std::string_view getName() const noexcept override {
+        return name_;
+    }
+    [[nodiscard]] renderer::RenderStageMask getSupportedStages() const noexcept override {
+        return renderer::RenderStageMask::FrameUpload;
+    }
+    [[nodiscard]] Status onRegister(renderer::ExtensionContext&) override {
+        ++registerCount;
+        if (owner != nullptr && registerInOnRegister != nullptr) {
+            return owner->registerExtension(registerInOnRegister, 0);
+        }
+        return Status::ok();
+    }
+    void onUnregister() override {
+        ++unregisterCount;
+        if (owner != nullptr && unregisterInOnUnregister != nullptr) {
+            (void)owner->unregisterExtension(unregisterInOnUnregister);
+        }
+    }
+    [[nodiscard]] Status recordPasses(renderer::RenderStage, graph::RenderGraph&,
+                                      const renderer::FrameBlackboard&) override {
+        return Status::ok();
+    }
+
+    renderer::Renderer* owner = nullptr;
+    renderer::IRenderExtension* registerInOnRegister = nullptr;
+    renderer::IRenderExtension* unregisterInOnUnregister = nullptr;
+    u32 registerCount = 0u;
+    u32 unregisterCount = 0u;
+
+private:
+    std::string name_;
+};
+
+// Records whether FrameBlackboard::tlasHandle is valid at PreRayTrace (previous frame's TLAS) and
+// at TransparentAndVolumetric (this frame's TLAS).
+class TlasProbeExtension final : public renderer::IRenderExtension {
+public:
+    [[nodiscard]] std::string_view getName() const noexcept override {
+        return "TlasProbeExtension";
+    }
+    [[nodiscard]] renderer::RenderStageMask getSupportedStages() const noexcept override {
+        return renderer::RenderStageMask::PreRayTrace |
+               renderer::RenderStageMask::TransparentAndVolumetric;
+    }
+    [[nodiscard]] Status recordPasses(renderer::RenderStage stage, graph::RenderGraph&,
+                                      const renderer::FrameBlackboard& bb) override {
+        const bool valid = bb.tlasHandle.valid() && bb.tlasBindlessIndex != kInvalidBindlessIndex;
+        if (stage == renderer::RenderStage::PreRayTrace) {
+            preRayTraceTlas = valid;
+        } else {
+            lateTlas = valid;
+        }
+        return Status::ok();
+    }
+
+    bool preRayTraceTlas = false;
+    bool lateTlas = false;
+};
+
 // Minimal external VFX-style extension injecting:
 //  - PreCullCompute (Compute): updates GPU particle state reading GpuCameraData via BDA
 //  - TransparentAndVolumetric (Graphics): renders depth-tested alpha-blended quad into hdrColorTarget
@@ -486,6 +552,36 @@ int main() {
             std::fprintf(stderr, "[ExtHook] FAIL: Hybrid FrameBlackboard missing valid TLAS\n");
             ok = false;
         }
+
+        // 5b. A raster frame (no DDGI) does not synchronize RtScene: extensions must not receive
+        // the TLAS left by the Hybrid frame, except at PreRayTrace of the frame that follows it
+        // (documented as "previous frame's TLAS").
+        TlasProbeExtension tlasProbe;
+        if (!renderer.registerExtension(&tlasProbe, 0).isOk()) {
+            std::fprintf(stderr, "[ExtHook] registerExtension(TlasProbe) failed\n");
+            return 1;
+        }
+        bool tlasOk = renderer.renderFrame(scene, cam, rt, hybSettings).isOk();
+        tlasOk = tlasOk && tlasProbe.preRayTraceTlas && tlasProbe.lateTlas;
+        tlasOk = tlasOk && renderer.renderFrame(scene, cam, rt, settings).isOk();
+        const bool rasterPre1 = tlasProbe.preRayTraceTlas; // the Hybrid frame's TLAS: valid
+        const bool rasterLate1 = tlasProbe.lateTlas;       // no TLAS for this raster frame
+        tlasOk = tlasOk && renderer.renderFrame(scene, cam, rt, settings).isOk();
+        const bool rasterPre2 = tlasProbe.preRayTraceTlas; // previous frame had no TLAS
+        const bool rasterLate2 = tlasProbe.lateTlas;
+        if (!tlasOk || !rasterPre1 || rasterLate1 || rasterPre2 || rasterLate2) {
+            std::fprintf(stderr,
+                         "[ExtHook] FAIL: stale TLAS exposed to extensions (frames ok=%d, raster "
+                         "frame 1 pre=%d late=%d, raster frame 2 pre=%d late=%d)\n",
+                         static_cast<int>(tlasOk), static_cast<int>(rasterPre1),
+                         static_cast<int>(rasterLate1), static_cast<int>(rasterPre2),
+                         static_cast<int>(rasterLate2));
+            ok = false;
+        }
+        if (!renderer.unregisterExtension(&tlasProbe)) {
+            std::fprintf(stderr, "[ExtHook] FAIL: unregisterExtension(TlasProbe)\n");
+            ok = false;
+        }
     }
 
     const double psnrFrontVsBase = computePsnr(baselineImg, frontImg);
@@ -531,8 +627,92 @@ int main() {
         ok = false;
     }
 
+    // 7. Re-entrancy outside a frame: onUnregister() unregisters an extension stored BEFORE it
+    // (the registry shifts under the caller). The parent and the sub-extension must both be
+    // gone, each notified once, and the unrelated extension must be untouched.
+    {
+        ReentrantExtension sub("ReentrantSub");
+        ReentrantExtension parent("ReentrantParent");
+        ReentrantExtension other("ReentrantOther");
+        parent.owner = &renderer;
+        parent.unregisterInOnUnregister = &sub;
+        const bool regOk = renderer.registerExtension(&sub, 0).isOk() &&
+                           renderer.registerExtension(&parent, 0).isOk() &&
+                           renderer.registerExtension(&other, 0).isOk();
+        const bool removed = renderer.unregisterExtension(&parent);
+        const bool otherKept = renderer.extensionCount() == 1u && other.unregisterCount == 0u;
+        const bool parentGone = !renderer.unregisterExtension(&parent);
+        const bool subGone = !renderer.unregisterExtension(&sub);
+        const bool otherRemoved = renderer.unregisterExtension(&other);
+        if (!regOk || !removed || !otherKept || !parentGone || !subGone || !otherRemoved ||
+            parent.unregisterCount != 1u || sub.unregisterCount != 1u ||
+            other.unregisterCount != 1u || renderer.extensionCount() != 0u) {
+            std::fprintf(stderr,
+                         "[ExtHook] FAIL: re-entrant unregisterExtension (removed=%d otherKept=%d "
+                         "parentGone=%d subGone=%d otherRemoved=%d, onUnregister parent=%u sub=%u "
+                         "other=%u)\n",
+                         static_cast<int>(removed), static_cast<int>(otherKept),
+                         static_cast<int>(parentGone), static_cast<int>(subGone),
+                         static_cast<int>(otherRemoved), parent.unregisterCount,
+                         sub.unregisterCount, other.unregisterCount);
+            ok = false;
+        }
+    }
+
     device->destroyTexture(targetTex);
-    renderer.shutdown();
+
+    // 8. Same re-entrancy from Renderer::shutdown(): the sub-extension unregistered by its
+    // parent's onUnregister() is notified exactly once.
+    {
+        ReentrantExtension shutParent("ShutdownParent");
+        ReentrantExtension shutSub("ShutdownSub");
+        shutParent.owner = &renderer;
+        shutParent.unregisterInOnUnregister = &shutSub;
+        const bool regOk = renderer.registerExtension(&shutParent, 0).isOk() &&
+                           renderer.registerExtension(&shutSub, 0).isOk();
+        renderer.shutdown();
+        if (!regOk || shutParent.unregisterCount != 1u || shutSub.unregisterCount != 1u) {
+            std::fprintf(stderr,
+                         "[ExtHook] FAIL: re-entrant shutdown (onUnregister parent=%u sub=%u)\n",
+                         shutParent.unregisterCount, shutSub.unregisterCount);
+            ok = false;
+        }
+        // Extensions stay registered across shutdown(): remove the parent before it dies
+        (void)renderer.unregisterExtension(&shutParent);
+        if (renderer.extensionCount() != 0u) {
+            std::fprintf(stderr, "[ExtHook] FAIL: extensions left after shutdown\n");
+            ok = false;
+        }
+    }
+
+    // 9. An extension registered BEFORE initialize() whose onRegister() registers another one
+    // (the registry grows while initialize() walks it): both are registered once and both are
+    // notified once by shutdown().
+    {
+        ReentrantExtension initChild("InitChild");
+        ReentrantExtension initParent("InitParent");
+        renderer::Renderer fresh;
+        initParent.owner = &fresh;
+        initParent.registerInOnRegister = &initChild;
+        const bool preOk = fresh.registerExtension(&initParent, 0).isOk();
+        const bool initOk = fresh.initialize(*device, shaderSys, rDesc).isOk();
+        const bool registeredOnce = initParent.registerCount == 1u &&
+                                    initChild.registerCount == 1u && fresh.extensionCount() == 2u;
+        fresh.shutdown();
+        if (!preOk || !initOk || !registeredOnce || initParent.unregisterCount != 1u ||
+            initChild.unregisterCount != 1u) {
+            std::fprintf(stderr,
+                         "[ExtHook] FAIL: onRegister() re-entrancy in initialize() (init=%d, "
+                         "onRegister parent=%u child=%u, onUnregister parent=%u child=%u)\n",
+                         static_cast<int>(initOk), initParent.registerCount,
+                         initChild.registerCount, initParent.unregisterCount,
+                         initChild.unregisterCount);
+            ok = false;
+        }
+        (void)fresh.unregisterExtension(&initParent);
+        (void)fresh.unregisterExtension(&initChild);
+    }
+
     scene.clear();
     shaderSys.clear();
     (void)device->waitIdle();

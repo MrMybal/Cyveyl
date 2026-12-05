@@ -29,6 +29,13 @@ public:
 
     [[nodiscard]] Status endRecording();
 
+    // The first recording error (invalid handle, command the device cannot run), Ok without one.
+    // From then on the list records nothing, and Device::submit() returns the error instead of
+    // submitting a list that lacks a draw, a copy or a barrier.
+    [[nodiscard]] const Status& recordingError() const noexcept {
+        return recordingError_;
+    }
+
     // The host recorded into vkCommandBuffer(): what Cyveyl had bound is unknown now.
     void invalidateBoundState() noexcept override {
         graphicsBindlessBound_ = false;
@@ -90,10 +97,16 @@ public:
 private:
     void writeBreadcrumbValue(u32 markerId, bool afterAllPriorWork);
     void finalizeBreadcrumbs();
+    // Keeps the first error and logs it once.
+    void fail(StatusCode code, const char* command, const char* what);
+    [[nodiscard]] bool failed() const noexcept {
+        return recordingError_.code != StatusCode::Ok;
+    }
 
     VulkanDevice& device_;
     CommandBatch batch_{};
     bool ended_ = false;
+    Status recordingError_{};
     // Last marker passed to writeBreadcrumb() in this command list (0 = none).
     u32 lastBreadcrumb_ = 0u;
     // Reused per-call scratch storage (no heap allocation per barrier / beginRendering once warm).

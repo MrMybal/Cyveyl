@@ -165,9 +165,14 @@ public RtSurfaceHit buildRtSurfaceHitTriangle(GpuRtInstanceData inst, GpuRtMeshD
     if (!outHit.frontFace) {
         Ng = -Ng;
     }
-    if (dot(N, -rayDir) < 0.0) {
+    // Put the shading normal on the side of the surface the ray arrives from (Ng now faces the
+    // ray). Flipping on dot(N, -rayDir) < 0 alone also flipped the smooth normal of a FRONT hit
+    // past the silhouette of a curved mesh, which then pointed into the surface (lit from
+    // behind): such a normal is bent back to grazing instead.
+    if (dot(N, Ng) < 0.0) {
         flipShadingFrame(N, T, B);
     }
+    ensureShadingFrameFacesView(-rayDir, N, T, B);
     outHit.normal = N;
     outHit.tangent = T;
     outHit.bitangent = B;

@@ -71,7 +71,7 @@ void csScreenSpaceRefraction(uint3 tid : SV_DispatchThreadID) {
     }
 
     ResolvedSurfaceMaterial rm =
-        resolveMaterialTextures(rawMat, hit.uv, N, hit.tangent, hit.bitangent, 0.0);
+        resolveMaterialTexturesForView(rawMat, hit.uv, N, hit.tangent, hit.bitangent, 0.0, V);
     GpuMaterial mat = rm.mat;
     N = rm.normal;
     hit.tangent = rm.tangent;

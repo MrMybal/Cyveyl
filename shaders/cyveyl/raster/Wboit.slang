@@ -166,7 +166,8 @@ WboitFsOut fsWboitAccum(WboitVsOut input) {
         discard;
     }
 
-    ResolvedSurfaceMaterial rm = resolveMaterialTextures(shadingRaw, input.uv, N, T, B, 0.0);
+    ResolvedSurfaceMaterial rm =
+        resolveMaterialTexturesForView(shadingRaw, input.uv, N, T, B, 0.0, V);
     GpuMaterial mat = rm.mat;
     N = rm.normal;
     T = rm.tangent;

@@ -13,6 +13,12 @@ struct VisBufferPushConstants {
     GpuMaterial* materials;
     uint passMode; // 0 = all, 1 = opaque only, 2 = translucent/transmissive only
     uint opaqueDepthSampledIndex; // passMode 2: opaque reversed-Z depth (bindless sampled index)
+    // Mesh-shader path only: the visible clusters are dispatched as a grid of meshGridWidth
+    // columns (one dimension of a mesh-task dispatch is only guaranteed 65535 groups), so the
+    // last row may hold groups beyond visibleCount[0].
+    uint* visibleCount;
+    uint meshGridWidth;
+    uint pad0;
 };
 
 [[vk::push_constant]]
@@ -71,13 +77,17 @@ struct VisMeshPrimOut {
 [outputtopology("triangle")]
 [numthreads(64, 1, 1)]
 void msVisBuffer(
-    uint groupId : SV_GroupID,
+    uint3 groupId : SV_GroupID,
     uint gtid : SV_GroupThreadID,
     OutputVertices<VisMeshVertOut, 64> verts,
     OutputIndices<uint3, 124> tris,
     OutputPrimitives<VisMeshPrimOut, 124> prims)
 {
-    uint clusterIdx = groupId;
+    uint clusterIdx = groupId.y * pc.meshGridWidth + groupId.x;
+    if (clusterIdx >= pc.visibleCount[0]) {
+        SetMeshOutputCounts(0u, 0u); // padding group of the last grid row
+        return;
+    }
     GpuCameraData cam = pc.camera[0];
     GpuVisibleCluster vc = pc.visibleClusters[clusterIdx];
     GpuInstanceData inst = pc.instances[vc.instanceIndex];

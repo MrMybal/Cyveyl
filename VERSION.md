@@ -4,7 +4,7 @@
 
 ## Current distribution
 
-Version **2.3.0** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 28 automated CTest suites (30 with the frozen neural library). The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
+Version **2.4.0** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 40 automated CTest suites (42 with the frozen neural library). The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
 
 ### Current scope & notes
 
@@ -13,6 +13,41 @@ Version **2.3.0** is distributed as source with CMake package export (`find_pack
 - External `Cyprisme` and `Slang` toolchains must be installed before building offline (zero network downloads at configure time).
 
 Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
+
+## 2.4.0 — Corrections From the 2026-12-05 Audit
+
+- **Recompile every consumer**: `GpuMeshHeader` grows from 96 to 128 bytes, `DeviceCapabilities`,
+  `RendererDesc`, `RenderSettings`, `rhi::Swapchain` (new virtual `surfaceLost()`), the streaming
+  and culling statistics gain members, and several GPU parameter blocks change size.
+- **Path tracing and ReSTIR**: reservoirs with a zero weight keep their sample count (direct
+  light was too bright with many lights), the ReSTIR GI visibility ray no longer hits the sample's
+  own surface, the wavefront dispatch respects the device's group limit, the sun is found at any
+  index of the light list, the fuzz lobe and the subsurface lobe conserve energy.
+- **Raster lighting**: the specular LTC lobe of area lights points the right way, shadow cascades
+  are selected by containment (no holes between cascades), far occluders toward the sun cast
+  shadows, depth biases follow the texel size, the environment maps are prefiltered from a full
+  mip chain, the volumetric fog noise is anchored to the world and fog continues past the froxels.
+- **Skinned meshes in raster**: deformed normals, tangents and previous positions (lighting and
+  motion vectors follow the animation).
+- **Visibility**: every cluster task is tested (the output only is capped, and losses are
+  counted), the Hi-Z test uses the previous frame's matrices, mesh task grids respect the device
+  limits, `DagCutGpu` selects the same cut as the CPU. `enableNormalConeCull` now defaults to
+  `false` (wrong on open meshes drawn without face culling).
+- **Scene and streaming**: the BLAS of a streamed mesh is built from its resident cut, texture
+  eviction has a hysteresis, mip feedback covers the whole bindless heap, failed page loads are
+  counted and retried, `MeshHandle` carries a real generation.
+- **RHI**: out-of-bounds write in the host feature chain merge, invalid handles in a command list
+  now fail `submit`, a full bindless heap fails the creation, timestamp queries no longer wait
+  forever, `waitTimeline` reports `Timeout`.
+- **Renderer, render graph, shader system, post-process**: extension and hook lifetime, zero
+  extent, culling liveness, exceptions in pass callbacks, slangc invocation and temporary files,
+  frame-rate independent auto-exposure, depth of field radius, FXAA with chromatic aberration,
+  SSR, GTAO radius, sky motion vectors.
+- **Tests**: 12 new regression suites (40 in total, 42 with the neural library), all passing on
+  Windows with Vulkan validation clean. Not re-run for this version: Linux (llvmpipe), Android,
+  Quest 3, and the fingerprint comparison. The HTML manual in `Documentation/` was not regenerated.
+- The detail of every finding, including the ones left open, is in
+  [`AUDIT-2026-12-05.md`](AUDIT-2026-12-05.md) (in French).
 
 ## 2.3.0 — Forward+, ReSTIR PT and Neural Rendering Through the Host
 

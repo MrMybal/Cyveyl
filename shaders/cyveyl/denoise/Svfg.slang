@@ -75,7 +75,9 @@ void csSvgfTemporal(uint3 tid : SV_DispatchThreadID) {
     if (tpc.historyValid != 0u) {
         float2 invDim = float2(1.0 / float(tpc.width), 1.0 / float(tpc.height));
         float2 prevUv = (float2(tid.xy) + 0.5) * invDim + mv;
-        int2 prevPx = int2(prevUv * float2(tpc.width, tpc.height));
+        // floor, not a truncation toward zero: a position up to one pixel left of / above the
+        // image must not land on column / row 0
+        int2 prevPx = int2(floor(prevUv * float2(tpc.width, tpc.height)));
         if (prevPx.x >= 0 && prevPx.x < int(tpc.width) && prevPx.y >= 0 &&
             prevPx.y < int(tpc.height)) {
             float4 prevND = gSampledTextures[NonUniformResourceIndex(tpc.prevNormalDepthSampledIndex)]
@@ -275,8 +277,10 @@ void csSvgfAtrous(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID,
                     float3(0.04));
             float3 emission =
                 gSampledTextures[NonUniformResourceIndex(apc.emissionSampledIndex)].Load(p3).rgb;
-            float3 finalHdr = filteredColor * albedo + emission;
-            dstTex[tid.xy] = float4(min(max(finalHdr, float3(0.0)), float3(64.0)), 1.0);
+            // The cap bounds the filtered (noisy) lighting only: the emission guide is exact and
+            // was clipped with it (an emitter brighter than 64 came out darker than undenoised)
+            float3 lit = min(max(filteredColor * albedo, float3(0.0)), float3(64.0));
+            dstTex[tid.xy] = float4(lit + max(emission, float3(0.0)), 1.0);
         }
     } else {
         dstTex[tid.xy] = float4(filteredColor, filteredVar);

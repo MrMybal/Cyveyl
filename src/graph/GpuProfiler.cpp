@@ -169,6 +169,7 @@ Result<std::vector<GpuPassTiming>> GpuProfiler::resolve() {
     u64 minTick = ~0ull;
     for (const auto& s : scopes_) {
         if (s.closed && s.startQuery < raw.size()) {
+            // kUnavailableTimestamp (~0) is never the minimum.
             if (raw[s.startQuery] < minTick) {
                 minTick = raw[s.startQuery];
             }
@@ -181,6 +182,12 @@ Result<std::vector<GpuPassTiming>> GpuProfiler::resolve() {
     lastTimings_.reserve(scopes_.size());
     for (const auto& s : scopes_) {
         if (!s.closed || s.endQuery >= raw.size()) {
+            continue;
+        }
+        // Recorded into a command list that was not submitted or has not completed (a frame that
+        // failed): no timing rather than a made-up one.
+        if (raw[s.startQuery] == rhi::kUnavailableTimestamp ||
+            raw[s.endQuery] == rhi::kUnavailableTimestamp) {
             continue;
         }
         GpuPassTiming t{};

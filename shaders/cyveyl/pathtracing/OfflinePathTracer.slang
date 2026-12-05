@@ -50,8 +50,8 @@ ConstantBuffer<PathTracePushConstants> pc;
 //  * BSDF-sampled rays hit area lights analytically and are MIS-weighted with the NEE density
 //    of the previous vertex; delta BSDF lobes (smooth glass) count light hits with weight 1.
 //  * The sky's decorative sun disk is only added to camera rays and rays leaving a delta lobe
-//    (or a vertex without NEE) when the sun is the NEE-sampled directional light (lights[0]):
-//    otherwise it would double count the directional light.
+//    (or a vertex without NEE) when NEE samples a directional light (the sun, at any index of
+//    the light list): otherwise it would double count the directional light.
 //  * No throughput/radiance clamp, no +0.01 in 1/d^2 (both biased the reference).
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -78,7 +78,6 @@ void csOfflinePathTrace(uint3 tid : SV_DispatchThreadID) {
     float3 mediumSigmaA = float3(0.0, 0.0, 0.0);
     bool multiScale = (p.flags & 1u) != 0u;
     float cloudCov = ((p.flags & 2u) != 0u) ? p.cloudCoverage : 0.0;
-    bool sunIsNeeLight = (p.lightCount > 0u) && (lightType(p.lights[0]) == kLightDirectional);
 
     // State of the previous scattering vertex (for MIS of BSDF-sampled light hits)
     bool prevSpecular = true; // camera ray / delta lobe / vertex without NEE
@@ -129,7 +128,7 @@ void csOfflinePathTrace(uint3 tid : SV_DispatchThreadID) {
         }
 
         if (!hit.hit) {
-            bool includeSun = prevSpecular || !sunIsNeeLight;
+            bool includeSun = prevSpecular || !lightsIncludeSun(p.lights, p.lightCount);
             float3 skyRad = evaluatePhysicalSkyWithCloudsEx(rayDir, sky, multiScale, cloudCov, includeSun);
             radiance += throughput * skyRad;
             break;
@@ -140,9 +139,9 @@ void csOfflinePathTrace(uint3 tid : SV_DispatchThreadID) {
             throughput *= exp(-mediumSigmaA * hit.t);
         }
 
-        ResolvedSurfaceMaterial rm = resolveMaterialTextures(
+        ResolvedSurfaceMaterial rm = resolveMaterialTexturesForView(
             p.materials[hit.materialIndex], hit.uv, hit.normal, hit.tangent, hit.bitangent,
-            bounce == 0u ? 0.0 : 1.0);
+            bounce == 0u ? 0.0 : 1.0, -rayDir);
         GpuMaterial mat = rm.mat;
 #if defined(CYVEYL_PATH_HOOKS)
         hctx.seed = pcgHash(hctx.pixelIndex * 9781u + p.sampleIndex * 6271u + bounce * 26699u + 1u);

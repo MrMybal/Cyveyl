@@ -63,7 +63,8 @@ private:
     void** tail_ = nullptr;
 };
 
-// Feature structures are an sType/pNext header followed by VkBool32 members only.
+// Feature structures are an sType/pNext header followed by VkBool32 members only. Both arguments
+// are complete structures of the same type, structSize bytes long (their tail padding included).
 void orFeatureBools(void* dst, const void* src, usize structSize) noexcept;
 void andFeatureBools(void* dst, const void* mask, usize structSize) noexcept;
 
@@ -87,5 +88,10 @@ struct HostMergeReport {
 // known structure to what the device supports.
 HostMergeReport mergeHostDeviceRequest(const HostDeviceRequest& request, const HostMergeContext& ctx,
                                        EnabledDeviceFeatures& features);
+
+// The feature-structure step of mergeHostDeviceRequest(), without the limit to the device's
+// support: no Vulkan call (ctx.physicalDevice is not used), so the tests run it without a device.
+void mergeHostFeatureStructures(const HostDeviceRequest& request, const HostMergeContext& ctx,
+                                EnabledDeviceFeatures& features, HostMergeReport& report);
 
 } // namespace cyveyl::rhi::vk

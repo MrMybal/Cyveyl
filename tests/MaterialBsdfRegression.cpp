@@ -249,6 +249,66 @@ int main() {
                      .build(),
                  0.7f, 0.88f, 1.01f);
 
+    // Fuzz (sheen) over a white base: the lobe's own directional albedo reaches 1.5 at grazing
+    // views (low fuzz roughness), so the layer is albedo-scaled with its tabulated albedo: the
+    // total stays at 1 for every view angle. The former fixed 25 % base attenuation gave 1.63 at
+    // NdotV = 0.05 and 0.93 at NdotV = 0.9 (fuzz roughness 0.15). Measured now: within 0.4 % of 1
+    // (the table lookup error stays under 1.2 % over the whole roughness / angle range).
+    for (const f32 nv : {0.05f, 0.15f, 0.5f, 0.9f}) {
+        for (const f32 fr : {0.15f, 0.5f, 1.0f}) {
+            addCaseRange("WhiteFuzz",
+                         scene::MaterialBuilder{}
+                             .baseColor(1, 1, 1)
+                             .metallic(0.0f)
+                             .roughness(0.5f)
+                             .fuzz(1.0f, fr)
+                             .build(),
+                         nv, 0.985f, 1.015f);
+        }
+    }
+    // Fuzz over a coat: the coat lobe is under the fuzz and must be attenuated by it too (1.51)
+    addCaseRange("WhiteCoatedFuzz",
+                 scene::MaterialBuilder{}
+                     .baseColor(1, 1, 1)
+                     .metallic(0.0f)
+                     .roughness(0.5f)
+                     .coat(1.0f, 0.15f)
+                     .fuzz(1.0f, 0.3f)
+                     .build(),
+                 0.1f, 0.985f, 1.015f);
+    // Half-weight fuzz: the base keeps exactly what the fuzz does not reflect (formerly 1.19)
+    addCaseRange("WhiteHalfFuzz",
+                 scene::MaterialBuilder{}
+                     .baseColor(1, 1, 1)
+                     .metallic(0.0f)
+                     .roughness(0.5f)
+                     .fuzz(0.5f, 0.3f)
+                     .build(),
+                 0.1f, 0.985f, 1.015f);
+    // Subsurface (wrapped diffuse) with a white scatter tint: normalised over the hemisphere the
+    // integrators actually use (the former normalisation reflected up to 3.5 % too much: 1.024
+    // and 1.027 for the first two radii). What is left is a loss, growing with the wrap (0.4 % to
+    // 1.0 %): the specular / diffuse coupling assumes a Lambertian base and the wrapped lobe
+    // sends more light to grazing angles, where the specular layer transmits less.
+    for (const f32 radiusCm : {50.0f, 71.0f}) {
+        addCase("WhiteSubsurface",
+                scene::MaterialBuilder{}
+                    .baseColor(1, 1, 1)
+                    .metallic(0.0f)
+                    .roughness(0.5f)
+                    .subsurface(1.0f, radiusCm, 1.0f, 1.0f, 1.0f)
+                    .build(),
+                0.7f);
+    }
+    addCaseRange("WhiteSubsurfaceWide",
+                 scene::MaterialBuilder{}
+                     .baseColor(1, 1, 1)
+                     .metallic(0.0f)
+                     .roughness(0.5f)
+                     .subsurface(1.0f, 150.0f, 1.0f, 1.0f, 1.0f)
+                     .build(),
+                 0.7f, 0.98f, 1.01f);
+
     rhi::BufferDesc caseBufDesc{};
     caseBufDesc.size = cases.size() * sizeof(FurnaceTestCase);
     caseBufDesc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |

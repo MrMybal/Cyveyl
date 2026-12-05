@@ -32,7 +32,8 @@ public float3 toneMapAgX(float3 val) {
 
     // The AgX curve (and its outset) produce DISPLAY-encoded values. Apply the reference AgX EOTF
     // (pow 2.2) to return to linear before the shared linearToSrgb() encode, otherwise the image is
-    // gamma-encoded twice (washed-out output). Mid-grey 0.18 maps to ~0.18-0.19 linear here.
+    // gamma-encoded twice (washed-out output). Mid-grey 0.18 maps to ~0.21 linear here, i.e. ~0.50
+    // once sRGB-encoded (the curve gives ~0.497 display-encoded for 0.18).
     float3 linearOut = pow(max(outset, float3(0.0)), float3(2.2));
     return clamp(linearOut, float3(0.0), float3(1.0));
 }

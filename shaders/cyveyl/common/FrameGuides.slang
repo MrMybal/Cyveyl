@@ -76,7 +76,7 @@ void csFrameGuides(uint3 tid : SV_DispatchThreadID) {
             flipShadingFrame(N, hit.tangent, hit.bitangent);
         }
         ResolvedSurfaceMaterial rm =
-            resolveMaterialTextures(rawMat, hit.uv, N, hit.tangent, hit.bitangent, 0.0);
+            resolveMaterialTexturesForView(rawMat, hit.uv, N, hit.tangent, hit.bitangent, 0.0, V);
         GpuMaterial mat = rm.mat;
         N = rm.normal;
         OpenPbrSlab bsdf;

@@ -419,7 +419,8 @@ ForwardShadeState forwardBeginShade(ForwardVsOut input, ForwardPlusParams fp, fl
         flipShadingFrame(st.N, st.T, st.B);
     }
 
-    ResolvedSurfaceMaterial rm = resolveMaterialTextures(rawMat, input.uv, st.N, st.T, st.B, 0.0);
+    ResolvedSurfaceMaterial rm =
+        resolveMaterialTexturesForView(rawMat, input.uv, st.N, st.T, st.B, 0.0, st.V);
     st.mat = rm.mat;
     st.N = rm.normal;
     st.T = rm.tangent;

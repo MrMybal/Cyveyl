@@ -136,7 +136,15 @@ SurfaceHit decodeVisibilitySurface(uint rawVis, float2 pixelUv, GpuCameraData ca
 
     SurfaceHit hit;
     hit.posCamRel = mulMat4Point(inst.modelMatrix, localPos);
-    hit.prevPosCamRel = mulMat4Point(inst.prevModelMatrix, localPos);
+    // Skinned meshes: previous deformed positions at the same barycentrics, so the skeletal motion
+    // shows in the motion vectors (equal to localPos for rigid meshes).
+    float3 prevLocalPos = localPos;
+    if (mesh.prevPositions != nullptr) {
+        prevLocalPos = decodeMeshVertexPrevPosition(mesh, v0) * bary.x +
+                       decodeMeshVertexPrevPosition(mesh, v1) * bary.y +
+                       decodeMeshVertexPrevPosition(mesh, v2) * bary.z;
+    }
+    hit.prevPosCamRel = mulMat4Point(inst.prevModelMatrix, prevLocalPos);
     buildWorldShadingFrame(inst.modelMatrix, inst.invModelMatrix, localNormal, localTangent,
                            hasVertexTangent, dpdu, dpdv, uvValid, hit.normal, hit.tangent,
                            hit.bitangent);

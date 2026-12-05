@@ -26,10 +26,20 @@ struct JointBilateralPush {
 [[vk::push_constant]]
 ConstantBuffer<JointBilateralPush> pc;
 
+// Firefly cap, as a luminance of the non-emissive radiance (what the final pass gives back once
+// remodulated by the albedo). The former per-channel min(direct / albedo, 16) capped the
+// DEMODULATED value: a dark surface (albedo 0.03) was limited to a radiance of 0.48, 33 times
+// lower than a white one, and a saturated albedo had its channels clipped separately (hue shift).
+static const float kJbMaxLuminance = 16.0;
+
 float3 safeDemodulate(float3 rad, float3 albedo, float3 emission) {
     float3 direct = max(rad - emission, float3(0.0));
+    float lum = dot(direct, float3(0.2126, 0.7152, 0.0722));
+    if (lum > kJbMaxLuminance) {
+        direct *= kJbMaxLuminance / lum;
+    }
     float3 safeAlb = max(albedo, float3(0.03));
-    return min(direct / safeAlb, float3(16.0));
+    return direct / safeAlb;
 }
 
 // Pass 1: Albedo-demodulated temporal accumulation with motion/depth-aware history rejection.

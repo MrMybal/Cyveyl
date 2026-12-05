@@ -74,6 +74,12 @@ public:
     [[nodiscard]] virtual TextureHandle imageTexture(u32 index) const noexcept = 0;
     [[nodiscard]] virtual bool needsResize() const noexcept = 0;
     [[nodiscard]] virtual u32 recreationCount() const noexcept = 0;
+    // True once the window's surface is gone (VK_ERROR_SURFACE_LOST_KHR, e.g. an Android
+    // onPause/onResume): acquire, present and resize() then fail with SwapchainOutOfDate, and
+    // only a new swapchain on the new surface presents again.
+    [[nodiscard]] virtual bool surfaceLost() const noexcept {
+        return false;
+    }
 
     // Any number of images may be acquired and presented per rendered frame: an image Cyveyl did
     // not render (a generated frame copied into it by the host, with Cyveyl's command lists or

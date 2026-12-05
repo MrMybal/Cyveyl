@@ -159,16 +159,33 @@ float integrateLtcPolygon(float3 P, float3 N, float3 V, float3x3 minv, float3 po
 }
 
 // Analytical GGX LTC inverse matrix M^-1 fit (eliminates need for external LUT texture!)
+//
+// In the frame of integrateLtcPolygon (x = T1 toward the viewer, z = N) the matrix is a shear:
+// x' = m00 x + m02 z, y' = m11 y, z' = z. The clamped cosine it is applied to peaks at x' = y' = 0,
+// i.e. along (-m02 / m00, 0, 1): with m02 > 0 the lobe leans AWAY from the viewer, to the mirror
+// side, by atan(m02 / m00). Around that direction the lobe is 1 / m00 and 1 / m11 wide on the
+// plane z = 1, which a direction at angle p from the normal sees shrunk by cos^2 p along x and by
+// cos p along y. A GGX reflection lobe has a constant angular width in the plane of incidence and
+// one shrinking with cos(view) across it, hence m00 = cos^2 p / width and m11 = 1 / width.
+// Checked numerically against D G2 / (4 N.V): the peak follows the mirror direction within about
+// 1 degree up to roughness 0.3 and 3 degrees at roughness 0.5 for views up to 60 degrees
+// (roughness 0.1, view 45 degrees: peak at 45.3 degrees).
+// Limits of this fit (no LUT): the width is floored for roughness < 0.2 (about 4 x too wide at
+// 0.1) and about 40 % too narrow from roughness 0.5, where the lobe also gets too thin and leans
+// too far at grazing views (roughness 0.8, view 75 degrees: peak at 77 degrees instead of 58).
 float3x3 computeAnalyticalGgxLtcInv(float roughness, float NdotV) {
     float a = clamp(roughness * roughness, 0.008, 1.0);
     float c = clamp(NdotV, 0.02, 1.0);
     float s = sqrt(max(1.0 - c * c, 0.0));
 
-    // Stretch factor along view plane and grazing skew fitted to GGX microfacet distribution
     float invWidth = 1.0 / max(lerp(0.08, 1.0, a), 0.05);
-    float m00 = invWidth * lerp(1.0, 1.0 / max(c, 0.25), (1.0 - a) * 0.35);
+    // Lobe direction: the mirror direction for smooth surfaces, back to the normal as the lobe
+    // widens (1 - a^1.5 fits the peak of the GGX lobe)
+    float tanPeak = (s / c) * (1.0 - a * sqrt(a));
+    float cos2Peak = 1.0 / (1.0 + tanPeak * tanPeak);
+    float m00 = invWidth * cos2Peak;
     float m11 = invWidth;
-    float m02 = -s * (1.0 - a) * (1.0 - a) * invWidth * 0.42;
+    float m02 = m00 * tanPeak;
     float m20 = 0.0;
 
     return float3x3(
@@ -189,8 +206,9 @@ public LtcEvalResult evaluateRectAreaLightLtc(float3 posCamRel, float3 N, float3
 
     float3 toCenter = rectCenter - posCamRel;
     float dist = length(toCenter);
-    float rangeFade = saturate(1.0 - pow(dist / max(range, 0.5 * kUnitsPerMetre), 4.0));
-    rangeFade *= rangeFade;
+    // The light's own range window (common/Lights.slang): it reaches zero inside the sphere the
+    // clustered / Forward+ culling bounds the light with, unlike the former max(range, 0.5 m).
+    float rangeFade = lightRangeWindow(dist, range);
     if (rangeFade <= 1e-5) {
         return outRes;
     }

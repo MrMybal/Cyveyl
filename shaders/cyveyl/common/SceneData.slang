@@ -18,6 +18,12 @@ struct GpuMeshHeader {
     uint vertexCount;
     uint dagNodeCount;
     uint maxLodLevel;
+    // GPU-deformed streams bound by SkeletalRefitPipeline (nullptr = not deformed: the rest-pose
+    // attributes / current positions are used).
+    float4* deformedNormals;   // xyz = deformed local normal
+    uint* deformedTangents;    // deformed local tangent, octahedral SNORM16x2 (tangentOctPacked)
+    float4* prevPositions;     // deformed local positions of the previous evaluation
+    uint64_t deformPad;        // 128-byte header in every layout (GpuScene.h static_assert)
 };
 
 struct GpuInstanceData {
@@ -86,15 +92,31 @@ float3 decodeMeshVertexPosition(GpuMeshHeader mesh, uint vertexIndex) {
     }
 }
 
+// Local-space position of the previous deformation (skinned meshes) for motion vectors; the
+// current position when the mesh is not deformed or did not change since the previous frame.
+float3 decodeMeshVertexPrevPosition(GpuMeshHeader mesh, uint vertexIndex) {
+    if (mesh.prevPositions != nullptr) {
+        return mesh.prevPositions[vertexIndex].xyz;
+    }
+    return decodeMeshVertexPosition(mesh, vertexIndex);
+}
+
 float3 decodeMeshVertexNormal(GpuMeshHeader mesh, uint vertexIndex) {
+    if (mesh.deformedNormals != nullptr) {
+        return mesh.deformedNormals[vertexIndex].xyz;
+    }
     cyprisme::gpu::GpuVertexAttribQuantized a = mesh.attributes[vertexIndex];
     return cyprisme::gpu::decodeOctahedralSnorm16(a.normalOctPacked);
 }
 
-// Raw packed octahedral tangent (Cyprisme GpuVertexAttribQuantized::tangentOctPacked).
+// Raw packed octahedral tangent (Cyprisme GpuVertexAttribQuantized::tangentOctPacked, or the
+// skinned tangent re-encoded identically, kCyprismeNoTangentPacked preserved).
 // The bitangent sign lives in the optional GpuVertexAttribExtra stream which is not exposed in
 // GpuMeshHeader: handedness is reconstructed per triangle from the UV orientation instead.
 uint decodeMeshVertexTangentPacked(GpuMeshHeader mesh, uint vertexIndex) {
+    if (mesh.deformedTangents != nullptr) {
+        return mesh.deformedTangents[vertexIndex];
+    }
     return mesh.attributes[vertexIndex].tangentOctPacked;
 }
 

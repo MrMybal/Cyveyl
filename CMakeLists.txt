@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Cyveyl VERSION 2.3.0 LANGUAGES C CXX)
+project(Cyveyl VERSION 2.4.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -360,6 +360,14 @@ if(CYVEYL_HOST_SHADER_HOOKS_DIR OR CYVEYL_PATH_HOOKS)
         endif()
         list(PREPEND _cyveyl_path_hook_includes "${CYVEYL_HOST_SHADER_HOOKS_DIR}")
     endif()
+    # A runtime recompile of these programs (SPIR-V older than a source, hot-reload) must use the
+    # same options as this build: the Renderer puts them in its compile requests.
+    target_compile_definitions(CyveylCore PRIVATE CYVEYL_BUILD_PATH_HOOKS=1)
+    if(CYVEYL_HOST_SHADER_HOOKS_DIR)
+        get_filename_component(_cyveyl_host_hooks_dir "${CYVEYL_HOST_SHADER_HOOKS_DIR}" ABSOLUTE)
+        target_compile_definitions(CyveylCore PRIVATE
+            CYVEYL_BUILD_HOST_SHADER_HOOKS_DIR="${_cyveyl_host_hooks_dir}")
+    endif()
 elseif(CYVEYL_PATH_HOOKS_COOPVEC)
     message(FATAL_ERROR "CYVEYL_PATH_HOOKS_COOPVEC needs CYVEYL_HOST_SHADER_HOOKS_DIR or CYVEYL_PATH_HOOKS")
 endif()
@@ -441,6 +449,7 @@ if(CYVEYL_HAS_SLANGC)
     set(_spv_ext_sim_cs "${_cyveyl_shader_out_dir}/ExtHookSim.cs.spv")
     set(_spv_ext_quad_vs "${_cyveyl_shader_out_dir}/ExtHookQuad.vs.spv")
     set(_spv_ext_quad_fs "${_cyveyl_shader_out_dir}/ExtHookQuad.fs.spv")
+    set(_spv_motion_probe_cs "${_cyveyl_shader_out_dir}/MotionProbe.cs.spv")
     set(_spv_stereo_vs "${_cyveyl_shader_out_dir}/StereoMultiview.vs.spv")
     set(_spv_stereo_fs "${_cyveyl_shader_out_dir}/StereoMultiview.fs.spv")
     set(_spv_stereo_tm_cs "${_cyveyl_shader_out_dir}/StereoToneMap.cs.spv")
@@ -479,11 +488,13 @@ if(CYVEYL_HAS_SLANGC)
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/SurfaceFrame.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/ToneMapping.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/FrameData.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/ClusterCullCommon.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/material/SlabInterface.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/material/OpenPbrBsdf.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/material/MaterialSampling.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/material/MaterialEval.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/OpaqueShading.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/ShadowCommon.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/atmosphere/SkyAndMultiScale.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/lighting/LtcAreaLight.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/lighting/DdgiCommon.slang"
@@ -571,6 +582,7 @@ if(CYVEYL_HAS_SLANGC)
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/cyveyl/tests/ExtensionHookTest.slang" ENTRY csExtParticleSim STAGE compute OUTPUT "${_spv_ext_sim_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/cyveyl/tests/ExtensionHookTest.slang" ENTRY vsExtParticleQuad STAGE vertex OUTPUT "${_spv_ext_quad_vs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/cyveyl/tests/ExtensionHookTest.slang" ENTRY fsExtParticleQuad STAGE fragment OUTPUT "${_spv_ext_quad_fs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/cyveyl/tests/MotionProbe.slang" ENTRY csMotionProbe STAGE compute OUTPUT "${_spv_motion_probe_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/Bindless.slang")
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/StereoMultiview.slang" ENTRY vsStereoMultiview STAGE vertex OUTPUT "${_spv_stereo_vs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/StereoMultiview.slang" ENTRY fsStereoMultiview STAGE fragment OUTPUT "${_spv_stereo_fs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/StereoMultiview.slang" ENTRY csStereoToneMap STAGE compute OUTPUT "${_spv_stereo_tm_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
@@ -659,6 +671,7 @@ if(CYVEYL_HAS_SLANGC)
     list(APPEND _cyveyl_spv_test_outputs
         "${_spv_compute}" "${_spv_vs}" "${_spv_fs}"
         "${_spv_ext_sim_cs}" "${_spv_ext_quad_vs}" "${_spv_ext_quad_fs}"
+        "${_spv_motion_probe_cs}"
     )
     list(APPEND _cyveyl_spv_outputs
         "${_spv_cull}" "${_spv_hiz}"
@@ -810,6 +823,10 @@ if(CYVEYL_BUILD_TESTS)
     set_tests_properties(cyveyl_cyskalyr_link_contracts PROPERTIES LABELS cpu)
     target_compile_definitions(cyveyl_contracts PRIVATE CYVEYL_PROJECT_VERSION_STRING="${PROJECT_VERSION}")
     cyveyl_add_test(cyveyl_rhi_headless_regression tests/RhiHeadlessRegression.cpp)
+    # RenderGraph culling / failure paths and ShaderSystem process, temp file and hot-reload contracts
+    cyveyl_add_test(cyveyl_graph_shader_system_regression tests/GraphShaderSystemRegression.cpp)
+    # Invalid handles in a command list, full bindless heap, bounded waits, range overflows.
+    cyveyl_add_test(cyveyl_rhi_error_paths_regression tests/RhiErrorPathsRegression.cpp)
     # Neural-rendering host contract (handoff B1-B4): the test plays the host, with Vulkan types.
     cyveyl_add_test(cyveyl_host_interop_regression tests/HostInteropRegression.cpp)
     target_include_directories(cyveyl_host_interop_regression SYSTEM PRIVATE
@@ -838,20 +855,36 @@ if(CYVEYL_BUILD_TESTS)
     cyveyl_add_test(cyveyl_frame_interpolation_regression tests/FrameInterpolationRegression.cpp Cyprisme::Cook)
     target_include_directories(cyveyl_frame_interpolation_regression SYSTEM PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include")
+    # Host feature chain merge without a device: includes CyveylRhi's private Vulkan headers.
+    cyveyl_add_test(cyveyl_feature_chain_merge_regression tests/FeatureChainMergeRegression.cpp)
+    set_tests_properties(cyveyl_feature_chain_merge_regression PROPERTIES LABELS cpu)
+    target_include_directories(cyveyl_feature_chain_merge_regression SYSTEM PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/volk"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vma/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include")
     # These tests write raw Vulkan structures like CyveylRhi: `VkXxx info{VK_STRUCTURE_TYPE_XXX};`.
     if(NOT MSVC)
         foreach(raw_vulkan_test cyveyl_host_interop_regression cyveyl_path_hooks_regression
+                cyveyl_feature_chain_merge_regression
                 cyveyl_neural_texture_regression cyveyl_host_allocation_regression
                 cyveyl_fake_neural_consumer_regression cyveyl_frame_interpolation_regression)
             target_compile_options(${raw_vulkan_test} PRIVATE -Wno-missing-field-initializers)
         endforeach()
     endif()
     cyveyl_add_test(cyveyl_visibility_buffer_regression tests/VisibilityBufferRegression.cpp Cyprisme::Cook)
+    cyveyl_add_test(cyveyl_cluster_culling_regression tests/ClusterCullingRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_material_bsdf_regression tests/MaterialBsdfRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_raster_vs_pathtrace_regression tests/RasterVsPathTraceRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_realtime_pathtrace_regression tests/RealtimePathTraceRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_restir_pt_regression tests/RestirPtRegression.cpp Cyprisme::Cook)
+    # ReSTIR DI / GI energy against the reference tracer (zero-weight reservoirs, GI visibility)
+    cyveyl_add_test(cyveyl_restir_di_gi_regression tests/RestirDiGiRegression.cpp Cyprisme::Cook)
+    # Rect light reflection: raster LTC lobe direction against the reference tracer
+    cyveyl_add_test(cyveyl_ltc_reflection_regression tests/LtcReflectionRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_streaming_lwc_regression tests/StreamingAndLwcRegression.cpp Cyprisme::Cook)
+    # Skinned meshes in raster: deformed normals / tangents and deformation motion vectors (P8)
+    cyveyl_add_test(cyveyl_skinned_raster_regression tests/SkinnedRasterRegression.cpp Cyprisme::Cook)
+    cyveyl_add_test(cyveyl_scene_streaming_regression tests/SceneStreamingRegression.cpp Cyprisme::Cook)
     if(TARGET Cyveyl::Gltf)
         cyveyl_add_test(cyveyl_textured_pbr_picking_regression tests/TexturedPbrAndPickingRegression.cpp Cyprisme::Cook Cyveyl::Gltf)
         target_compile_definitions(cyveyl_textured_pbr_picking_regression PRIVATE CYVEYL_HAS_GLTF=1)
@@ -865,10 +898,17 @@ if(CYVEYL_BUILD_TESTS)
     cyveyl_add_test(cyveyl_nextgen_v06_regression tests/MassiveInstancingAndNextGenRtRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_wboit_regression tests/WboitRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_extension_hook_regression tests/ExtensionHookRegression.cpp Cyprisme::Cook)
+    # Frame logic: zero extent, hook histories, folded wavefront dispatch, upscaler depth convention
+    cyveyl_add_test(cyveyl_frame_logic_regression tests/FrameLogicRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_aaa_features_v07_regression tests/AaaFeaturesV07Regression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_upload_formats_regression tests/UploadAndFormatsRegression.cpp)
     cyveyl_add_test(cyveyl_host_integration_regression tests/HostIntegrationRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_forward_plus_regression tests/ForwardPlusRegression.cpp Cyprisme::Cook)
+    # Stereo light frame, auto-exposure rate, DoF radius, FXAA + aberration, SSR, sky motion
+    # vectors, clustered far slice (audit of 2026-12-05)
+    cyveyl_add_test(cyveyl_raster_post_fixes_regression tests/RasterPostFixesRegression.cpp Cyprisme::Cook)
+    cyveyl_add_test(cyveyl_shadows_fog_regression tests/ShadowsAndFogRegression.cpp Cyprisme::Cook)
+    cyveyl_add_test(cyveyl_ibl_prefilter_regression tests/IblPrefilterRegression.cpp)
     if(CYVEYL_ENABLE_NEURAL)
         cyveyl_add_test(cyveyl_neural_contracts tests/NeuralContracts.cpp Cyveyl::Neural)
         set_tests_properties(cyveyl_neural_contracts PROPERTIES LABELS "cpu;neural")

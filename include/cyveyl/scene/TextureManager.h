@@ -46,6 +46,11 @@ struct MipStreamingConfig {
     u32 maxUpdatesPerFrame = 8u;
     // Coarsest tail resolution (in pixels, max dimension) always kept resident.
     u32 pinnedTailMaxExtent = 32u;
+    // Hysteresis, in frames, so that textures competing for the budget do not swap their mips
+    // every frame: a texture requested within this many frames is never evicted to make room for
+    // another one, and the GPU feedback has to keep asking for a coarser mip for this many frames
+    // before the finer ones are dropped. Needs frame indices that advance.
+    u32 hysteresisFrames = 8u;
 };
 
 // Cyngine (CyNTC neural textures): the mips of a texture produced by the host (neural decoding,
@@ -160,12 +165,17 @@ public:
         std::string_view debugName = "ColorGradingLut");
 
     // Requests a desired top mip level (0 = full resolution, larger = coarser) for a streamable texture.
+    // A coarser request is applied by the next updateMipStreaming() (no hysteresis: the host
+    // decided, unlike the per-frame GPU feedback).
     void requestTargetTopMip(TextureAssetHandle handle, u32 targetTopMip, u64 frameIndex);
 
     // Consumes GPU Mip-Feedback buffer (indexed by bindless sampled texture slot, 0xFFFFFFFF = unseen)
     // and updates streaming requests for all matching streamable textures. Returns count of textures updated.
     // The slot index is the stable bindlessIndex() of the texture asset (it never changes across
     // streaming promotions/evictions), so feedback written by any in-flight frame stays valid.
+    // The span has to cover the slots of every streamable texture (a texture beyond it gets no
+    // feedback: warned once). A finer mip is requested at once, a coarser one after
+    // MipStreamingConfig::hysteresisFrames frames of coarser feedback.
     [[nodiscard]] u32 applyGpuMipFeedback(std::span<const u32> minMipPerBindlessSlot,
                                           u64 frameIndex);
 
@@ -177,6 +187,8 @@ public:
                                                       u64 frameIndex);
 
     // Enforces strict VRAM budget via LRU eviction of high-res mips and promotes requested mips.
+    // Only textures left unrequested for MipStreamingConfig::hysteresisFrames frames are evicted;
+    // a request that still does not fit gets the finest mip that does.
     // Returns number of GPU texture residency updates performed this frame.
     [[nodiscard]] Result<u32> updateMipStreaming(u64 frameIndex);
 
@@ -215,6 +227,10 @@ private:
         u32 pinnedTailTopMip = 0u;
         u64 residentBytes = 0ull;
         u64 lastUsedFrame = 0ull;
+        // The GPU feedback asks for a coarser mip than the resident one: the demotion waits for
+        // demotionFrame and goes to the finest mip asked for meanwhile (requestedTopMip).
+        bool demotionDeferred = false;
+        u64 demotionFrame = 0ull;
         bool streamable = false;
         std::string debugName;
     };
@@ -233,6 +249,7 @@ private:
     u32 totalEvictions_ = 0u;
     // Set when the device cannot reserve / write stable sampled slots (fallback path).
     bool stableSlotsUnsupported_ = false;
+    bool feedbackSpanWarned_ = false;
 };
 
 } // namespace cyveyl::scene

@@ -10,6 +10,8 @@ namespace {
 
 constexpr usize kHeaderSize = sizeof(VkBaseOutStructure);
 
+// Counts the tail padding of a structure with an odd number of members as one more member. Only
+// for two complete structures of the same type: the padding of one then lands in the other's.
 usize boolCount(usize structSize) noexcept {
     return structSize > kHeaderSize ? (structSize - kHeaderSize) / sizeof(VkBool32) : 0u;
 }
@@ -28,116 +30,167 @@ enum class Aggregate : u8 { Vulkan11, Vulkan12, Vulkan13 };
 
 struct PromotedStruct {
     VkStructureType sType;
-    usize size;
+    // VkBool32 members. Not derived from sizeof: a structure with an odd number of them ends with
+    // padding, and the run is written inside the aggregate, where that padding is the next member
+    // (or, for the last one, whatever follows the aggregate).
+    usize boolCount;
     Aggregate aggregate;
     usize offset; // of the first member in the aggregate
 };
 
-#define CYVEYL_PROMOTED(sTypeName, Type, Agg, AggType, firstMember)                                \
+// Member count of the run [first, last], 0 when the aggregate does not hold the same run.
+constexpr usize promotedBoolCount(usize typeFirst, usize typeLast, usize aggFirst,
+                                  usize aggLast) noexcept {
+    return (typeFirst == kHeaderSize && typeLast >= typeFirst &&
+            typeLast - typeFirst == aggLast - aggFirst)
+               ? (typeLast - typeFirst) / sizeof(VkBool32) + 1u
+               : 0u;
+}
+
+#define CYVEYL_PROMOTED(sTypeName, Type, Agg, AggType, firstMember, lastMember)                    \
     PromotedStruct {                                                                               \
-        sTypeName, sizeof(Type), Aggregate::Agg, offsetof(AggType, firstMember)                    \
+        sTypeName,                                                                                 \
+            promotedBoolCount(offsetof(Type, firstMember), offsetof(Type, lastMember),             \
+                              offsetof(AggType, firstMember), offsetof(AggType, lastMember)),      \
+            Aggregate::Agg, offsetof(AggType, firstMember)                                         \
     }
 
-const PromotedStruct kPromoted[] = {
+constexpr PromotedStruct kPromoted[] = {
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
                     VkPhysicalDevice16BitStorageFeatures, Vulkan11,
-                    VkPhysicalDeviceVulkan11Features, storageBuffer16BitAccess),
+                    VkPhysicalDeviceVulkan11Features, storageBuffer16BitAccess,
+                    storageInputOutput16),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES,
                     VkPhysicalDeviceMultiviewFeatures, Vulkan11, VkPhysicalDeviceVulkan11Features,
-                    multiview),
+                    multiview,
+                    multiviewTessellationShader),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES,
                     VkPhysicalDeviceVariablePointersFeatures, Vulkan11,
-                    VkPhysicalDeviceVulkan11Features, variablePointersStorageBuffer),
+                    VkPhysicalDeviceVulkan11Features, variablePointersStorageBuffer,
+                    variablePointers),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES,
                     VkPhysicalDeviceProtectedMemoryFeatures, Vulkan11,
-                    VkPhysicalDeviceVulkan11Features, protectedMemory),
+                    VkPhysicalDeviceVulkan11Features, protectedMemory,
+                    protectedMemory),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES,
                     VkPhysicalDeviceSamplerYcbcrConversionFeatures, Vulkan11,
-                    VkPhysicalDeviceVulkan11Features, samplerYcbcrConversion),
+                    VkPhysicalDeviceVulkan11Features, samplerYcbcrConversion,
+                    samplerYcbcrConversion),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES,
                     VkPhysicalDeviceShaderDrawParametersFeatures, Vulkan11,
-                    VkPhysicalDeviceVulkan11Features, shaderDrawParameters),
+                    VkPhysicalDeviceVulkan11Features, shaderDrawParameters,
+                    shaderDrawParameters),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES,
                     VkPhysicalDevice8BitStorageFeatures, Vulkan12,
-                    VkPhysicalDeviceVulkan12Features, storageBuffer8BitAccess),
+                    VkPhysicalDeviceVulkan12Features, storageBuffer8BitAccess,
+                    storagePushConstant8),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES,
                     VkPhysicalDeviceShaderAtomicInt64Features, Vulkan12,
-                    VkPhysicalDeviceVulkan12Features, shaderBufferInt64Atomics),
+                    VkPhysicalDeviceVulkan12Features, shaderBufferInt64Atomics,
+                    shaderSharedInt64Atomics),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
                     VkPhysicalDeviceShaderFloat16Int8Features, Vulkan12,
-                    VkPhysicalDeviceVulkan12Features, shaderFloat16),
+                    VkPhysicalDeviceVulkan12Features, shaderFloat16,
+                    shaderInt8),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,
                     VkPhysicalDeviceDescriptorIndexingFeatures, Vulkan12,
-                    VkPhysicalDeviceVulkan12Features, shaderInputAttachmentArrayDynamicIndexing),
+                    VkPhysicalDeviceVulkan12Features, shaderInputAttachmentArrayDynamicIndexing,
+                    runtimeDescriptorArray),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES,
                     VkPhysicalDeviceScalarBlockLayoutFeatures, Vulkan12,
-                    VkPhysicalDeviceVulkan12Features, scalarBlockLayout),
+                    VkPhysicalDeviceVulkan12Features, scalarBlockLayout,
+                    scalarBlockLayout),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES,
                     VkPhysicalDeviceImagelessFramebufferFeatures, Vulkan12,
-                    VkPhysicalDeviceVulkan12Features, imagelessFramebuffer),
+                    VkPhysicalDeviceVulkan12Features, imagelessFramebuffer,
+                    imagelessFramebuffer),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES,
                     VkPhysicalDeviceUniformBufferStandardLayoutFeatures, Vulkan12,
-                    VkPhysicalDeviceVulkan12Features, uniformBufferStandardLayout),
+                    VkPhysicalDeviceVulkan12Features, uniformBufferStandardLayout,
+                    uniformBufferStandardLayout),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES,
                     VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures, Vulkan12,
-                    VkPhysicalDeviceVulkan12Features, shaderSubgroupExtendedTypes),
+                    VkPhysicalDeviceVulkan12Features, shaderSubgroupExtendedTypes,
+                    shaderSubgroupExtendedTypes),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES,
                     VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures, Vulkan12,
-                    VkPhysicalDeviceVulkan12Features, separateDepthStencilLayouts),
+                    VkPhysicalDeviceVulkan12Features, separateDepthStencilLayouts,
+                    separateDepthStencilLayouts),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES,
                     VkPhysicalDeviceHostQueryResetFeatures, Vulkan12,
-                    VkPhysicalDeviceVulkan12Features, hostQueryReset),
+                    VkPhysicalDeviceVulkan12Features, hostQueryReset,
+                    hostQueryReset),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
                     VkPhysicalDeviceTimelineSemaphoreFeatures, Vulkan12,
-                    VkPhysicalDeviceVulkan12Features, timelineSemaphore),
+                    VkPhysicalDeviceVulkan12Features, timelineSemaphore,
+                    timelineSemaphore),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
                     VkPhysicalDeviceBufferDeviceAddressFeatures, Vulkan12,
-                    VkPhysicalDeviceVulkan12Features, bufferDeviceAddress),
+                    VkPhysicalDeviceVulkan12Features, bufferDeviceAddress,
+                    bufferDeviceAddressMultiDevice),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES,
                     VkPhysicalDeviceVulkanMemoryModelFeatures, Vulkan12,
-                    VkPhysicalDeviceVulkan12Features, vulkanMemoryModel),
+                    VkPhysicalDeviceVulkan12Features, vulkanMemoryModel,
+                    vulkanMemoryModelAvailabilityVisibilityChains),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES,
                     VkPhysicalDeviceImageRobustnessFeatures, Vulkan13,
-                    VkPhysicalDeviceVulkan13Features, robustImageAccess),
+                    VkPhysicalDeviceVulkan13Features, robustImageAccess,
+                    robustImageAccess),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES,
                     VkPhysicalDeviceInlineUniformBlockFeatures, Vulkan13,
-                    VkPhysicalDeviceVulkan13Features, inlineUniformBlock),
+                    VkPhysicalDeviceVulkan13Features, inlineUniformBlock,
+                    descriptorBindingInlineUniformBlockUpdateAfterBind),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES,
                     VkPhysicalDevicePipelineCreationCacheControlFeatures, Vulkan13,
-                    VkPhysicalDeviceVulkan13Features, pipelineCreationCacheControl),
+                    VkPhysicalDeviceVulkan13Features, pipelineCreationCacheControl,
+                    pipelineCreationCacheControl),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES,
                     VkPhysicalDevicePrivateDataFeatures, Vulkan13,
-                    VkPhysicalDeviceVulkan13Features, privateData),
+                    VkPhysicalDeviceVulkan13Features, privateData,
+                    privateData),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES,
                     VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures, Vulkan13,
-                    VkPhysicalDeviceVulkan13Features, shaderDemoteToHelperInvocation),
+                    VkPhysicalDeviceVulkan13Features, shaderDemoteToHelperInvocation,
+                    shaderDemoteToHelperInvocation),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES,
                     VkPhysicalDeviceShaderTerminateInvocationFeatures, Vulkan13,
-                    VkPhysicalDeviceVulkan13Features, shaderTerminateInvocation),
+                    VkPhysicalDeviceVulkan13Features, shaderTerminateInvocation,
+                    shaderTerminateInvocation),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
                     VkPhysicalDeviceSubgroupSizeControlFeatures, Vulkan13,
-                    VkPhysicalDeviceVulkan13Features, subgroupSizeControl),
+                    VkPhysicalDeviceVulkan13Features, subgroupSizeControl,
+                    computeFullSubgroups),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
                     VkPhysicalDeviceSynchronization2Features, Vulkan13,
-                    VkPhysicalDeviceVulkan13Features, synchronization2),
+                    VkPhysicalDeviceVulkan13Features, synchronization2,
+                    synchronization2),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES,
                     VkPhysicalDeviceTextureCompressionASTCHDRFeatures, Vulkan13,
-                    VkPhysicalDeviceVulkan13Features, textureCompressionASTC_HDR),
+                    VkPhysicalDeviceVulkan13Features, textureCompressionASTC_HDR,
+                    textureCompressionASTC_HDR),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES,
                     VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures, Vulkan13,
-                    VkPhysicalDeviceVulkan13Features, shaderZeroInitializeWorkgroupMemory),
+                    VkPhysicalDeviceVulkan13Features, shaderZeroInitializeWorkgroupMemory,
+                    shaderZeroInitializeWorkgroupMemory),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
                     VkPhysicalDeviceDynamicRenderingFeatures, Vulkan13,
-                    VkPhysicalDeviceVulkan13Features, dynamicRendering),
+                    VkPhysicalDeviceVulkan13Features, dynamicRendering,
+                    dynamicRendering),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
                     VkPhysicalDeviceShaderIntegerDotProductFeatures, Vulkan13,
-                    VkPhysicalDeviceVulkan13Features, shaderIntegerDotProduct),
+                    VkPhysicalDeviceVulkan13Features, shaderIntegerDotProduct,
+                    shaderIntegerDotProduct),
     CYVEYL_PROMOTED(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES,
                     VkPhysicalDeviceMaintenance4Features, Vulkan13,
-                    VkPhysicalDeviceVulkan13Features, maintenance4),
+                    VkPhysicalDeviceVulkan13Features, maintenance4,
+                    maintenance4),
 };
 
 #undef CYVEYL_PROMOTED
+
+static_assert(std::none_of(std::begin(kPromoted), std::end(kPromoted),
+                           [](const PromotedStruct& p) { return p.boolCount == 0u; }),
+              "a promoted structure's members are not a contiguous run of its aggregate");
 
 // Extension feature structures Cyveyl copies out of a host chain.
 struct ExtensionStruct {
@@ -291,6 +344,31 @@ HostMergeReport mergeHostDeviceRequest(const HostDeviceRequest& request, const H
     }
 
     // 2. Feature structures
+    mergeHostFeatureStructures(request, ctx, f, report);
+
+    // 3. Limit every known structure to the device's support (Cyveyl's own choices already are).
+    VkPhysicalDeviceVulkan11Features q11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    VkPhysicalDeviceVulkan12Features q12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan13Features q13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceFeatures2 q2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    q2.pNext = &q11;
+    q11.pNext = &q12;
+    q12.pNext = &q13;
+    vkGetPhysicalDeviceFeatures2(ctx.physicalDevice, &q2);
+    andFeatureBools(&f.features2, &q2, sizeof(q2));
+    andFeatureBools(&f.vulkan11, &q11, sizeof(q11));
+    andFeatureBools(&f.vulkan12, &q12, sizeof(q12));
+    andFeatureBools(&f.vulkan13, &q13, sizeof(q13));
+    for (const EnabledDeviceFeatures::Linked& l : f.linked) {
+        if (l.size != 0u) {
+            limitToSupport(ctx.physicalDevice, l.structure, l.size);
+        }
+    }
+    return report;
+}
+
+void mergeHostFeatureStructures(const HostDeviceRequest& request, const HostMergeContext& ctx,
+                                EnabledDeviceFeatures& f, HostMergeReport& report) {
     std::vector<VkStructureType> seen;
     auto* s = static_cast<VkBaseOutStructure*>(request.featureChain);
     while (s != nullptr) {
@@ -336,7 +414,7 @@ HostMergeReport mergeHostDeviceRequest(const HostDeviceRequest& request, const H
                                           : reinterpret_cast<u8*>(&f.vulkan13);
                 auto* dst = reinterpret_cast<VkBool32*>(aggregate + promoted->offset);
                 const VkBool32* src = boolsOf(static_cast<const void*>(s));
-                for (usize i = 0u, n = boolCount(promoted->size); i < n; ++i) {
+                for (usize i = 0u, n = promoted->boolCount; i < n; ++i) {
                     dst[i] = (dst[i] != VK_FALSE || src[i] != VK_FALSE) ? VK_TRUE : VK_FALSE;
                 }
                 break;
@@ -366,26 +444,6 @@ HostMergeReport mergeHostDeviceRequest(const HostDeviceRequest& request, const H
         }
         s = next;
     }
-
-    // 3. Limit every known structure to the device's support (Cyveyl's own choices already are).
-    VkPhysicalDeviceVulkan11Features q11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
-    VkPhysicalDeviceVulkan12Features q12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-    VkPhysicalDeviceVulkan13Features q13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    VkPhysicalDeviceFeatures2 q2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    q2.pNext = &q11;
-    q11.pNext = &q12;
-    q12.pNext = &q13;
-    vkGetPhysicalDeviceFeatures2(ctx.physicalDevice, &q2);
-    andFeatureBools(&f.features2, &q2, sizeof(q2));
-    andFeatureBools(&f.vulkan11, &q11, sizeof(q11));
-    andFeatureBools(&f.vulkan12, &q12, sizeof(q12));
-    andFeatureBools(&f.vulkan13, &q13, sizeof(q13));
-    for (const EnabledDeviceFeatures::Linked& l : f.linked) {
-        if (l.size != 0u) {
-            limitToSupport(ctx.physicalDevice, l.structure, l.size);
-        }
-    }
-    return report;
 }
 
 } // namespace cyveyl::rhi::vk

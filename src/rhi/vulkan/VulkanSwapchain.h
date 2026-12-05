@@ -36,6 +36,9 @@ public:
     [[nodiscard]] u32 recreationCount() const noexcept override {
         return recreationCount_;
     }
+    [[nodiscard]] bool surfaceLost() const noexcept override {
+        return surfaceLost_;
+    }
 
     [[nodiscard]] Result<AcquiredImage> acquireNextImage(u64 timeoutNs = ~0ull) override;
     [[nodiscard]] Status present(u32 imageIndex) override;
@@ -50,6 +53,8 @@ private:
     void destroySwapchainResources();
     [[nodiscard]] Status createSyncObjects(u32 imageCount);
     void destroySyncObjects();
+    [[nodiscard]] bool suboptimalNeedsRecreation();
+    [[nodiscard]] Status surfaceLostStatus(const char* context);
 
     VulkanDevice& device_;
     SwapchainDesc desc_{};
@@ -70,6 +75,17 @@ private:
     u32 nextAcquireSemaphore_ = 0u;
     std::vector<VkSemaphore> renderFinishedSemaphores_;
     bool needsResize_ = false;
+    // A failed acquire/present left a binary semaphore signaled or an image acquired: nothing is
+    // acquired again before resize() recreated the swapchain and its semaphores.
+    bool recreateRequired_ = false;
+    bool surfaceLost_ = false; // VK_ERROR_SURFACE_LOST_KHR: the host must create a new swapchain
+    // preTransform is identity whenever the surface supports it; when that is not the surface's
+    // current transform, VK_SUBOPTIMAL_KHR only asks for a recreation once the surface changed.
+    bool preTransformDiffers_ = false;
+    VkSurfaceTransformFlagBitsKHR surfaceTransformAtCreation_ =
+        VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    VkExtent2D surfaceExtentAtCreation_{};
+    u32 suboptimalReportsSinceQuery_ = 0u;
     u32 recreationCount_ = 0u;
     PresentMode presentMode_ = PresentMode::Fifo;
     u32 minImageCount_ = 0u;

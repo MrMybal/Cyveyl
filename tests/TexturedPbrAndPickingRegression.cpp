@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <locale>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -210,8 +212,11 @@ std::vector<cyveyl::u8> buildSyntheticGlb() {
         "{\"name\":\"RightCard\",\"mesh\":0,\"translation\":[1.1,0.0,0.0]}"
         "],"
         "\"meshes\":[{\"name\":\"QuadMesh\",\"primitives\":[{"
-        "\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3"
-        "}]}],"
+        "\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,"
+        "\"material\":0}]}],"
+        "\"materials\":[{\"name\":\"Card\",\"pbrMetallicRoughness\":{"
+        "\"baseColorFactor\":[0.8,0.6,0.4,1.0],\"metallicFactor\":0.5,"
+        "\"roughnessFactor\":0.25}}],"
         "\"buffers\":[{\"byteLength\":" + std::to_string(bin.size()) + "}],"
         "\"bufferViews\":["
         "{\"buffer\":0,\"byteOffset\":" + std::to_string(posOff) + ",\"byteLength\":48,\"target\":34962},"
@@ -253,6 +258,26 @@ std::vector<cyveyl::u8> buildSyntheticGlb() {
     return glb;
 }
 #endif
+
+// Makes "0,5" the decimal notation of the C and C++ global locales (a host that called
+// setlocale(LC_ALL, "") on a French or German system). False when no such locale is installed.
+bool setCommaDecimalLocale() {
+    for (const char* name : {"fr-FR", "fr_FR.UTF-8", "de-DE", "de_DE.UTF-8", "French_France.1252"}) {
+        try {
+            const std::locale loc(name);
+            if (std::use_facet<std::numpunct<char>>(loc).decimal_point() == ',') {
+                std::locale::global(loc); // named locale: sets the C locale as well
+                return true;
+            }
+        } catch (const std::runtime_error&) {
+        }
+    }
+    return false;
+}
+
+void restoreClassicLocale() {
+    std::locale::global(std::locale::classic());
+}
 
 } // namespace
 
@@ -372,8 +397,18 @@ int main() {
         CYVEYL_CHECK(upd1.hasValue());
         auto st1 = texMgr.streamingStats();
         CYVEYL_CHECK(st1.residentBytes <= st1.budgetBytes);
-        CYVEYL_CHECK(st1.totalPromotions > 0u);
-        CYVEYL_CHECK(st1.totalEvictions > 0u);
+        // The four requests are recent: none loses its mips for another one (the first promoted
+        // was evicted by the last in the very same update). The request that does not fit gets
+        // the finest mip that does.
+        CYVEYL_CHECK(st1.totalPromotions == 4u);
+        CYVEYL_CHECK(st1.totalEvictions == 0u);
+        u32 atMip1 = 0u;
+        u32 atMip2 = 0u;
+        for (auto h : streamTex) {
+            atMip1 += texMgr.currentTopMip(h) == 1u ? 1u : 0u;
+            atMip2 += texMgr.currentTopMip(h) == 2u ? 1u : 0u;
+        }
+        CYVEYL_CHECK(atMip1 == 3u && atMip2 == 1u);
         // Every texture stays bindless-valid with its coarse tail pinned
         for (auto h : streamTex) {
             CYVEYL_CHECK(texMgr.bindlessIndex(h) != kInvalidBindlessIndex);
@@ -386,12 +421,136 @@ int main() {
         auto st2 = texMgr.streamingStats();
         CYVEYL_CHECK(st2.residentBytes <= st2.budgetBytes);
         CYVEYL_CHECK(st2.totalPromotions > 0u);
+        // The other three were last requested 80 frames ago: one of them makes room.
+        CYVEYL_CHECK(st2.totalEvictions == 1u);
+        CYVEYL_CHECK(texMgr.currentTopMip(streamTex[0]) == 1u);
 
         std::printf("[TexturedPbrAndPicking] KTX2 + BC7/BC5 + LRU Mip Streaming: resident=%llu/%llu B, "
                     "evictions=%u, promotions=%u\n",
                     static_cast<unsigned long long>(st2.residentBytes),
                     static_cast<unsigned long long>(st2.budgetBytes), st2.totalEvictions,
                     st2.totalPromotions);
+
+        // 4. Two textures in use every frame that do not fit together at full resolution: they
+        //    must not evict each other frame after frame.
+        {
+            scene::TextureManager pingPong(*device);
+            scene::MipStreamingConfig ppCfg{};
+            ppCfg.budgetBytes = 400ull * 1024ull; // one full 256x256 chain (341 KiB) + a part
+            ppCfg.maxUpdatesPerFrame = 8u;
+            ppCfg.pinnedTailMaxExtent = 32u;
+            CYVEYL_CHECK(pingPong.initialize(ppCfg).isOk());
+            auto texA = pingPong.createCheckerboardAlbedo(256u, 8u).takeValue();
+            auto texB = pingPong.createCheckerboardAlbedo(256u, 8u).takeValue();
+            u32 updatesAfterFirstFrame = 0u;
+            for (u64 frame = 1ull; frame <= 40ull; ++frame) {
+                pingPong.requestTargetTopMip(texA, 0u, frame);
+                pingPong.requestTargetTopMip(texB, 0u, frame);
+                auto upd = pingPong.updateMipStreaming(frame);
+                CYVEYL_CHECK(upd.hasValue());
+                if (frame > 1ull && upd.hasValue()) {
+                    updatesAfterFirstFrame += upd.value();
+                }
+            }
+            const auto ppStats = pingPong.streamingStats();
+            const u32 topA = pingPong.currentTopMip(texA);
+            const u32 topB = pingPong.currentTopMip(texB);
+            std::printf("[TexturedPbrAndPicking] Mip streaming over budget: topMips=%u/%u, "
+                        "evictions=%u, promotions=%u, updates after frame 1=%u\n",
+                        topA, topB, ppStats.totalEvictions, ppStats.totalPromotions,
+                        updatesAfterFirstFrame);
+            CYVEYL_CHECK(ppStats.totalEvictions == 0u);
+            CYVEYL_CHECK(ppStats.totalPromotions == 2u);
+            CYVEYL_CHECK(updatesAfterFirstFrame == 0u);
+            CYVEYL_CHECK(ppStats.residentBytes <= ppStats.budgetBytes);
+            CYVEYL_CHECK(std::min(topA, topB) == 0u && std::max(topA, topB) == 2u);
+            pingPong.shutdown();
+        }
+
+        // 5. GPU feedback: a finer mip at once, a coarser one only when the feedback keeps
+        //    asking for it (hysteresis); an explicit request stays immediate.
+        {
+            scene::TextureManager fbMgr(*device);
+            CYVEYL_CHECK(fbMgr.initialize().isOk());
+            auto tex = fbMgr.createCheckerboardAlbedo(256u, 8u).takeValue();
+            const u32 slot = fbMgr.bindlessIndex(tex);
+            std::vector<u32> feedback(static_cast<usize>(slot) + 1u, 0xFFFFFFFFu);
+            auto feed = [&](u32 mip, u64 frame) {
+                feedback[slot] = mip;
+                CYVEYL_CHECK(fbMgr.applyGpuMipFeedback(feedback, frame) == 1u);
+                CYVEYL_CHECK(fbMgr.updateMipStreaming(frame).hasValue());
+                return fbMgr.currentTopMip(tex);
+            };
+            CYVEYL_CHECK(feed(0u, 1ull) == 0u);
+            for (u64 frame = 2ull; frame <= 5ull; ++frame) {
+                CYVEYL_CHECK(feed(2u, frame) == 0u); // a few coarser frames: nothing dropped
+            }
+            CYVEYL_CHECK(feed(0u, 6ull) == 0u);
+            for (u64 frame = 7ull; frame <= 14ull; ++frame) {
+                CYVEYL_CHECK(feed(frame == 9ull ? 1u : 2u, frame) == 0u);
+            }
+            // 8 frames of coarser feedback: down to the finest mip asked for meanwhile
+            CYVEYL_CHECK(feed(2u, 15ull) == 1u);
+            CYVEYL_CHECK(fbMgr.streamingStats().totalEvictions == 1u);
+            fbMgr.requestTargetTopMip(tex, 3u, 16ull);
+            CYVEYL_CHECK(fbMgr.updateMipStreaming(16ull).hasValue());
+            CYVEYL_CHECK(fbMgr.currentTopMip(tex) == 3u);
+            // A feedback buffer that does not reach the slot reports nothing for the texture.
+            CYVEYL_CHECK(fbMgr.applyGpuMipFeedback(std::span<const u32>(feedback.data(), slot),
+                                                   17ull) == 0u);
+            fbMgr.shutdown();
+        }
+
+        // 6. Parsers: Radiance HDR sized by its data, .cube read whatever the host's locale
+        {
+            const std::string hugeHeader = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 8192 +X 16384\n";
+            std::vector<u8> truncatedHdr(hugeHeader.begin(), hugeHeader.end());
+            truncatedHdr.resize(truncatedHdr.size() + 64u, 0u);
+            CYVEYL_CHECK(!scene::TextureManager::parseRadianceHdr(truncatedHdr).hasValue());
+
+            scene::HdrImageData hdrImg{};
+            hdrImg.width = 5u;
+            hdrImg.height = 3u;
+            for (u32 i = 0u; i < hdrImg.width * hdrImg.height; ++i) {
+                hdrImg.rgba32f.insert(hdrImg.rgba32f.end(),
+                                      {0.25f + static_cast<f32>(i), 1.5f,
+                                       0.125f * static_cast<f32>(i + 1u), 1.0f});
+            }
+            const std::string cubeText =
+                "TITLE \"Locale\"\nLUT_3D_SIZE 2\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n"
+                "0.0 0.0 0.0\n1.0 0.0 0.0\n0.0 1.0 0.0\n1.0 1.0 0.0\n"
+                "0.0 0.0 1.0\n1.0 0.0 1.0\n0.0 1.0 1.0\n0.5 0.25 0.75\n";
+            const std::span<const u8> cubeBytes(reinterpret_cast<const u8*>(cubeText.data()),
+                                                cubeText.size());
+
+            const bool commaLocale = setCommaDecimalLocale();
+            auto hdrBytes = scene::TextureManager::writeRadianceHdrToMemory(hdrImg);
+            auto hdrBack = hdrBytes.hasValue()
+                               ? scene::TextureManager::parseRadianceHdr(hdrBytes.value())
+                               : Result<scene::HdrImageData>::error(StatusCode::InvalidArgument);
+            u32 lutSize = 0u;
+            auto lut = texMgr.loadCubeLutFromMemory(cubeBytes, lutSize, "LocaleLut");
+            restoreClassicLocale();
+
+            CYVEYL_CHECK(hdrBack.hasValue());
+            if (hdrBack) {
+                CYVEYL_CHECK(hdrBack.value().width == 5u && hdrBack.value().height == 3u);
+                f32 maxRelErr = 0.0f;
+                for (usize i = 0u; i < hdrImg.rgba32f.size(); ++i) {
+                    if ((i & 3u) != 3u) {
+                        maxRelErr = std::max(maxRelErr, std::abs(hdrBack.value().rgba32f[i] -
+                                                                 hdrImg.rgba32f[i]) /
+                                                            std::max(hdrImg.rgba32f[i], 1.0f));
+                    }
+                }
+                CYVEYL_CHECK(maxRelErr < 0.05f); // RGBE: 8-bit mantissas shared by the channels
+            }
+            CYVEYL_CHECK(lut.hasValue() && lutSize == 2u);
+            if (!commaLocale) {
+                std::printf("[TexturedPbrAndPicking] no comma-decimal locale installed: the "
+                            "locale-independence of the parsers was not exercised\n");
+            }
+        }
         texMgr.shutdown();
     }
 
@@ -570,6 +729,83 @@ int main() {
     }
 
     // =========================================================================
+    // PART B2: GPU mip feedback of a texture whose bindless slot is beyond the first 2048
+    // =========================================================================
+    {
+        // Take the free slots below 2100: the texture created next lands above them.
+        std::vector<u32> fillerSlots;
+        bool reachedHighSlots = false;
+        if (device->bindlessHeap().stats().capacitySampledTextures >= 4096u) {
+            while (fillerSlots.size() < 4000u && !reachedHighSlots) {
+                auto slotRes = device->reserveSampledTextureSlot();
+                if (!slotRes) {
+                    break;
+                }
+                fillerSlots.push_back(slotRes.value());
+                reachedHighSlots = slotRes.value() >= 2100u;
+            }
+        }
+        scene::TextureManager texMgr(*device);
+        CYVEYL_CHECK(texMgr.initialize().isOk());
+        auto farTex = texMgr.createCheckerboardAlbedo(256u, 8u).takeValue();
+        const u32 farSlot = texMgr.bindlessIndex(farTex);
+        const u32 initialTopMip = texMgr.currentTopMip(farTex);
+        if (reachedHighSlots && farSlot >= 2048u && farSlot != kInvalidBindlessIndex) {
+            scene::GpuScene fbScene(*device);
+            auto mSphere = fbScene.uploadAsset(sphereAsset, "FeedbackSphere").takeValue();
+            const u32 mat = fbScene.addMaterial(
+                scene::MaterialBuilder{}
+                    .baseColor(1.0f, 1.0f, 1.0f)
+                    .roughness(0.8f)
+                    .albedoTexture(farSlot, texMgr.defaultPbrSamplerIndex())
+                    .build());
+            (void)fbScene.addInstance({mSphere, {0.0, 0.0, 0.0}, {}, {1, 1, 1}, mat});
+            scene::LightDesc sun{};
+            sun.type = scene::LightType::Directional;
+            sun.direction = {-0.80f, 0.35f, 0.65f};
+            sun.intensity = 3.2f;
+            fbScene.addLight(sun);
+
+            scene::Camera cam;
+            cam.setPerspective(0.95f, kW, kH, 10.0f);
+            cam.lookAt({-240.0, 0.0, 0.0}, {0.0, 0.0, 0.0}); // 1.65 m from the surface: mip 0
+
+            renderer::RenderSettings rs{};
+            rs.mode = renderer::RenderMode::RasterPure;
+            rs.enableTaa = false;
+            rs.enableAutoExposure = false;
+            rs.enableBloom = false;
+            rs.enableGtao = false;
+            rs.enableShadows = false;
+            rs.enableTextureMipFeedback = true;
+            renderer.resetTemporalHistory();
+            for (u32 f = 0u; f < 3u; ++f) {
+                CYVEYL_CHECK(renderer.renderFrame(fbScene, cam, rt, rs).isOk());
+            }
+            const auto fbSlots = renderer.readTextureMipFeedback();
+            CYVEYL_CHECK(fbSlots.size() > farSlot);
+            const u32 touched = texMgr.applyGpuMipFeedback(fbSlots, 1ull);
+            CYVEYL_CHECK(touched == 1u);
+            CYVEYL_CHECK(texMgr.updateMipStreaming(1ull).hasValue());
+            const u32 promotedTopMip = texMgr.currentTopMip(farTex);
+            std::printf("[TexturedPbrAndPicking] Mip feedback at bindless slot %u: touched=%u, "
+                        "topMip %u->%u\n",
+                        farSlot, touched, initialTopMip, promotedTopMip);
+            CYVEYL_CHECK(promotedTopMip < initialTopMip);
+            CYVEYL_CHECK(renderer.renderFrame(fbScene, cam, rt, rs).isOk());
+            fbScene.clear();
+        } else {
+            std::printf("[TexturedPbrAndPicking] Mip feedback beyond slot 2048 not exercised "
+                        "(texture slot %u)\n",
+                        farSlot);
+        }
+        texMgr.shutdown();
+        for (const u32 slot : fillerSlots) {
+            device->releaseSampledTextureSlot(slot);
+        }
+    }
+
+    // =========================================================================
     // PART C: GPU VisibilityBuffer Pixel Picking Accuracy (Left Sphere, Right Sphere, Sky)
     // =========================================================================
     {
@@ -659,6 +895,13 @@ int main() {
             CYVEYL_CHECK(loaded.instances.size() == 2u);
             CYVEYL_CHECK(loaded.totalTriangles == 4u);
             CYVEYL_CHECK(loaded.totalMeshlets >= 2u);
+            // Metallic-roughness factors of the glTF material (GpuMaterial::baseParams.xy)
+            CYVEYL_CHECK(loaded.materials.size() == 1u);
+            if (loaded.materials.size() == 1u) {
+                const auto& mat = gltfScene.materials()[loaded.materials[0]];
+                CYVEYL_CHECK(std::abs(mat.baseParams.x - 0.5f) < 1e-4f);
+                CYVEYL_CHECK(std::abs(mat.baseParams.y - 0.25f) < 1e-4f);
+            }
 
             // Cyprisme imports glTF into Cyngine's frame (glTF (x, y, z) m -> (z, -x, y) cm): the
             // cards face +X, LeftCard (glTF x = -1.1 m) lands at y = +110 cm and RightCard at
@@ -694,6 +937,24 @@ int main() {
                         renderer.lastPickResult().instanceIndex);
         }
         gltfScene.clear();
+
+        // The material factors do not depend on the host's locale ("0.25" read as 0 or refused
+        // under a comma-decimal one).
+        if (setCommaDecimalLocale()) {
+            scene::GpuScene localeScene(*device);
+            auto localeRes = scene::GltfSceneLoader::loadFromMemory(glbBytes, localeScene, opts);
+            restoreClassicLocale();
+            CYVEYL_CHECK(localeRes.hasValue());
+            if (localeRes) {
+                CYVEYL_CHECK(localeRes.value().materials.size() == 1u);
+                if (localeRes.value().materials.size() == 1u) {
+                    const auto& mat = localeScene.materials()[localeRes.value().materials[0]];
+                    CYVEYL_CHECK(std::abs(mat.baseParams.x - 0.5f) < 1e-4f);
+                    CYVEYL_CHECK(std::abs(mat.baseParams.y - 0.25f) < 1e-4f);
+                }
+            }
+            localeScene.clear();
+        }
     }
 #endif
 

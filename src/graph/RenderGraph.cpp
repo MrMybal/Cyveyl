@@ -962,10 +962,11 @@ Status RenderGraph::compile(const rhi::Device* device) {
     }
 
     // 1. Build dependency DAG edges: u -> v means pass u must execute before pass v.
-    std::vector<std::vector<u32>> adj(passCount);
-    std::vector<std::vector<u32>> revAdj(passCount);
-    std::vector<u32> inDegree(passCount, 0u);
-    std::vector<std::unordered_set<u32>> edgeSet(passCount);
+    // Filled by buildDag(): first over every pass, then again over the passes kept by culling.
+    std::vector<std::vector<u32>> adj;
+    std::vector<std::vector<u32>> revAdj;
+    std::vector<u32> inDegree;
+    std::vector<std::unordered_set<u32>> edgeSet;
 
     auto addEdge = [&](u32 from, u32 to) -> Status {
         if (from >= passCount || to >= passCount) {
@@ -983,100 +984,119 @@ Status RenderGraph::compile(const rhi::Device* device) {
         return Status::ok();
     };
 
+    // Builds the ordering DAG over every pass (`only` == nullptr) or over the passes of `only`.
     // Track last writer and readers-since-last-writer for each resource. A texture access whose
     // layout differs from the current one is a layout transition, i.e. a write: it gets WAR
     // edges from every reader of the old layout (even on other queues) and later accesses get
     // RAW/WAW edges from it.
-    std::vector<u32> texLastWriter(texCount, kInvalidIndex);
-    std::vector<std::vector<u32>> texReadersSinceWrite(texCount);
-    std::vector<rhi::TextureLayout> texDeclLayout(texCount, rhi::TextureLayout::Undefined);
-    for (u32 tid = 0u; tid < texCount; ++tid) {
-        if (textures_[tid].imported) {
-            texDeclLayout[tid] = textures_[tid].initialLayout;
-        }
-    }
-    std::vector<u32> bufLastWriter(bufCount, kInvalidIndex);
-    std::vector<std::vector<u32>> bufReadersSinceWrite(bufCount);
+    auto buildDag = [&](const std::vector<bool>* only) -> Status {
+        adj.assign(passCount, std::vector<u32>{});
+        revAdj.assign(passCount, std::vector<u32>{});
+        inDegree.assign(passCount, 0u);
+        edgeSet.assign(passCount, std::unordered_set<u32>{});
 
-    auto addWriteEdges = [&](u32 p, u32& lastWriter, std::vector<u32>& readers) -> Status {
-        if (lastWriter != kInvalidIndex && lastWriter != p) {
-            Status st = addEdge(lastWriter, p); // WAW
-            if (!st.isOk()) {
-                return st;
+        std::vector<u32> texLastWriter(texCount, kInvalidIndex);
+        std::vector<std::vector<u32>> texReadersSinceWrite(texCount);
+        std::vector<rhi::TextureLayout> texDeclLayout(texCount, rhi::TextureLayout::Undefined);
+        for (u32 tid = 0u; tid < texCount; ++tid) {
+            if (textures_[tid].imported) {
+                texDeclLayout[tid] = textures_[tid].initialLayout;
             }
         }
-        for (const u32 r : readers) {
-            if (r != p) {
-                Status st = addEdge(r, p); // WAR
+        std::vector<u32> bufLastWriter(bufCount, kInvalidIndex);
+        std::vector<std::vector<u32>> bufReadersSinceWrite(bufCount);
+
+        auto addWriteEdges = [&](u32 p, u32& lastWriter, std::vector<u32>& readers) -> Status {
+            if (lastWriter != kInvalidIndex && lastWriter != p) {
+                Status st = addEdge(lastWriter, p); // WAW
+                if (!st.isOk()) {
+                    return st;
+                }
+            }
+            for (const u32 r : readers) {
+                if (r != p) {
+                    Status st = addEdge(r, p); // WAR
+                    if (!st.isOk()) {
+                        return st;
+                    }
+                }
+            }
+            lastWriter = p;
+            readers.clear();
+            return Status::ok();
+        };
+        auto addReadEdges = [&](u32 p, u32 lastWriter, std::vector<u32>& readers) -> Status {
+            if (lastWriter != kInvalidIndex && lastWriter != p) {
+                Status st = addEdge(lastWriter, p); // RAW
+                if (!st.isOk()) {
+                    return st;
+                }
+            }
+            readers.push_back(p);
+            return Status::ok();
+        };
+
+        for (u32 p = 0u; p < passCount; ++p) {
+            if (only != nullptr && !(*only)[p]) {
+                continue;
+            }
+            for (const u32 dep : passes_[p].explicitDeps) {
+                Status st = addEdge(dep, p);
+                if (!st.isOk()) {
+                    return st;
+                }
+            }
+            for (const auto& ta : passTex[p]) {
+                const u32 tid = ta.handle.index;
+                const bool layoutChange = (ta.layout != texDeclLayout[tid]);
+                texDeclLayout[tid] = ta.layout;
+                Status st = (ta.isWrite || layoutChange)
+                                ? addWriteEdges(p, texLastWriter[tid], texReadersSinceWrite[tid])
+                                : addReadEdges(p, texLastWriter[tid], texReadersSinceWrite[tid]);
+                if (!st.isOk()) {
+                    return st;
+                }
+            }
+            for (const auto& ba : passBuf[p]) {
+                const u32 bid = ba.handle.index;
+                Status st = ba.isWrite
+                                ? addWriteEdges(p, bufLastWriter[bid], bufReadersSinceWrite[bid])
+                                : addReadEdges(p, bufLastWriter[bid], bufReadersSinceWrite[bid]);
                 if (!st.isOk()) {
                     return st;
                 }
             }
         }
-        lastWriter = p;
-        readers.clear();
         return Status::ok();
     };
-    auto addReadEdges = [&](u32 p, u32 lastWriter, std::vector<u32>& readers) -> Status {
-        if (lastWriter != kInvalidIndex && lastWriter != p) {
-            Status st = addEdge(lastWriter, p); // RAW
-            if (!st.isOk()) {
-                return st;
-            }
-        }
-        readers.push_back(p);
-        return Status::ok();
-    };
-
-    for (u32 p = 0u; p < passCount; ++p) {
-        for (const u32 dep : passes_[p].explicitDeps) {
-            Status st = addEdge(dep, p);
-            if (!st.isOk()) {
-                return st;
-            }
-        }
-        for (const auto& ta : passTex[p]) {
-            const u32 tid = ta.handle.index;
-            const bool layoutChange = (ta.layout != texDeclLayout[tid]);
-            texDeclLayout[tid] = ta.layout;
-            Status st = (ta.isWrite || layoutChange)
-                            ? addWriteEdges(p, texLastWriter[tid], texReadersSinceWrite[tid])
-                            : addReadEdges(p, texLastWriter[tid], texReadersSinceWrite[tid]);
-            if (!st.isOk()) {
-                return st;
-            }
-        }
-        for (const auto& ba : passBuf[p]) {
-            const u32 bid = ba.handle.index;
-            Status st = ba.isWrite
-                            ? addWriteEdges(p, bufLastWriter[bid], bufReadersSinceWrite[bid])
-                            : addReadEdges(p, bufLastWriter[bid], bufReadersSinceWrite[bid]);
-            if (!st.isOk()) {
-                return st;
-            }
-        }
-    }
 
     // 2. Topological sort with deterministic min-heap (Kahn's algorithm) + cycle detection
-    std::priority_queue<u32, std::vector<u32>, std::greater<u32>> ready;
-    for (u32 p = 0u; p < passCount; ++p) {
-        if (inDegree[p] == 0u) {
-            ready.push(p);
-        }
-    }
-
-    std::vector<u32> topoOrder;
-    topoOrder.reserve(passCount);
-    while (!ready.empty()) {
-        const u32 u = ready.top();
-        ready.pop();
-        topoOrder.push_back(u);
-        for (const u32 v : adj[u]) {
-            if (--inDegree[v] == 0u) {
-                ready.push(v);
+    auto topoSort = [&](const std::vector<bool>* only, std::vector<u32>& order) {
+        std::priority_queue<u32, std::vector<u32>, std::greater<u32>> ready;
+        for (u32 p = 0u; p < passCount; ++p) {
+            if ((only == nullptr || (*only)[p]) && inDegree[p] == 0u) {
+                ready.push(p);
             }
         }
+        order.clear();
+        while (!ready.empty()) {
+            const u32 u = ready.top();
+            ready.pop();
+            order.push_back(u);
+            for (const u32 v : adj[u]) {
+                if (--inDegree[v] == 0u) {
+                    ready.push(v);
+                }
+            }
+        }
+    };
+
+    if (Status st = buildDag(nullptr); !st.isOk()) {
+        return st;
     }
+    std::vector<u32> topoOrder;
+    topoOrder.reserve(passCount);
+    topoSort(nullptr, topoOrder);
 
     if (topoOrder.size() != passCount) {
         return Status::error(StatusCode::GraphCycle,
@@ -1084,7 +1104,39 @@ Status RenderGraph::compile(const rhi::Device* device) {
     }
 
     // 3. Dead-pass culling: mark root passes (side effects or writes to imported resources),
-    // then traverse backwards to keep all transitive dependencies.
+    // then keep everything they are produced from. Liveness follows PRODUCTION edges only: the
+    // explicit dependencies of a pass, the last writer of every resource it reads and the
+    // previous writer of every resource it writes (a write may be partial or read-modify-write).
+    // The other edges of the DAG only order passes (a reader before the next writer, a reader
+    // that changes a layout): through them a dead pass reading a resource that a live pass
+    // overwrites later was kept alive, with everything it depends on.
+    std::vector<std::vector<u32>> producers(passCount);
+    {
+        std::vector<u32> texContentWriter(texCount, kInvalidIndex);
+        std::vector<u32> bufContentWriter(bufCount, kInvalidIndex);
+        for (u32 p = 0u; p < passCount; ++p) {
+            producers[p] = passes_[p].explicitDeps;
+            for (const auto& ta : passTex[p]) {
+                u32& writer = texContentWriter[ta.handle.index];
+                if (writer != kInvalidIndex) {
+                    producers[p].push_back(writer);
+                }
+                if (ta.isWrite) {
+                    writer = p;
+                }
+            }
+            for (const auto& ba : passBuf[p]) {
+                u32& writer = bufContentWriter[ba.handle.index];
+                if (writer != kInvalidIndex) {
+                    producers[p].push_back(writer);
+                }
+                if (ba.isWrite) {
+                    writer = p;
+                }
+            }
+        }
+    }
+
     std::vector<bool> alive(passCount, false);
     std::queue<u32> work;
     for (u32 p = 0u; p < passCount; ++p) {
@@ -1114,7 +1166,7 @@ Status RenderGraph::compile(const rhi::Device* device) {
     while (!work.empty()) {
         const u32 cur = work.front();
         work.pop();
-        for (const u32 dep : revAdj[cur]) {
+        for (const u32 dep : producers[cur]) {
             if (!alive[dep]) {
                 alive[dep] = true;
                 work.push(dep);
@@ -1123,10 +1175,24 @@ Status RenderGraph::compile(const rhi::Device* device) {
     }
 
     for (const u32 p : topoOrder) {
-        if (alive[p]) {
-            report_.executionOrder.push_back(p);
-        } else {
+        if (!alive[p]) {
             report_.culledPasses.push_back(p);
+        }
+    }
+    if (report_.culledPasses.empty()) {
+        report_.executionOrder = std::move(topoOrder);
+    } else {
+        // A culled pass may have carried ordering between live passes (a layout transition, the
+        // readers it stood between): order the passes that execute among themselves, with the
+        // accesses and layouts they will really see. When no edge left a culled pass towards a
+        // live one, this is the order of the full sort.
+        if (Status st = buildDag(&alive); !st.isOk()) {
+            return st;
+        }
+        topoSort(&alive, report_.executionOrder);
+        if (report_.executionOrder.size() + report_.culledPasses.size() != passCount) {
+            return Status::error(StatusCode::GraphCycle,
+                                 "RenderGraph contains a cyclic pass dependency");
         }
     }
 
@@ -1702,12 +1768,36 @@ Status RenderGraph::compile(const rhi::Device* device) {
         }
     }
 
-    // Detect true Async Compute overlap: an AsyncCompute batch and a Graphics batch with no
-    // direct wait between them after both have been scheduled.
+    // Detect true Async Compute overlap: an AsyncCompute batch and a Graphics batch where the
+    // later one does not start after the earlier one. "After" is transitive: through the waits of
+    // the batches it waits on, and through the previous batch of its own queue (submission order).
+    std::vector<std::vector<bool>> batchAfter(batchCount, std::vector<bool>(batchCount, false));
+    std::array<u32, kQueueCount> prevBatchOfQueue = {kInvalidIndex, kInvalidIndex, kInvalidIndex};
+    for (u32 j = 0u; j < batchCount; ++j) {
+        auto& after = batchAfter[j];
+        auto startsAfter = [&](u32 k) {
+            after[k] = true;
+            for (u32 i = 0u; i < k; ++i) {
+                if (batchAfter[k][i]) {
+                    after[i] = true;
+                }
+            }
+        };
+        for (u32 k = 0u; k < j; ++k) {
+            if (batchWaitMat[j][k]) {
+                startsAfter(k);
+            }
+        }
+        u32& prev = prevBatchOfQueue[queueIndex(report_.submissionBatches[j].queue)];
+        if (prev != kInvalidIndex) {
+            startsAfter(prev);
+        }
+        prev = j;
+    }
     for (u32 i = 0u; i < batchCount; ++i) {
         for (u32 j = i + 1u; j < batchCount; ++j) {
             if (report_.submissionBatches[i].queue != report_.submissionBatches[j].queue &&
-                !batchWaitMat[j][i]) {
+                !batchAfter[j][i]) {
                 report_.hasAsyncComputeOverlap = true;
             }
         }
@@ -1739,6 +1829,16 @@ Status RenderGraph::compile(const rhi::Device* device) {
     std::vector<MqBufTrack> mqBuf(bufCount);
     for (u32 bid = 0u; bid < bufCount; ++bid) {
         mqBuf[bid].sync.fill(initialBufState(bid));
+        // An explicit initial stage (importBuffer) describes an access on the Graphics queue; as
+        // the source stage of a barrier on another queue it may not exist in that queue family
+        // (FragmentShader on a compute queue). There the prior access is treated as unknown.
+        if (buffers_[bid].imported && buffers_[bid].initialStage != rhi::PipelineStage::None) {
+            for (usize q = 0; q < kQueueCount; ++q) {
+                if (q != gfxQ) {
+                    mqBuf[bid].sync[q] = SyncState::unknown();
+                }
+            }
+        }
     }
     auto resetForeignQueues = [](std::array<SyncState, kQueueCount>& sync, usize ownQueue) {
         for (usize q = 0; q < kQueueCount; ++q) {
@@ -1996,6 +2096,29 @@ rhi::BarrierBatch resolveBarrierBatch(const rhi::BarrierBatch& compiledBatch,
     return resolved;
 }
 
+// Runs `fn` when the scope is left without dismiss(): on an error return and when an exception
+// thrown by a pass callback unwinds through execute() / executeMultiQueue().
+template <typename Fn>
+class AbortGuard {
+public:
+    explicit AbortGuard(Fn fn) : fn_(std::move(fn)) {}
+    ~AbortGuard() {
+        if (armed_) {
+            fn_();
+        }
+    }
+    AbortGuard(const AbortGuard&) = delete;
+    AbortGuard& operator=(const AbortGuard&) = delete;
+
+    void dismiss() noexcept {
+        armed_ = false;
+    }
+
+private:
+    Fn fn_;
+    bool armed_ = true;
+};
+
 } // namespace
 
 Result<TransientAllocationSet> RenderGraph::execute(rhi::Device& device, rhi::CommandList& cmd,
@@ -2017,6 +2140,17 @@ Result<TransientAllocationSet> RenderGraph::execute(rhi::Device& device, rhi::Co
     }
 
     RenderGraphContext ctx(liveTextures, liveBuffers, frameSlot_);
+
+    // A pass callback may throw. The exception goes on to the caller, but the transients are
+    // given back first (they stayed "in use" in the pool forever, or leaked without a pool) and
+    // the profiler forgets the scopes of this frame. `cmd` then references released resources:
+    // the caller must discard it, not submit it.
+    AbortGuard abortGuard([&]() noexcept {
+        allocs.release(device);
+        if (profiler != nullptr) {
+            profiler->beginFrameDeferredReset();
+        }
+    });
 
     if (profiler != nullptr) {
         profiler->beginFrame(cmd);
@@ -2049,6 +2183,7 @@ Result<TransientAllocationSet> RenderGraph::execute(rhi::Device& device, rhi::Co
         cmd.pipelineBarrier(resolveBarrierBatch(report_.epilogueBarriers, liveTextures, liveBuffers));
     }
 
+    abortGuard.dismiss();
     return allocs;
 }
 
@@ -2071,6 +2206,19 @@ Result<ExecutionReceipt> RenderGraph::executeMultiQueue(
         receipt.transients.release(device);
         return matSt;
     }
+
+    // Every abnormal exit waits for what was already submitted, gives the transients back and
+    // makes the profiler forget the scopes reserved below: not all of their queries were written,
+    // so resolve() must not read them. failWith() does it for an error Status, the guard for an
+    // exception thrown by a pass callback (the transients stayed "in use" in the pool forever).
+    const auto abortExecution = [&]() noexcept {
+        (void)receipt.waitAll(device);
+        receipt.transients.release(device);
+        if (profiler != nullptr) {
+            profiler->beginFrameDeferredReset();
+        }
+    };
+    AbortGuard abortGuard(abortExecution);
 
     RenderGraphContext ctx(liveTextures, liveBuffers, frameSlot_);
     const u32 batchCount = static_cast<u32>(report_.submissionBatches.size());
@@ -2173,8 +2321,8 @@ Result<ExecutionReceipt> RenderGraph::executeMultiQueue(
     };
 
     auto failWith = [&](const Status& st) -> Result<ExecutionReceipt> {
-        (void)receipt.waitAll(device);
-        receipt.transients.release(device);
+        abortExecution();
+        abortGuard.dismiss();
         return st;
     };
 
@@ -2283,6 +2431,7 @@ Result<ExecutionReceipt> RenderGraph::executeMultiQueue(
         receipt.transients.pool->tagFence(receipt.transients, fence);
     }
 
+    abortGuard.dismiss();
     return receipt;
 }
 

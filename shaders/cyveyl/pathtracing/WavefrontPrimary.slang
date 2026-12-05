@@ -28,8 +28,8 @@ struct WavefrontPrimaryParams {
     uint outEmissionStorageIndex;
     uint width;
     uint height;
-    uint flags; // bit0=multiScaleAtmosphere, bit1=hasHardwareSer, bit2=ReSTIR PT (write
-                // outPtVertices, no ray queue)
+    uint flags; // bit0=multiScaleAtmosphere, bit1=hardware SER enabled (reserved: not read
+                // here), bit2=ReSTIR PT (write outPtVertices, no ray queue)
     uint pad0;
     GpuPtPrimaryVertex* outPtVertices; // ReSTIR PT only
 };
@@ -115,7 +115,9 @@ void csWavefrontPrimary(uint3 tid : SV_DispatchThreadID) {
             outAlbedo[tid.xy] = float4(1.0, 1.0, 1.0, 1.0);
             outNormRough[tid.xy] = float4(kWorldUp, 1.0);
             outDepth[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
-            outMotion[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+            // The sky is at infinity: it moves on screen with the camera rotation only (same
+            // convention as the raster resolve), so the TAA / upscaler reproject it.
+            outMotion[tid.xy] = float4(computeMotionVector(farPt, farPt, cam), 0.0, 0.0);
             outEmission[tid.xy] = float4(skyRad, 1.0);
             if ((p.flags & 4u) != 0u) {
                 GpuPtPrimaryVertex pv;
@@ -148,8 +150,8 @@ void csWavefrontPrimary(uint3 tid : SV_DispatchThreadID) {
                 p.outPtVertices[pixelIdx] = pv;
             }
 
-            ResolvedSurfaceMaterial rm =
-                resolveMaterialTextures(rawMat, hit.uv, N, hit.tangent, hit.bitangent, 0.0);
+            ResolvedSurfaceMaterial rm = resolveMaterialTexturesForView(
+                rawMat, hit.uv, N, hit.tangent, hit.bitangent, 0.0, V);
             GpuMaterial mat = rm.mat;
             N = rm.normal;
             hit.tangent = rm.tangent;
@@ -229,7 +231,7 @@ struct WavefrontSortParams {
     uint* bucketCounts;
     uint* bucketOffsets;
     uint maxRays;
-    uint pad0;
+    uint dispatchStride; // csWavefrontBucketScatter: rays per dispatch row (= X groups * 64)
     uint pad1;
 };
 
@@ -259,10 +261,12 @@ void csWavefrontBucketPrefix(uint3 tid : SV_DispatchThreadID) {
 void csWavefrontBucketScatter(uint3 tid : SV_DispatchThreadID) {
     WavefrontSortParams p = sortPc.params[0];
     uint rayCount = min(p.queueCounter[0], p.maxRays);
-    if (tid.x >= rayCount) {
+    // 2D dispatch: the X group count stays below maxComputeWorkGroupCount[0] at any resolution
+    uint rayIdx = tid.y * p.dispatchStride + tid.x;
+    if (rayIdx >= rayCount) {
         return;
     }
-    GpuRayQueueItem item = p.inRays[tid.x];
+    GpuRayQueueItem item = p.inRays[rayIdx];
     uint bucket = asuint(item.throughputAndKey.w) & 31u;
     uint dstIdx = 0u;
     InterlockedAdd(p.bucketOffsets[bucket], 1u, dstIdx);

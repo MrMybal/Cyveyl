@@ -30,7 +30,7 @@ struct HybridParams {
     uint outMotionStorageIndex;
     uint width;
     uint height;
-    uint flags; // bit0=multiScaleAtmosphere, bit1=volumetricClouds
+    uint flags; // bit0=multiScaleAtmosphere, bit1=volumetricClouds, bit2=light list has a sun
     float cloudCoverage;
 };
 
@@ -66,7 +66,10 @@ void csHybridLighting(uint3 tid : SV_DispatchThreadID) {
         float3 skyRad =
             evaluatePhysicalSkyWithClouds(normalize(farPt), sky, (p.flags & 1u) != 0u, cloudCov);
         outHdr[tid.xy] = float4(skyRad, 1.0);
-        outMotion[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        // The sky is at infinity: it moves on screen with the camera rotation only. farPt is far
+        // enough to stand for it (camera-relative, both projections are infinite), so the TAA
+        // and the upscaler reproject the sky instead of smearing it when the camera turns.
+        outMotion[tid.xy] = float4(computeMotionVector(farPt, farPt, cam), 0.0, 0.0);
         return;
     }
 
@@ -81,7 +84,7 @@ void csHybridLighting(uint3 tid : SV_DispatchThreadID) {
     }
 
     ResolvedSurfaceMaterial rm =
-        resolveMaterialTextures(rawMat, hit.uv, N, hit.tangent, hit.bitangent, 0.0);
+        resolveMaterialTexturesForView(rawMat, hit.uv, N, hit.tangent, hit.bitangent, 0.0, V);
     GpuMaterial mat = rm.mat;
     N = rm.normal;
     hit.tangent = rm.tangent;
@@ -95,7 +98,7 @@ void csHybridLighting(uint3 tid : SV_DispatchThreadID) {
     float3 radiance = bsdf.emission();
     bool useDdgi = (p.ddgiVolume.flags & 1u) != 0u;
     bool multiScale = (p.flags & 1u) != 0u;
-    bool sunIsNeeLight = (p.lightCount > 0u) && (lightType(p.lights[0]) == kLightDirectional);
+    bool sunIsNeeLight = (p.flags & 4u) != 0u; // any directional light, whatever its index
 
     // 1. Direct lighting: one ray-query shadowed sample per light with the shared light model
     //    (spot cone, area sphere cone sampling, area rect, directional soft cone).
@@ -179,9 +182,9 @@ void csHybridLighting(uint3 tid : SV_DispatchThreadID) {
                                                            viaDelta || !sunIsNeeLight);
             continue;
         }
-        ResolvedSurfaceMaterial bRm = resolveMaterialTextures(
+        ResolvedSurfaceMaterial bRm = resolveMaterialTexturesForView(
             p.materials[bHit.materialIndex], bHit.uv, bHit.normal, bHit.tangent,
-            bHit.bitangent, 1.0);
+            bHit.bitangent, 1.0, -bRayDir);
         GpuMaterial bMat = bRm.mat;
         OpenPbrSlab bBsdf;
         bBsdf.mat = bMat;

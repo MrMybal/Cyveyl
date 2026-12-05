@@ -482,6 +482,14 @@ Result<ConvWeights> NeuralRuntime::createConvWeights(const Conv2dDesc& desc,
 
     std::vector<f32> packed;
     if (variant == KernelVariant::CoopMatF16) {
+        // The padded matrix is indexed with 32-bit integers as well (k * coutPad + n).
+        const u64 kPad64 = cyveyl::alignUp(static_cast<u64>(kTotal), kCoopMatTile);
+        const u64 coutPad64 = cyveyl::alignUp(static_cast<u64>(desc.cout), kCoopMatTile);
+        if (kPad64 * coutPad64 > kMaxTensorElements) {
+            return Result<ConvWeights>::error(StatusCode::InvalidArgument,
+                                              "createConvWeights: padded weight matrix exceeds "
+                                              "2^32-1 elements");
+        }
         w.kPad = alignUp(kTotal, kCoopMatTile);
         w.coutPad = alignUp(desc.cout, kCoopMatTile);
         packed.assign(static_cast<usize>(w.kPad) * w.coutPad, 0.0f);

@@ -21,7 +21,7 @@ struct TemporalUpscalePushGpu {
     f32 jitterNdcY = 0.0f;
     u32 historyValid = 0u;
     f32 sharpness = 0.65f;
-    u32 pad0 = 0u;
+    u32 depthIsLinear = 0u; // 0 = reversed-Z depth, 1 = linear distance (0 = sky)
     u32 pad1 = 0u;
 };
 
@@ -108,10 +108,15 @@ void SpatialTemporalUpscalerHook::shutdown() {
     if (device_ == nullptr) {
         return;
     }
+    // Frames still in flight may use these objects. The RHI has no deferred pipeline destruction:
+    // wait for the GPU before destroying the pipelines; the sampler and the history are retired.
+    if (temporalUpscalePipeline_.valid() || rcasPipeline_.valid()) {
+        (void)device_->waitIdle();
+    }
     device_->destroyPipeline(temporalUpscalePipeline_);
     device_->destroyPipeline(rcasPipeline_);
-    device_->destroySampler(linearSampler_);
-    device_->destroyTexture(historyTex_);
+    device_->retireSampler(linearSampler_);
+    device_->retireTexture(historyTex_);
     temporalUpscalePipeline_ = {};
     rcasPipeline_ = {};
     linearSampler_ = {};
@@ -213,6 +218,8 @@ Status SpatialTemporalUpscalerHook::addUpscalePasses(graph::RenderGraph& rg,
             pc.jitterNdcY = inputs.jitterNdcY;
             pc.historyValid = useHist ? 1u : 0u;
             pc.sharpness = sharpness_;
+            // The closest-depth motion-vector dilation depends on the depth convention
+            pc.depthIsLinear = inputs.depthIsReversedZAttachment ? 0u : 1u;
 
             cmd.bindComputePipeline(temporalUpscalePipeline_);
             cmd.pushConstants(pc);
@@ -352,11 +359,15 @@ void JointBilateralDenoiserHook::shutdown() {
     if (device_ == nullptr) {
         return;
     }
+    // Same rule as SpatialTemporalUpscalerHook::shutdown(): frames may still be in flight
+    if (temporalPipeline_.valid() || spatialPipeline_.valid()) {
+        (void)device_->waitIdle();
+    }
     device_->destroyPipeline(temporalPipeline_);
     device_->destroyPipeline(spatialPipeline_);
-    device_->destroySampler(linearSampler_);
-    device_->destroyTexture(demodHistory_[0]);
-    device_->destroyTexture(demodHistory_[1]);
+    device_->retireSampler(linearSampler_);
+    device_->retireTexture(demodHistory_[0]);
+    device_->retireTexture(demodHistory_[1]);
     temporalPipeline_ = {};
     spatialPipeline_ = {};
     linearSampler_ = {};

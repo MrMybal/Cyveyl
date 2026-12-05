@@ -65,6 +65,20 @@ public bool lightIsArea(GpuLight l) {
     return t == kLightAreaSphere || t == kLightAreaRect;
 }
 
+// True when the light list holds a directional light NEE can pick (the sun, wherever it sits in
+// the list: lights are packed in scene order, the sun is not necessarily lights[0]). The sky's
+// decorative sun disk then duplicates it and must be left out of BSDF-sampled rays.
+// O(count): call it only where the answer is needed (a sky miss after a non-delta bounce).
+public bool lightsIncludeSun(GpuLight* lights, uint count) {
+    for (uint i = 0u; i < count; ++i) {
+        GpuLight l = lights[i];
+        if (lightType(l) == kLightDirectional && any(lightColorIntensity(l) > float3(0.0))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Spot beam direction / rect emitting normal (packed f16)
 public float3 decodeLightAxis(GpuLight l) {
     float dx = f16tof32(l.spotDirXY & 0xFFFFu);

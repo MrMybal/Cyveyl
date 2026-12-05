@@ -1,5 +1,6 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
+import cyveyl.common.SurfaceFrame;
 import cyveyl.common.Units;
 #include "cyveyl/common/SceneData.slang"
 
@@ -9,10 +10,9 @@ struct SkinningParams {
     Mat4Col* boneMatrices;
     float4* outDeformedPositions;
     float4* outDeformedNormals;
+    uint* outDeformedTangents; // octahedral SNORM16x2 (same encoding as tangentOctPacked)
     uint vertexCount;
     uint boneCount;
-    uint pad0;
-    uint pad1;
 };
 
 struct SkinningPush {
@@ -35,6 +35,10 @@ void csSkinVertices(uint3 tid : SV_DispatchThreadID) {
     GpuMeshHeader mesh = p.meshHeader[0];
     float3 bindPos = decodeMeshVertexPosition(mesh, vIdx);
     float3 bindNorm = decodeMeshVertexNormal(mesh, vIdx);
+    // The bind header has no deformed streams: these are the rest-pose attributes.
+    uint bindTangentPacked = decodeMeshVertexTangentPacked(mesh, vIdx);
+    bool hasTangent = (bindTangentPacked != kCyprismeNoTangentPacked);
+    float3 bindTan = decodeOctahedralSnorm16Packed(bindTangentPacked);
 
     cyprisme::gpu::GpuSkinWeights sw = p.skinWeights[vIdx];
     uint b0 = sw.boneIndices01 & 0xFFFFu;
@@ -51,6 +55,7 @@ void csSkinVertices(uint3 tid : SV_DispatchThreadID) {
     if (wSum < 1e-5 || p.boneCount == 0u) {
         p.outDeformedPositions[vIdx] = float4(bindPos, 1.0);
         p.outDeformedNormals[vIdx] = float4(bindNorm, 0.0);
+        p.outDeformedTangents[vIdx] = bindTangentPacked;
         return;
     }
     float invSum = 1.0 / wSum;
@@ -61,26 +66,31 @@ void csSkinVertices(uint3 tid : SV_DispatchThreadID) {
 
     float3 skinnedPos = float3(0.0);
     float3 skinnedNorm = float3(0.0);
+    float3 skinnedTan = float3(0.0);
 
     if (w0 > 0.0 && b0 < p.boneCount) {
         Mat4Col m = p.boneMatrices[b0];
         skinnedPos += mulMat4Point(m, bindPos) * w0;
         skinnedNorm += mulMat4Dir(m, bindNorm) * w0;
+        skinnedTan += mulMat4Dir(m, bindTan) * w0;
     }
     if (w1 > 0.0 && b1 < p.boneCount) {
         Mat4Col m = p.boneMatrices[b1];
         skinnedPos += mulMat4Point(m, bindPos) * w1;
         skinnedNorm += mulMat4Dir(m, bindNorm) * w1;
+        skinnedTan += mulMat4Dir(m, bindTan) * w1;
     }
     if (w2 > 0.0 && b2 < p.boneCount) {
         Mat4Col m = p.boneMatrices[b2];
         skinnedPos += mulMat4Point(m, bindPos) * w2;
         skinnedNorm += mulMat4Dir(m, bindNorm) * w2;
+        skinnedTan += mulMat4Dir(m, bindTan) * w2;
     }
     if (w3 > 0.0 && b3 < p.boneCount) {
         Mat4Col m = p.boneMatrices[b3];
         skinnedPos += mulMat4Point(m, bindPos) * w3;
         skinnedNorm += mulMat4Dir(m, bindNorm) * w3;
+        skinnedTan += mulMat4Dir(m, bindTan) * w3;
     }
 
     float nLenSq = dot(skinnedNorm, skinnedNorm);
@@ -88,6 +98,14 @@ void csSkinVertices(uint3 tid : SV_DispatchThreadID) {
 
     p.outDeformedPositions[vIdx] = float4(skinnedPos, 1.0);
     p.outDeformedNormals[vIdx] = float4(finalNorm, 0.0);
+    // Tangent transformed like the normal; the "no tangent" marker is kept bit-exact so the
+    // shading frame still falls back to the UV derivatives.
+    uint tanPacked = bindTangentPacked;
+    float tLenSq = dot(skinnedTan, skinnedTan);
+    if (hasTangent && tLenSq > 1e-10) {
+        tanPacked = encodeOctahedralSnorm16Packed(skinnedTan * rsqrt(tLenSq));
+    }
+    p.outDeformedTangents[vIdx] = tanPacked;
 }
 
 // Pass 2: GPU Per-Meshlet Bounding Sphere Refit after Skeletal/Cloth Deformation

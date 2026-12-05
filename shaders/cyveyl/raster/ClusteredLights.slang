@@ -16,7 +16,7 @@ struct ClusterCullParams {
     uint gridX; // 16
     uint gridY; // 9
     uint gridZ; // 24
-    uint maxLightsPerCluster; // 64
+    uint maxLightsPerCluster; // 128 (Renderer.cpp); the lights of a cluster beyond it are dropped
     float nearZ; // view depth (cm)
     float farZ;  // view depth (cm)
     uint pad0;
@@ -87,6 +87,24 @@ void csClusterLightCull(uint3 tid : SV_DispatchThreadID) {
     float3 aabbMin = min(min(min(c0, c1), min(c2, c3)), min(min(c4, c5), min(c6, c7)));
     float3 aabbMax = max(max(max(c0, c1), max(c2, c3)), max(max(c4, c5), max(c6, c7)));
 
+    // The last slice is open towards infinity, like the last Forward+ depth bin: the surfaces
+    // beyond farZ are shaded with it, so the lights out there must still be in its list. Its cell
+    // has no AABB: it is bounded by the tile's four side planes through the eye (view space,
+    // normals pointing into the tile) and by its near depth.
+    bool openSlice = (tid.z + 1u >= p.gridZ);
+    float3 centreRay = r00 + r10 + r11 + r01;
+    float3 planes[4];
+    planes[0] = normalize(cross(r00, r10));
+    planes[1] = normalize(cross(r10, r11));
+    planes[2] = normalize(cross(r11, r01));
+    planes[3] = normalize(cross(r01, r00));
+    [unroll]
+    for (uint k = 0u; k < 4u; ++k) {
+        if (dot(planes[k], centreRay) < 0.0) {
+            planes[k] = -planes[k];
+        }
+    }
+
     uint count = 0u;
     for (uint li = 0u; li < p.lightCount && count < p.maxLightsPerCluster; ++li) {
         GpuLight l = p.lights[li];
@@ -101,7 +119,17 @@ void csClusterLightCull(uint3 tid : SV_DispatchThreadID) {
         // lightRangeWindow() is exactly 0 beyond max(range, 10 cm) from the light centre (all
         // types, rect included) -> conservative bound
         float range = max(l.radiusAndRange.y, 0.25 * kUnitsPerMetre);
-        if (sphereIntersectsAabb(lightView, range, aabbMin, aabbMax)) {
+        bool inside;
+        if (openSlice) {
+            inside = lightView.x + range >= zNear;
+            [unroll]
+            for (uint q = 0u; q < 4u; ++q) {
+                inside = inside && (dot(planes[q], lightView) >= -range);
+            }
+        } else {
+            inside = sphereIntersectsAabb(lightView, range, aabbMin, aabbMax);
+        }
+        if (inside) {
             p.clusterLightIndices[baseOffset + count] = li;
             ++count;
         }

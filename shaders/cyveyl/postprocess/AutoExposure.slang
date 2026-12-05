@@ -5,12 +5,32 @@ struct AutoExposurePushConstants {
     uint hdrSampledIndex;
     uint width;
     uint height;
-    float adaptSpeed;
+    float adaptSpeed; // blend towards the target this frame: 1 - exp(-deltaTime * rate), in [0, 1]
     float exposureBias;
 };
 
 [[vk::push_constant]]
 ConstantBuffer<AutoExposurePushConstants> pc;
+
+// Bit test: a NaN fails every ordered comparison, so `x <= eps` alone lets it through.
+bool isFiniteFloat(float x) {
+    return (asuint(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+// Exposure adapted towards targetExp. `blend` is the frame's exponential blend factor (computed
+// from the frame time by the renderer, so the adaptation speed does not depend on the frame
+// rate). An unset or non-finite history restarts from the target; a non-finite target (NaN/Inf
+// pixels in the frame) keeps the history instead of poisoning it for good.
+float adaptExposure(float prevExp, float targetExp, float blend, float exposureBias) {
+    bool prevValid = isFiniteFloat(prevExp) && prevExp > 1e-4;
+    if (!isFiniteFloat(targetExp)) {
+        targetExp = prevValid ? prevExp : exp2(exposureBias);
+    }
+    if (!prevValid) {
+        prevExp = targetExp;
+    }
+    return lerp(prevExp, targetExp, clamp(blend, 0.0, 1.0));
+}
 
 groupshared float gsLogLum[64];
 
@@ -39,11 +59,8 @@ void csAutoExposure(uint3 gtid : SV_GroupThreadID, uint gidx : SV_GroupIndex) {
         float avgLum = exp2(avgLogLum);
         // Key value 0.18 middle gray
         float targetExp = clamp(0.18 / max(avgLum, 0.01), 0.1, 16.0) * exp2(pc.exposureBias);
-        float prevExp = pc.exposureBuffer[0];
-        if (prevExp <= 1e-4) {
-            prevExp = targetExp;
-        }
-        pc.exposureBuffer[0] = lerp(prevExp, targetExp, clamp(pc.adaptSpeed, 0.05, 1.0));
+        pc.exposureBuffer[0] =
+            adaptExposure(pc.exposureBuffer[0], targetExp, pc.adaptSpeed, pc.exposureBias);
         pc.exposureBuffer[1] = avgLum;
     }
 }
@@ -59,7 +76,7 @@ struct HistogramExposurePush {
     uint height;
     float minLogLum;
     float invLogLumRange;
-    float adaptSpeed;
+    float adaptSpeed; // blend towards the target this frame (see AutoExposurePushConstants)
     float exposureBias;
     uint pad0;
 };
@@ -146,11 +163,8 @@ void csAutoExposureReduce(uint gidx : SV_GroupIndex) {
         float avgLogLum = (usedPixels > 0u) ? (weightedLogSum / float(usedPixels)) : -2.5;
         float avgLum = exp2(avgLogLum);
         float targetExp = clamp(0.18 / max(avgLum, 0.01), 0.1, 16.0) * exp2(histPc.exposureBias);
-        float prevExp = histPc.exposureBuffer[0];
-        if (prevExp <= 1e-4) {
-            prevExp = targetExp;
-        }
-        histPc.exposureBuffer[0] = lerp(prevExp, targetExp, clamp(histPc.adaptSpeed, 0.05, 1.0));
+        histPc.exposureBuffer[0] = adaptExposure(histPc.exposureBuffer[0], targetExp,
+                                                 histPc.adaptSpeed, histPc.exposureBias);
         histPc.exposureBuffer[1] = avgLum;
     }
 }

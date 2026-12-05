@@ -18,7 +18,7 @@ struct TemporalUpscalePush {
     float jitterNdcY;
     uint historyValid;
     float sharpness;
-    uint pad0;
+    uint depthIsLinear; // 0 = reversed-Z depth (larger = closer), 1 = linear distance (0 = sky)
     uint pad1;
 };
 
@@ -99,7 +99,8 @@ void csTemporalSuperRes(uint3 tid : SV_DispatchThreadID) {
     int2 rCenter = clamp(int2(dispUv * renderSize), int2(0), int2(int(pc.renderW) - 1, int(pc.renderH) - 1));
     float3 m1 = float3(0.0);
     float3 m2 = float3(0.0);
-    float bestDepth = -1.0;
+    bool linearDepth = pc.depthIsLinear != 0u;
+    float bestDepth = linearDepth ? 3.0e38 : -1.0;
     int2 bestOffset = int2(0, 0);
 
     [unroll]
@@ -112,7 +113,10 @@ void csTemporalSuperRes(uint3 tid : SV_DispatchThreadID) {
             m1 += ycc;
             m2 += ycc * ycc;
             float d = depthTex.Load(int3(rc, 0)).x;
-            if (d > bestDepth) { // Reversed-Z: larger = closer foreground edge
+            // Closest foreground edge. Reversed-Z: larger = closer (sky = 0 never wins).
+            // Linear distance: smaller = closer, and 0 marks the sky (ignored).
+            bool closer = linearDepth ? (d > 0.0 && d < bestDepth) : (d > bestDepth);
+            if (closer) {
                 bestDepth = d;
                 bestOffset = int2(dx, dy);
             }

@@ -4,6 +4,9 @@
 
 #include <cyprisme/runtime/Asset.h>
 
+#include <algorithm>
+#include <limits>
+#include <utility>
 #include <vector>
 
 namespace cyveyl::scene::detail {
@@ -31,6 +34,112 @@ inline std::vector<std::vector<u32>> meshletLodLevels(const cyprisme::CyprismeAs
         }
     }
     return levels;
+}
+
+// A resident meshlet of a ray-tracing cut: asset.pages[pageSlot].meshlets[localMeshletIndex].
+struct RtCutMeshlet {
+    usize pageSlot = 0u;
+    u32 localMeshletIndex = 0u;
+};
+
+struct ResidentRtCut {
+    std::vector<RtCutMeshlet> meshlets; // DAG node order (page order without a DAG), no duplicate
+    // True: `meshlets` is the LOD 0 surface, the set cyprisme::buildBlasBuildDesc(asset, 0)
+    // extracts. False: some LOD 0 cluster is not resident, `meshlets` is a coarser resident cut.
+    bool isLod0 = true;
+};
+
+// The finest crack-free, hole-free surface made of RESIDENT meshlets only (BLAS source).
+//
+// With every LOD 0 cluster resident this is the LOD 0 surface. A streamed mesh rarely has it (the
+// pinned root page holds the coarsest clusters): the cut is then { error <= t < parentError } for
+// the smallest threshold t that needs no missing page. A uniform threshold cut is the one
+// cyprisme::selectDagCut makes for a constant error, so it is crack-free and covers the whole
+// surface; picking clusters by lodLevel does not (root clusters stop at any level). Empty when
+// even a root cluster is missing.
+inline ResidentRtCut selectResidentRtCut(const cyprisme::CyprismeAsset& asset) {
+    ResidentRtCut cut{};
+    if (asset.dagNodes.empty()) {
+        for (usize p = 0u; p < asset.pages.size(); ++p) {
+            for (u32 mi = 0u; mi < static_cast<u32>(asset.pages[p].meshlets.size()); ++mi) {
+                cut.meshlets.push_back({p, mi});
+            }
+        }
+        return cut;
+    }
+
+    constexpr usize kNotResident = ~usize{0};
+    const usize nodeCount = asset.dagNodes.size();
+    // Page slot of every node (kNotResident: page not loaded, or no such meshlet in it).
+    std::vector<usize> nodeSlot(nodeCount, kNotResident);
+    std::vector<const cyprisme::MeshletPageData*> pageLut;
+    cyprisme::buildResidentPageLookup(asset, pageLut);
+    for (usize ni = 0u; ni < nodeCount; ++ni) {
+        const auto& node = asset.dagNodes[ni];
+        const auto* page = node.pageIndex < pageLut.size() ? pageLut[node.pageIndex]
+                                                           : asset.findResidentPage(node.pageIndex);
+        if (page != nullptr && node.childOffset < page->meshlets.size()) {
+            nodeSlot[ni] = static_cast<usize>(page - asset.pages.data());
+        }
+    }
+
+    std::vector<std::vector<u8>> taken(asset.pages.size());
+    for (usize p = 0u; p < asset.pages.size(); ++p) {
+        taken[p].assign(asset.pages[p].meshlets.size(), 0u);
+    }
+    const auto take = [&](usize ni) {
+        const u32 mi = asset.dagNodes[ni].childOffset;
+        u8& seen = taken[nodeSlot[ni]][mi];
+        if (seen == 0u) {
+            seen = 1u;
+            cut.meshlets.push_back({nodeSlot[ni], mi});
+        }
+    };
+
+    bool lod0Complete = true;
+    for (usize ni = 0u; ni < nodeCount && lod0Complete; ++ni) {
+        lod0Complete = asset.dagNodes[ni].lodLevel != 0u || nodeSlot[ni] != kNotResident;
+    }
+    if (lod0Complete) {
+        for (usize ni = 0u; ni < nodeCount; ++ni) {
+            if (asset.dagNodes[ni].lodLevel == 0u) {
+                take(ni);
+            }
+        }
+        if (!cut.meshlets.empty()) {
+            return cut;
+        }
+    }
+
+    // Each missing cluster forbids the thresholds that would select it: [error, parentError).
+    cut.isLod0 = false;
+    std::vector<std::pair<f32, f32>> blocked;
+    for (usize ni = 0u; ni < nodeCount; ++ni) {
+        const auto& node = asset.dagNodes[ni];
+        if (nodeSlot[ni] == kNotResident && node.error < node.parentError) {
+            blocked.emplace_back(node.error, node.parentError);
+        }
+    }
+    std::sort(blocked.begin(), blocked.end());
+    f32 threshold = 0.0f;
+    for (const auto& [first, last] : blocked) {
+        if (first > threshold) {
+            break; // sorted: no later interval starts at or below the threshold
+        }
+        threshold = std::max(threshold, last);
+    }
+    // A root cluster has no parent (parentError = FLT_MAX): nothing covers its area when missing.
+    if (threshold >= std::numeric_limits<f32>::max() * 0.5f) {
+        return cut;
+    }
+    for (usize ni = 0u; ni < nodeCount; ++ni) {
+        const auto& node = asset.dagNodes[ni];
+        if (nodeSlot[ni] != kNotResident && node.error <= threshold &&
+            node.parentError > threshold) {
+            take(ni);
+        }
+    }
+    return cut;
 }
 
 } // namespace cyveyl::scene::detail

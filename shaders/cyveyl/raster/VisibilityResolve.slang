@@ -7,6 +7,15 @@ struct ResolvePushConstants {
 [[vk::push_constant]]
 ConstantBuffer<ResolvePushConstants> pc;
 
+// Motion vector of a sky pixel. The sky is at infinity: it moves on screen with the camera
+// rotation only. farPt (the pixel's point at reversed-Z depth 1e-4) is far enough to stand for it:
+// positions are camera-relative and both projections are infinite, so the same point projected
+// by the current and the previous jitter-free matrices gives exactly that motion. A zero vector
+// made the TAA and the upscaler smear the sky when the camera turns.
+float2 skyMotionVector(float3 farPt, GpuCameraData cam) {
+    return computeMotionVector(farPt, farPt, cam);
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csVisibilityResolve(uint3 tid : SV_DispatchThreadID) {
@@ -32,7 +41,7 @@ void csVisibilityResolve(uint3 tid : SV_DispatchThreadID) {
         float3 rayDir = normalize(farPt);
         float3 skyRad = evaluatePhysicalSkyWithClouds(rayDir, sky, (p.flags & 4u) != 0u, cloudCov);
         outHdr[tid.xy] = float4(skyRad, 1.0);
-        outMotion[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        outMotion[tid.xy] = float4(skyMotionVector(farPt, cam), 0.0, 0.0);
         return;
     }
 
@@ -47,7 +56,7 @@ void csVisibilityResolve(uint3 tid : SV_DispatchThreadID) {
     }
 
     ResolvedSurfaceMaterial rm =
-        resolveMaterialTextures(rawMat, hit.uv, N, hit.tangent, hit.bitangent, 0.0);
+        resolveMaterialTexturesForView(rawMat, hit.uv, N, hit.tangent, hit.bitangent, 0.0, V);
     GpuMaterial mat = rm.mat;
     N = rm.normal;
     hit.tangent = rm.tangent;
@@ -117,12 +126,13 @@ void csVisibilityMotion(uint3 tid : SV_DispatchThreadID) {
     RWTexture2D<float4> outMotion =
         gStorageTextures[NonUniformResourceIndex(p.outMotionStorageIndex)];
     uint rawVis = visTex.Load(int3(int(tid.x), int(tid.y), 0));
-    if (rawVis == 0u) {
-        outMotion[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
-        return;
-    }
     GpuCameraData cam = p.camera[0];
     float2 uv = (float2(tid.xy) + 0.5) * cam.viewportAndInv.zw;
+    if (rawVis == 0u) {
+        float3 farPt = reconstructCameraRelativePos(uv, 0.0001, cam);
+        outMotion[tid.xy] = float4(skyMotionVector(farPt, cam), 0.0, 0.0);
+        return;
+    }
     SurfaceHit hit = decodeVisibilitySurface(rawVis, uv, cam, p.meshes, p.instances,
                                              p.visibleClusters);
     float2 mv = computeMotionVector(hit.posCamRel, hit.prevPosCamRel, cam);

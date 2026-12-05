@@ -51,8 +51,8 @@ struct GtaoPushConstants {
 struct GpuDdgiVolume {
     cyskalyr::Vec4 originCamRelAndSpacing{0.0f, 0.0f, 0.0f, 200.0f}; // cm
     u32 gridDimX = 8u;
-    u32 gridDimY = 4u;
-    u32 gridDimZ = 8u;
+    u32 gridDimY = 8u; // = kDdgiGridX / kDdgiGridY / kDdgiGridZ
+    u32 gridDimZ = 4u;
     u32 raysPerProbe = 64u;
     cyskalyr::Vec4 biasAndStrength{18.0f, 12.0f, 1.0f, 0.88f}; // biases in cm
     u32 irradianceSampledIndex = kInvalidBindlessIndex;
@@ -230,6 +230,7 @@ struct HizSsrParamsGpu {
     f32 maxRoughness = 0.45f;
     f32 maxDistance = 2400.0f; // cm
     f32 thickness = 35.0f;     // cm
+    u64 resolveAddr = 0ull;    // ResolveScenePointers* of the opaque shading that produced hdrIn
 };
 
 struct MipFeedbackParamsGpu {
@@ -323,7 +324,12 @@ struct FxaaLensPushGpu {
     u32 pad1 = 0u;
 };
 
-constexpr u32 kMaxMipFeedbackSlots = 2048u;
+// Entries of the mip feedback: one per sampled-texture slot of the bindless heap, since a
+// streamable texture takes whichever slot was free when it was created (a fixed 2048 left the
+// textures of the slots above without streaming).
+u32 mipFeedbackSlotCount(const rhi::Device& device) noexcept {
+    return std::max(1u, device.bindlessHeap().stats().capacitySampledTextures);
+}
 
 struct DepthOfFieldParamsGpu {
     u64 cameraAddr = 0ull;
@@ -389,7 +395,7 @@ struct VolumetricFogParamsGpu {
     u32 flags = 0u; // bit0 = shadows, bit1 = VSM (vsmPageTableAddr) instead of CSM
     u64 vsmPageTableAddr = 0ull;
     u32 vsmPhysicalPoolSampledIndex = kInvalidBindlessIndex;
-    u32 pad0 = 0u;
+    f32 noiseOrigin[3] = {0.0f, 0.0f, 0.0f}; // camera world position in fog noise space, wrapped
 };
 
 struct ResolvePushConstants {
@@ -504,7 +510,7 @@ struct WavefrontSortParamsGpu {
     u64 bucketCountsAddr = 0ull;
     u64 bucketOffsetsAddr = 0ull;
     u32 maxRays = 0u;
-    u32 pad0 = 0u;
+    u32 dispatchStride = 0u; // rays per dispatch row (= X groups * 64)
     u32 pad1 = 0u;
 };
 
@@ -546,8 +552,8 @@ struct WavefrontTraceParamsGpu {
     u32 tlasIndex = kInvalidBindlessIndex;
     u32 maxRays = 0u;
     u32 maxBounces = 3u;
-    u32 flags = 0u;
-    u32 pad0 = 0u;
+    u32 flags = 0u; // bit0 multi-scale sky, bit1 a directional light is in the light list
+    u32 dispatchStride = 0u; // rays per dispatch row (= X groups * 64)
     u64 pathHookData = 0ull; // read only by the CYVEYL_PATH_HOOKS programs
 };
 
@@ -686,6 +692,15 @@ struct AutoExposurePushConstants {
     f32 exposureBias = 0.0f;
 };
 
+// Auto-exposure blend towards the metered target for a frame of `deltaTime` seconds:
+// 1 - exp(-rate * dt), so the adaptation speed does not depend on the frame rate. The rate
+// (-60 ln 0.75 per second) keeps the former fixed blend of 0.25 per frame at 60 fps.
+constexpr f32 kAutoExposureRatePerSecond = 17.260924f;
+
+f32 autoExposureBlend(f32 deltaTime) noexcept {
+    return 1.0f - std::exp(-kAutoExposureRatePerSecond * std::max(deltaTime, 0.0f));
+}
+
 struct BloomPushConstants {
     u32 srcSampledIndex = 0u;
     u32 dstStorageIndex = 0u;
@@ -749,7 +764,7 @@ CYVEYL_ASSERT_GPU_LAYOUT(ClusterLightCullParamsGpu, pad0, 64);
 CYVEYL_ASSERT_GPU_LAYOUT(MotionBlurPushGpu, maxVelocityPixels, 32);
 CYVEYL_ASSERT_GPU_LAYOUT(WboitAccumParamsGpu, pad1, 88);
 CYVEYL_ASSERT_GPU_LAYOUT(WboitCompositePushGpu, pad1, 32);
-CYVEYL_ASSERT_GPU_LAYOUT(HizSsrParamsGpu, thickness, 96);
+CYVEYL_ASSERT_GPU_LAYOUT(HizSsrParamsGpu, resolveAddr, 104);
 CYVEYL_ASSERT_GPU_LAYOUT(MipFeedbackParamsGpu, pad0, 72);
 CYVEYL_ASSERT_GPU_LAYOUT(StereoMultiviewParamsGpu, pad2, 128);
 CYVEYL_ASSERT_GPU_LAYOUT(StereoToneMapPushGpu, pad0, 48);
@@ -758,7 +773,7 @@ CYVEYL_ASSERT_GPU_LAYOUT(LightShaftsPushGpu, sunVisibility, 48);
 CYVEYL_ASSERT_GPU_LAYOUT(FxaaLensPushGpu, pad1, 48);
 CYVEYL_ASSERT_GPU_LAYOUT(DepthOfFieldParamsGpu, pad1, 56);
 CYVEYL_ASSERT_GPU_LAYOUT(ScreenSpaceRefractionParamsGpu, flags, 88);
-CYVEYL_ASSERT_GPU_LAYOUT(VolumetricFogParamsGpu, pad0, 424);
+CYVEYL_ASSERT_GPU_LAYOUT(VolumetricFogParamsGpu, noiseOrigin, 432);
 static_assert(offsetof(VolumetricFogParamsGpu, fogParams) == 272, "VolumetricFogParams::fogParams");
 static_assert(offsetof(VolumetricFogParamsGpu, cameraAddr) == 304, "VolumetricFogParams::camera");
 static_assert(offsetof(VolumetricFogParamsGpu, froxelW) == 344, "VolumetricFogParams::froxelW");
@@ -766,6 +781,8 @@ static_assert(offsetof(VolumetricFogParamsGpu, vsmPageTableAddr) == 408,
               "VolumetricFogParams::vsmPageTableAddr");
 static_assert(offsetof(VolumetricFogParamsGpu, vsmPhysicalPoolSampledIndex) == 416,
               "VolumetricFogParams::vsmPhysicalPoolSampledIndex");
+static_assert(offsetof(VolumetricFogParamsGpu, noiseOrigin) == 420,
+              "VolumetricFogParams::noiseOrigin");
 CYVEYL_ASSERT_GPU_LAYOUT(ResolvePushConstants, paramsAddr, 8);
 CYVEYL_ASSERT_GPU_LAYOUT(HybridParamsGpu, cloudCoverage, 180);
 CYVEYL_ASSERT_GPU_LAYOUT(PathTraceParamsGpu, pathHookData, 96);
@@ -803,6 +820,7 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
     shaderSourceRoot_ = desc.shaderSourceRoot;
     precompiledSpvDir_ = desc.precompiledSpvDir;
     shadowMapResolution_ = std::max(256u, desc.shadowMapResolution);
+    maxWavefrontDispatchGroupsX_ = desc.maxWavefrontDispatchGroupsX;
     transientPool_ = std::make_unique<graph::TransientResourcePool>(device, 8u);
 
     // Every error path releases everything created so far and leaves the Renderer uninitialized.
@@ -820,11 +838,14 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
     auto loadStage = [&](std::string key, std::string rel, std::string entry,
                          rhi::ShaderStage stage, std::string spv,
                          std::vector<std::string> capabilities = {},
-                         std::vector<std::string> defines = {}) -> Result<rhi::ShaderHandle> {
+                         std::vector<std::string> defines = {},
+                         std::vector<std::filesystem::path> includeDirs = {})
+        -> Result<rhi::ShaderHandle> {
         shader::ShaderCompileRequest req{};
         req.sourcePath = desc.shaderSourceRoot / rel;
         req.entryPoint = std::move(entry);
         req.stage = stage;
+        req.includeDirs = std::move(includeDirs);
         req.defines = std::move(defines);
         req.capabilities = std::move(capabilities);
         req.precompiledSpirvPath = desc.precompiledSpvDir / spv;
@@ -839,6 +860,13 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
                                    std::vector<std::string> capabilities = {},
                                    std::vector<std::string> defines = {})
         -> Result<rhi::ShaderHandle> {
+        // A runtime recompile (SPIR-V older than a source, hot-reload) must build what CMake
+        // built: with the host's hooks directory before Cyveyl's shaders, and with the hook call
+        // sites when the build has them (CYVEYL_HOST_SHADER_HOOKS_DIR / CYVEYL_PATH_HOOKS).
+        std::vector<std::filesystem::path> hookIncludes;
+#if defined(CYVEYL_BUILD_HOST_SHADER_HOOKS_DIR)
+        hookIncludes.emplace_back(CYVEYL_BUILD_HOST_SHADER_HOOKS_DIR);
+#endif
         if (device_->capabilities().hasCooperativeVectorNv) {
             std::string coopSpv = spv;
             coopSpv.insert(coopSpv.size() - 4u, ".coopvec"); // X.cs.spv -> X.cs.coopvec.spv
@@ -854,15 +882,18 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
                 defs.emplace_back("CYVEYL_PATH_HOOKS=1");
                 defs.emplace_back("CYVEYL_COOPVEC=1");
                 auto sh = loadStage(key + ".CoopVec", rel, entry, stage, std::move(coopSpv),
-                                    std::move(caps), std::move(defs));
+                                    std::move(caps), std::move(defs), hookIncludes);
                 if (sh) {
                     pathTracerCoopVec_ = true;
                     return sh;
                 }
             }
         }
+#if defined(CYVEYL_BUILD_PATH_HOOKS)
+        defines.emplace_back("CYVEYL_PATH_HOOKS=1");
+#endif
         return loadStage(std::move(key), std::move(rel), std::move(entry), stage, std::move(spv),
-                         std::move(capabilities), std::move(defines));
+                         std::move(capabilities), std::move(defines), std::move(hookIncludes));
     };
 
     auto vsShadow = loadStage("Cyveyl.ShadowVS", "cyveyl/raster/Shadows.slang", "vsShadowDepth",
@@ -1096,7 +1127,12 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
     }
     exposureBuf_ = expRes.value();
     const f32 initExp[4] = {1.0f, 0.18f, 0.0f, 0.0f};
-    (void)device_->uploadBuffer(exposureBuf_, initExp, sizeof(initExp));
+    // Mandatory: every tone map reads this buffer (an uninitialized exposure blacks out or
+    // saturates the image)
+    st = device_->uploadBuffer(exposureBuf_, initExp, sizeof(initExp));
+    if (!st.isOk()) {
+        return fail(st);
+    }
 
     // Optional VK_KHR_ray_query pipelines (Hybrid + Offline Ground-Truth Path Tracer)
     if (device_->capabilities().hasRayQuery) {
@@ -1233,7 +1269,7 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
             }
         }
 
-        // v0.6 — DDGI Ray-Traced Irradiance & Chebyshev Visibility Probes (8x4x8 = 256 probes)
+        // v0.6 — DDGI Ray-Traced Irradiance & Chebyshev Visibility Probes (8x8x4 = 256 probes)
         createOptionalCompute("Cyveyl.DdgiTraceCS", "cyveyl/lighting/Ddgi.slang",
                               "csDdgiTraceProbes", "DdgiTraceProbes.cs.spv",
                               "Cyveyl.Pipeline.DdgiTrace", ddgiTracePipeline_);
@@ -1535,7 +1571,7 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
                 mipFeedbackPipeline_ = pFb.value();
                 Status s = createRingParamBuf(sizeof(MipFeedbackParamsGpu),
                                               "Cyveyl.MipFeedbackParams", mipFeedbackParamsBuf_);
-                const u64 fbBytes = static_cast<u64>(kMaxMipFeedbackSlots) * sizeof(u32);
+                const u64 fbBytes = static_cast<u64>(mipFeedbackSlotCount(*device_)) * sizeof(u32);
                 if (s.isOk()) {
                     rhi::BufferDesc fbDesc{};
                     fbDesc.size = fbBytes;
@@ -1827,16 +1863,23 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
             if (pH) autoExposureHistPipeline_ = pH.value();
             if (pR) autoExposureReducePipeline_ = pR.value();
             if (bH) autoExposureHistBuf_ = bH.value();
+            Status histSt = Status::ok();
             if (pH && pR && bH) {
                 // Zero-initialize histogram buffer once
-                if (auto initCmd = device_->beginCommandList(rhi::QueueType::Graphics)) {
+                auto initCmd = device_->beginCommandList(rhi::QueueType::Graphics);
+                if (initCmd) {
                     initCmd.value()->fillBuffer(autoExposureHistBuf_, 0ull, 256ull * sizeof(u32), 0u);
-                    (void)device_->submitAndWait(initCmd.takeValue());
+                    histSt = device_->submitAndWait(initCmd.takeValue());
+                } else {
+                    histSt = initCmd.status();
                 }
             } else {
-                disableFeature("Histogram auto-exposure",
-                               Status::error(StatusCode::AllocationFailed,
-                                             "pipeline or histogram buffer creation failed"),
+                histSt = Status::error(StatusCode::AllocationFailed,
+                                       "pipeline or histogram buffer creation failed");
+            }
+            if (!histSt.isOk()) {
+                // Never keep the feature with a histogram that was not zero-initialized
+                disableFeature("Histogram auto-exposure", histSt,
                                {&autoExposureHistPipeline_, &autoExposureReducePipeline_}, {});
                 device_->destroyBuffer(autoExposureHistBuf_);
                 autoExposureHistBuf_ = {};
@@ -1882,14 +1925,28 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
     {
         std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
         const ExtensionContext extCtx = makeExtensionContext();
-        for (auto& entry : extensions_) {
-            if (!entry.registeredWithContext && entry.extension != nullptr) {
-                ExtensionContext ctxCopy = extCtx;
-                Status extSt = entry.extension->onRegister(ctxCopy);
-                if (!extSt.isOk()) {
-                    return fail(extSt);
+        // onRegister() may itself (un)register extensions and so reallocate or reorder
+        // extensions_: no reference is kept across the callback and the search restarts.
+        for (;;) {
+            const auto it = std::find_if(extensions_.begin(), extensions_.end(),
+                                         [](const RegisteredExtension& e) {
+                                             return !e.registeredWithContext &&
+                                                    e.extension != nullptr;
+                                         });
+            if (it == extensions_.end()) {
+                break;
+            }
+            IRenderExtension* const ext = it->extension;
+            it->registeredWithContext = true; // before the callback: never visited twice
+            ExtensionContext ctxCopy = extCtx;
+            Status extSt = ext->onRegister(ctxCopy);
+            if (!extSt.isOk()) {
+                for (auto& e : extensions_) {
+                    if (e.extension == ext) {
+                        e.registeredWithContext = false; // no onUnregister() for a failed one
+                    }
                 }
-                entry.registeredWithContext = true;
+                return fail(extSt);
             }
         }
     }
@@ -2019,21 +2076,33 @@ bool Renderer::unregisterExtension(IRenderExtension* extension) {
 }
 
 bool Renderer::removeExtensionLocked(IRenderExtension* extension) {
-    for (auto it = extensions_.begin(); it != extensions_.end(); ++it) {
-        if (it->extension == extension) {
-            if (device_ != nullptr && it->registeredWithContext) {
-                // The extension's GPU resources may still be referenced by in-flight frames
-                (void)flushInFlightFrames();
-            }
-            if (it->registeredWithContext) {
-                it->extension->onUnregister();
-            }
-            extensions_.erase(it);
-            rebuildExtensionStageOrder();
-            return true;
-        }
+    const auto findEntry = [this, extension]() {
+        return std::find_if(
+            extensions_.begin(), extensions_.end(),
+            [extension](const RegisteredExtension& e) { return e.extension == extension; });
+    };
+    auto it = findEntry();
+    if (it == extensions_.end()) {
+        return false;
     }
-    return false;
+    if (it->registeredWithContext) {
+        // A shared_ptr registration must survive its own onUnregister(), even if that callback
+        // unregisters it again
+        const std::shared_ptr<IRenderExtension> keepAlive = it->owner;
+        it->registeredWithContext = false; // a nested unregister must not notify twice
+        if (device_ != nullptr) {
+            // The extension's GPU resources may still be referenced by in-flight frames
+            (void)flushInFlightFrames();
+        }
+        extension->onUnregister();
+        // onUnregister() may (un)register other extensions: the iterator is stale
+        it = findEntry();
+    }
+    if (it != extensions_.end()) {
+        extensions_.erase(it);
+        rebuildExtensionStageOrder();
+    }
+    return true;
 }
 
 Status Renderer::applyPendingExtensionOps() {
@@ -2053,6 +2122,17 @@ Status Renderer::applyPendingExtensionOps() {
         }
     }
     return firstErr;
+}
+
+// End of renderFrame() / renderStereoFrame(), on every exit path: extension operations queued
+// during the frame (from recordPasses() or from another thread) are applied now.
+void Renderer::endFrameInProgress() {
+    std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
+    frameInProgress_ = false;
+    Status extSt = applyPendingExtensionOps();
+    if (!extSt.isOk() && deferredExtensionError_.isOk()) {
+        deferredExtensionError_ = extSt;
+    }
 }
 
 void Renderer::rebuildExtensionStageOrder() {
@@ -2108,6 +2188,33 @@ void Renderer::notifyExtensionsFrameEnd(u32 frameSlot, bool committed) noexcept 
         }
         entry.recordedThisFrame = false;
     }
+}
+
+// ============================================================================
+// Hooks
+// ============================================================================
+
+// A frame in flight may still execute the previous hook's passes (its pipelines and history
+// textures): changing a hook waits for them, like unregisterExtension() does.
+void Renderer::setDenoiserHook(DenoiserHook* hook) noexcept {
+    if (hook != denoiserHook_) {
+        (void)flushInFlightFrames();
+    }
+    denoiserHook_ = hook;
+}
+
+void Renderer::setUpscalerHook(UpscalerHook* hook) noexcept {
+    if (hook != upscalerHook_) {
+        (void)flushInFlightFrames();
+    }
+    upscalerHook_ = hook;
+}
+
+void Renderer::setReconstructionHook(ReconstructionHook* hook) noexcept {
+    if (hook != reconstructionHook_) {
+        (void)flushInFlightFrames();
+    }
+    reconstructionHook_ = hook;
 }
 
 // ============================================================================
@@ -2272,7 +2379,7 @@ Status Renderer::processTextureStreaming() {
     const i32 slot = latestCompletedReadbackSlot(ReadbackKind::MipFeedback);
     if (slot >= 0 && mipFeedbackReadbackBuf_[static_cast<u32>(slot)].valid() &&
         readbackState_[static_cast<u32>(slot)].frameSerial > lastConsumedMipFeedbackSerial_) {
-        mipFeedbackScratch_.resize(kMaxMipFeedbackSlots);
+        mipFeedbackScratch_.resize(mipFeedbackSlotCount(*device_));
         Status rd = device_->readBuffer(mipFeedbackReadbackBuf_[static_cast<u32>(slot)],
                                         mipFeedbackScratch_.data(),
                                         mipFeedbackScratch_.size() * sizeof(u32));
@@ -2294,7 +2401,7 @@ std::vector<u32> Renderer::readTextureMipFeedback() const {
     if (slot < 0 || !mipFeedbackReadbackBuf_[static_cast<u32>(slot)].valid()) {
         return out;
     }
-    out.resize(kMaxMipFeedbackSlots, 0xFFFFFFFFu);
+    out.resize(mipFeedbackSlotCount(*device_), 0xFFFFFFFFu);
     (void)device_->readBuffer(mipFeedbackReadbackBuf_[static_cast<u32>(slot)], out.data(),
                               out.size() * sizeof(u32));
     return out;
@@ -2605,7 +2712,9 @@ Result<IblEnvironmentSet> Renderer::buildAndBindIblEnvironment(scene::GpuScene& 
     irrDesc.extent = {kIrrW, kIrrH, 1u};
     irrDesc.mipLevels = 1u;
     irrDesc.format = rhi::Format::RGBA16_FLOAT;
-    irrDesc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
+    // TransferSrc: lets tools and tests read the prefiltered maps back
+    irrDesc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage |
+                    rhi::TextureUsage::TransferSrc;
     irrDesc.debugName = "Cyveyl.IblIrradiance";
     auto irrRes = device_->createTexture(irrDesc);
     if (!irrRes) {
@@ -2616,7 +2725,8 @@ Result<IblEnvironmentSet> Renderer::buildAndBindIblEnvironment(scene::GpuScene& 
     specDesc.extent = {kSpecW, kSpecH, 1u};
     specDesc.mipLevels = kSpecMips;
     specDesc.format = rhi::Format::RGBA16_FLOAT;
-    specDesc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
+    specDesc.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage |
+                     rhi::TextureUsage::TransferSrc;
     specDesc.debugName = "Cyveyl.IblSpecularPrefiltered";
     auto specRes = device_->createTexture(specDesc);
     if (!specRes) {
@@ -2664,7 +2774,7 @@ Result<IblEnvironmentSet> Renderer::buildAndBindIblEnvironment(scene::GpuScene& 
         p.dstWidth = kIrrW;
         p.dstHeight = kIrrH;
         p.roughness = 1.0f;
-        p.sampleCount = 128u;
+        p.sampleCount = 0u; // unused: the irradiance is a quadrature over a coarse mip
         cmd->bindComputePipeline(iblIrradiancePipeline_);
         cmd->pushConstants(p);
         cmd->dispatch((kIrrW + 7u) / 8u, (kIrrH + 7u) / 8u, 1u);
@@ -2682,7 +2792,10 @@ Result<IblEnvironmentSet> Renderer::buildAndBindIblEnvironment(scene::GpuScene& 
         p.dstWidth = mw;
         p.dstHeight = mh;
         p.roughness = static_cast<f32>(mip) / static_cast<f32>(kSpecMips - 1u);
-        p.sampleCount = 64u;
+        // Narrow lobes only (roughness < 0.5; mip 0 is a plain copy and the wide lobes are a
+        // quadrature). Each sample reads the mip matching its solid angle: the more samples,
+        // the less a bright sun is smeared around. One-off cost.
+        p.sampleCount = 512u;
         cmd->pushConstants(p);
         cmd->dispatch((mw + 7u) / 8u, (mh + 7u) / 8u, 1u);
     }
@@ -2750,11 +2863,22 @@ void Renderer::shutdown() {
         // belong to this device and must be released now.
         std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
         (void)applyPendingExtensionOps();
-        for (auto& entry : extensions_) {
-            if (entry.registeredWithContext && entry.extension != nullptr) {
-                entry.extension->onUnregister();
-                entry.registeredWithContext = false;
+        // onUnregister() may itself (un)register extensions and so reallocate or reorder
+        // extensions_: no reference is kept across the callback and the search restarts.
+        for (;;) {
+            const auto it = std::find_if(extensions_.begin(), extensions_.end(),
+                                         [](const RegisteredExtension& e) {
+                                             return e.registeredWithContext &&
+                                                    e.extension != nullptr;
+                                         });
+            if (it == extensions_.end()) {
+                break;
             }
+            IRenderExtension* const ext = it->extension;
+            it->registeredWithContext = false; // before the callback: never notified twice
+            ext->onUnregister();
+        }
+        for (auto& entry : extensions_) {
             entry.recordedThisFrame = false;
         }
         deferredExtensionError_ = Status::ok();
@@ -2844,6 +2968,8 @@ void Renderer::shutdown() {
     taaHistoryValid_ = false;
     upscalerHistoryValid_ = false;
     upscalerHistoryHook_ = nullptr;
+    denoiserHistoryHook_ = nullptr;
+    tlasSyncedLastFrame_ = false;
     reconHistoryValid_ = false;
     reconHistoryHook_ = nullptr;
     ptAccumExtent_ = {0u, 0u};
@@ -3248,7 +3374,8 @@ Status Renderer::ensureVsmPool() {
     return Status::ok();
 }
 
-void Renderer::computeCsmCascades(const scene::GpuScene& scene,
+void Renderer::computeCsmCascades(const scene::GpuScene& scene, const scene::Camera& camera,
+                                  u32 tileResolution,
                                   std::array<cyskalyr::Mat4, 4>& outViewProj,
                                   cyskalyr::Vec4& outSplits) const noexcept {
     cyskalyr::Vec3 sunDir = {-0.35f, 0.4f, 0.85f};
@@ -3258,18 +3385,38 @@ void Renderer::computeCsmCascades(const scene::GpuScene& scene,
             break;
         }
     }
-    // 4 practical logarithmic-linear cascade splits (centimetres from the camera)
-    outSplits = {1000.0f, 2800.0f, 7500.0f, 22000.0f};
+    // Camera-centred boxes: lateral half extents and depth covered away from the sun (cm)
     static constexpr f32 kHalfExtents[4] = {900.0f, 2400.0f, 6500.0f, 18000.0f};
-    static constexpr f32 kDepthRanges[4] = {6000.0f, 12000.0f, 24000.0f, 48000.0f};
+    static constexpr f32 kReceiverDepths[4] = {3300.0f, 6600.0f, 13200.0f, 26400.0f};
+    // Every cascade sees the occluders up to 1 km towards the sun at their own depth; farther
+    // ones are flattened onto the near plane by the shadow vertex shaders (Shadows.slang). A
+    // near plane close to the camera (it was 27 m for cascade 0) drops the far occluders, and
+    // the clusters crossing it lose the part in front of it. A linear D32 depth keeps a
+    // precision better than 0.1 mm over this range.
+    constexpr f32 kCasterDistance = 100000.0f;
+    constexpr f32 kLightNear = 50.0f;
+    // Radius around the camera each cascade covers. Informative: the shaders select the
+    // cascade by box containment (raster/ShadowCommon.slang), not by these distances.
+    outSplits = {kHalfExtents[0], kHalfExtents[1], kHalfExtents[2], kHalfExtents[3]};
+
+    const cyskalyr::Mat4 baseView = lightView(sunDir * kCasterDistance, cyskalyr::Vec3::zero());
+    const cyskalyr::Vec3 lightRight = baseView.row(1).xyz();
+    const cyskalyr::Vec3 lightUp = baseView.row(2).xyz();
+    const cyskalyr::DVec3& camWorld = camera.worldPosition();
+    const f64 camU = camWorld.x * lightRight.x + camWorld.y * lightRight.y + camWorld.z * lightRight.z;
+    const f64 camV = camWorld.x * lightUp.x + camWorld.y * lightUp.y + camWorld.z * lightUp.z;
 
     for (u32 c = 0u; c < 4u; ++c) {
-        const f32 dist = kDepthRanges[c] * 0.45f;
-        const cyskalyr::Vec3 lightEye = sunDir * dist;
-        const cyskalyr::Mat4 view = lightView(lightEye, cyskalyr::Vec3::zero());
-        const cyskalyr::Mat4 proj =
-            cyskalyr::orthographicReversedZ(2.0f * kHalfExtents[c], 2.0f * kHalfExtents[c], 50.0f,
-                                            kDepthRanges[c], cyskalyr::ClipSpaceY::Down);
+        // Snap the box to its own texel grid in WORLD space: when the camera translates, the
+        // shadow texels stay on the same world positions and the shadow edges do not shimmer.
+        const f64 texel = 2.0 * static_cast<f64>(kHalfExtents[c]) /
+                          static_cast<f64>(std::max(tileResolution, 1u));
+        const cyskalyr::Vec3 centre = lightRight * static_cast<f32>(-std::fmod(camU, texel)) +
+                                      lightUp * static_cast<f32>(-std::fmod(camV, texel));
+        const cyskalyr::Mat4 view = lightView(centre + sunDir * kCasterDistance, centre);
+        const cyskalyr::Mat4 proj = cyskalyr::orthographicReversedZ(
+            2.0f * kHalfExtents[c], 2.0f * kHalfExtents[c], kLightNear,
+            kCasterDistance + kReceiverDepths[c], cyskalyr::ClipSpaceY::Down);
         outViewProj[c] = proj * view;
     }
 }
@@ -3344,6 +3491,7 @@ struct Renderer::FrameContext {
     graph::RgTextureHandle rgDenoisedOverride{};
     graph::RgTextureHandle rgLinearDepthForHooks{};
     graph::RgTextureHandle rgCsmAtlasForFog{};
+    graph::RgTextureHandle rgGtao{}; // read again by the SSR (same AO as the opaque shading)
     graph::RgTextureHandle rgVsmPool{};
     graph::RgBufferHandle rgVsmPageTable{};
     graph::RgBufferHandle rgExpBuf{};
@@ -3368,6 +3516,7 @@ struct Renderer::FrameContext {
     bool useHwSer = false;
     bool usedTwoPassHiz = false;
     GpuDdgiVolume ddgiVol{};
+    std::array<f32, 4> ddgiVolumeKey{}; // world origin xyz + probe spacing of this frame's volume
     graph::RgTextureHandle rgDdgiIrr{};
     graph::RgTextureHandle rgDdgiVis{};
 
@@ -3382,6 +3531,10 @@ struct Renderer::FrameContext {
     bool usedDenoiserHook = false;
     bool usedUpscalerHook = false;
     bool usedReconstructionHook = false;
+    // The hooks that recorded this frame's passes (the Renderer's pointers may change meanwhile)
+    DenoiserHook* denoiserHook = nullptr;
+    UpscalerHook* upscalerHook = nullptr;
+    ReconstructionHook* reconstructionHook = nullptr;
     bool reconWritten = false;
     // Frame data (FrameData.h) produced this frame, and the diffuse share of the ReSTIR DI output
     FrameDataMask frameDataMask = FrameDataMask::None;
@@ -3420,6 +3573,31 @@ constexpr u32 kForwardMaxLocalLights = 0xFFFFu; // 16-bit depth-bin indices
     return std::memcmp(&a, &b, sizeof(cyskalyr::Mat4)) == 0;
 }
 
+// Mip count of the Hi-Z pyramid VisibilityBufferPipeline keeps for `viewport` (full chain down
+// to 1x1). Known before the pyramid is (re)created, so the camera data of the first frame and
+// of a resize frame already carries the right count.
+[[nodiscard]] u32 hizMipCountForExtent(Extent2D viewport) noexcept {
+    u32 m = std::max(viewport.width, viewport.height);
+    u32 levels = 1u;
+    while (m > 1u) {
+        m >>= 1u;
+        ++levels;
+    }
+    return levels;
+}
+
+// True when the light list holds a directional light NEE can pick (any index, non-zero radiance):
+// same predicate as lightsIncludeSun (common/Lights.slang), evaluated once per frame on the CPU.
+[[nodiscard]] bool hasDirectionalLight(const scene::GpuScene& scene) noexcept {
+    for (const auto& l : scene.lights()) {
+        if (l.type == scene::LightType::Directional && l.intensity > 0.0f &&
+            (l.color.x > 0.0f || l.color.y > 0.0f || l.color.z > 0.0f)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] Extent2D computeRenderExtent(Extent2D display, f32 renderScale,
                                            bool scaled) noexcept {
     if (!scaled || renderScale >= 0.999f) {
@@ -3443,6 +3621,12 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
         return Status::error(StatusCode::InvalidArgument,
                              "Renderer not initialized or invalid render target");
     }
+    if (target.extent.width == 0u || target.extent.height == 0u) {
+        // Minimized window: returned before any side effect (scene sync, extension stages,
+        // BLAS/TLAS builds, frame counter) instead of failing later on a texture creation
+        return Status::error(StatusCode::InvalidArgument,
+                             "Cannot renderFrame: the render target extent is zero");
+    }
     if (device_->isDeviceLost()) {
         return Status::error(StatusCode::DeviceLost, "Cannot renderFrame: Vulkan device is lost");
     }
@@ -3453,7 +3637,16 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
             deferredExtensionError_ = Status::ok();
             return err;
         }
+        // Set before the frame slots are touched: an unregisterExtension() from another thread
+        // is queued from here on instead of flushing the in-flight frames under this frame
+        frameInProgress_ = true;
     }
+    struct InProgressScope {
+        Renderer& self;
+        ~InProgressScope() {
+            self.endFrameInProgress();
+        }
+    } inProgress{*this};
     device_->collectGarbage();
     lastFrameGraphStats_ = {};
 
@@ -3547,10 +3740,13 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
                              reconstructionHook_ != nullptr) &&
                             (isRasterMode(candidate) || candidate == RenderMode::Hybrid));
     camera.beginFrame(frameCounter_);
-    // Snapshot built with the RENDER viewport, exactly what the GPU camera buffer receives
-    fc.camGpu = camera.buildGpuData(visPipeline_.hizMipCount());
+    // Snapshot built with the RENDER viewport, exactly what the GPU camera buffer receives.
+    // The pyramid itself is (re)created later (prepareHizForGraph): its current mip count would
+    // be one frame late on the first frame and after a resize.
+    const u32 hizMipCount = hizMipCountForExtent(fc.vp);
+    fc.camGpu = camera.buildGpuData(hizMipCount);
     const cyskalyr::Frustum frustum = camera.extractFrustumPlanes();
-    st = scene.syncToGpu(camera, visPipeline_.hizMipCount(), fc.frameSlot);
+    st = scene.syncToGpu(camera, hizMipCount, fc.frameSlot);
     if (cameraResized) {
         camera.setPerspective(camera.fovYRadians(), savedCamW, savedCamH, camera.nearPlane());
     }
@@ -3572,18 +3768,8 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
                 self.discardFrame(frame, executionAttempted);
                 cam = backup;
             }
-            std::lock_guard<std::recursive_mutex> lock(self.extensionsMutex_);
-            self.frameInProgress_ = false;
-            Status extSt = self.applyPendingExtensionOps();
-            if (!extSt.isOk() && self.deferredExtensionError_.isOk()) {
-                self.deferredExtensionError_ = extSt;
-            }
         }
     } scope{*this, fc, camera, cameraBackup};
-    {
-        std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
-        frameInProgress_ = true;
-    }
 
     graph::RenderGraph& rg = fc.rg;
     rg.setTransientResourcePool(transientPool_.get());
@@ -3662,8 +3848,9 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
         fp.displayExtent = fc.displayVp;
         fp.frameIndex = camera.frameIndex();
     }
-    // PreRayTrace sees the previous frame's TLAS (the current one is built right after it)
-    if (rtScene_ != nullptr && rtScene_->isReady()) {
+    // PreRayTrace sees the previous frame's TLAS (the current one is built right after it),
+    // only when that frame synchronized it: an older TLAS no longer matches the scene
+    if (tlasSyncedLastFrame_ && rtScene_ != nullptr && rtScene_->isReady()) {
         bb.tlasHandle = rtScene_->tlasHandle();
         bb.tlasBindlessIndex = rtScene_->tlasBindlessIndex();
     }
@@ -3678,18 +3865,26 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
         return st;
     }
 
-    if ((isRayTracedMode(candidate) || fc.useDdgi) && rtScene_) {
+    // RtScene is only synchronized for the ray-traced modes and DDGI. Without it the TLAS of an
+    // earlier frame may still exist but is stale: it is not exposed to the extensions.
+    const bool rtSynced = (isRayTracedMode(candidate) || fc.useDdgi) && rtScene_ != nullptr;
+    tlasSyncedLastFrame_ = false;
+    if (rtSynced) {
         st = rtScene_->syncFromScene(scene, camera);
         if (!st.isOk()) {
             return st;
         }
+        tlasSyncedLastFrame_ = true;
     }
-    const bool tlasReady = rtScene_ != nullptr && rtScene_->isReady();
+    const bool tlasReady = rtSynced && rtScene_->isReady();
     fc.effectiveMode = (isRayTracedMode(candidate) && !tlasReady) ? RenderMode::RasterPure
                                                                   : candidate;
     fc.useDdgi = fc.useDdgi && tlasReady;
     if (fc.effectiveMode != candidate) {
-        bb.renderExtent = fc.vp; // raster fallback renders at the (possibly scaled) render size
+        // Raster fallback renders at the (possibly scaled) render size. Known limit: the camera
+        // jitter was decided above for the requested path-traced mode (none), so this frame's
+        // TAA / hooks get an unjittered image. Only reachable when the TLAS got no bindless slot.
+        bb.renderExtent = fc.vp;
     }
     bb.activeMode = fc.effectiveMode;
     {
@@ -3746,7 +3941,11 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
         }
     }
 
-    computeCsmCascades(scene, fc.csmViewProj, fc.csmSplits);
+    // The cascades are snapped to the texel grid of the maps that will be rendered
+    const bool vsmCascades = settings.enableShadows && settings.enableVirtualShadowMaps &&
+                             vsmMarkPipeline_.valid() && vsmShadowGfxPipeline_.valid();
+    computeCsmCascades(scene, camera, vsmCascades ? 2048u : shadowMapResolution_, fc.csmViewProj,
+                       fc.csmSplits);
     fc.localShadowCount = (settings.enableShadows && settings.enableLocalShadows)
                               ? computeLocalShadowMatrices(scene, camera, fc.localShadowViewProj)
                               : 0u;
@@ -3793,7 +3992,10 @@ Status Renderer::recordPathTraceOffline(FrameContext& fc) {
     st = dispatchExtensions(RenderStage::GeometryOpaque, rg, bb, fc.extensionInvocations);
     if (!st.isOk()) return st;
 
-    fc.useHwRt = cfg->preferHardwareRtPipeline && hwRtPathTracePipeline_.valid();
+    // The mode is accepted when either pipeline exists: fall back to the hardware pipeline when
+    // the compute one is missing, whatever the preference
+    fc.useHwRt = hwRtPathTracePipeline_.valid() &&
+                 (cfg->preferHardwareRtPipeline || !offlinePtPipeline_.valid());
     // SER is a property of the loaded ray-gen binary (only loaded when the device supports it)
     fc.useHwSer = fc.useHwRt && cfg->enableHardwareSer && hwRtPipelineUsesSer_;
 
@@ -4100,6 +4302,8 @@ void Renderer::recordMipFeedback(FrameContext& fc) {
     const Extent2D vp = fc.vp;
     const u32 frameSlot = fc.frameSlot;
     const auto sceneBufs = fc.sceneBufs;
+    const u32 fbSlotCount = mipFeedbackSlotCount(*device_);
+    const u64 fbBytes = static_cast<u64>(fbSlotCount) * sizeof(u32);
     rhi::BufferDesc fbDummy{};
     const auto rgMipFb = rg.importBuffer("TextureMipFeedbackOut", mipFeedbackOutBuf_, fbDummy);
     rg.addPass(
@@ -4107,9 +4311,8 @@ void Renderer::recordMipFeedback(FrameContext& fc) {
         [&](graph::PassBuilder& b) {
             b.writeBuffer(rgMipFb, rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite);
         },
-        [rgMipFb](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
-            cmd.fillBuffer(ctx.buffer(rgMipFb), 0ull,
-                           static_cast<u64>(kMaxMipFeedbackSlots) * sizeof(u32), 0xFFFFFFFFu);
+        [rgMipFb, fbBytes](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            cmd.fillBuffer(ctx.buffer(rgMipFb), 0ull, fbBytes, 0xFFFFFFFFu);
         });
 
     rg.addPass(
@@ -4122,7 +4325,7 @@ void Renderer::recordMipFeedback(FrameContext& fc) {
                           rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
             b.setSideEffect();
         },
-        [this, sceneBufs, vp, frameSlot,
+        [this, sceneBufs, vp, frameSlot, fbSlotCount,
          visH = fc.visOut.visBuffer](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
             MipFeedbackParamsGpu fp{};
             fp.cameraAddr = sceneBufs.cameraAddr;
@@ -4136,7 +4339,7 @@ void Renderer::recordMipFeedback(FrameContext& fc) {
                 device_->textureInfo(ctx.texture(visH)).value().bindlessSampledIndex;
             fp.width = vp.width;
             fp.height = vp.height;
-            fp.maxTrackedSlots = kMaxMipFeedbackSlots;
+            fp.maxTrackedSlots = fbSlotCount;
             fp.stridePixels = 4u;
             (void)device_->uploadBuffer(mipFeedbackParamsBuf_[frameSlot], &fp, sizeof(fp));
             ResolvePushConstants push{
@@ -4160,9 +4363,9 @@ void Renderer::recordMipFeedback(FrameContext& fc) {
                           rhi::AccessFlags::TransferWrite);
             b.setSideEffect();
         },
-        [rgMipFb, rgReadback](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
-            cmd.copyBuffer(ctx.buffer(rgMipFb), ctx.buffer(rgReadback),
-                           static_cast<u64>(kMaxMipFeedbackSlots) * sizeof(u32));
+        [rgMipFb, rgReadback, fbBytes](const graph::RenderGraphContext& ctx,
+                                       rhi::CommandList& cmd) {
+            cmd.copyBuffer(ctx.buffer(rgMipFb), ctx.buffer(rgReadback), fbBytes);
         });
     fc.mipFeedbackReadback = true;
 }
@@ -4199,7 +4402,12 @@ void Renderer::recordDdgi(FrameContext& fc) {
     ddgiVol.visibilitySampledIndex =
         device_->textureInfo(ddgiVisibilityTex_).value().bindlessSampledIndex;
     ddgiVol.samplerIndex = device_->getSamplerBindlessIndex(linearSampler_);
-    ddgiVol.flags = 1u | (ddgiHistoryValid_ ? 2u : 0u);
+    // The atlases hold the probes of the volume they were last updated for: a moved or rescaled
+    // volume restarts them (no hysteresis blend with probes of other world positions)
+    fc.ddgiVolumeKey = {cfg->ddgiOriginX, cfg->ddgiOriginY, cfg->ddgiOriginZ,
+                        ddgiVol.originCamRelAndSpacing.w};
+    const bool histReady = ddgiHistoryValid_ && fc.ddgiVolumeKey == ddgiHistoryVolume_;
+    ddgiVol.flags = 1u | (histReady ? 2u : 0u);
 
     rhi::TextureDesc irrTd{};
     irrTd.extent = {kDdgiX * kDdgiZ * 8u, kDdgiY * 8u, 1u};
@@ -4210,7 +4418,6 @@ void Renderer::recordDdgi(FrameContext& fc) {
     visTd.format = rhi::Format::RG16_FLOAT;
     visTd.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
 
-    const bool histReady = ddgiHistoryValid_;
     fc.rgDdgiIrr = rg.importTexture(
         "DdgiIrradianceAtlas", ddgiIrradianceTex_, irrTd,
         histReady ? rhi::TextureLayout::ShaderReadOnly : rhi::TextureLayout::Undefined,
@@ -4322,6 +4529,20 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
     const bool useNativeSvgf = denoiserHook_ == nullptr && denoise;
     const bool svgfHistValid = rtHistValid && svgfHistoryValid_;
     const u32 maxRays = vp.width * vp.height;
+    // 1D ray passes (bucket scatter, trace), 64 rays per group: one row would need maxRays / 64
+    // groups along X (129 600 at 3840x2160) for a guaranteed maxComputeWorkGroupCount[0] of
+    // 65 535. The dispatch is folded into rows: ray index = y * (wfGroupsX * 64) + x.
+    u32 wfMaxGroupsX = device_->capabilities().maxComputeWorkGroupCount[0] > 0u
+                           ? device_->capabilities().maxComputeWorkGroupCount[0]
+                           : 65535u;
+    if (maxWavefrontDispatchGroupsX_ > 0u) {
+        wfMaxGroupsX = std::min(wfMaxGroupsX, maxWavefrontDispatchGroupsX_);
+    }
+    const u32 wfGroups = std::max(1u, (maxRays + 63u) / 64u);
+    const u32 wfGroupsX = std::min(wfGroups, wfMaxGroupsX);
+    const u32 wfGroupsY = (wfGroups + wfGroupsX - 1u) / wfGroupsX;
+    // The sun is sampled by NEE when the light list holds a directional light (any index)
+    const bool sunIsNeeLight = hasDirectionalLight(*fc.scene);
 
     rhi::TextureDesc guideDesc = hdrDesc;
     rhi::TextureDesc depthGuideDesc{};
@@ -4487,7 +4708,10 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
             wp.width = vp.width;
             wp.height = vp.height;
             wp.flags = (cfg->enableMultiScaleAtmosphere ? 1u : 0u) |
-                       (device_->capabilities().hasShaderExecutionReordering ? 2u : 0u) |
+                       ((cfg->enableHardwareSer &&
+                         device_->capabilities().hasShaderExecutionReordering)
+                            ? 2u
+                            : 0u) |
                        (useRestirPt ? 4u : 0u);
 
             (void)device_->uploadBuffer(wfPrimaryParamsBuf_[frameSlot], &wp, sizeof(wp));
@@ -4509,7 +4733,8 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
                 b.writeBuffer(rgBucketOff, rhi::PipelineStage::ComputeShader,
                               rhi::AccessFlags::ShaderWrite);
             },
-            [this, maxRays, frameSlot](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
+            [this, maxRays, wfGroupsX, frameSlot](const graph::RenderGraphContext&,
+                                                  rhi::CommandList& cmd) {
                 WavefrontSortParamsGpu sp{};
                 sp.inRaysAddr = device_->getBufferDeviceAddress(wfRayQueueBuf_);
                 sp.outSortedRaysAddr = device_->getBufferDeviceAddress(wfSortedRayQueueBuf_);
@@ -4517,6 +4742,7 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
                 sp.bucketCountsAddr = device_->getBufferDeviceAddress(wfBucketCountsBuf_);
                 sp.bucketOffsetsAddr = device_->getBufferDeviceAddress(wfBucketOffsetsBuf_);
                 sp.maxRays = maxRays;
+                sp.dispatchStride = wfGroupsX * 64u;
                 (void)device_->uploadBuffer(wfSortParamsBuf_[frameSlot], &sp, sizeof(sp));
                 ResolvePushConstants push{device_->getBufferDeviceAddress(wfSortParamsBuf_[frameSlot])};
                 cmd.bindComputePipeline(wfBucketPrefixPipeline_);
@@ -4536,11 +4762,12 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
                 b.writeBuffer(rgSortedQueue, rhi::PipelineStage::ComputeShader,
                               rhi::AccessFlags::ShaderWrite);
             },
-            [this, maxRays, frameSlot](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
+            [this, wfGroupsX, wfGroupsY, frameSlot](const graph::RenderGraphContext&,
+                                                    rhi::CommandList& cmd) {
                 ResolvePushConstants push{device_->getBufferDeviceAddress(wfSortParamsBuf_[frameSlot])};
                 cmd.bindComputePipeline(wfBucketScatterPipeline_);
                 cmd.pushConstants(push);
-                cmd.dispatch((maxRays + 63u) / 64u, 1u, 1u);
+                cmd.dispatch(wfGroupsX, wfGroupsY, 1u);
             });
 
         // 4. ReSTIR DI (Initial RIS + Spatio-Temporal Reuse)
@@ -4647,8 +4874,8 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
                 b.writeBuffer(rgGiCur, rhi::PipelineStage::ComputeShader,
                               rhi::AccessFlags::ShaderWrite);
             },
-            [this, cfg, sceneBufs, maxRays, frameSlot](const graph::RenderGraphContext&,
-                                                       rhi::CommandList& cmd) {
+            [this, cfg, sceneBufs, maxRays, wfGroupsX, wfGroupsY, sunIsNeeLight,
+             frameSlot](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
                 WavefrontTraceParamsGpu tp{};
                 tp.cameraAddr = sceneBufs.cameraAddr;
                 tp.sortedRayQueueAddr = device_->getBufferDeviceAddress(wfSortedRayQueueBuf_);
@@ -4663,14 +4890,16 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
                 tp.tlasIndex = rtScene_->tlasBindlessIndex();
                 tp.maxRays = maxRays;
                 tp.maxBounces = std::max(1u, cfg->maxBounces);
-                tp.flags = cfg->enableMultiScaleAtmosphere ? 1u : 0u;
+                tp.flags = (cfg->enableMultiScaleAtmosphere ? 1u : 0u) |
+                           (sunIsNeeLight ? 2u : 0u);
+                tp.dispatchStride = wfGroupsX * 64u;
                 tp.pathHookData = pathHookData_;
 
                 (void)device_->uploadBuffer(wfTraceParamsBuf_[frameSlot], &tp, sizeof(tp));
                 ResolvePushConstants push{device_->getBufferDeviceAddress(wfTraceParamsBuf_[frameSlot])};
                 cmd.bindComputePipeline(wfTracePipeline_);
                 cmd.pushConstants(push);
-                cmd.dispatch((maxRays + 63u) / 64u, 1u, 1u);
+                cmd.dispatch(wfGroupsX, wfGroupsY, 1u);
             });
 
         // 6. ReSTIR GI Spatio-Temporal Reuse + Final Radiance Combine
@@ -4770,6 +4999,12 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
         // paths. One parameter block per frame slot, shared by the three passes.
         const bool ptTemporal = cfg->enableRestirPtTemporal;
         const bool ptSpatial = cfg->enableRestirPtSpatial;
+        // The stored paths name their reconnection vertex by TLAS instance index. Once RtScene
+        // re-numbered its instances (one removed, a mesh that lost or gained its BLAS), an index
+        // of the previous frame names another instance: drop the reservoir history.
+        const u64 rtIndexVersion = rtScene_->instanceIndexVersion();
+        const bool ptHistValid = rtHistValid && rtIndexVersion == restirPtInstanceIndexVersion_;
+        restirPtInstanceIndexVersion_ = rtIndexVersion;
         RestirPtParamsGpu pp{};
         pp.cameraAddr = sceneBufs.cameraAddr;
         pp.materialsAddr = sceneBufs.materialsAddr;
@@ -4791,7 +5026,7 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
         pp.width = vp.width;
         pp.height = vp.height;
         pp.maxBounces = std::max(1u, cfg->maxBounces);
-        pp.flags = (cfg->enableMultiScaleAtmosphere ? 1u : 0u) | (rtHistValid ? 2u : 0u) |
+        pp.flags = (cfg->enableMultiScaleAtmosphere ? 1u : 0u) | (ptHistValid ? 2u : 0u) |
                    (ptTemporal ? 4u : 0u) | (ptSpatial ? 8u : 0u) |
                    (cfg->restirPtDuplicationCap ? 16u : 0u);
         pp.rtInstanceCount = rtScene_->stats().instanceCount;
@@ -4823,7 +5058,7 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
             [&](graph::PassBuilder& b) {
                 b.readBuffer(rgPtVertCur, rhi::PipelineStage::ComputeShader,
                              rhi::AccessFlags::ShaderRead);
-                if (rtHistValid && ptTemporal) {
+                if (ptHistValid && ptTemporal) {
                     b.readBuffer(rgPtVertPrev, rhi::PipelineStage::ComputeShader,
                                  rhi::AccessFlags::ShaderRead);
                     b.readBuffer(rgPtHistory, rhi::PipelineStage::ComputeShader,
@@ -5063,8 +5298,11 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
             dIn.outDenoisedHdr = rgHookOut;
             dIn.extent = vp;
             dIn.frameIndex = fc.camera->frameIndex();
-            dIn.resetHistory = !rtHistValid;
+            // The hook's own history is only continuous when this same hook ran in the previous
+            // frame (not after SVGF / no denoiser / a reconstruction hook / another hook)
+            dIn.resetHistory = !rtHistValid || denoiserHistoryHook_ != denoiserHook_;
             fc.usedDenoiserHook = true;
+            fc.denoiserHook = denoiserHook_;
             Status st = denoiserHook_->addDenoisePasses(rg, dIn);
             if (!st.isOk()) {
                 return st;
@@ -5108,7 +5346,8 @@ void Renderer::recordHybridLighting(FrameContext& fc) {
             b.writeStorageTexture(rgMotion);
         },
         [this, cfg, sceneBufs, vp, frameSlot, activeDdgi, ddgiVol, visH = fc.visOut.visBuffer,
-         rgHybridHdrOut, rgMotion](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+         rgHybridHdrOut, rgMotion, sunIsNeeLight = hasDirectionalLight(*fc.scene)](
+            const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
             HybridParamsGpu hp{};
             hp.cameraAddr = sceneBufs.cameraAddr;
             hp.meshesAddr = sceneBufs.meshesAddr;
@@ -5132,7 +5371,7 @@ void Renderer::recordHybridLighting(FrameContext& fc) {
             hp.width = vp.width;
             hp.height = vp.height;
             hp.flags = (cfg->enableMultiScaleAtmosphere ? 1u : 0u) |
-                       (cfg->enableVolumetricClouds ? 2u : 0u);
+                       (cfg->enableVolumetricClouds ? 2u : 0u) | (sunIsNeeLight ? 4u : 0u);
             hp.cloudCoverage = cfg->cloudCoverage;
 
             (void)device_->uploadBuffer(hybridParamsBuf_[frameSlot], &hp, sizeof(hp));
@@ -5395,7 +5634,8 @@ void Renderer::recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle&
             ResolvePushConstants push{device_->getBufferDeviceAddress(vsmParamsBuf_[frameSlot])};
             cmd.bindComputePipeline(vsmAllocPipeline_);
             cmd.pushConstants(push);
-            cmd.dispatch(256u / 64u, 1u, 1u);
+            // One invocation maps the 256 virtual pages: a deterministic allocation
+            cmd.dispatch(1u, 1u, 1u);
         });
 
     rg.addPass(
@@ -5767,6 +6007,7 @@ void Renderer::recordRasterLighting(FrameContext& fc) {
                 cmd.pushConstants(gpc);
                 cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
             });
+        fc.rgGtao = rgGtao;
     }
 
     // Clustered 3D Frustum Light Culling (16x9x24 grid on AsyncCompute, per-slot buffers)
@@ -5777,7 +6018,7 @@ void Renderer::recordRasterLighting(FrameContext& fc) {
     graph::RgBufferHandle rgClusterGrid{};
     graph::RgBufferHandle rgClusterIndices{};
     const f32 clusterNearZ = std::max(5.0f, fc.camera->nearPlane());
-    const f32 clusterFarZ = 20000.0f;
+    const f32 clusterFarZ = 20000.0f; // the last depth slice stays open beyond it
     const rhi::BufferHandle clusterGridBuf = clusterLightGridBuf_[frameSlot];
     const rhi::BufferHandle clusterIndicesBuf = clusterLightIndicesBuf_[frameSlot];
     if (useClusteredLights) {
@@ -6205,6 +6446,9 @@ void Renderer::recordScreenSpaceEffects(FrameContext& fc) {
                               rhi::TextureLayout::DepthStencilReadOnly);
                 b.readSampledTexture(visOut.hizPyramid, rhi::PipelineStage::ComputeShader);
                 b.readSampledTexture(rgHdrIn, rhi::PipelineStage::ComputeShader);
+                if (fc.rgGtao.valid()) {
+                    b.readSampledTexture(fc.rgGtao, rhi::PipelineStage::ComputeShader);
+                }
                 b.readBuffer(visOut.visibleClusters, rhi::PipelineStage::ComputeShader,
                              rhi::AccessFlags::ShaderRead);
                 b.writeStorageTexture(rgHdrSsr);
@@ -6236,6 +6480,8 @@ void Renderer::recordScreenSpaceEffects(FrameContext& fc) {
                 sp.maxRoughness = cfg->ssrMaxRoughness;
                 sp.maxDistance = cfg->ssrMaxDistance;
                 sp.thickness = cfg->ssrThickness;
+                // Uploaded by the visibility resolve / Forward+ pass recorded before this one
+                sp.resolveAddr = device_->getBufferDeviceAddress(resolveParamsBuf_[frameSlot]);
                 (void)device_->uploadBuffer(ssrParamsBuf_[frameSlot], &sp, sizeof(sp));
                 ResolvePushConstants push{device_->getBufferDeviceAddress(ssrParamsBuf_[frameSlot])};
                 cmd.bindComputePipeline(hizSsrPipeline_);
@@ -6276,6 +6522,18 @@ void Renderer::recordScreenSpaceEffects(FrameContext& fc) {
         const auto csmViewProj = fc.csmViewProj;
         const auto csmSplits = fc.csmSplits;
         const u32 smAtlasRes = shadowMapResolution_ * 2u;
+        // Density noise anchored to the world (VolumetricFog.slang, fogNoiseCoord): camera world
+        // position in noise space (0.12 per metre, Y-up axes), wrapped in double precision so
+        // that the float coordinates keep their precision far from the origin.
+        const auto fogNoiseOrigin = [&]() {
+            constexpr f64 kNoisePerUnit = 0.12 * 0.01;
+            constexpr f64 kNoiseWrap = 4096.0;
+            const cyskalyr::DVec3& w = fc.camera->worldPosition();
+            return std::array<f32, 3>{
+                static_cast<f32>(std::fmod(w.y * kNoisePerUnit, kNoiseWrap)),
+                static_cast<f32>(std::fmod(w.z * kNoisePerUnit, kNoiseWrap)),
+                static_cast<f32>(std::fmod(-w.x * kNoisePerUnit, kNoiseWrap))};
+        }();
 
         rg.addPass(
             "VolumetricFog_Inject", rhi::QueueType::Graphics,
@@ -6295,7 +6553,8 @@ void Renderer::recordScreenSpaceEffects(FrameContext& fc) {
                 b.writeStorageTexture(rgFroxelScatter);
             },
             [this, cfg, sceneBufs, csmViewProj, csmSplits, vp, frameSlot, smAtlasRes,
-             useRtFogShadows, useCsmFogShadows, useVsmFogShadows, fogBaseRel, rgCsmAtlas,
+             fogNoiseOrigin, useRtFogShadows, useCsmFogShadows, useVsmFogShadows, fogBaseRel,
+             rgCsmAtlas,
              rgVsmPool, rgFroxelScatter, rgFroxelAccum,
              depthH = visOut.depthBuffer, rgHdrIn,
              rgHdrFogged](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
@@ -6314,6 +6573,8 @@ void Renderer::recordScreenSpaceEffects(FrameContext& fc) {
                 fp.cascadeSplits = csmSplits;
                 fp.fogParams = {cfg->fogDensity, cfg->fogHeightFalloff, cfg->fogAnisotropy,
                                 fogBaseRel};
+                // Froxel range: 25 cm .. 120 m. Beyond it the composite pass continues the
+                // height fog analytically (VolumetricFog.slang, heightFogOpticalDepth).
                 fp.rangeParams = {25.0f, 12000.0f, static_cast<f32>(smAtlasRes), 0.0f};
                 fp.froxelW = kFroxelW;
                 fp.froxelH = kFroxelH;
@@ -6338,6 +6599,9 @@ void Renderer::recordScreenSpaceEffects(FrameContext& fc) {
                     useVsmFogShadows ? device_->getBufferDeviceAddress(vsmPageTableBuf_) : 0ull;
                 fp.vsmPhysicalPoolSampledIndex =
                     useVsmFogShadows ? info(rgVsmPool).bindlessSampledIndex : kInvalidBindlessIndex;
+                fp.noiseOrigin[0] = fogNoiseOrigin[0];
+                fp.noiseOrigin[1] = fogNoiseOrigin[1];
+                fp.noiseOrigin[2] = fogNoiseOrigin[2];
 
                 (void)device_->uploadBuffer(volumetricFogParamsBuf_[frameSlot], &fp, sizeof(fp));
                 ResolvePushConstants push{
@@ -6676,6 +6940,7 @@ Status Renderer::recordTemporalAndPost(FrameContext& fc) {
         rIn.frameSlot = fc.frameSlot;
         rIn.resetHistory = bb.frameParams.resetHistory;
         fc.usedReconstructionHook = true;
+        fc.reconstructionHook = reconstructionHook_;
         Status st = reconstructionHook_->addReconstructionPasses(rg, rIn);
         if (!st.isOk()) {
             return st;
@@ -6709,6 +6974,7 @@ Status Renderer::recordTemporalAndPost(FrameContext& fc) {
         uIn.resetHistory = !(upscalerHistoryValid_ && keyMatches);
         uIn.depthIsReversedZAttachment = !fc.rgLinearDepthForHooks.valid();
         fc.usedUpscalerHook = true;
+        fc.upscalerHook = upscalerHook_;
         Status st = upscalerHook_->addUpscalePasses(rg, uIn);
         if (!st.isOk()) {
             return st;
@@ -6822,7 +7088,7 @@ Status Renderer::recordTemporalAndPost(FrameContext& fc) {
             hp.height = postVp.height;
             hp.minLogLum = -8.0f;
             hp.invLogLumRange = 1.0f / 14.0f;
-            hp.adaptSpeed = 0.25f;
+            hp.adaptSpeed = autoExposureBlend(cfg->deltaTime);
             hp.exposureBias = cfg->exposureBias;
             return hp;
         };
@@ -6874,7 +7140,7 @@ Status Renderer::recordTemporalAndPost(FrameContext& fc) {
                     device_->textureInfo(ctx.texture(rgHdrIn)).value().bindlessSampledIndex;
                 epc.width = postVp.width;
                 epc.height = postVp.height;
-                epc.adaptSpeed = 0.25f;
+                epc.adaptSpeed = autoExposureBlend(cfg->deltaTime);
                 epc.exposureBias = cfg->exposureBias;
                 cmd.bindComputePipeline(autoExposurePipeline_);
                 cmd.pushConstants(epc);
@@ -7200,19 +7466,21 @@ void Renderer::commitFrame(FrameContext& fc) {
     taaHistoryValid_ = fc.taaWritten;
     taaHistoryMode_ = fc.effectiveMode;
     upscalerHistoryValid_ = fc.upscalerWritten;
-    upscalerHistoryHook_ = upscalerHook_;
+    upscalerHistoryHook_ = fc.upscalerHook; // the hook that wrote it (nullptr: none ran)
+    denoiserHistoryHook_ = fc.denoiserHook;
     upscalerHistoryMode_ = fc.effectiveMode;
     upscalerHistoryRenderExtent_ = fc.vp;
     upscalerHistoryDisplayExtent_ = fc.displayVp;
     // Frame data / reconstruction history (FrameParameters::resetHistory of the next frame)
     reconHistoryValid_ = fc.visibilityRecorded && fc.rgHdrRaw.valid() &&
                          (reconstructionHook_ == nullptr || fc.reconWritten);
-    reconHistoryHook_ = reconstructionHook_;
+    reconHistoryHook_ = fc.usedReconstructionHook ? fc.reconstructionHook : reconstructionHook_;
     reconHistoryMode_ = fc.effectiveMode;
     reconHistoryRenderExtent_ = fc.blackboard.frameParams.renderExtent;
     reconHistoryDisplayExtent_ = fc.displayVp;
     if (fc.ddgiWritten) {
         ddgiHistoryValid_ = true;
+        ddgiHistoryVolume_ = fc.ddgiVolumeKey;
     }
     if (fc.rtPtWritten) {
         rtPtHistoryValid_ = true;
@@ -7239,13 +7507,16 @@ void Renderer::commitFrame(FrameContext& fc) {
     } else {
         visPipeline_.invalidateHizHistory(); // pyramid not refreshed: stale for culling
     }
-    if (fc.usedDenoiserHook && denoiserHook_ != nullptr) {
+    // Only the hook that recorded the passes is notified, and only while it is still set (a
+    // hook replaced during the frame may already be gone)
+    if (fc.usedDenoiserHook && denoiserHook_ != nullptr && denoiserHook_ == fc.denoiserHook) {
         denoiserHook_->onFrameCommitted();
     }
-    if (fc.usedUpscalerHook && upscalerHook_ != nullptr) {
+    if (fc.usedUpscalerHook && upscalerHook_ != nullptr && upscalerHook_ == fc.upscalerHook) {
         upscalerHook_->onFrameCommitted();
     }
-    if (fc.usedReconstructionHook && reconstructionHook_ != nullptr) {
+    if (fc.usedReconstructionHook && reconstructionHook_ != nullptr &&
+        reconstructionHook_ == fc.reconstructionHook) {
         reconstructionHook_->onFrameCommitted();
     }
     notifyExtensionsFrameEnd(fc.frameSlot, true);
@@ -7254,13 +7525,14 @@ void Renderer::commitFrame(FrameContext& fc) {
 
 void Renderer::discardFrame(FrameContext& fc, bool executionAttempted) {
     visPipeline_.discardFrame();
-    if (fc.usedDenoiserHook && denoiserHook_ != nullptr) {
+    if (fc.usedDenoiserHook && denoiserHook_ != nullptr && denoiserHook_ == fc.denoiserHook) {
         denoiserHook_->onFrameDiscarded();
     }
-    if (fc.usedUpscalerHook && upscalerHook_ != nullptr) {
+    if (fc.usedUpscalerHook && upscalerHook_ != nullptr && upscalerHook_ == fc.upscalerHook) {
         upscalerHook_->onFrameDiscarded();
     }
-    if (fc.usedReconstructionHook && reconstructionHook_ != nullptr) {
+    if (fc.usedReconstructionHook && reconstructionHook_ != nullptr &&
+        reconstructionHook_ == fc.reconstructionHook) {
         reconstructionHook_->onFrameDiscarded();
     }
     notifyExtensionsFrameEnd(fc.frameSlot, false);
@@ -7268,6 +7540,7 @@ void Renderer::discardFrame(FrameContext& fc, bool executionAttempted) {
         // Work may have been (partially) submitted: persistent histories can be half written
         taaHistoryValid_ = false;
         upscalerHistoryValid_ = false;
+        denoiserHistoryHook_ = nullptr;
         reconHistoryValid_ = false;
         rtPtHistoryValid_ = false;
         svgfHistoryValid_ = false;
@@ -7300,7 +7573,8 @@ void Renderer::recordStereoForward(FrameContext& fc, Extent2D eyeExtent, bool fo
     // Cascades and local shadow matrices are camera-relative to the reference eye, the frame
     // of every shaded position
     fc.useVsm = false;
-    computeCsmCascades(*fc.scene, fc.csmViewProj, fc.csmSplits);
+    computeCsmCascades(*fc.scene, *fc.camera, shadowMapResolution_, fc.csmViewProj,
+                       fc.csmSplits);
     fc.localShadowCount = (cfg->enableShadows && cfg->enableLocalShadows)
                               ? computeLocalShadowMatrices(*fc.scene, *fc.camera,
                                                            fc.localShadowViewProj)
@@ -7536,10 +7810,33 @@ Status Renderer::renderStereoFrame(scene::GpuScene& scene, scene::Camera& leftEy
         return Status::error(StatusCode::UnsupportedFeature,
                              "VK_KHR_multiview stereo pipeline is unavailable on this GPU");
     }
+    if (target.eyeExtent.width == 0u || target.eyeExtent.height == 0u) {
+        // Same early exit as renderFrame(): nothing is synchronized or recorded
+        return Status::error(StatusCode::InvalidArgument,
+                             "Cannot renderStereoFrame: the eye extent is zero");
+    }
     if (device_->isDeviceLost()) {
         return Status::error(StatusCode::DeviceLost, "Cannot render: Vulkan device is lost");
     }
+    {
+        std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
+        // Error of an extension registration deferred by the previous frame (mono or stereo)
+        if (!deferredExtensionError_.isOk()) {
+            Status err = deferredExtensionError_;
+            deferredExtensionError_ = Status::ok();
+            return err;
+        }
+        // Set before the frame slots are touched (see renderFrame())
+        frameInProgress_ = true;
+    }
+    struct InProgressScope {
+        Renderer& self;
+        ~InProgressScope() {
+            self.endFrameInProgress();
+        }
+    } inProgress{*this};
     device_->collectGarbage();
+    lastFrameGraphStats_ = {};
 
     FrameContext fc{};
     fc.scene = &scene;
@@ -7580,6 +7877,19 @@ Status Renderer::renderStereoFrame(scene::GpuScene& scene, scene::Camera& leftEy
         rightEye = rightBackup;
         return st;
     }
+    // The scene (previous transforms) and the frame counter advance without any of the mono
+    // histories being written: they no longer describe the previous frame. The world-space
+    // DDGI probes and the offline accumulation (own key) are not concerned.
+    taaHistoryValid_ = false;
+    upscalerHistoryValid_ = false;
+    denoiserHistoryHook_ = nullptr;
+    reconHistoryValid_ = false;
+    rtPtHistoryValid_ = false;
+    svgfHistoryValid_ = false;
+    finalNoUiPrevValid_ = false; // a stereo frame has no FinalWithoutUi image
+    ptAccumKey_.valid = false;   // like any frame that is not PathTraceOffline
+    visPipeline_.invalidateHizHistory();
+    tlasSyncedLastFrame_ = false; // RtScene is never synchronized by a stereo frame
     fc.sceneBufs = scene.gpuBuffers();
     const auto sceneBufs = fc.sceneBufs;
 
@@ -7598,25 +7908,18 @@ Status Renderer::renderStereoFrame(scene::GpuScene& scene, scene::Camera& leftEy
                 left = leftB;
                 right = rightB;
             }
-            std::lock_guard<std::recursive_mutex> lock(self.extensionsMutex_);
-            self.frameInProgress_ = false;
-            Status extSt = self.applyPendingExtensionOps();
-            if (!extSt.isOk() && self.deferredExtensionError_.isOk()) {
-                self.deferredExtensionError_ = extSt;
-            }
         }
     } scope{*this, fc, leftEye, rightEye, leftBackup, rightBackup};
-    {
-        std::lock_guard<std::recursive_mutex> lock(extensionsMutex_);
-        frameInProgress_ = true;
-    }
 
     // Upload both eyes' GpuCameraData into stereoCamerasBuf_[frameSlot]
     std::array<scene::GpuCameraData, 2> eyeCams = {
         leftEye.buildGpuData(1u),
         rightEye.buildGpuData(1u),
     };
-    (void)device_->uploadBuffer(stereoCamerasBuf_[frameSlot], eyeCams.data(), sizeof(eyeCams));
+    st = device_->uploadBuffer(stereoCamerasBuf_[frameSlot], eyeCams.data(), sizeof(eyeCams));
+    if (!st.isOk()) {
+        return st; // every pass of the frame reads these cameras
+    }
 
     // Exact LWC double-precision offset from reference (left) eye to each eye
     const cyskalyr::Vec3 rightShift =
@@ -7681,10 +7984,8 @@ Status Renderer::renderStereoFrame(scene::GpuScene& scene, scene::Camera& leftEy
     bb.scene = &scene;
     bb.rtScene = rtScene_.get();
     bb.settings = &fc.settings;
-    if (rtScene_ != nullptr && rtScene_->isReady()) {
-        bb.tlasHandle = rtScene_->tlasHandle();
-        bb.tlasBindlessIndex = rtScene_->tlasBindlessIndex();
-    }
+    // No TLAS: stereo frames do not synchronize RtScene, a TLAS left by an earlier renderFrame()
+    // would not match this frame's scene
 
     for (RenderStage stage :
          {RenderStage::FrameUpload, RenderStage::PreRayTrace, RenderStage::PreCullCompute}) {
@@ -7853,7 +8154,6 @@ Status Renderer::renderStereoFrame(scene::GpuScene& scene, scene::Camera& leftEy
         return st;
     }
     notifyExtensionsFrameEnd(frameSlot, true);
-    finalNoUiPrevValid_ = false; // a stereo frame has no FinalWithoutUi image
     scope.committed = true;
     ++frameCounter_;
     return Status::ok();

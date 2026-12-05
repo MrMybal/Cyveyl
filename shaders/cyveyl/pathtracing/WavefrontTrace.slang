@@ -29,8 +29,9 @@ struct WavefrontTraceParams {
     uint tlasIndex;
     uint maxRays;
     uint maxBounces;
-    uint flags; // bit0=multiScaleAtmosphere
-    uint pad0;
+    uint flags; // bit0=multiScaleAtmosphere, bit1=the light list holds a directional light (the
+                // sun is sampled by NEE: BSDF rays must not add the sky's sun disk again)
+    uint dispatchStride; // rays per dispatch row (= X groups * 64): rayIndex = y * stride + x
 #if defined(CYVEYL_PATH_HOOKS)
     uint64_t pathHookData; // Renderer::setPathHookData()
 #else
@@ -60,11 +61,13 @@ ConstantBuffer<WavefrontTracePush> pc;
 void csWavefrontTrace(uint3 tid : SV_DispatchThreadID) {
     WavefrontTraceParams p = pc.params[0];
     uint rayCount = min(p.queueCounter[0], p.maxRays);
-    if (tid.x >= rayCount) {
+    // 2D dispatch: the X group count stays below maxComputeWorkGroupCount[0] at any resolution
+    uint rayIdx = tid.y * p.dispatchStride + tid.x;
+    if (rayIdx >= rayCount) {
         return;
     }
 
-    GpuRayQueueItem item = p.sortedRayQueue[tid.x];
+    GpuRayQueueItem item = p.sortedRayQueue[rayIdx];
     uint pixelIdx = asuint(item.dirAndPixel.w);
     uint rayFlags = asuint(item.metaAndRng.y);
     if ((rayFlags & kRayFlagNull) != 0u) {
@@ -75,7 +78,7 @@ void csWavefrontTrace(uint3 tid : SV_DispatchThreadID) {
     GpuSkyParams sky = p.sky[0];
     RngState rng = RngState(asuint(item.metaAndRng.w));
     bool multiScale = (p.flags & 1u) != 0u;
-    bool sunIsNeeLight = (p.lightCount > 0u) && (lightType(p.lights[0]) == kLightDirectional);
+    bool sunIsNeeLight = (p.flags & 2u) != 0u; // any directional light, whatever its index
 
     float3 rayOrigin = item.originAndTMin.xyz;
     bool inMedium = (rayFlags & kRayFlagInMedium) != 0u;
@@ -137,8 +140,9 @@ void csWavefrontTrace(uint3 tid : SV_DispatchThreadID) {
 #endif
 
     for (uint b = 0u; b < bounces; ++b) {
-        ResolvedSurfaceMaterial rm = resolveMaterialTextures(
-            p.materials[hit.materialIndex], hit.uv, hit.normal, hit.tangent, hit.bitangent, 1.0);
+        ResolvedSurfaceMaterial rm = resolveMaterialTexturesForView(
+            p.materials[hit.materialIndex], hit.uv, hit.normal, hit.tangent, hit.bitangent, 1.0,
+            -curDir);
         GpuMaterial mat = rm.mat;
 #if defined(CYVEYL_PATH_HOOKS)
         hctx.seed = pcgHash(pixelIdx * 9781u + hctx.frameIndex * 6271u + b * 26699u + 7u);

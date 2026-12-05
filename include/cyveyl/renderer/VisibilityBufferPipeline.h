@@ -16,13 +16,28 @@ namespace cyveyl::renderer {
 
 struct VisibilityBufferSettings {
     bool enableFrustumCull = true;
-    bool enableNormalConeCull = true;
+    // Removes the meshlets whose triangles all face away from the camera. The rasterizer does NOT
+    // cull back faces (every pipeline uses CullMode::None, there is no per-material double-sided
+    // flag), so this is only correct when every mesh is closed: an open or single-walled mesh
+    // (foliage, cloth, a plane) seen from behind loses whole meshlets. Off by default.
+    bool enableNormalConeCull = false;
     bool enableHizOcclusionCull = true;
     bool preferMeshShaders = true; // Automatically falls back to Compute/Indirect if unsupported
+    // Capacity of the visible-cluster list (initialize() only), at most
+    // VisibilityBufferPipeline::kMaxClusterCapacity. Every cluster task is culled whatever their
+    // number; visible clusters beyond the capacity are dropped and counted
+    // (ClusterCullStats::droppedClusters).
     u32 maxClusters = 262144u;
+    // initialize() only, 0 = device limit. Lower bounds on the group count of one culling dispatch
+    // (maxComputeWorkGroupCount[0]) and on the width of the mesh-task dispatch grid
+    // (maxMeshWorkGroupCount[0]): they let tests exercise the paths taken on smaller devices.
+    u32 maxCullDispatchGroups = 0u;
+    u32 maxMeshTaskGroupsX = 0u;
     u32 passMode = 0u; // 0 = all geometry, 1 = opaque only, 2 = translucent/transmissive only
     bool enableAsyncComputeHiz = false; // Set true when executing via RenderGraph::executeMultiQueue
-    bool enableTwoPassHizCulling = false; // Exact intra-frame 2-pass Hi-Z re-test of occluded clusters
+    // Exact intra-frame 2-pass Hi-Z re-test of the occluded cluster tasks. Massive-instancing
+    // batches are not re-tested: they keep the one-frame latency of the previous-frame pyramid.
+    bool enableTwoPassHizCulling = false;
     graph::RgTextureHandle preImportedHiz{}; // Optional pre-imported Hi-Z handle (shared with PreCullCompute extensions)
     // Frame-in-flight slot (0..kMaxFrameSlots-1) selecting the CPU-written per-slot parameter
     // buffers (two-pass culling params) so recording frame N+1 never overwrites frame N's data.
@@ -73,6 +88,11 @@ struct MassiveInstancingStats {
     u32 hizCulled = 0u;
 };
 
+struct ClusterCullStats {
+    u32 visibleClusters = 0u; // clusters drawn (never above the maxClusters capacity)
+    u32 droppedClusters = 0u; // visible clusters that did not fit in the capacity (not drawn)
+};
+
 struct TwoPassCullStats {
     u32 pass1Visible = 0u;
     u32 pass1OccludedCandidates = 0u;
@@ -107,6 +127,8 @@ public:
                                                                     Extent2D viewport);
 
     static constexpr u32 kMaxFrameSlots = 3u;
+    // The visibility id packs the cluster index on 24 bits (+ 1, 0 being the sky).
+    static constexpr u32 kMaxClusterCapacity = (1u << 24u) - 1u;
 
     // Adds ClusterCull + VisibilityBuffer (Mesh Shader or Indirect fallback) + Hi-Z Build passes
     // into the provided RenderGraph. Equivalent to addCullAndRasterPasses() followed by
@@ -130,8 +152,9 @@ public:
                                            const VisibilityBufferSettings& settings,
                                            VisibilityPassOutputs& out);
 
-    // Copies the GPU-side telemetry counters (massive instancing + two-pass stats) of this frame
-    // into the host-visible readback buffer of `frameSlot` (must be added after addPasses()).
+    // Copies the GPU-side telemetry counters (massive instancing, two-pass and visible-cluster
+    // stats) of this frame into the host-visible readback buffer of `frameSlot` (must be added
+    // after addPasses()). Logs once when the previous frame of that slot dropped visible clusters.
     void addTelemetryReadbackPass(graph::RenderGraph& rg, const VisibilityPassOutputs& out,
                                   u32 frameSlot);
 
@@ -182,7 +205,14 @@ public:
         return readTwoPassCullStats(lastReadbackSlot_);
     }
 
-    // Exposes persistent buffers for tests/readback (visibleClusterCount, visibleClusters, Hi-Z)
+    // Reads back the visible / dropped cluster counters (same contract as above).
+    [[nodiscard]] ClusterCullStats readClusterCullStats(u32 frameSlot) const;
+    [[nodiscard]] ClusterCullStats readClusterCullStats() const {
+        return readClusterCullStats(lastReadbackSlot_);
+    }
+
+    // Exposes persistent buffers for tests/readback (visibleClusterCount, visibleClusters, Hi-Z).
+    // visibleCountBuffer(): [0] = visible clusters (at most maxClusters()), [1] = dropped clusters.
     [[nodiscard]] rhi::BufferHandle visibleCountBuffer() const noexcept {
         return visibleCountBuf_;
     }
@@ -194,6 +224,10 @@ public:
     }
     [[nodiscard]] u32 maxClusters() const noexcept {
         return maxClusters_;
+    }
+    // Width of the mesh-task dispatch grid (maxClusters() when one row is enough).
+    [[nodiscard]] u32 meshTaskGridWidth() const noexcept {
+        return meshGridWidth_;
     }
     [[nodiscard]] rhi::TextureHandle hizTexture() const noexcept {
         return hizTex_;
@@ -207,6 +241,7 @@ public:
 
 private:
     [[nodiscard]] Status ensureHizTexture(Extent2D viewport);
+    [[nodiscard]] Status ensureOccludedCapacity(u32 taskCount);
 
     rhi::Device* device_ = nullptr;
     rhi::PipelineHandle cullPipeline_{};
@@ -236,7 +271,8 @@ private:
     rhi::BufferHandle pass2StatsBuf_{};
     std::array<rhi::BufferHandle, kMaxFrameSlots> twoPassParamsPass1Buf_{};
     std::array<rhi::BufferHandle, kMaxFrameSlots> twoPassParamsPass2Buf_{};
-    // Host-visible per-slot telemetry readback: [0..3] massive instancing, [4..7] two-pass stats
+    // Host-visible per-slot telemetry readback: [0..3] massive instancing, [4..7] two-pass stats,
+    // [8] visible clusters, [9] dropped clusters
     std::array<rhi::BufferHandle, kMaxFrameSlots> telemetryReadbackBuf_{};
     u32 lastReadbackSlot_ = 0u;
     std::vector<u32> massiveBatchCounts_;
@@ -247,6 +283,10 @@ private:
     bool hizHistoryValid_ = false;
     bool hizPendingValid_ = false;
     u32 maxClusters_ = 262144u;
+    u32 occludedCapacity_ = 262144u; // entries of occludedTasksBuf_ (grown to the task count)
+    u32 maxCullGroups_ = 65535u;     // group count bound of one culling dispatch
+    u32 meshGridWidth_ = 262144u;    // columns of the mesh-task dispatch grid
+    bool overflowLogged_ = false;
 };
 
 } // namespace cyveyl::renderer

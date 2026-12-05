@@ -14,7 +14,9 @@
 
 #include <filesystem>
 #include <memory>
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace cyveyl::scene {
@@ -29,11 +31,15 @@ struct StreamingStats {
     u32 totalLoads = 0u;
     u32 totalEvictions = 0u;
     u32 asyncWorkerLoads = 0u;
-    u32 inFlightDecodeJobs = 0u;
+    u32 inFlightDecodeJobs = 0u; // pages requested and not yet decoded (queued or decoding)
     u32 inFlightGpuTransfers = 0u;
     u64 transferQueueSubmissions = 0ull;
     u64 stagingRingUploadedBytes = 0ull;
     bool rootPagePinned = true;
+    // Page loads that failed (I/O or decoding), since the mesh was registered. A failing page is
+    // logged once and asked again only after a delay that doubles with every failure.
+    u32 failedPageLoads = 0u;
+    u32 pagesInBackoff = 0u; // failed pages still waiting for their next attempt
 };
 
 // Manages virtualized Cyprisme DAG streaming under a strict VRAM byte budget
@@ -62,6 +68,7 @@ public:
 
     // Registers a memory-backed `.cyprisme` asset for strict-budget page streaming.
     // Starts its background cyprisme::AsyncPageLoader decoding (see setPageExecutor).
+    // Registering a mesh again replaces its previous registration (which is released).
     [[nodiscard]] Status registerStreamedMesh(GpuScene& scene, MeshHandle mesh,
                                               cyprisme::CyprismeAsset initialAsset,
                                               std::vector<u8> serializedCyprismeBytes,
@@ -74,13 +81,29 @@ public:
                                                       const std::filesystem::path& cyprismeFilePath,
                                                       const cyprisme::PageStreamerConfig& config);
 
+    // Ends the streaming of `mesh`: stops its page decoding and releases its GPU buffers (GPU-safe).
+    // The mesh keeps the pages it has. Call it before the mesh leaves the scene
+    // (GpuScene::rollbackTo / clear); unknown handles are ignored.
+    void unregisterStreamedMesh(MeshHandle mesh);
+
     // Frame streaming update with synchronous page I/O (CPU PageStreamer + DAG cut). Pages come from
     // the in-memory bytes, the mapped file, or the registered I/O backend (file-registered meshes).
     // GPU work is never waited on: the DagCutGpu.slang validation dispatch is polled (its
     // gpuSelectedGroups statistic is one dispatch late) and the mesh upload is swapped in by
     // GpuScene::pollAsyncMeshUploads() once the Transfer queue finished it.
+    // A page that fails to load is reported by the returned status (and StreamingStats), but the
+    // pages that did load or were evicted are still uploaded and the cut re-selected.
+    // This overload takes an instance that is neither rotated nor scaled.
     [[nodiscard]] Status updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
                                              const cyskalyr::DVec3& instanceWorldPos,
+                                             const Camera& camera, u64 frameIndex,
+                                             f32 maxErrorPixels = 1.5f);
+    // Same with the instance's full transform: the DAG cut is selected from the camera position
+    // in the mesh's own space (a non-uniform scale is handled conservatively, towards more detail).
+    [[nodiscard]] Status updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
+                                             const cyskalyr::DVec3& instanceWorldPos,
+                                             const cyskalyr::Quat& instanceRotation,
+                                             const cyskalyr::Vec3& instanceScale,
                                              const Camera& camera, u64 frameIndex,
                                              f32 maxErrorPixels = 1.5f);
 
@@ -90,15 +113,28 @@ public:
                                                   const cyskalyr::DVec3& instanceWorldPos,
                                                   const Camera& camera, u64 frameIndex,
                                                   f32 maxErrorPixels = 1.5f);
+    // Same with the instance's full transform (see updateMeshStreaming).
+    [[nodiscard]] Status updateMeshStreamingAsync(GpuScene& scene, MeshHandle mesh,
+                                                  const cyskalyr::DVec3& instanceWorldPos,
+                                                  const cyskalyr::Quat& instanceRotation,
+                                                  const cyskalyr::Vec3& instanceScale,
+                                                  const Camera& camera, u64 frameIndex,
+                                                  f32 maxErrorPixels = 1.5f);
 
-    // Optional synchronization helper (for tests/loading screens) that drains queued async page
-    // decodes and pending Transfer queue uploads without calling vkDeviceWaitIdle().
+    // Optional synchronization helper (for tests/loading screens) that drains async page decodes
+    // (queued and already decoding) and pending Transfer queue uploads without calling
+    // vkDeviceWaitIdle().
     [[nodiscard]] Status waitForAsyncStreamingIdle(GpuScene& scene, MeshHandle mesh, u64 frameIndex,
                                                    u32 maxWaitMs = 2000u);
 
     [[nodiscard]] StreamingStats stats(MeshHandle mesh) const noexcept;
 
 private:
+    struct PageFailure {
+        u32 failures = 0u;
+        u64 retryFrame = 0ull; // first frame the page may be requested again
+    };
+
     struct StreamedEntry {
         MeshHandle mesh{};
         cyprisme::CyprismeAsset asset;
@@ -107,6 +143,12 @@ private:
         cyprisme::AsyncPageLoader asyncLoader;
         cyprisme::PageStreamer streamer;
         cyprisme::DagSelectionScratch scratch;
+        // Pages handed to asyncLoader that neither completed nor were cancelled: queued AND being
+        // decoded (AsyncPageLoader::pendingCount() only counts the queue).
+        std::unordered_set<u32> pagesInFlight;
+        std::unordered_map<u32, PageFailure> failedPages;
+        // entry.asset changed and GpuScene has not taken it yet (upload to do or to retry)
+        bool gpuUploadPending = false;
         rhi::BufferHandle dagGroupsBuf{};
         rhi::BufferHandle residentMaskBuf{};
         rhi::BufferHandle outGroupsBuf{};
@@ -124,9 +166,25 @@ private:
     const StreamedEntry* findEntry(MeshHandle mesh) const noexcept;
     // Reads back the DagCutGpu result once its dispatch completed (non-blocking).
     void pollGpuDagCut(const StreamedEntry& entry) const noexcept;
-    // Executes `plan` with synchronous page I/O from whichever page source the entry has.
+    // Executes `plan` with synchronous page I/O from whichever page source the entry has. Every
+    // page is tried: the status is the first failure, `outLoaded` the pages installed.
     [[nodiscard]] Status applyPlanSync(StreamedEntry& entry, const cyprisme::StreamPlan& plan,
-                                       u64 frameIndex);
+                                       u64 frameIndex, u32& outLoaded);
+    // Drains the loader's completions: installs the decoded pages, records the failed ones.
+    // Returns the pages installed; `outstanding` (optional) loses every completed page and
+    // `firstError` (optional) receives the first failure.
+    u32 installCompletions(StreamedEntry& entry, u64 frameIndex,
+                           std::unordered_set<u32>* outstanding = nullptr,
+                           std::string* firstError = nullptr);
+    void notePageFailure(StreamedEntry& entry, u32 pageIndex, const std::string& why,
+                         u64 frameIndex);
+    // Removes the pages of `pages` that failed and are not due for another attempt yet.
+    static void dropPagesInBackoff(const StreamedEntry& entry, std::vector<u32>& pages,
+                                   u64 frameIndex);
+    void refreshStats(const StreamedEntry& entry, const GpuScene& scene, u64 frameIndex) const;
+    // Stops the decoding of `entry` and retires its GPU buffers.
+    void releaseEntry(StreamedEntry& entry);
+    void removeEntryOfMeshIndex(u32 meshIndex);
 
     void startPageDecoding(StreamedEntry& entry);
 

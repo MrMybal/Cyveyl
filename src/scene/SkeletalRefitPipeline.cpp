@@ -16,11 +16,11 @@ struct SkinningParamsGpu {
     u64 boneMatricesAddr = 0ull;
     u64 outDeformedPositionsAddr = 0ull;
     u64 outDeformedNormalsAddr = 0ull;
+    u64 outDeformedTangentsAddr = 0ull;
     u32 vertexCount = 0u;
     u32 boneCount = 0u;
-    u32 pad0 = 0u;
-    u32 pad1 = 0u;
 };
+static_assert(sizeof(SkinningParamsGpu) == 56, "SkinningParams (SkinningAndRefit.slang)");
 
 struct RefitBoundsParamsGpu {
     u64 meshletsAddr = 0ull;
@@ -91,6 +91,7 @@ void SkeletalRefitPipeline::retireEntryBuffers(SkinnedEntry& e) {
         retire(s.boneMatricesBuf);
         retire(s.deformedPositionsBuf);
         retire(s.deformedNormalsBuf);
+        retire(s.deformedTangentsBuf);
         retire(s.meshletsBuf);
         retire(s.refittedBoundsBuf);
         retire(s.skinParamsBuf);
@@ -203,7 +204,13 @@ Status SkeletalRefitPipeline::registerSkinnedMesh(const GpuScene& scene, MeshHan
     Status st = makeBuf(sizeof(GpuMeshHeader), rhi::BufferUsage::None, rhi::MemoryUsage::CpuToGpu,
                         "Cyveyl.SkinBindHeader", e.bindMeshHeaderBuf);
     if (!st.isOk()) return fail(st);
-    st = device_->uploadBuffer(e.bindMeshHeaderBuf, header, sizeof(GpuMeshHeader));
+    // The skinning input is the REST pose: csSkinVertices must decode the rest-pose normals and
+    // tangents, never deformed streams.
+    GpuMeshHeader bindHeader = *header;
+    bindHeader.deformedNormalsAddr = 0ull;
+    bindHeader.deformedTangentsAddr = 0ull;
+    bindHeader.prevPositionsAddr = 0ull;
+    st = device_->uploadBuffer(e.bindMeshHeaderBuf, &bindHeader, sizeof(GpuMeshHeader));
     if (!st.isOk()) return fail(st);
 
     st = makeBuf(allWeights.size() * sizeof(cyprisme::gpu::GpuSkinWeights), rhi::BufferUsage::None,
@@ -227,6 +234,10 @@ Status SkeletalRefitPipeline::registerSkinnedMesh(const GpuScene& scene, MeshHan
         st = makeBuf(static_cast<u64>(e.vertexCount) * sizeof(cyskalyr::Vec4),
                      rhi::BufferUsage::None, rhi::MemoryUsage::GpuOnly, "Cyveyl.DeformedNormals",
                      slot.deformedNormalsBuf);
+        if (!st.isOk()) return fail(st);
+        st = makeBuf(static_cast<u64>(e.vertexCount) * sizeof(u32), rhi::BufferUsage::None,
+                     rhi::MemoryUsage::GpuOnly, "Cyveyl.DeformedTangents",
+                     slot.deformedTangentsBuf);
         if (!st.isOk()) return fail(st);
         st = makeBuf(meshletBytes, rhi::BufferUsage::None, rhi::MemoryUsage::GpuOnly,
                      "Cyveyl.SkinnedMeshlets", slot.meshletsBuf);
@@ -271,12 +282,15 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
         return Status::error(StatusCode::NotFound, "Skinned mesh not registered");
     }
 
-    // The previously bound slot stops being used by new frames now: every frame that read it was
-    // submitted at or before the current timeline values.
-    if (entry->latestSlot != kInvalidIndex) {
-        auto& prev = entry->slots[entry->latestSlot];
-        prev.lastUseGraphicsTimeline = device_->queueTimelineValue(rhi::QueueType::Graphics);
-        prev.lastUseComputeTimeline = device_->queueTimelineValue(rhi::QueueType::AsyncCompute);
+    // After this evaluation the latest slot becomes the previous deformation (still read by the
+    // frames recorded next, as previous positions) and the slot that was the previous one is no
+    // longer bound: every frame that read it was submitted at or before the current timeline
+    // values.
+    if (entry->prevSlot != kInvalidIndex && entry->prevSlot != entry->latestSlot) {
+        auto& released = entry->slots[entry->prevSlot];
+        released.lastUseGraphicsTimeline = device_->queueTimelineValue(rhi::QueueType::Graphics);
+        released.lastUseComputeTimeline =
+            device_->queueTimelineValue(rhi::QueueType::AsyncCompute);
     }
 
     const u32 slotIdx = entry->nextSlot;
@@ -284,8 +298,10 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
     DeformSlot& slot = entry->slots[slotIdx];
 
     // Host-written parameter buffers of this slot may only be rewritten once the frames that last
-    // used the slot completed. With kDeformSlots = frames-in-flight + 1 this is already true in the
-    // steady state (non-blocking check); it only waits when the caller runs further ahead.
+    // used the slot completed. The ring never hands out the current or the previous slot (distinct
+    // neighbours of slotIdx), and with kDeformSlots = frames-in-flight + 2 the released slot is
+    // already complete in the steady state (non-blocking check); it only waits when the caller
+    // runs further ahead.
     const std::array<std::pair<rhi::QueueType, u64>, 4> prevUses = {{
         {rhi::QueueType::Graphics, slot.lastUseGraphicsTimeline},
         {rhi::QueueType::AsyncCompute, slot.lastUseComputeTimeline},
@@ -313,6 +329,7 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
     sp.boneMatricesAddr = device_->getBufferDeviceAddress(slot.boneMatricesBuf);
     sp.outDeformedPositionsAddr = device_->getBufferDeviceAddress(slot.deformedPositionsBuf);
     sp.outDeformedNormalsAddr = device_->getBufferDeviceAddress(slot.deformedNormalsBuf);
+    sp.outDeformedTangentsAddr = device_->getBufferDeviceAddress(slot.deformedTangentsBuf);
     sp.vertexCount = entry->vertexCount;
     sp.boneCount = boneCount;
     Status pst = device_->uploadBuffer(slot.skinParamsBuf, &sp, sizeof(sp));
@@ -331,6 +348,7 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
     rhi::BufferDesc dummy{};
     const auto rgDefPos = rg.importBuffer("DeformedPos", slot.deformedPositionsBuf, dummy);
     const auto rgDefNorm = rg.importBuffer("DeformedNorm", slot.deformedNormalsBuf, dummy);
+    const auto rgDefTan = rg.importBuffer("DeformedTan", slot.deformedTangentsBuf, dummy);
     const auto rgMeshlets = rg.importBuffer("SkinnedMeshlets", slot.meshletsBuf, dummy);
     const auto rgBounds = rg.importBuffer("RefittedBounds", slot.refittedBoundsBuf, dummy);
 
@@ -348,6 +366,8 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
             b.writeBuffer(rgDefPos, rhi::PipelineStage::ComputeShader,
                           rhi::AccessFlags::ShaderWrite);
             b.writeBuffer(rgDefNorm, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+            b.writeBuffer(rgDefTan, rhi::PipelineStage::ComputeShader,
                           rhi::AccessFlags::ShaderWrite);
         },
         [this, vertexCount, skinParamsAddr](const graph::RenderGraphContext&,
@@ -391,11 +411,20 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
         receipt.transients.release(*device_);
         if (!st.isOk()) return st;
     }
+    // The previous evaluation's positions feed the motion vectors of the skeletal deformation
+    // (none on the first evaluation: zero deformation motion).
+    const u32 prevSlotIdx = entry->latestSlot;
+    entry->prevSlot = prevSlotIdx;
     entry->latestSlot = slotIdx;
+    const rhi::BufferHandle prevPositions = (prevSlotIdx != kInvalidIndex)
+                                                ? entry->slots[prevSlotIdx].deformedPositionsBuf
+                                                : rhi::BufferHandle{};
 
-    // Redirect GpuScene mesh to this slot's deformed float4 positions + refitted meshlets.
-    // Mesh headers are per frame slot in GpuScene, so in-flight frames keep their own binding.
-    scene.bindDeformedPositions(mesh, slot.deformedPositionsBuf, slot.meshletsBuf);
+    // Redirect GpuScene mesh to this slot's deformed float4 positions / normals / tangents +
+    // refitted meshlets. Mesh headers are per frame slot in GpuScene, so in-flight frames keep
+    // their own binding.
+    scene.bindDeformedPositions(mesh, slot.deformedPositionsBuf, slot.meshletsBuf,
+                                slot.deformedNormalsBuf, slot.deformedTangentsBuf, prevPositions);
 
     // Fast dynamic BLAS refit (VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR) on BLASes built
     // with allowUpdate. Device::refitBlas() is a separate synchronous submission without wait
