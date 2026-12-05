@@ -114,10 +114,21 @@ struct MaterialBuilder {
         mat.emissionAndFuzzRough.z = b;
         return *this;
     }
+    // Surface flags (bits 0..15); the host material id (bits 16..31) is kept.
     MaterialBuilder& flags(cyprisme::SurfaceFlags f) noexcept {
-        mat.surfaceFlags = static_cast<u32>(f);
+        mat.surfaceFlags = (mat.surfaceFlags & ~kSurfaceFlagsMask) |
+                           (static_cast<u32>(f) & kSurfaceFlagsMask);
         return *this;
     }
+    // Cyngine neural materials (CyNM): a non-zero id (1..65535) marks the material as evaluated by
+    // the host. The path tracers built with CYVEYL_PATH_HOOKS call the host's
+    // pathHookResolveMaterial() for it; the other programs shade the OpenPBR parameters of this
+    // material (the host's fallback). 0 = Cyveyl's own material.
+    MaterialBuilder& hostMaterial(u16 id) noexcept {
+        mat.surfaceFlags = (mat.surfaceFlags & kSurfaceFlagsMask) | (static_cast<u32>(id) << 16u);
+        return *this;
+    }
+    static constexpr u32 kSurfaceFlagsMask = 0xFFFFu;
     MaterialBuilder& opacity(f32 alpha) noexcept {
         mat.baseColorWeight.w = alpha;
         if (alpha < 0.999f) {

@@ -4,7 +4,7 @@ title: Embed Cyveyl in an application
 description: Link the SDK, initialize a renderer and manage an offscreen or swapchain target.
 section: Integration
 order: 7
-revision: 2
+revision: 3
 previous: large-worlds
 next: api
 ---
@@ -57,6 +57,21 @@ Create the device with `rhi::createVulkanDevice(DeviceDesc)` and inspect its `Re
 Upload a Cyprisme asset to `GpuScene`, add materials, instances and lights, and configure `Camera`. Create a color texture with the usage required by the renderer, or acquire the next swapchain image. Fill `RenderTargetDesc` with its handle, extent, format and initial/final layouts, then call `renderFrame(scene, camera, target, settings)` and check the returned status.
 
 The renderer submits and synchronizes its work. Present a swapchain image according to the swapchain API, or use the offscreen texture in your application with the correct layout and synchronization. Keep device, scene, shaders, target and optional hook implementations alive while in use. Shut down the renderer before destroying its device.
+
+## Integrate into a host engine {#host-engine}
+
+An engine that embeds Cyveyl can keep control of what the library would otherwise own:
+
+| Need | API |
+| --- | --- |
+| Your window and surface | `DeviceDesc::headless = false`, `DeviceDesc::instanceExtensions`, `SwapchainDesc::createSurface` |
+| No thread created by Cyveyl | `RenderGraph::setRecordingExecutor`, `StreamingManager::setPageExecutor` |
+| Your log and memory accounting | `setLogSink`, `DeviceDesc::hostAllocation` (Vulkan and VMA CPU allocations) |
+| No process launched at run time | build with `CYVEYL_RUNTIME_SLANGC=OFF` (precompiled SPIR-V only) |
+| Entities that die | `GpuScene::removeInstance` (generational handles) |
+| A frame in memory | `Renderer::captureLdrTexture` |
+
+Neural rendering also goes through the host: Cyveyl runs no network, and gives the host device extensions (`hostDeviceRequest`), its Vulkan objects (`cyveyl/interop/VulkanInterop.h`), raw Vulkan passes in the render graph (`addNativePass`), conversions between textures and flat FP32 buffers (`FlatBufferPasses`), frame data, a reconstruction hook, the final image without UI and presentation pacing (`Swapchain::presentWithId`, `waitForPresent`), path tracer shader hooks built from the host's Slang module, and host textures and mip providers. None of it costs anything when unused. The source repository's `docs/NeuralHostIntegration.md` describes each entry point.
 
 ## Use the examples {#examples}
 

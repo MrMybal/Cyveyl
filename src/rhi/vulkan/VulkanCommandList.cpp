@@ -119,6 +119,13 @@ void VulkanCommandList::beginRendering(const RenderingInfo& info) {
         att.clearValue.color.float32[1] = ca.clearColor.rgba[1];
         att.clearValue.color.float32[2] = ca.clearColor.rgba[2];
         att.clearValue.color.float32[3] = ca.clearColor.rgba[3];
+        if (ca.resolveTexture.valid()) {
+            const VulkanTexture* resolveTex = device_.getTexture(ca.resolveTexture);
+            assert(resolveTex != nullptr);
+            att.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+            att.resolveImageView = resolveTex->view;
+            att.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        }
         colorAttachments.push_back(att);
     }
 
@@ -136,6 +143,14 @@ void VulkanCommandList::beginRendering(const RenderingInfo& info) {
             info.depthAttachment.clearDepthStencil.depth;
         depthAttachment.clearValue.depthStencil.stencil =
             info.depthAttachment.clearDepthStencil.stencil;
+        if (info.depthAttachment.resolveTexture.valid()) {
+            const VulkanTexture* resolveTex = device_.getTexture(info.depthAttachment.resolveTexture);
+            assert(resolveTex != nullptr);
+            // SAMPLE_ZERO: the only depth resolve mode every Vulkan 1.2 device supports
+            depthAttachment.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+            depthAttachment.resolveImageView = resolveTex->view;
+            depthAttachment.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        }
         pDepth = &depthAttachment;
         // Combined depth/stencil formats (D32S8): graphics pipelines declare
         // stencilAttachmentFormat, so the stencil aspect must be bound too (same view & ops).

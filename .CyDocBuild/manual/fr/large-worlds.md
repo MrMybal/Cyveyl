@@ -22,6 +22,8 @@ L'espace de vue de la caméra est son propre repère (profondeur selon +X), avec
 
 Choisissez les budgets et les niveaux de détail adaptés à votre scène. La racine épinglée maintient une représentation grossière ; les pages plus détaillées demandent toujours de la mémoire et des transferts.
 
+Les pages sont décodées en arrière-plan. Par défaut, le chargeur de chaque maillage diffusé décode sur un fil qui lui est propre. Un moteur qui a son propre système de tâches passe un exécuteur avec `StreamingManager::setPageExecutor` (un `cyprisme::IPageExecutor`) : Cyveyl ne crée alors aucun fil et confie le décodage à cet exécuteur. L'exécuteur doit vivre plus longtemps que le gestionnaire.
+
 ## Animer et mettre à jour les structures {#animation}
 
 `SkeletalRefitPipeline` utilise les poids de skinning GPU Cyprisme, applique le skinning linéaire et actualise les bornes des meshlets. `RtScene::refitMeshBlas` permet les mises à jour sur place des BLAS pour la géométrie dynamique. Fournissez des entrées d'animation valides et synchronisez les données d'accélération avec la géométrie affichée.

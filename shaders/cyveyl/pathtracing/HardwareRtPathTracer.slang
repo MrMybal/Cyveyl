@@ -8,6 +8,11 @@ import cyveyl.material.OpenPbrBsdf;
 import cyveyl.material.MaterialSampling;
 import cyveyl.atmosphere.SkyAndMultiScale;
 import cyveyl.pathtracing.RayQueryCommon;
+#if defined(CYVEYL_PATH_HOOKS)
+import cyveyl.common.FrameData;
+import cyveyl.material.BsdfAdapter;
+import cyveyl.hooks.PathHooks;
+#endif
 
 // Hardware Ray Tracing Pipeline (VK_KHR_ray_tracing_pipeline).
 // The ray-gen is compiled twice from this file (CMakeLists.txt):
@@ -45,6 +50,9 @@ struct HwRtPathTraceParams {
     uint sampleIndex;
     uint flags; // bit0=multiScaleAtmosphere, bit1=volumetricClouds, bit2=enableHardwareSer
     float cloudCoverage;
+#if defined(CYVEYL_PATH_HOOKS)
+    uint64_t pathHookData; // Renderer::setPathHookData()
+#endif
 };
 
 struct HwRtPushConstants {
@@ -199,6 +207,19 @@ void rgHardwareRtPathTrace() {
     float3 prevPos = float3(0.0);
     float prevLightTotal = -1.0;
 
+#if defined(CYVEYL_PATH_HOOKS)
+    PathHookContext hctx;
+    hctx.hostData = p.pathHookData;
+    hctx.pixel = launchIdx.xy;
+    hctx.pixelIndex = launchIdx.y * p.width + launchIdx.x;
+    hctx.width = p.width;
+    hctx.frameIndex = cam.frameIndex;
+    hctx.sampleIndex = p.sampleIndex;
+    hctx.seed = 0u;
+    hctx.program = kPathHookOfflineRtPipe;
+    uint hookRecorded = 0u;
+#endif
+
     for (uint bounce = 0u; bounce < p.maxBounces; ++bounce) {
         RayDesc ray;
         ray.Origin = rayOrigin;
@@ -259,10 +280,42 @@ void rgHardwareRtPathTrace() {
         float3 B = rm.bitangent;
         float3 V = -rayDir;
         float3 P = hit.posCamRel;
+#if defined(CYVEYL_PATH_HOOKS)
+        hctx.seed = pcgHash(hctx.pixelIndex * 9781u + p.sampleIndex * 6271u + bounce * 26699u + 1u);
+        uint hostMat = hostMaterialFromFlags(mat.surfaceFlags);
+        if (hostMat != 0u) {
+            pathHookResolveMaterial(hctx, hostMat, hit.uv, N, T, B, V, mat);
+        }
+#endif
 
         OpenPbrSlab bsdf;
         bsdf.mat = mat;
         radiance += throughput * bsdf.emission();
+
+#if defined(CYVEYL_PATH_HOOKS)
+        PathVertex hv;
+        hv.position = P;
+        hv.normal = N;
+        hv.tangent = T;
+        hv.bitangent = B;
+        hv.geomNormal = dot(hit.geomNormal, V) >= 0.0 ? hit.geomNormal : -hit.geomNormal;
+        hv.wo = V;
+        hv.roughness = clamp(mat.baseParams.y, 0.0, 1.0);
+        FrameDataAlbedos hAlb = frameDataAlbedos(mat, max(abs(dot(N, V)), 1e-4));
+        hv.diffuseAlbedo = hAlb.diffuse;
+        hv.specularAlbedo = hAlb.specular;
+        hv.throughput = throughput;
+        hv.materialIndex = hit.materialIndex;
+        hv.hostMaterialId = hostMat;
+        hv.bounce = bounce;
+        hv.frontFace = hit.frontFace;
+        CyveylBsdf hBsdf = CyveylBsdf(bsdf, N, T, B, hit.frontFace);
+        float3 cachedRadiance;
+        if (pathHookTerminate(hctx, hv, cachedRadiance)) {
+            radiance += throughput * cachedRadiance;
+            break;
+        }
+#endif
 
         // Next-Event Estimation: ONE light per vertex chosen by the shared power/distance
         // selection (instead of one shadow ray per light), shared light model, MIS.
@@ -283,7 +336,14 @@ void rgHardwareRtPathTrace() {
                         float maxDist = (ls.dist >= kLightInfiniteDistance) ? kLightInfiniteDistance
                                                                             : ls.dist * (1.0 - 1e-4);
                         if (!traceHardwareShadowRay(tlas, so, ls.wi, 1e-4 * kUnitsPerMetre, maxDist)) {
+#if defined(CYVEYL_PATH_HOOKS)
+                            float w = ls.isDelta ? 1.0
+                                                 : powerHeuristic(pmf * ls.pdf,
+                                                                  pathHookDirectionPdf(hctx, hv, hBsdf,
+                                                                                       ls.wi, e.pdf));
+#else
                             float w = ls.isDelta ? 1.0 : powerHeuristic(pmf * ls.pdf, e.pdf);
+#endif
                             radiance += throughput * e.f * ls.Li * (abs(cosL) * w / (pmf * ls.pdf));
                         }
                     }
@@ -291,10 +351,23 @@ void rgHardwareRtPathTrace() {
             }
         }
 
+#if defined(CYVEYL_PATH_HOOKS)
+        float2 hu = rng.nextFloat2();
+        float huLobe = rng.nextFloat();
+        BsdfSample smp;
+        if (!pathHookSampleDirection(hctx, hv, hBsdf, hu, huLobe, smp)) {
+            smp = bsdf.sampleWithSide(V, N, T, B, hu, huLobe, hit.frontFace);
+        }
+#else
         BsdfSample smp = bsdf.sampleWithSide(V, N, T, B, rng.nextFloat2(), rng.nextFloat(), hit.frontFace);
+#endif
         if (smp.pdf <= 0.0 || all(smp.weight <= float3(0.0))) {
             break;
         }
+#if defined(CYVEYL_PATH_HOOKS)
+        pathHookRecordVertex(hctx, hv, smp, radiance);
+        ++hookRecorded;
+#endif
         throughput *= smp.weight;
         prevSpecular = smp.isDelta || !didNee;
         prevBsdfPdf = smp.pdf;
@@ -316,6 +389,9 @@ void rgHardwareRtPathTrace() {
             throughput /= pCont;
         }
     }
+#if defined(CYVEYL_PATH_HOOKS)
+    pathHookEndPath(hctx, radiance, hookRecorded);
+#endif
 
     if (any(isnan(radiance)) || any(isinf(radiance))) {
         radiance = float3(0.0);

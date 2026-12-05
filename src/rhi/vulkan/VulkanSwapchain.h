@@ -39,6 +39,9 @@ public:
 
     [[nodiscard]] Result<AcquiredImage> acquireNextImage(u64 timeoutNs = ~0ull) override;
     [[nodiscard]] Status present(u32 imageIndex) override;
+    [[nodiscard]] Result<u64> presentWithId(u32 imageIndex) override;
+    [[nodiscard]] Status waitForPresent(u64 presentId, u64 timeoutNs) override;
+    [[nodiscard]] SwapchainPresentState presentState() const noexcept override;
     [[nodiscard]] Status resize(Extent2D newExtent) override;
 
 private:
@@ -68,6 +71,13 @@ private:
     std::vector<VkSemaphore> renderFinishedSemaphores_;
     bool needsResize_ = false;
     u32 recreationCount_ = 0u;
+    PresentMode presentMode_ = PresentMode::Fifo;
+    u32 minImageCount_ = 0u;
+    // VK_KHR_present_id: ids keep increasing across recreations (an id is per swapchain, and a
+    // wait on the retired swapchain is not possible: waits after a recreation see the new one).
+    u64 nextPresentId_ = 1u;
+    u64 lastPresentId_ = 0u;
+    u64 lastCompletedPresentId_ = 0u;
 };
 
 } // namespace cyveyl::rhi::vk

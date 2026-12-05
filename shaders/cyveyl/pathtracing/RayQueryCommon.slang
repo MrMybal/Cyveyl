@@ -45,6 +45,8 @@ public struct RtSurfaceHit {
     public float2 uv;
     public uint materialIndex;
     public uint instanceIndex;
+    public uint globalTriangle; // mesh triangle index (cluster offset applied)
+    public float2 barycentrics; // (b1, b2) of the committed triangle hit
 };
 
 public static const uint kSurfaceFlagAlphaMasked = (1u << 1u);
@@ -86,11 +88,33 @@ public bool rtAlphaTestPasses(GpuRtInstanceData inst, GpuRtMeshData* rtMeshes,
 public RtSurfaceHit buildRtSurfaceHit(GpuRtInstanceData inst, GpuRtMeshData mesh, uint instanceIdx,
                                       uint geomIdx, uint primIdx, float2 b2, float tHit,
                                       float3 rayDir) {
+    return buildRtSurfaceHitTriangle(inst, mesh, instanceIdx,
+                                     rtResolveGlobalTriangle(mesh, geomIdx, primIdx), b2, tHit,
+                                     rayDir);
+}
+
+// Camera-relative position of a point given by its triangle and barycentrics (ReSTIR PT stores
+// reconnection vertices this way, so they follow the geometry when it moves).
+public float3 rtTrianglePointCamRel(GpuRtInstanceData inst, GpuRtMeshData mesh, uint globalTri,
+                                    float2 b2) {
+    uint i0 = mesh.indices[globalTri * 3u + 0u];
+    uint i1 = mesh.indices[globalTri * 3u + 1u];
+    uint i2 = mesh.indices[globalTri * 3u + 2u];
+    float3 localPos = mesh.positions[i0].xyz * (1.0 - b2.x - b2.y) + mesh.positions[i1].xyz * b2.x +
+                      mesh.positions[i2].xyz * b2.y;
+    return mulMat4Point(inst.modelMatrix, localPos);
+}
+
+// Same reconstruction from the mesh triangle index (cluster offset already applied).
+public RtSurfaceHit buildRtSurfaceHitTriangle(GpuRtInstanceData inst, GpuRtMeshData mesh,
+                                              uint instanceIdx, uint globalTri, float2 b2,
+                                              float tHit, float3 rayDir) {
     RtSurfaceHit outHit;
     outHit.hit = true;
     outHit.t = tHit;
     outHit.instanceIndex = instanceIdx;
-    uint globalTri = rtResolveGlobalTriangle(mesh, geomIdx, primIdx);
+    outHit.globalTriangle = globalTri;
+    outHit.barycentrics = b2;
     float3 bary = float3(1.0 - b2.x - b2.y, b2.x, b2.y);
 
     uint i0 = mesh.indices[globalTri * 3u + 0u];
@@ -203,6 +227,8 @@ public RtSurfaceHit traceClosestHit(uint tlasIndex, float3 origin, float3 dir, f
     outHit.uv = float2(0.0);
     outHit.materialIndex = 0u;
     outHit.instanceIndex = 0u;
+    outHit.globalTriangle = 0u;
+    outHit.barycentrics = float2(0.0);
 
     RayDesc ray;
     ray.Origin = origin;

@@ -63,6 +63,11 @@ struct RenderingAttachment {
     StoreOp storeOp = StoreOp::Store;
     ClearColorValue clearColor{};
     ClearDepthStencilValue clearDepthStencil{};
+    // Multisampled attachment only: single-sampled texture resolved at the end of the rendering.
+    // Color: average of the samples (declared to the graph as a color attachment write). Depth:
+    // sample 0 (declared with writeTexture(ColorAttachmentOutput, ColorAttachmentWrite,
+    // DepthStencilAttachment): Vulkan runs every resolve in the color attachment output stage).
+    TextureHandle resolveTexture{};
 };
 
 struct RenderingInfo {
@@ -153,6 +158,11 @@ public:
                                  const std::array<f32, 4>& color = {0.2f, 0.6f, 1.0f, 1.0f}) = 0;
     virtual void endDebugLabel() = 0;
     virtual void writeBreadcrumb(u32 markerId) = 0;
+
+    // Commands recorded into this command list behind Cyveyl's back (Cyngine: native render-graph
+    // passes, cyveyl/interop/VulkanInterop.h): forget the pipelines and descriptor sets Cyveyl
+    // bound, so that its next commands bind them again.
+    virtual void invalidateBoundState() noexcept = 0;
 };
 
 } // namespace cyveyl::rhi

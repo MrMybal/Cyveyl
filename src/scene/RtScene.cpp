@@ -674,7 +674,7 @@ Status RtScene::syncFromScene(const GpuScene& scene, const Camera& camera) {
     gpuInstances.reserve(std::max<usize>(1u, instCount));
 
     for (u32 i = 0u; i < instCount; ++i) {
-        const auto* desc = scene.instanceDesc(InstanceHandle{i, 1u});
+        const auto* desc = scene.instanceAt(i); // nullptr for a removed instance
         if (desc == nullptr || !desc->mesh.valid() || desc->mesh.index >= blasEntries_.size()) {
             continue;
         }

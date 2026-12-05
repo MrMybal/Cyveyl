@@ -25,6 +25,12 @@ public struct GpuMaterial {
     public float normalScale;
 };
 
+// Host-evaluated material id (Cyngine neural materials): bits 16..31 of GpuMaterial::surfaceFlags
+// (the Cyprisme surface flags use the low bits); 0 = a material of Cyveyl only.
+public uint hostMaterialFromFlags(uint surfaceFlags) {
+    return surfaceFlags >> 16u;
+}
+
 // ---------------------------------------------------------------------------
 // GGX Microfacet Helpers + Energy-Conserving Multi-Scattering (Kulla-Conty / Turquin)
 // ---------------------------------------------------------------------------
@@ -494,6 +500,7 @@ public struct OpenPbrSlab : ISlab {
         BsdfEval outEval;
         outEval.f = float3(0.0);
         outEval.pdf = 0.0;
+        outEval.fDiffuse = float3(0.0);
 
         float3 V = float3(dot(woWorld, T), dot(woWorld, B), dot(woWorld, N));
         float3 L = float3(dot(wiWorld, T), dot(wiWorld, B), dot(wiWorld, N));
@@ -609,7 +616,12 @@ public struct OpenPbrSlab : ISlab {
             fFuzzTotal = mat.fuzzColorWeight.rgb * fFuzz;
         }
 
-        outEval.f = fFuzzTotal + fCoatTotal + fBase * upperLayerAttenuation(V.z, L.z);
+        float3 baseAtten = upperLayerAttenuation(V.z, L.z);
+        outEval.f = fFuzzTotal + fCoatTotal + fBase * baseAtten;
+        // Diffuse base share (frame data diffuse / specular split): the transmission hemisphere,
+        // the specular, coat and fuzz lobes count as specular.
+        outEval.fDiffuse = fDiff * (clamp(diffCouple, 0.0, 1.0) * (1.0 - transW) * (1.0 - metallic)) *
+                           baseAtten;
 
         // Mixture pdf with the SAME discrete probabilities used by sample()
         float pdfSpec = (D * G1_V) / max(4.0 * V.z, 1e-7);
@@ -742,6 +754,7 @@ public struct CoatSlab : ISlab {
         BsdfEval res;
         res.f = float3(0.0);
         res.pdf = 0.0;
+        res.fDiffuse = float3(0.0);
         float3 V = float3(dot(woWorld, T), dot(woWorld, B), dot(woWorld, N));
         float3 L = float3(dot(wiWorld, T), dot(wiWorld, B), dot(wiWorld, N));
         if (V.z <= 1e-5 || L.z <= 1e-5) {

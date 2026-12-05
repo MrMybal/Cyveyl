@@ -4,15 +4,105 @@
 
 ## Current distribution
 
-Version **2.1.0** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 20 automated CTest suites. The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
+Version **2.3.0** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 28 automated CTest suites (30 with the frozen neural library). The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
 
 ### Current scope & notes
 
-- The interactive sandbox uses Win32 on Windows x64; portable headless builds and Android ARM64 library builds are supported via presets/toolchains. No Metal or DirectX backend is bundled (RHI isolation keeps `include/cyveyl/` strictly Vulkan-free for future backends).
+- The interactive sandbox uses Win32 on Windows x64; portable headless builds and Android ARM64 library builds are supported via presets/toolchains. No Metal or DirectX backend is bundled (RHI isolation keeps `include/cyveyl/` Vulkan-free for future backends, apart from the opt-in host interop header `cyveyl/interop/VulkanInterop.h`).
 - Ray-traced modes require `VK_KHR_ray_query` and `VK_KHR_acceleration_structure` (with automatic graceful fallback to `RasterPure`); `VK_EXT_mesh_shader`, `VK_KHR_ray_tracing_pipeline`, CLAS, OMM, SER, VRS, `VK_EXT_descriptor_buffer` (capability only, not enabled) and `VK_NV_device_diagnostic_checkpoints` are probed dynamically.
 - External `Cyprisme` and `Slang` toolchains must be installed before building offline (zero network downloads at configure time).
 
 Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
+
+## 2.3.0 — Forward+, ReSTIR PT and Neural Rendering Through the Host
+
+- **Recompile every consumer**: public structures gain members (`RenderSettings`, `DeviceDesc`,
+  `DeviceCapabilities`, `FrameBlackboard`, `rhi::Swapchain`, `rhi::Format`...) and the layouts of
+  `renderer::Renderer`, `scene::GpuScene` and `scene::TextureManager` change.
+- **Dependencies**: Cyprisme **0.8** and CySkalyr **0.12.0** (2.2.0 required 0.7 and 0.11.1);
+  CySokl 0.3.1 and CyInsightLib 0.1.1 unchanged.
+- **Forward+** (`RenderMode::RasterForward`): the visibility pass serves as depth prepass and
+  culling, lights are binned by depth and by screen tile, and opaque geometry is shaded while it is
+  rasterized, with optional MSAA (`RenderSettings::forwardMsaaSamples`, 1 to 8). Same lighting model,
+  shadows, GTAO, sky, materials and translucent passes as `RasterPure`. `renderStereoFrame` supports
+  it in one multiview pass with per-eye tile bitmasks. Test: `cyveyl_forward_plus_regression`.
+  A sample count the device lacks is lowered to the next one it has: the new
+  `DeviceCapabilities::msaaSampleCounts` lists every count usable for color and depth (a device may
+  lack one below `maxMsaaSamples`; llvmpipe has 1 and 4).
+- **ReSTIR PT Enhanced** (`RenderSettings::realtimePathTracer = RealtimePathTracer::RestirPt`, in
+  `PathTraceRealtime`): whole paths reused with the hybrid shift, paired spatial reuse,
+  footprint-based reconnection, duplication maps, vector-valued weights and dual motion vectors.
+  `RestirDiGi` stays the default. Test: `cyveyl_restir_pt_regression` (unbiased against the
+  offline tracer with reuse off and with reuse on, duplication cap off).
+- **Host engine additions** (Cyngine handoff, part A):
+  - `GpuScene::removeInstance`, `isInstanceAlive`, `liveInstanceCount`, `instanceAt`: a removed
+    instance's slot is reused with a new generation; the others keep their slot and their history.
+  - `RenderGraph::setRecordingExecutor` (`IRecordingExecutor`): parallel command recording on the
+    host's threads; without an executor, everything is recorded on the calling thread.
+  - `DeviceDesc::instanceExtensions` and `SwapchainDesc::createSurface`: the host owns the window.
+  - `setLogSink` (`cyveyl/core/Log.h`): every message, validation messages included, goes to the
+    host. `Renderer::captureLdrTexture`: a frame read back into memory.
+  - `DeviceDesc::hostAllocation`: the host's allocation functions, given to Vulkan
+    (`VkAllocationCallbacks` of every object, instance and device included) and to VMA. Without
+    them, VMA's bookkeeping goes through `operator new`.
+  - `CYVEYL_RUNTIME_SLANGC=OFF`: no `slangc` process launched at run time; precompiled SPIR-V only.
+  - The test shaders moved from `shaders/cyveyl/tests` to `tests/shaders` and are no longer
+    installed.
+- **Neural rendering through the host** (Cyngine handoff, part B; guide:
+  [`docs/NeuralHostIntegration.md`](docs/NeuralHostIntegration.md)). Cyveyl runs no network; it
+  gives the host:
+  - B1 `DeviceDesc::hostDeviceRequest`: extensions and feature structures merged into the device
+    (`VK_NV_cooperative_vector`, `VK_KHR_present_id`, `VK_KHR_present_wait` among those reported
+    in `DeviceCapabilities`); B2 `cyveyl/interop/VulkanInterop.h` (the only public header with
+    Vulkan types): Vulkan handles, `runOnQueue`, `withQueueLock`;
+  - B3 `RenderGraph::addNativePass` (raw Vulkan passes); B4 `FlatBufferPasses` (textures ↔ flat
+    FP32 buffers);
+  - B5 `RenderSettings::frameData` (`FrameDataMask`: guides, demodulated diffuse / specular
+    radiance, reactive mask) and `FrameParameters`; B6 `ReconstructionHook`,
+    `RenderStage::PostReconstruction`, dynamic `renderScale`;
+  - B7 `FrameDataMask::FinalWithoutUi` (the final image before `UiOverlay`, this frame's and the
+    previous one) and `Swapchain::presentWithId`, `waitForPresent`, `presentState` (several
+    presentations per rendered frame, paced by the host; `VK_EXT_present_timing` not used yet);
+  - B8 path tracer hooks (`cyveyl/hooks/PathHooks.slang`, `CYVEYL_HOST_SHADER_HOOKS_DIR`,
+    `CYVEYL_PATH_HOOKS`, `CYVEYL_PATH_HOOKS_COOPVEC`, `Renderer::setPathHookData`,
+    `MaterialBuilder::hostMaterial`) in `PathTraceOffline` and the ReSTIR DI/GI paths;
+  - B9 BC1–BC6H and ASTC 6×6 / 8×8 formats, `interop::importHostTexture`,
+    `TextureManager::createProvidedTexture` (mips written by a `TextureMipProvider`).
+  - Without a consumer nothing changes: no extra resource or pass; the hooked programs exist only
+    in builds that ask for them (the default SPIR-V is byte-identical).
+- `Cyveyl::Neural` (`CYVEYL_ENABLE_NEURAL`, off by default) is frozen: a separate library no Cyveyl
+  target links and no Cyveyl header includes. [`docs/NeuralRenderingPlan.md`](docs/NeuralRenderingPlan.md)
+  is rewritten accordingly.
+- New tests: `cyveyl_forward_plus_regression`, `cyveyl_restir_pt_regression`,
+  `cyveyl_host_integration_regression`, `cyveyl_host_interop_regression`,
+  `cyveyl_host_allocation_regression`, `cyveyl_reconstruction_hook_regression`,
+  `cyveyl_path_hooks_regression`, `cyveyl_neural_texture_regression`,
+  `cyveyl_frame_interpolation_regression`, `cyveyl_fake_neural_consumer_regression`.
+- Meta Quest 3 (Adreno 740): unchanged known issue. Every test that creates the renderer's
+  pipelines still crashes in the Adreno shader compiler (`libllvm-qgl.so`), as in 2.0.x; `contracts`,
+  `cyskalyr_link_contracts`, `neural_contracts`, `rhi_headless`, `upload_formats`, `trace_disabled`
+  and `host_interop` pass ([`tools/quest3-adreno/results/tests-2.3.0.txt`](tools/quest3-adreno/results/tests-2.3.0.txt)).
+  `host_interop` found an Adreno defect: the last member of a push-constant array indexed in a loop
+  read as 0. The flat buffer conversions now index it with constants only.
+
+## 2.2.0 — Page Decoding on the Host's Executor (Cyprisme 0.7)
+
+- **Recompile every consumer: the layout of `scene::StreamingManager` changes** (one private member).
+- `StreamingManager::setPageExecutor(cyprisme::IPageExecutor*)`: with an executor, the page loaders hand
+  their decoding work to it and Cyveyl creates no thread; without one (the default), each streamed mesh
+  decodes on one thread of its own, as before. Meshes already registered move to the new choice and keep
+  their pending pages.
+- **Dependencies**: Cyprisme **0.7** (`IPageExecutor`); CySkalyr 0.11.1 and CySokl 0.3.1 unchanged.
+- New check in `cyveyl_runtime_async_v04_regression`: streaming on a host executor, switching executors
+  mid-stream.
+
+## 2.1.1 — CySokl 0.3.1, CySkalyr 0.11.1, Cyprisme 0.6.1 and CyInsightLib 0.1.1
+
+- **Dependencies**: `find_package(Cyveyl)` now requires Cyprisme **0.6.1**, CySkalyr **0.11.1** and
+  CySokl **0.3.1** (2.1.0 required 0.5, 0.10 and 0.2). Optional tracing (`CYVEYL_TRACE=ON`) uses
+  CyInsightLib **0.1.1**, fetched at its `v0.1.1` commit (`bc844721`) when no installed package is found.
+- No Cyveyl source or API change; recompile against the new dependency prefixes. The 64 images and the
+  CPU data of the fingerprint scenes are bit-identical to 2.1.0 (Windows, RTX 3090, validation on).
 
 ## 2.1.0 — ReSTIR Neighbour Selection, Duplication Map and Optional Tracing
 

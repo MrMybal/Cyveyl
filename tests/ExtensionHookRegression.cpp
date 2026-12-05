@@ -154,7 +154,8 @@ public:
         auto loadStage = [&](std::string key, std::string entry, rhi::ShaderStage stage,
                              std::string spv) -> Result<rhi::ShaderHandle> {
             shader::ShaderCompileRequest req{};
-            req.sourcePath = ctx.shaderSourceRoot / "cyveyl/tests/ExtensionHookTest.slang";
+            req.sourcePath = std::filesystem::path(CYVEYL_SOURCE_DIR) /
+                             "tests/shaders/cyveyl/tests/ExtensionHookTest.slang";
             req.entryPoint = std::move(entry);
             req.stage = stage;
             req.precompiledSpirvPath = ctx.precompiledSpvDir / spv;

@@ -52,13 +52,19 @@ rhi::ShaderStage executionModelToStage(u32 model) noexcept {
     }
 }
 
+// Cyngine: CYVEYL_RUNTIME_SLANGC=0 removes the slangc process (std::system) from the library:
+// shaders are then loaded from their precompiled SPIR-V only, whatever the dates of the sources.
+#ifndef CYVEYL_RUNTIME_SLANGC
+#define CYVEYL_RUNTIME_SLANGC 1
+#endif
+
 // Keep in sync with CYVEYL_SLANGC_COMMON_FLAGS / CYVEYL_SLANGC_LAYOUT_FLAGS (cmake/SlangShaders.cmake)
 // so runtime / hot-reload compiles produce the same SPIR-V as the build-time precompilation.
-constexpr const char* kSlangcCommonFlags[] = {"-target", "spirv", "-profile", "spirv_1_6",
+[[maybe_unused]] constexpr const char* kSlangcCommonFlags[] = {"-target", "spirv", "-profile", "spirv_1_6",
                                               "-emit-spirv-directly", "-Wno-41012", "-Wno-39001"};
-constexpr const char* kSlangcLayoutFlags[] = {"-fvk-use-entrypoint-name", "-fvk-use-scalar-layout"};
+[[maybe_unused]] constexpr const char* kSlangcLayoutFlags[] = {"-fvk-use-entrypoint-name", "-fvk-use-scalar-layout"};
 
-std::string quoteArg(const std::string& arg) {
+[[maybe_unused]] std::string quoteArg(const std::string& arg) {
     std::string out = "\"";
     for (char c : arg) {
         if (c == '"') {
@@ -71,7 +77,7 @@ std::string quoteArg(const std::string& arg) {
     return out;
 }
 
-std::string readEnvVar(const char* name) {
+[[maybe_unused]] std::string readEnvVar(const char* name) {
 #if defined(_MSC_VER)
     char* buf = nullptr;
     std::size_t len = 0;
@@ -231,6 +237,7 @@ ShaderSystem::~ShaderSystem() {
 }
 
 void ShaderSystem::discoverDefaultCompiler() {
+#if CYVEYL_RUNTIME_SLANGC
     // Lookup order (an explicit setSlangCompilerPath() always overrides the result):
     //   1. CYVEYL_SLANGC   env var: full path to the slangc executable
     //   2. CYVEYL_SLANG_DIR env var: Slang SDK root (bin/slangc)
@@ -307,6 +314,7 @@ void ShaderSystem::discoverDefaultCompiler() {
         }
         start = end + 1u;
     }
+#endif // CYVEYL_RUNTIME_SLANGC
 }
 
 void ShaderSystem::setSlangCompilerPath(std::filesystem::path slangcPath) {
@@ -314,7 +322,11 @@ void ShaderSystem::setSlangCompilerPath(std::filesystem::path slangcPath) {
 }
 
 bool ShaderSystem::hasSlangCompiler() const noexcept {
+#if !CYVEYL_RUNTIME_SLANGC
+    return false;
+#else
     return !slangcPath_.empty() && std::filesystem::exists(slangcPath_);
+#endif
 }
 
 bool ShaderSystem::hasInProcessSlangRuntime() const noexcept {
@@ -413,6 +425,11 @@ Result<CompiledShader> ShaderSystem::loadSpirvFile(const std::filesystem::path& 
 }
 
 Result<CompiledShader> ShaderSystem::compileViaSlangc(const ShaderCompileRequest& request) const {
+#if !CYVEYL_RUNTIME_SLANGC
+    return Result<CompiledShader>::error(StatusCode::UnsupportedFeature,
+                                         "This build loads precompiled SPIR-V only; no SPIR-V "
+                                         "found for " + request.sourcePath.string());
+#else
     if (!hasSlangCompiler()) {
         return Result<CompiledShader>::error(StatusCode::UnsupportedFeature,
                                              "No slangc compiler configured or found on system");
@@ -484,6 +501,7 @@ Result<CompiledShader> ShaderSystem::compileViaSlangc(const ShaderCompileRequest
     }
     loaded.value().diagnostics = diag;
     return loaded;
+#endif // CYVEYL_RUNTIME_SLANGC
 }
 
 Result<CompiledShader> ShaderSystem::compileSlangFile(const ShaderCompileRequest& request) const {

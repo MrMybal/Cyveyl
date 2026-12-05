@@ -9,7 +9,7 @@
     <td width="400" align="center" valign="middle"><strong>Cyveyl</strong></td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de la bibliothèque</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>2.1.0</strong></a><br><strong>Distribution des sources</strong></p>
+      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>2.3.0</strong></a><br><strong>Distribution des sources</strong></p>
       <p><sub>C++20 · Vulkan 1.3+</sub></p>
     </td>
   </tr>
@@ -17,13 +17,13 @@
 
 <h1 align="center">Cyveyl</h1>
 
-Un moteur de rendu C++20 modulaire pour les développeurs qui ont besoin d'une vue Vulkan, de rendu hors écran ou d'une couche de rendu pour leur moteur. Cyveyl associe un graphe de rendu déclaratif, la géométrie virtualisée Cyprisme et un modèle de matériau OpenPBR partagé entre quatre modes de rendu.
+Un moteur de rendu C++20 modulaire pour les développeurs qui ont besoin d'une vue Vulkan, de rendu hors écran ou d'une couche de rendu pour leur moteur. Cyveyl associe un graphe de rendu déclaratif, la géométrie virtualisée Cyprisme et un modèle de matériau OpenPBR partagé entre cinq modes de rendu.
 
-> **2.1.0 · Distribution des sources**
+> **2.3.0 · Distribution des sources**
 >
 > Compilez les bibliothèques et le sandbox facultatif depuis les sources. Consultez les [notes de version et limites actuelles](VERSION.fr.md) et signalez les problèmes dans le [suivi](https://github.com/MrMybal/Cyveyl/issues).
 
-> **Problème connu — Meta Quest 3 (Adreno 740).** Mesuré avec la 2.0.1, pas refait avec la 2.1.0 : 13 tests sur 19 font planter le compilateur de shaders du pilote Adreno (`libllvm-qgl.so`) à la création de leurs pipelines, comme en 1.0.0, et `cyveyl_neural_op_parity_regression` dépasse sa tolérance sur deux convolutions F16. Les 16 shaders compute qui font planter le compilateur avec le SPIR-V de la 1.0.0 comme avec celui de la 2.0.x : `ClusterCull`, `ClusterCullPass1`, `ClusterCullPass2`, `ClusteredLights`, `DagCutGpu`, `DdgiTraceProbes`, `DdgiUpdateIrradiance`, `DdgiUpdateVisibility`, `DebugVisualize`, `DepthOfField`, `ExtHookSim`, `Gtao`, `HizSsr`, `HybridLighting`, `MassiveInstanceCull`, `MipFeedback`. Les passes GPU de Cyveyl ne tournent donc pas sur ce casque. Détails, sonde et résultats : [`tools/quest3-adreno/`](tools/quest3-adreno/README.md).
+> **Problème connu — Meta Quest 3 (Adreno 740).** Mesuré avec la 2.0.1, pas refait depuis : 13 tests sur 19 font planter le compilateur de shaders du pilote Adreno (`libllvm-qgl.so`) à la création de leurs pipelines, comme en 1.0.0, et `cyveyl_neural_op_parity_regression` dépasse sa tolérance sur deux convolutions F16. Les 16 shaders compute qui font planter le compilateur avec le SPIR-V de la 1.0.0 comme avec celui de la 2.0.x : `ClusterCull`, `ClusterCullPass1`, `ClusterCullPass2`, `ClusteredLights`, `DagCutGpu`, `DdgiTraceProbes`, `DdgiUpdateIrradiance`, `DdgiUpdateVisibility`, `DebugVisualize`, `DepthOfField`, `ExtHookSim`, `Gtao`, `HizSsr`, `HybridLighting`, `MassiveInstanceCull`, `MipFeedback`. Les passes GPU de Cyveyl ne tournent donc pas sur ce casque. Détails, sonde et résultats : [`tools/quest3-adreno/`](tools/quest3-adreno/README.md).
 
 ## Ce que vous pouvez faire
 
@@ -33,14 +33,15 @@ Ouvrez [Documentation/Documentation.html](Documentation/Documentation.html#/fr/o
 
 ## Fonctionnalités
 
-- **RHI publique :** en-têtes indépendants du backend (`0` include Vulkan dans `include/`), implémentation Vulkan 1.3/1.4 isolée, détection des capacités, ressources bindless avec destruction différée sûre pour le GPU et slots de textures stables, blending indépendant par attachment, `VK_KHR_multiview` + `VK_KHR_fragment_shading_rate` (VR stéréo + VRS), breadcrumbs GPU & `VK_NV_device_diagnostic_checkpoints`, persistance `VkPipelineCache`, present non bloquant par sémaphores, redimensionnement swapchain & gestion `VK_ERROR_DEVICE_LOST`.
+- **RHI publique :** en-têtes indépendants du backend (types Vulkan seulement dans l'en-tête d'interopération facultatif `cyveyl/interop/VulkanInterop.h`), implémentation Vulkan 1.3/1.4 isolée, détection des capacités, ressources bindless avec destruction différée sûre pour le GPU et slots de textures stables, blending indépendant par attachment, `VK_KHR_multiview` + `VK_KHR_fragment_shading_rate` (VR stéréo + VRS), breadcrumbs GPU & `VK_NV_device_diagnostic_checkpoints`, persistance `VkPipelineCache`, present non bloquant par sémaphores, redimensionnement swapchain & gestion `VK_ERROR_DEVICE_LOST`.
 - **Graphe de rendu :** dépendances de ressources, suppression des passes inutiles, barrières synchronization2 automatiques, aliasing VRAM transitoire avec réutilisation entre frames, chevauchement AsyncCompute multi-files, enregistrement multi-thread des CommandLists et horodatages GPU exportables en Chrome Trace JSON.
 - **Géométrie Cyprisme :** Visibility Buffer clusterisé (`VK_EXT_mesh_shader` + repli indirect), Two-Pass Hi-Z Occlusion Culling exact intra-frame, GPU Indirect Instancing massif (100k+), I/O et uploads asynchrones des pages DAG sur file Transfer (sélection de coupe sur CPU), skinning GPU et refit dynamique des BLAS.
 - **Ombrage OpenPBR partagé & Transparence :** composition en slabs Slang (EON, F82, GGX multi-scattering, thin-film, coat, fuzz, SSS, verre Beer-Lambert), streaming de textures KTX2/BC/ASTC piloté par GPU Mip-Feedback (`Renderer::setTextureManager`), Screen-Space Refraction et **WBOIT** (transparence indépendante de l'ordre).
-- **Quatre modes & Éclairage AAA :** `RasterPure`, `Hybrid`, `PathTraceRealtime` (Wavefront + ReSTIR DI/GI + SVGF) et `PathTraceOffline` (`VK_KHR_ray_tracing_pipeline` + Hardware SER optionnel avec variante portable sans SER + CLAS + OMM) ; Virtual Shadow Maps (VSM) paginées & CSM 4 cascades, Clustered Lights 3D + ombres spots 2×2, Area Lights LTC analytiques, sondes DDGI ray-tracées, Hi-Z SSR, OBB Decals, Froxel Volumetric Fog & Clouds.
+- **Cinq modes & Éclairage AAA :** `RasterPure`, `RasterForward` (Forward+ avec tranches de profondeur, masques de tuiles et MSAA, mono et stéréo), `Hybrid`, `PathTraceRealtime` (Wavefront + ReSTIR DI/GI + SVGF, ou ReSTIR PT Enhanced) et `PathTraceOffline` (`VK_KHR_ray_tracing_pipeline` + Hardware SER optionnel avec variante portable sans SER + CLAS + OMM) ; Virtual Shadow Maps (VSM) paginées & CSM 4 cascades, Clustered Lights 3D + ombres spots 2×2, Area Lights LTC analytiques, sondes DDGI ray-tracées, Hi-Z SSR, OBB Decals, Froxel Volumetric Fog & Clouds.
 - **Post-processing cinématique & Capture :** Auto-Exposure par histogramme 256 bins, Light Shafts / God Rays, DoF, Motion Blur, Bloom, TAA / `SpatialTemporalUpscalerHook`, FXAA 3.11 + Chromatic Aberration + Vignette + Film Grain, LUT 3D `.cube` + AgX/ACES, et capture native `.bmp`/`.ppm`/`.hdr`.
 - **Grands mondes & VR Stéréo :** positions LWC `double`, matrices GPU relatives caméra, Reversed-Z infini, atmosphère planétaire multi-échelle et rendu stéréo VR monopasse `renderStereoFrame(...)`.
-- **Architecture d'extensions externes :** `IRenderExtension` (7 `RenderStage` ordonnés) + `FrameBlackboard` + export `Cyveyl_SHADERS_DIR` / `Cyveyl_SLANG_INCLUDE_DIRS` permettant aux modules VFX, Terrain, HUD, Debug Draw et `CyFold` de partager l'unique device Vulkan de Cyveyl (démontré dans `examples/ExternalExtensionPlugin`).
+- **Architecture d'extensions externes :** `IRenderExtension` (8 `RenderStage` ordonnés) + `FrameBlackboard` + export `Cyveyl_SHADERS_DIR` / `Cyveyl_SLANG_INCLUDE_DIRS` permettant aux modules VFX, Terrain, HUD, Debug Draw et `CyFold` de partager l'unique device Vulkan de Cyveyl (démontré dans `examples/ExternalExtensionPlugin`).
+- **Intégration dans un moteur hôte & rendu neuronal par l'hôte :** l'hôte possède la fenêtre, les fils (exécuteurs d'enregistrement et de décodage des pages), le journal et les allocations CPU ; il peut ajouter des extensions au périphérique, des passes en Vulkan brut, des conversions vers des tampons plats, des données d'image (guides, radiance démodulée, image finale sans interface), un crochet de reconstruction, des crochets dans les shaders du traceur de chemins, ses propres textures et fournisseurs de mips, et rythmer lui-même la présentation ([`docs/NeuralHostIntegration.md`](docs/NeuralHostIntegration.md)).
 
 ---
 

@@ -3,6 +3,7 @@
 #include "cyveyl/rhi/Device.h"
 #include "rhi/vulkan/VulkanBindlessHeap.h"
 #include "rhi/vulkan/VulkanCommon.h"
+#include "rhi/vulkan/VulkanFeatureChain.h"
 
 #include <array>
 #include <atomic>
@@ -28,6 +29,7 @@ struct VulkanTexture {
     VmaAllocation allocation = VK_NULL_HANDLE;
     TextureInfo info{};
     bool ownsImage = true;
+    bool ownsView = true; // false for a host image imported with its own view (interop)
     bool aliased = false;
 };
 
@@ -114,6 +116,16 @@ public:
     }
     [[nodiscard]] const BindlessHeap& bindlessHeap() const noexcept override {
         return bindlessHeap_;
+    }
+    [[nodiscard]] std::span<const char* const> enabledDeviceExtensions() const noexcept override {
+        if (enabledFeatures_ == nullptr) {
+            return {};
+        }
+        return {enabledFeatures_->extensionNames.data(), enabledFeatures_->extensionNames.size()};
+    }
+    // Head of the feature chain passed to vkCreateDevice (VkPhysicalDeviceFeatures2).
+    [[nodiscard]] const void* enabledFeatureChain() const noexcept {
+        return enabledFeatures_ != nullptr ? enabledFeatures_->chainHead() : nullptr;
     }
 
     [[nodiscard]] bool validationEnabled() const noexcept override {
@@ -270,6 +282,10 @@ public:
     [[nodiscard]] VkDevice vkDevice() const noexcept {
         return device_;
     }
+    // DeviceDesc::hostAllocation as Vulkan callbacks; nullptr without them.
+    [[nodiscard]] const VkAllocationCallbacks* allocationCallbacks() const noexcept {
+        return vkAllocationCallbacks_;
+    }
     [[nodiscard]] VkPipelineLayout globalPipelineLayout() const noexcept {
         return bindlessHeap_.pipelineLayout();
     }
@@ -278,6 +294,14 @@ public:
     }
     [[nodiscard]] u32 queueFamilyIndex(QueueType queue) const noexcept;
     [[nodiscard]] VkQueue vkQueue(QueueType queue) const noexcept;
+    [[nodiscard]] VkPipelineCache vkPipelineCache() const noexcept {
+        return pipelineCache_;
+    }
+    [[nodiscard]] u32 instanceApiVersion() const noexcept {
+        return instanceApiVersion_;
+    }
+    // Runs fn(VkQueue) under the lock of the VkQueue behind `queue` (interop: host submissions).
+    void withQueueLock(QueueType queue, const std::function<void(VkQueue)>& fn);
 
     // Swapchain helpers. Both take the VkQueue lock (shared by queue types aliasing one VkQueue).
     // submitSemaphoreOperations() issues a command-buffer-less vkQueueSubmit2 that optionally waits
@@ -295,6 +319,13 @@ public:
     [[nodiscard]] TextureHandle registerExternalTexture(VkImage image, VkImageView view,
                                                         Format format, Extent2D extent,
                                                         TextureUsage usage);
+    // A host image and view (interop::importHostTexture): registered in the bindless heap
+    // (sampled when `usage` has Sampled, storage when it has Storage and one mip), never destroyed.
+    [[nodiscard]] Result<TextureHandle> importHostTexture(VkImage image, VkImageView view,
+                                                          Format format, Extent3D extent,
+                                                          u32 mipLevels, u32 arrayLayers,
+                                                          TextureUsage usage,
+                                                          VkImageLayout sampledLayout);
     void releaseCommandBatch(CommandBatch batch);
 
 private:
@@ -385,7 +416,11 @@ private:
     VkDebugUtilsMessengerEXT debugMessenger_ = VK_NULL_HANDLE;
     VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
+    u32 instanceApiVersion_ = 0u;
     VmaAllocator allocator_ = VK_NULL_HANDLE;
+    HostAllocationCallbacks hostAllocation_{};
+    VkAllocationCallbacks vkAllocationCallbacksStorage_{};
+    const VkAllocationCallbacks* vkAllocationCallbacks_ = nullptr;
     VkPipelineCache pipelineCache_ = VK_NULL_HANDLE;
     std::string pipelineCachePath_;
     bool pipelineCacheLoadedFromDisk_ = false;
@@ -457,6 +492,7 @@ private:
     AccelerationStructureHandle fallbackTlas_{};
 
     DeviceCapabilities capabilities_{};
+    std::unique_ptr<EnabledDeviceFeatures> enabledFeatures_;
     u64 clasClusterByteAlignment_ = 256ull;
     u64 clasBottomLevelByteAlignment_ = 256ull;
     u64 clasScratchByteAlignment_ = 256ull;

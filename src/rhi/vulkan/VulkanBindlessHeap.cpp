@@ -57,9 +57,11 @@ u32 clampCount(u32 requested, u32 setLimit, u32 stageLimit) {
 
 Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig& requestedConfig,
                                       const BindlessHeapLimits& limits,
-                                      const BindlessHeapFeatures& features) {
+                                      const BindlessHeapFeatures& features,
+                                      const VkAllocationCallbacks* allocationCallbacks) {
     shutdown();
     device_ = device;
+    allocCallbacks_ = allocationCallbacks;
     hasAccelerationStructures_ = features.hasAccelerationStructures;
 
     u32 maxStorageBuffers = clampCount(requestedConfig.maxStorageBuffers,
@@ -191,7 +193,7 @@ Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig&
     layoutInfo.bindingCount = static_cast<u32>(bindings.size());
     layoutInfo.pBindings = bindings.data();
 
-    VkResult res = vkCreateDescriptorSetLayout(device_, &layoutInfo, nullptr, &setLayout_);
+    VkResult res = vkCreateDescriptorSetLayout(device_, &layoutInfo, allocCallbacks_, &setLayout_);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
                              "vkCreateDescriptorSetLayout(BindlessHeap)");
@@ -210,7 +212,7 @@ Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig&
     pipelineLayoutInfo.pushConstantRangeCount = 1u;
     pipelineLayoutInfo.pPushConstantRanges = &pushRange;
 
-    res = vkCreatePipelineLayout(device_, &pipelineLayoutInfo, nullptr, &pipelineLayout_);
+    res = vkCreatePipelineLayout(device_, &pipelineLayoutInfo, allocCallbacks_, &pipelineLayout_);
     if (res != VK_SUCCESS) {
         shutdown();
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
@@ -227,7 +229,7 @@ Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig&
     poolInfo.poolSizeCount = static_cast<u32>(poolSizes.size());
     poolInfo.pPoolSizes = poolSizes.data();
 
-    res = vkCreateDescriptorPool(device_, &poolInfo, nullptr, &descriptorPool_);
+    res = vkCreateDescriptorPool(device_, &poolInfo, allocCallbacks_, &descriptorPool_);
     if (res != VK_SUCCESS) {
         shutdown();
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
@@ -256,16 +258,16 @@ void VulkanBindlessHeap::shutdown() {
         return;
     }
     if (descriptorPool_ != VK_NULL_HANDLE) {
-        vkDestroyDescriptorPool(device_, descriptorPool_, nullptr);
+        vkDestroyDescriptorPool(device_, descriptorPool_, allocCallbacks_);
         descriptorPool_ = VK_NULL_HANDLE;
         descriptorSet_ = VK_NULL_HANDLE;
     }
     if (pipelineLayout_ != VK_NULL_HANDLE) {
-        vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
+        vkDestroyPipelineLayout(device_, pipelineLayout_, allocCallbacks_);
         pipelineLayout_ = VK_NULL_HANDLE;
     }
     if (setLayout_ != VK_NULL_HANDLE) {
-        vkDestroyDescriptorSetLayout(device_, setLayout_, nullptr);
+        vkDestroyDescriptorSetLayout(device_, setLayout_, allocCallbacks_);
         setLayout_ = VK_NULL_HANDLE;
     }
     std::lock_guard<std::mutex> lock(mutex_);

@@ -40,12 +40,23 @@ void VulkanSwapchain::shutdown() {
     destroySwapchainResources();
     destroySyncObjects();
     if (surface_ != VK_NULL_HANDLE) {
-        vkDestroySurfaceKHR(device_.vkInstance(), surface_, nullptr);
+        vkDestroySurfaceKHR(device_.vkInstance(), surface_, device_.allocationCallbacks());
         surface_ = VK_NULL_HANDLE;
     }
 }
 
 Status VulkanSwapchain::createSurface(const NativeWindowHandle& window) {
+    // Cyngine: the host's window library knows its platform; it creates the surface.
+    if (desc_.createSurface) {
+        const u64 created = desc_.createSurface(static_cast<void*>(device_.vkInstance()));
+        if (created == 0ull) {
+            return Status::error(StatusCode::DeviceCreationFailed,
+                                 "The host could not create a Vulkan surface for its window");
+        }
+        // A non-dispatchable handle: a pointer on 64-bit targets, a 64-bit integer elsewhere.
+        surface_ = (VkSurfaceKHR)created; // NOLINT(google-readability-casting)
+        return Status::ok();
+    }
     if (window.platform == NativeWindowPlatform::None || window.handle == nullptr) {
         return Status::error(StatusCode::InvalidArgument,
                              "Swapchain requires a valid native window handle");
@@ -64,7 +75,7 @@ Status VulkanSwapchain::createSurface(const NativeWindowHandle& window) {
                              ? static_cast<HINSTANCE>(window.connection)
                              : GetModuleHandleW(nullptr);
         const VkResult res =
-            vkCreateWin32SurfaceKHR(device_.vkInstance(), &info, nullptr, &surface_);
+            vkCreateWin32SurfaceKHR(device_.vkInstance(), &info, device_.allocationCallbacks(), &surface_);
         if (res != VK_SUCCESS) {
             return vkErrorStatus(StatusCode::DeviceCreationFailed, res, "vkCreateWin32SurfaceKHR");
         }
@@ -81,7 +92,7 @@ Status VulkanSwapchain::createSurface(const NativeWindowHandle& window) {
         VkAndroidSurfaceCreateInfoKHR info{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
         info.window = static_cast<ANativeWindow*>(window.handle);
         const VkResult res =
-            vkCreateAndroidSurfaceKHR(device_.vkInstance(), &info, nullptr, &surface_);
+            vkCreateAndroidSurfaceKHR(device_.vkInstance(), &info, device_.allocationCallbacks(), &surface_);
         if (res != VK_SUCCESS) {
             return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
                                  "vkCreateAndroidSurfaceKHR");
@@ -98,12 +109,12 @@ void VulkanSwapchain::destroySyncObjects() {
     const VkDevice dev = device_.vkDevice();
     for (VkSemaphore sem : acquireSemaphores_) {
         if (sem != VK_NULL_HANDLE && dev != VK_NULL_HANDLE) {
-            vkDestroySemaphore(dev, sem, nullptr);
+            vkDestroySemaphore(dev, sem, device_.allocationCallbacks());
         }
     }
     for (VkSemaphore sem : renderFinishedSemaphores_) {
         if (sem != VK_NULL_HANDLE && dev != VK_NULL_HANDLE) {
-            vkDestroySemaphore(dev, sem, nullptr);
+            vkDestroySemaphore(dev, sem, device_.allocationCallbacks());
         }
     }
     acquireSemaphores_.clear();
@@ -121,7 +132,7 @@ Status VulkanSwapchain::createSyncObjects(u32 imageCount) {
     acquireSemaphoreWaitValues_.assign(acquireCount, 0ull);
     renderFinishedSemaphores_.assign(imageCount, VK_NULL_HANDLE);
     for (auto& sem : acquireSemaphores_) {
-        const VkResult res = vkCreateSemaphore(device_.vkDevice(), &semInfo, nullptr, &sem);
+        const VkResult res = vkCreateSemaphore(device_.vkDevice(), &semInfo, device_.allocationCallbacks(), &sem);
         if (res != VK_SUCCESS) {
             sem = VK_NULL_HANDLE;
             destroySyncObjects();
@@ -130,7 +141,7 @@ Status VulkanSwapchain::createSyncObjects(u32 imageCount) {
         }
     }
     for (auto& sem : renderFinishedSemaphores_) {
-        const VkResult res = vkCreateSemaphore(device_.vkDevice(), &semInfo, nullptr, &sem);
+        const VkResult res = vkCreateSemaphore(device_.vkDevice(), &semInfo, device_.allocationCallbacks(), &sem);
         if (res != VK_SUCCESS) {
             sem = VK_NULL_HANDLE;
             destroySyncObjects();
@@ -148,7 +159,7 @@ void VulkanSwapchain::destroySwapchainResources() {
     }
     imageTextures_.clear();
     if (swapchain_ != VK_NULL_HANDLE) {
-        vkDestroySwapchainKHR(device_.vkDevice(), swapchain_, nullptr);
+        vkDestroySwapchainKHR(device_.vkDevice(), swapchain_, device_.allocationCallbacks());
         swapchain_ = VK_NULL_HANDLE;
     }
 }
@@ -266,6 +277,22 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
         }
     }
 
+    switch (chosenPresentMode) {
+    case VK_PRESENT_MODE_MAILBOX_KHR:
+        presentMode_ = PresentMode::Mailbox;
+        break;
+    case VK_PRESENT_MODE_IMMEDIATE_KHR:
+        presentMode_ = PresentMode::Immediate;
+        break;
+    case VK_PRESENT_MODE_FIFO_RELAXED_KHR:
+        presentMode_ = PresentMode::FifoRelaxed;
+        break;
+    default:
+        presentMode_ = PresentMode::Fifo;
+        break;
+    }
+    minImageCount_ = caps.minImageCount;
+
     VkExtent2D chosenExtent{};
     if (caps.currentExtent.width != ~0u && caps.currentExtent.height != ~0u) {
         chosenExtent = caps.currentExtent;
@@ -333,7 +360,7 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
 
     const bool wasRecreated = (swapchain_ != VK_NULL_HANDLE);
     VkSwapchainKHR newSwapchain = VK_NULL_HANDLE;
-    res = vkCreateSwapchainKHR(device_.vkDevice(), &createInfo, nullptr, &newSwapchain);
+    res = vkCreateSwapchainKHR(device_.vkDevice(), &createInfo, device_.allocationCallbacks(), &newSwapchain);
     if (res != VK_SUCCESS) {
         if (res == VK_ERROR_DEVICE_LOST) {
             device_.notifyDeviceLost("vkCreateSwapchainKHR");
@@ -386,7 +413,7 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
         viewInfo.subresourceRange.layerCount = 1u;
 
         VkImageView view = VK_NULL_HANDLE;
-        res = vkCreateImageView(device_.vkDevice(), &viewInfo, nullptr, &view);
+        res = vkCreateImageView(device_.vkDevice(), &viewInfo, device_.allocationCallbacks(), &view);
         if (res != VK_SUCCESS) {
             destroySwapchainResources();
             return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
@@ -465,6 +492,60 @@ Result<AcquiredImage> VulkanSwapchain::acquireNextImage(u64 timeoutNs) {
 }
 
 Status VulkanSwapchain::present(u32 imageIndex) {
+    auto res = presentWithId(imageIndex);
+    return res ? Status::ok() : res.status();
+}
+
+Status VulkanSwapchain::waitForPresent(u64 presentId, u64 timeoutNs) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.VulkanSwapchain.waitForPresent");
+    if (!device_.capabilities().hasPresentWait) {
+        return Status::error(StatusCode::UnsupportedFeature,
+                             "waitForPresent needs VK_KHR_present_wait");
+    }
+    if (presentId == 0u || presentId > lastPresentId_) {
+        return Status::error(StatusCode::InvalidArgument, "waitForPresent: unknown present id");
+    }
+    if (presentId <= lastCompletedPresentId_) {
+        return Status::ok();
+    }
+    if (swapchain_ == VK_NULL_HANDLE) {
+        return Status::error(StatusCode::SwapchainOutOfDate, "Swapchain is not initialized");
+    }
+    const VkResult res = vkWaitForPresentKHR(device_.vkDevice(), swapchain_, presentId, timeoutNs);
+    if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) {
+        lastCompletedPresentId_ = std::max(lastCompletedPresentId_, presentId);
+        if (res == VK_SUBOPTIMAL_KHR) {
+            needsResize_ = true;
+        }
+        return Status::ok();
+    }
+    if (res == VK_TIMEOUT) {
+        return Status::error(StatusCode::Timeout, "waitForPresent: timeout");
+    }
+    if (res == VK_ERROR_OUT_OF_DATE_KHR) {
+        needsResize_ = true;
+        return Status::error(StatusCode::SwapchainOutOfDate, "Swapchain out of date on wait");
+    }
+    if (res == VK_ERROR_DEVICE_LOST) {
+        device_.notifyDeviceLost("vkWaitForPresentKHR");
+        return vkErrorStatus(StatusCode::DeviceLost, res, "vkWaitForPresentKHR");
+    }
+    return vkErrorStatus(StatusCode::InternalError, res, "vkWaitForPresentKHR");
+}
+
+SwapchainPresentState VulkanSwapchain::presentState() const noexcept {
+    SwapchainPresentState s{};
+    s.presentMode = presentMode_;
+    s.imageCount = static_cast<u32>(imageTextures_.size());
+    s.minImageCount = minImageCount_;
+    s.presentIdEnabled = device_.capabilities().hasPresentId;
+    s.presentWaitEnabled = device_.capabilities().hasPresentWait;
+    s.lastPresentId = lastPresentId_;
+    s.lastCompletedPresentId = lastCompletedPresentId_;
+    return s;
+}
+
+Result<u64> VulkanSwapchain::presentWithId(u32 imageIndex) {
     CYVEYL_TRACE_SCOPE("Cyveyl.VulkanSwapchain.present");
     if (device_.isDeviceLost()) {
         return Status::error(StatusCode::DeviceLost, "Cannot present: device lost");
@@ -488,12 +569,26 @@ Status VulkanSwapchain::present(u32 imageIndex) {
     presentInfo.swapchainCount = 1u;
     presentInfo.pSwapchains = &swapchain_;
     presentInfo.pImageIndices = &imageIndex;
+    VkPresentIdKHR presentIdInfo{VK_STRUCTURE_TYPE_PRESENT_ID_KHR};
+    u64 presentId = 0u;
+    if (device_.capabilities().hasPresentId) {
+        presentId = nextPresentId_;
+        presentIdInfo.swapchainCount = 1u;
+        presentIdInfo.pPresentIds = &presentId;
+        presentInfo.pNext = &presentIdInfo;
+    }
 
     const VkResult res = device_.queuePresent(QueueType::Graphics, presentInfo);
+    if (presentId != 0u &&
+        (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR || res == VK_ERROR_OUT_OF_DATE_KHR)) {
+        // The id is consumed whenever the presentation request was queued.
+        ++nextPresentId_;
+        lastPresentId_ = presentId;
+    }
     if (res == VK_SUBOPTIMAL_KHR) {
         // The image was presented: success, but the swapchain should be recreated.
         needsResize_ = true;
-        return Status::ok();
+        return presentId;
     }
     if (res == VK_ERROR_OUT_OF_DATE_KHR) {
         needsResize_ = true;
@@ -506,7 +601,7 @@ Status VulkanSwapchain::present(u32 imageIndex) {
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::InternalError, res, "vkQueuePresentKHR");
     }
-    return Status::ok();
+    return presentId;
 }
 
 Status VulkanSwapchain::resize(Extent2D newExtent) {

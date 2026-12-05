@@ -392,7 +392,10 @@ int main() {
         CYVEYL_CHECK(vsmStats.allocatedPhysicalPages > 0u && vsmStats.allocatedPhysicalPages <= 64u);
         CYVEYL_CHECK(vsmStats.emittedDraws > 0u);
         CYVEYL_CHECK(vsmDiffPsnr < 34.0);
-        CYVEYL_CHECK(vsmVsCsmPsnr > 40.0);
+        // Since 2.3.0 the ground triangles that cross the camera plane are shaded at their true
+        // position (homogeneous barycentrics): the shadowed ground area grew (VSM_diff 28.8 ->
+        // 18.7 dB) and with it the absolute VSM/CSM filtering difference (46.3 -> 39.5 dB).
+        CYVEYL_CHECK(vsmVsCsmPsnr > 36.0);
         CYVEYL_CHECK(ltcDiffPsnr < 24.0);
         scene.clear();
     }

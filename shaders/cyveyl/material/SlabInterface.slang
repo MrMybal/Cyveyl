@@ -7,6 +7,7 @@ import cyveyl.common.Sampling;
 public struct BsdfEval {
     public float3 f;   // BSDF value f(wo, wi) (without cos(theta_i)); delta lobes are excluded
     public float pdf;  // Solid-angle sampling density p(wi | wo) of the non-delta lobe mixture
+    public float3 fDiffuse; // share of f leaving through the diffuse base (frame data split)
 };
 
 public struct BsdfSample {
@@ -84,6 +85,7 @@ public struct VerticalLayer<TopSlab : ISlab, BottomSlab : ISlab> : ISlab {
         BsdfEval outEval;
         outEval.f = eTop.f + atten * eBot.f;
         outEval.pdf = lerp(eBot.pdf, eTop.pdf, pTop);
+        outEval.fDiffuse = eTop.fDiffuse + atten * eBot.fDiffuse;
         return outEval;
     }
 
@@ -141,6 +143,7 @@ public struct HorizontalMix<SlabA : ISlab, SlabB : ISlab> : ISlab {
         BsdfEval res;
         res.f = lerp(a.f, b.f, w);
         res.pdf = lerp(a.pdf, b.pdf, w);
+        res.fDiffuse = lerp(a.fDiffuse, b.fDiffuse, w);
         return res;
     }
 

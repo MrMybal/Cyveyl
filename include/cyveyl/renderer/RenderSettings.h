@@ -10,6 +10,20 @@ enum class RenderMode : u32 {
     Hybrid = 1u,
     PathTraceRealtime = 2u,
     PathTraceOffline = 3u,
+    // Forward+ raster: the visibility pass serves as depth prepass and culling, lights are culled
+    // into depth bins and screen tile bitmasks, and the opaque geometry is shaded while it is
+    // rasterized (optionally with MSAA). Same lighting model and features as RasterPure.
+    RasterForward = 4u,
+};
+
+// Light transport technique of RenderMode::PathTraceRealtime.
+enum class RealtimePathTracer : u32 {
+    // Separate ReSTIR DI (direct light) and ReSTIR GI (one-bounce reconnection) passes.
+    RestirDiGi = 0u,
+    // ReSTIR PT Enhanced (Lin, Kettunen, Wyman 2026): whole paths (direct and indirect light in
+    // one reservoir) reused with the hybrid shift, paired spatial reuse, footprint-based
+    // reconnection, duplication maps, vector-valued weights and dual motion vectors.
+    RestirPt = 1u,
 };
 
 enum class ToneMapOperator : u32 {
@@ -17,6 +31,26 @@ enum class ToneMapOperator : u32 {
     ACES = 1u,
     None = 2u,
 };
+
+// Frame data produced for the host (cyveyl/renderer/FrameData.h). The renderer produces the union
+// of RenderSettings::frameData and ReconstructionHook::requiredFrameData().
+enum class FrameDataMask : u32 {
+    None = 0u,
+    Guides = 1u << 0,          // albedos, normal / roughness, material, position, view depth, emission
+    DiffuseSpecular = 1u << 1, // demodulated diffuse and specular radiance (implies Guides)
+    ReactiveMask = 1u << 2,    // reactive mask written by the TransparentAndVolumetric extensions
+    FinalWithoutUi = 1u << 3,  // this frame's and the previous frame's final image before UiOverlay
+};
+
+[[nodiscard]] constexpr FrameDataMask operator|(FrameDataMask a, FrameDataMask b) noexcept {
+    return static_cast<FrameDataMask>(static_cast<u32>(a) | static_cast<u32>(b));
+}
+[[nodiscard]] constexpr FrameDataMask operator&(FrameDataMask a, FrameDataMask b) noexcept {
+    return static_cast<FrameDataMask>(static_cast<u32>(a) & static_cast<u32>(b));
+}
+[[nodiscard]] constexpr bool hasAny(FrameDataMask mask, FrameDataMask bits) noexcept {
+    return (static_cast<u32>(mask) & static_cast<u32>(bits)) != 0u;
+}
 
 struct RenderSettings {
     RenderMode mode = RenderMode::RasterPure;
@@ -46,6 +80,23 @@ struct RenderSettings {
     u32 samplesPerPixel = 1u;
     bool enableRestirDi = true;
     bool enableRestirGi = true;
+    // PathTraceRealtime technique; falls back to RestirDiGi when the ReSTIR PT shaders are missing.
+    RealtimePathTracer realtimePathTracer = RealtimePathTracer::RestirDiGi;
+    // ReSTIR PT reuse (RestirPt only): temporal and paired spatial resampling. With both off, the
+    // output is the unbiased initial path tree estimate (1 path per pixel).
+    bool enableRestirPtTemporal = true;
+    bool enableRestirPtSpatial = true;
+    // ReSTIR PT: light candidates resampled for NEE at the primary vertex (K / i^2 at vertex i,
+    // at least 1), clamped to [1, 64].
+    u32 restirPtNeeCandidates = 16u;
+    // ReSTIR PT: per-channel bound of the path-traced radiance of a pixel (firefly guard, biased);
+    // 0 disables it. Directly visible emission, sky and lights are never clamped.
+    f32 restirPtFireflyClamp = 64.0f;
+    // ReSTIR PT: caps the temporal confidence of paths duplicated across neighbouring pixels
+    // (duplication map, ReSTIR PT Enhanced Section 5) to limit correlation artifacts. The cap
+    // depends on the reused path itself, which biases the pairwise MIS slightly (about +1% of
+    // brightness in long static sequences); false gives the unbiased estimator.
+    bool restirPtDuplicationCap = true;
     bool enableSvgf = true;
     // Forces a PathTraceOffline / temporal history reset this frame (non-blocking). The offline
     // accumulation also resets automatically on camera, scene, bounce count, HW-RT/compute path,
@@ -80,6 +131,11 @@ struct RenderSettings {
     bool enableClusteredLights = true;
     bool enableLocalShadows = true;
 
+    // Forward+ (RenderMode::RasterForward): MSAA samples of the forward pass (1, 2, 4 or 8,
+    // lowered to the highest count of DeviceCapabilities::msaaSampleCounts). 1 shades each visible triangle once per
+    // pixel against the prepass; above 1 the pass keeps its own multisampled depth.
+    u32 forwardMsaaSamples = 1u;
+
     // Cinematic Post-Processing: Depth of Field, Motion Blur & 3D Color Grading LUT (v0.5)
     bool enableDepthOfField = false;
     f32 dofFocusDistance = 400.0f; // centimetres
@@ -108,7 +164,11 @@ struct RenderSettings {
 
     bool preferHardwareRtPipeline = true; // VK_KHR_ray_tracing_pipeline in PathTraceOffline
     bool enableHardwareSer = true;        // VK_NV_ray_tracing_invocation_reorder inside RT pipeline
-    f32 renderScale = 1.0f;               // 0.35..1.0 internal render resolution (with UpscalerHook)
+    // 0.35..1.0 internal render resolution, applied when an UpscalerHook or a ReconstructionHook
+    // is set (not in PathTraceOffline). It may change from frame to frame (dynamic resolution).
+    f32 renderScale = 1.0f;
+    // Frame data images and parameters exposed in FrameBlackboard (cyveyl/renderer/FrameData.h)
+    FrameDataMask frameData = FrameDataMask::None;
 
     // Order-Independent Transparency: McGuire & Bavoil (2013) WBOIT (Modes 1 & 2)
     bool enableWboit = false;             // Multi-layer order-independent transparency (supersedes SSR)

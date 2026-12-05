@@ -19,55 +19,42 @@ constexpr u8 kKtx2Identifier[12] = {
     0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A,
 };
 
-// Subset of VkFormat numeric constants used in KTX2 v2.0 headers (zero Vulkan header dependency!)
-constexpr u32 kVkFmtR8G8B8A8Unorm = 37u;
-constexpr u32 kVkFmtR8G8B8A8Srgb = 43u;
-constexpr u32 kVkFmtBc5UnormBlock = 141u;
-constexpr u32 kVkFmtBc7UnormBlock = 145u;
-constexpr u32 kVkFmtBc7SrgbBlock = 146u;
-constexpr u32 kVkFmtAstc4x4UnormBlock = 157u;
-constexpr u32 kVkFmtAstc4x4SrgbBlock = 158u;
+// KTX2 vkFormat values (VkFormat numbers, no Vulkan header here) of the formats Cyveyl uploads
+// as they are.
+struct Ktx2FormatEntry {
+    u32 vkFormat;
+    rhi::Format format;
+};
+constexpr Ktx2FormatEntry kKtx2Formats[] = {
+    {37u, rhi::Format::RGBA8_UNORM},     {43u, rhi::Format::RGBA8_SRGB},
+    {133u, rhi::Format::BC1_UNORM},      {134u, rhi::Format::BC1_SRGB},
+    {135u, rhi::Format::BC2_UNORM},      {136u, rhi::Format::BC2_SRGB},
+    {137u, rhi::Format::BC3_UNORM},      {138u, rhi::Format::BC3_SRGB},
+    {139u, rhi::Format::BC4_UNORM},      {140u, rhi::Format::BC4_SNORM},
+    {141u, rhi::Format::BC5_UNORM},      {142u, rhi::Format::BC5_SNORM},
+    {143u, rhi::Format::BC6H_UFLOAT},    {144u, rhi::Format::BC6H_SFLOAT},
+    {145u, rhi::Format::BC7_UNORM},      {146u, rhi::Format::BC7_SRGB},
+    {157u, rhi::Format::ASTC_4x4_UNORM}, {158u, rhi::Format::ASTC_4x4_SRGB},
+    {165u, rhi::Format::ASTC_6x6_UNORM}, {166u, rhi::Format::ASTC_6x6_SRGB},
+    {171u, rhi::Format::ASTC_8x8_UNORM}, {172u, rhi::Format::ASTC_8x8_SRGB},
+};
 
 rhi::Format ktx2VkFormatToRhi(u32 vkFmt) noexcept {
-    switch (vkFmt) {
-    case kVkFmtR8G8B8A8Unorm:
-        return rhi::Format::RGBA8_UNORM;
-    case kVkFmtR8G8B8A8Srgb:
-        return rhi::Format::RGBA8_SRGB;
-    case kVkFmtBc5UnormBlock:
-        return rhi::Format::BC5_UNORM;
-    case kVkFmtBc7UnormBlock:
-        return rhi::Format::BC7_UNORM;
-    case kVkFmtBc7SrgbBlock:
-        return rhi::Format::BC7_SRGB;
-    case kVkFmtAstc4x4UnormBlock:
-        return rhi::Format::ASTC_4x4_UNORM;
-    case kVkFmtAstc4x4SrgbBlock:
-        return rhi::Format::ASTC_4x4_SRGB;
-    default:
-        return rhi::Format::Undefined;
+    for (const Ktx2FormatEntry& e : kKtx2Formats) {
+        if (e.vkFormat == vkFmt) {
+            return e.format;
+        }
     }
+    return rhi::Format::Undefined;
 }
 
 u32 rhiToKtx2VkFormat(rhi::Format fmt) noexcept {
-    switch (fmt) {
-    case rhi::Format::RGBA8_UNORM:
-        return kVkFmtR8G8B8A8Unorm;
-    case rhi::Format::RGBA8_SRGB:
-        return kVkFmtR8G8B8A8Srgb;
-    case rhi::Format::BC5_UNORM:
-        return kVkFmtBc5UnormBlock;
-    case rhi::Format::BC7_UNORM:
-        return kVkFmtBc7UnormBlock;
-    case rhi::Format::BC7_SRGB:
-        return kVkFmtBc7SrgbBlock;
-    case rhi::Format::ASTC_4x4_UNORM:
-        return kVkFmtAstc4x4UnormBlock;
-    case rhi::Format::ASTC_4x4_SRGB:
-        return kVkFmtAstc4x4SrgbBlock;
-    default:
-        return 0u;
+    for (const Ktx2FormatEntry& e : kKtx2Formats) {
+        if (e.format == fmt) {
+            return e.vkFormat;
+        }
     }
+    return 0u;
 }
 
 u32 readU32Le(const u8* p) noexcept {
@@ -416,14 +403,26 @@ Status TextureManager::rebuildTextureAtTopMip(ManagedTexture& tex, u32 newTopMip
     }
     const rhi::TextureHandle newTex = newTexRes.value();
 
-    std::vector<rhi::TextureMipUpload> uploads;
-    uploads.reserve(resMips);
-    for (u32 i = 0u; i < resMips; ++i) {
-        const u32 srcMip = clampedTop + i;
-        uploads.push_back(rhi::TextureMipUpload{i, 0u, tex.source.mips[srcMip]});
+    Status upSt = Status::ok();
+    if (tex.provider != nullptr) {
+        TextureMipRequest req{};
+        req.texture = newTex;
+        req.topMip = clampedTop;
+        req.mipCount = resMips;
+        req.format = tex.source.format;
+        req.width = tex.source.width;
+        req.height = tex.source.height;
+        req.userData = tex.providerUserData;
+        upSt = tex.provider->provideMips(device_, req);
+    } else {
+        std::vector<rhi::TextureMipUpload> uploads;
+        uploads.reserve(resMips);
+        for (u32 i = 0u; i < resMips; ++i) {
+            const u32 srcMip = clampedTop + i;
+            uploads.push_back(rhi::TextureMipUpload{i, 0u, tex.source.mips[srcMip]});
+        }
+        upSt = device_.uploadTextureMips(newTex, uploads, rhi::TextureLayout::ShaderReadOnly);
     }
-
-    Status upSt = device_.uploadTextureMips(newTex, uploads, rhi::TextureLayout::ShaderReadOnly);
     if (!upSt.isOk()) {
         device_.destroyTexture(newTex);
         return upSt;
@@ -535,14 +534,11 @@ Result<TextureAssetHandle> TextureManager::loadKtx2FromMemory(std::span<const u8
 
     // Verify GPU format support for compressed formats
     const auto& caps = device_.capabilities();
-    if ((img.format == rhi::Format::BC5_UNORM || img.format == rhi::Format::BC7_UNORM ||
-         img.format == rhi::Format::BC7_SRGB) &&
-        !caps.hasTextureCompressionBc) {
+    if (rhi::isBcFormat(img.format) && !caps.hasTextureCompressionBc) {
         return Result<TextureAssetHandle>::error(StatusCode::UnsupportedFeature,
                                                  "GPU does not support BCn texture compression");
     }
-    if ((img.format == rhi::Format::ASTC_4x4_UNORM || img.format == rhi::Format::ASTC_4x4_SRGB) &&
-        !caps.hasTextureCompressionAstc) {
+    if (rhi::isAstcFormat(img.format) && !caps.hasTextureCompressionAstc) {
         return Result<TextureAssetHandle>::error(StatusCode::UnsupportedFeature,
                                                  "GPU does not support ASTC texture compression");
     }
@@ -562,6 +558,54 @@ Result<TextureAssetHandle> TextureManager::loadKtx2FromMemory(std::span<const u8
         return st;
     }
 
+    const u32 idx = static_cast<u32>(textures_.size());
+    textures_.push_back(std::move(entry));
+    return TextureAssetHandle{idx, 1u};
+}
+
+Result<TextureAssetHandle> TextureManager::createProvidedTexture(const ProvidedTextureDesc& desc,
+                                                                TextureMipProvider& provider,
+                                                                bool streamable,
+                                                                std::string_view debugName) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.TextureManager.createProvidedTexture");
+    if (desc.width == 0u || desc.height == 0u || desc.mipLevels == 0u ||
+        desc.format == rhi::Format::Undefined || rhi::isDepthFormat(desc.format)) {
+        return Result<TextureAssetHandle>::error(StatusCode::InvalidArgument,
+                                                 "createProvidedTexture: invalid description");
+    }
+    u32 fullChain = 1u;
+    for (u32 e = std::max(desc.width, desc.height); e > 1u; e >>= 1u) {
+        ++fullChain;
+    }
+    if (desc.mipLevels > fullChain) {
+        return Result<TextureAssetHandle>::error(StatusCode::InvalidArgument,
+                                                 "createProvidedTexture: too many mip levels");
+    }
+    const auto& caps = device_.capabilities();
+    if ((rhi::isBcFormat(desc.format) && !caps.hasTextureCompressionBc) ||
+        (rhi::isAstcFormat(desc.format) && !caps.hasTextureCompressionAstc)) {
+        return Result<TextureAssetHandle>::error(StatusCode::UnsupportedFeature,
+                                                 "createProvidedTexture: compressed format unsupported");
+    }
+
+    ManagedTexture entry{};
+    entry.source.format = desc.format;
+    entry.source.width = desc.width;
+    entry.source.height = desc.height;
+    entry.source.mipLevels = desc.mipLevels;
+    entry.provider = &provider;
+    entry.providerUserData = desc.userData;
+    entry.streamable = streamable;
+    entry.pinnedTailTopMip = streamable ? computePinnedTailTopMip(entry.source) : 0u;
+    entry.debugName = std::string(debugName);
+    const u32 initialTopMip = streamable ? entry.pinnedTailTopMip : 0u;
+    entry.requestedTopMip = initialTopMip;
+
+    Status st = rebuildTextureAtTopMip(entry, initialTopMip);
+    if (!st.isOk()) {
+        releaseManagedTexture(entry);
+        return st;
+    }
     const u32 idx = static_cast<u32>(textures_.size());
     textures_.push_back(std::move(entry));
     return TextureAssetHandle{idx, 1u};

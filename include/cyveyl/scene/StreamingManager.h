@@ -52,8 +52,16 @@ public:
                                     const std::filesystem::path& precompiledSpvDir);
     void shutdown();
 
+    // Who decodes streamed pages in the background. With an executor (a host engine gives the
+    // background threads of its pool), the manager creates no thread: each mesh's
+    // cyprisme::AsyncPageLoader hands its work to `executor`. Null (the default): each loader
+    // decodes on one thread of its own. Meshes already registered move to the new choice; their
+    // pending pages are kept. The executor must outlive the manager (or the next call).
+    void setPageExecutor(cyprisme::IPageExecutor* executor);
+    [[nodiscard]] cyprisme::IPageExecutor* pageExecutor() const noexcept { return pageExecutor_; }
+
     // Registers a memory-backed `.cyprisme` asset for strict-budget page streaming.
-    // Initializes a background cyprisme::AsyncPageLoader worker automatically.
+    // Starts its background cyprisme::AsyncPageLoader decoding (see setPageExecutor).
     [[nodiscard]] Status registerStreamedMesh(GpuScene& scene, MeshHandle mesh,
                                               cyprisme::CyprismeAsset initialAsset,
                                               std::vector<u8> serializedCyprismeBytes,
@@ -120,7 +128,10 @@ private:
     [[nodiscard]] Status applyPlanSync(StreamedEntry& entry, const cyprisme::StreamPlan& plan,
                                        u64 frameIndex);
 
+    void startPageDecoding(StreamedEntry& entry);
+
     rhi::Device* device_ = nullptr;
+    cyprisme::IPageExecutor* pageExecutor_ = nullptr;
     rhi::PipelineHandle dagCutPipeline_{};
     std::vector<std::unique_ptr<StreamedEntry>> entries_;
     std::unordered_map<u32, usize> entryByMesh_; // MeshHandle::index -> entries_ index

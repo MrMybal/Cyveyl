@@ -4,17 +4,17 @@ title: Cyveyl
 description: Un moteur Vulkan modulaire pour applications C++ et vues intégrées.
 section: Guides
 order: 0
-sourceRevision: 4
+sourceRevision: 5
 next: quickstart
 ---
 
-> **Problème connu — Meta Quest 3 (Adreno 740).** Mesuré avec la 2.0.1, pas refait avec la 2.1.0 : 13 tests sur 19 font planter le compilateur de shaders du pilote Adreno à la création de leurs pipelines, comme en 1.0.0, et le test de parité neuronale dépasse sa tolérance sur deux convolutions F16. Les 16 shaders compute qui font planter le compilateur : `ClusterCull`, `ClusterCullPass1`, `ClusterCullPass2`, `ClusteredLights`, `DagCutGpu`, `DdgiTraceProbes`, `DdgiUpdateIrradiance`, `DdgiUpdateVisibility`, `DebugVisualize`, `DepthOfField`, `ExtHookSim`, `Gtao`, `HizSsr`, `HybridLighting`, `MassiveInstanceCull`, `MipFeedback`. Les passes GPU de Cyveyl ne tournent pas sur ce casque. La sonde et les résultats sont dans `tools/quest3-adreno/` du dépôt des sources.
+> **Problème connu — Meta Quest 3 (Adreno 740).** Mesuré avec la 2.0.1, pas refait depuis : 13 tests sur 19 font planter le compilateur de shaders du pilote Adreno à la création de leurs pipelines, comme en 1.0.0, et le test de parité neuronale dépasse sa tolérance sur deux convolutions F16. Les 16 shaders compute qui font planter le compilateur : `ClusterCull`, `ClusterCullPass1`, `ClusterCullPass2`, `ClusteredLights`, `DagCutGpu`, `DdgiTraceProbes`, `DdgiUpdateIrradiance`, `DdgiUpdateVisibility`, `DebugVisualize`, `DepthOfField`, `ExtHookSim`, `Gtao`, `HizSsr`, `HybridLighting`, `MassiveInstanceCull`, `MipFeedback`. Les passes GPU de Cyveyl ne tournent pas sur ce casque. La sonde et les résultats sont dans `tools/quest3-adreno/` du dépôt des sources.
 
 ## Ce que vous pouvez créer {#purpose}
 
-Cyveyl est un moteur de rendu C++20 pour les applications qui ont besoin d'une vue hors écran ou d'une swapchain Vulkan. Il associe une interface de rendu indépendante du backend, un graphe de rendu, la géométrie virtualisée Cyprisme et un modèle de matériau OpenPBR partagé. Vous pouvez afficher une scène en rastérisation, en éclairage hybride, en path tracing temps réel ou en path tracing progressif hors ligne.
+Cyveyl est un moteur de rendu C++20 pour les applications qui ont besoin d'une vue hors écran ou d'une swapchain Vulkan. Il associe une interface de rendu indépendante du backend, un graphe de rendu, la géométrie virtualisée Cyprisme et un modèle de matériau OpenPBR partagé. Vous pouvez afficher une scène en rastérisation (résolution du buffer de visibilité ou Forward+), en éclairage hybride, en path tracing temps réel ou en path tracing progressif hors ligne. Un moteur hôte peut aussi garder la fenêtre, les fils, le journal et les allocations, et apporter son propre rendu neuronal par les crochets de Cyveyl.
 
-Cette distribution des sources porte la version **2.1.0**, sous licence MIT. Elle ne contient pas d'installateur autonome. Compilez les bibliothèques et le sandbox facultatif avec votre compilateur local, des installations de CySokl 0.2, CySkalyr 0.10 et Cyprisme 0.5, et les outils Slang.
+Cette distribution des sources porte la version **2.3.0**, sous licence MIT. Elle ne contient pas d'installateur autonome. Compilez les bibliothèques et le sandbox facultatif avec votre compilateur local, des installations de CySokl 0.3.1, CySkalyr 0.12.0 et Cyprisme 0.8, et les outils Slang.
 
 ## Commencer {#getting-started}
 

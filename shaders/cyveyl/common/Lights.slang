@@ -234,7 +234,7 @@ float3 sampleUniformCone(float3 axis, float oneMinusCosMax, float2 u) {
 }
 
 // Solid angle subtended by a sphere light from P: returns 1 - cos(thetaMax), 0 when inside.
-float sphereLightOneMinusCosMax(float3 toCenter, float r) {
+public float sphereLightOneMinusCosMax(float3 toCenter, float r) {
     float d2 = dot(toCenter, toCenter);
     float r2 = r * r;
     if (d2 <= r2 * 1.0001) {

@@ -28,8 +28,10 @@ struct WavefrontPrimaryParams {
     uint outEmissionStorageIndex;
     uint width;
     uint height;
-    uint flags; // bit0=multiScaleAtmosphere, bit1=hasHardwareSer
+    uint flags; // bit0=multiScaleAtmosphere, bit1=hasHardwareSer, bit2=ReSTIR PT (write
+                // outPtVertices, no ray queue)
     uint pad0;
+    GpuPtPrimaryVertex* outPtVertices; // ReSTIR PT only
 };
 
 struct WavefrontPrimaryPush {
@@ -115,6 +117,13 @@ void csWavefrontPrimary(uint3 tid : SV_DispatchThreadID) {
             outDepth[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
             outMotion[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
             outEmission[tid.xy] = float4(skyRad, 1.0);
+            if ((p.flags & 4u) != 0u) {
+                GpuPtPrimaryVertex pv;
+                pv.posAndMat = float4(0.0, 0.0, 0.0, asfloat(kPtNoMaterial));
+                pv.frame = uint4(0u);
+                pv.uvMvFlags = float4(0.0);
+                p.outPtVertices[pixelIdx] = pv;
+            }
         } else {
             SurfaceHit hit =
                 decodeVisibilitySurface(rawVis, uv, cam, p.meshes, p.instances, p.visibleClusters);
@@ -127,6 +136,17 @@ void csWavefrontPrimary(uint3 tid : SV_DispatchThreadID) {
             }
             // Geometric normal facing the camera: robust ray-origin offset
             float3 Ng = hit.frontFace ? hit.geomNormal : -hit.geomNormal;
+            float2 mv = computeMotionVector(hit.posCamRel, hit.prevPosCamRel, cam);
+            bool restirPt = (p.flags & 4u) != 0u;
+            if (restirPt) {
+                GpuPtPrimaryVertex pv;
+                pv.posAndMat = float4(hit.posCamRel, asfloat(hit.materialIndex));
+                pv.frame = uint4(ptEncodeOct(N), ptEncodeOct(hit.tangent), ptEncodeOct(hit.bitangent),
+                                 ptEncodeOct(Ng));
+                pv.uvMvFlags = float4(hit.uv, asfloat(f32tof16(mv.x) | (f32tof16(mv.y) << 16u)),
+                                      asfloat(hit.frontFace ? 1u : 0u));
+                p.outPtVertices[pixelIdx] = pv;
+            }
 
             ResolvedSurfaceMaterial rm =
                 resolveMaterialTextures(rawMat, hit.uv, N, hit.tangent, hit.bitangent, 0.0);
@@ -142,7 +162,6 @@ void csWavefrontPrimary(uint3 tid : SV_DispatchThreadID) {
             float metallic = clamp(mat.baseParams.x, 0.0, 1.0);
             float roughness = clamp(mat.baseParams.y, 0.04, 1.0);
             float3 emissive = bsdf.emission();
-            float2 mv = computeMotionVector(hit.posCamRel, hit.prevPosCamRel, cam);
 
             GpuPrimarySurface surf;
             surf.posAndDepth = float4(hit.posCamRel, linearDepth);
@@ -160,6 +179,10 @@ void csWavefrontPrimary(uint3 tid : SV_DispatchThreadID) {
 
             // Importance-sample the primary bounce via the unified OpenPBR BSDF (real frontFace:
             // the IOR side matters for refraction) and emit it into the Wavefront queue.
+            if (restirPt) {
+                // ReSTIR PT traces its own path trees (RestirPt.slang): no wavefront queue item
+                return;
+            }
             RngState rng = RngState(tid.xy, cam.frameIndex, 4242u);
             BsdfSample smp = bsdf.sampleWithSide(V, N, hit.tangent, hit.bitangent, rng.nextFloat2(),
                                                  rng.nextFloat(), hit.frontFace);

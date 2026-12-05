@@ -8,6 +8,7 @@
 #include "cyveyl/renderer/FrameBlackboard.h"
 #include "cyveyl/renderer/RenderExtension.h"
 #include "cyveyl/renderer/RenderSettings.h"
+#include "cyveyl/renderer/ReconstructionHook.h"
 #include "cyveyl/renderer/UpscalerHook.h"
 #include "cyveyl/renderer/VisibilityBufferPipeline.h"
 #include "cyveyl/rhi/Device.h"
@@ -62,6 +63,13 @@ struct FrameGraphStats {
     u32 lastGpuBreadcrumbAsyncCompute = 0u; // last marker reached on the AsyncCompute queue
     u32 extensionStageInvocations = 0u;
     u32 massiveInstancedSubmitted = 0u;
+    // RasterForward: MSAA samples used by the forward pass (0 when the mode did not run) and the
+    // number of 32-light words of each screen tile bitmask
+    u32 forwardMsaaSamples = 0u;
+    u32 forwardLightWords = 0u;
+    // PathTraceRealtime: the frame used ReSTIR PT (RealtimePathTracer::RestirPt) rather than the
+    // ReSTIR DI + GI passes
+    bool usedRestirPt = false;
 };
 
 struct ExtensionStagePriorities {
@@ -185,10 +193,12 @@ public:
     void resetTemporalHistory() noexcept {
         taaHistoryValid_ = false;
         upscalerHistoryValid_ = false;
+        reconHistoryValid_ = false;
         ptAccumSampleCount_ = 0u;
         rtPtHistoryValid_ = false;
         rtPtPingPong_ = 0u;
         ddgiHistoryValid_ = false;
+        finalNoUiPrevValid_ = false;
         visPipeline_.invalidateHizHistory();
     }
 
@@ -223,6 +233,32 @@ public:
     }
     [[nodiscard]] UpscalerHook* upscalerHook() const noexcept {
         return upscalerHook_;
+    }
+
+    // Optional reconstruction hook (denoising + upscaling in one step, every visibility-buffer
+    // mode; cyveyl/renderer/ReconstructionHook.h). When set, it replaces SVGF, the DenoiserHook,
+    // native TAA and the UpscalerHook. nullptr restores them. Not owned; set it between frames.
+    void setReconstructionHook(ReconstructionHook* hook) noexcept {
+        reconstructionHook_ = hook;
+    }
+    [[nodiscard]] ReconstructionHook* reconstructionHook() const noexcept {
+        return reconstructionHook_;
+    }
+
+    // Device address given to the host's path-tracer shader hooks (PathHookContext::hostData of
+    // shaders/cyveyl/hooks/PathHooks.slang; docs/NeuralHostIntegration.md): the host's buffers of
+    // weights, queries, training records and counters are reached through it. 0 = none. Read
+    // only by the programs built with CYVEYL_PATH_HOOKS; set it between frames.
+    void setPathHookData(u64 deviceAddress) noexcept {
+        pathHookData_ = deviceAddress;
+    }
+    [[nodiscard]] u64 pathHookData() const noexcept {
+        return pathHookData_;
+    }
+    // True when the path tracers were loaded from their VK_NV_cooperative_vector variant
+    // (<name>.coopvec.spv, built with CYVEYL_PATH_HOOKS_COOPVEC; the device enabled the extension).
+    [[nodiscard]] bool pathTracerCoopVec() const noexcept {
+        return pathTracerCoopVec_;
     }
 
     // External render extensions (VFX/Particles, Procedural Terrain, HUD, Cyphys/CyPhonyr Debug
@@ -272,6 +308,13 @@ public:
     // Pass directly to TextureManager::applyGpuMipFeedback().
     [[nodiscard]] std::vector<u32> readTextureMipFeedback() const;
 
+    // Cyngine: reads an RGBA8/BGRA8 LDR texture into memory as RGBA8, four bytes a pixel, top
+    // row first, whatever the order of the texture's channels. Waits for the frames in flight.
+    [[nodiscard]] Status captureLdrTexture(
+        rhi::TextureHandle texture, Extent2D extent, rhi::TextureLayout currentLayout,
+        std::vector<u8>& outRgba,
+        rhi::TextureLayout restoreLayout = rhi::TextureLayout::Undefined);
+
     // Captures an RGBA8/BGRA8 LDR texture to disk (`.bmp` 24-bit or `.ppm` P6 binary, zero external deps).
     [[nodiscard]] Status captureLdrTextureToFile(
         rhi::TextureHandle texture, Extent2D extent, rhi::TextureLayout currentLayout,
@@ -293,8 +336,11 @@ private:
 
     // --- Resource management ---------------------------------------------------------------
     [[nodiscard]] Status ensureTaaHistory(Extent2D viewport);
+    [[nodiscard]] Status ensureFinalNoUi(Extent2D extent, rhi::Format format);
+    void releaseFinalNoUi() noexcept;
     [[nodiscard]] Status ensurePtAccumResources(Extent2D viewport);
-    [[nodiscard]] Status ensureRealtimePtResources(Extent2D viewport);
+    [[nodiscard]] Status ensureRealtimePtResources(Extent2D viewport, bool restirPt);
+    [[nodiscard]] Status ensureRestirPtPairing();
     [[nodiscard]] Status ensureTaskDrawArgs(u32 taskCount);
     [[nodiscard]] Status ensureVsmPool();
     void releaseRealtimePtResources(bool immediate) noexcept;
@@ -319,6 +365,17 @@ private:
     [[nodiscard]] Status recordPathTraceRealtime(FrameContext& fc);
     void recordHybridLighting(FrameContext& fc);
     void recordRasterLighting(FrameContext& fc);
+    [[nodiscard]] u32 forwardMsaaSamples(const RenderSettings& settings) const noexcept;
+    [[nodiscard]] u32 forwardMsaaSamples(const RenderSettings& settings,
+                                         const std::array<rhi::PipelineHandle, 4>& pipelines)
+        const noexcept;
+    struct ForwardLightLists; // sorted lights, depth bins and tile masks of a Forward+ frame
+    ForwardLightLists recordForwardLightLists(FrameContext& fc, Extent2D viewExtent,
+                                              u32 viewCount, f32 nearPlane,
+                                              rhi::BufferHandle forwardParams);
+    void recordStereoForward(FrameContext& fc, Extent2D eyeExtent, bool foveated, u32 vrsWidth,
+                             u32 vrsHeight, const cyskalyr::Vec3& rightShift,
+                             graph::RgTextureHandle hdrArray, graph::RgTextureHandle depthArray);
     void recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& outCsm,
                              graph::RgTextureHandle& outLocal);
     void recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle& outPool,
@@ -328,6 +385,8 @@ private:
                         const char* revealName);
     void recordScreenSpaceEffects(FrameContext& fc);
     [[nodiscard]] Status recordTemporalAndPost(FrameContext& fc);
+    void createFrameDataImages(FrameContext& fc);
+    void recordFrameGuides(FrameContext& fc);
     void recordDepthOfFieldAndMotionBlur(FrameContext& fc, Extent2D extent);
     void recordToneMapAndLens(FrameContext& fc);
     void recordTelemetryReadback(FrameContext& fc);
@@ -408,6 +467,9 @@ private:
     std::unique_ptr<scene::RtScene> rtScene_;
     DenoiserHook* denoiserHook_ = nullptr;
     UpscalerHook* upscalerHook_ = nullptr;
+    ReconstructionHook* reconstructionHook_ = nullptr;
+    u64 pathHookData_ = 0ull;
+    bool pathTracerCoopVec_ = false;
 
     rhi::PipelineHandle shadowPipeline_{};
     rhi::PipelineHandle gtaoPipeline_{};
@@ -429,6 +491,19 @@ private:
     rhi::PipelineHandle iblIrradiancePipeline_{};
     rhi::PipelineHandle iblSpecularPipeline_{};
     rhi::PipelineHandle clusterLightCullPipeline_{};
+    // Forward+ (RasterForward): light sort, depth bins, tile bitmasks, motion vectors, and the
+    // opaque / sky graphics pipelines per MSAA sample count (index log2(samples): 1, 2, 4, 8)
+    rhi::PipelineHandle forwardSortPipeline_{};
+    rhi::PipelineHandle forwardBinsPipeline_{};
+    rhi::PipelineHandle forwardTilesPipeline_{};
+    rhi::PipelineHandle visMotionPipeline_{};
+    std::array<rhi::PipelineHandle, 4> forwardOpaquePipelines_{};
+    std::array<rhi::PipelineHandle, 4> forwardSkyPipelines_{};
+    // Stereo Forward+ (renderStereoFrame with RasterForward, VK_KHR_multiview): per-eye tile
+    // culling and the multiview opaque / sky pipelines per MSAA sample count
+    rhi::PipelineHandle forwardStereoTilesPipeline_{};
+    std::array<rhi::PipelineHandle, 4> forwardStereoOpaquePipelines_{};
+    std::array<rhi::PipelineHandle, 4> forwardStereoSkyPipelines_{};
     rhi::PipelineHandle dofPipeline_{};
     rhi::PipelineHandle motionBlurPipeline_{};
     rhi::PipelineHandle hybridPipeline_{};
@@ -451,9 +526,13 @@ private:
     rhi::PipelineHandle wfTracePipeline_{};
     rhi::PipelineHandle restirGiReusePipeline_{};
     rhi::PipelineHandle restirGiDuplicationPipeline_{};
+    rhi::PipelineHandle restirPtInitialPipeline_{};
+    rhi::PipelineHandle restirPtShiftPipeline_{};
+    rhi::PipelineHandle restirPtResamplePipeline_{};
     rhi::PipelineHandle svgfTemporalPipeline_{};
     rhi::PipelineHandle svgfAtrousPipeline_{};
     rhi::PipelineHandle taaPipeline_{};
+    rhi::PipelineHandle frameGuidesPipeline_{};
     rhi::PipelineHandle autoExposurePipeline_{};
     rhi::PipelineHandle bloomPipeline_{};
     rhi::PipelineHandle toneMapPipeline_{};
@@ -470,6 +549,7 @@ private:
     SlotBuffers stereoCamerasBuf_{};
     SlotBuffers volumetricFogParamsBuf_{};
     SlotBuffers clusterLightParamsBuf_{};
+    SlotBuffers forwardParamsBuf_{};
     SlotBuffers dofParamsBuf_{};
     SlotBuffers hybridParamsBuf_{};
     SlotBuffers ptParamsBuf_{}; // kMaxPathTraceSamplesPerFrame entries per slot
@@ -478,6 +558,7 @@ private:
     SlotBuffers restirDiParamsBuf_{};
     SlotBuffers wfTraceParamsBuf_{};
     SlotBuffers restirGiParamsBuf_{};
+    SlotBuffers restirPtParamsBuf_{};
     SlotBuffers vsmParamsBuf_{};
     SlotBuffers ddgiParamsBuf_{};
     // Per-slot GPU buffers rewritten every frame (clustered light grid)
@@ -538,12 +619,32 @@ private:
     rhi::TextureHandle svgfColorHistory_[2]{};
     rhi::TextureHandle svgfMomentsHistory_[2]{};
     rhi::TextureHandle svgfNormalDepthHistory_[2]{};
+    // ReSTIR PT (RealtimePathTracer::RestirPt): primary vertices (current / previous frame),
+    // temporal reuse output, stored history and the 3 shifted contributions of the paired
+    // spatial reuse pre-pass. Allocated instead of the wavefront queues and DI/GI reservoirs.
+    rhi::BufferHandle ptVertexBuf_[2]{};
+    rhi::BufferHandle ptTemporalBuf_{};
+    rhi::BufferHandle ptHistoryBuf_{};
+    rhi::BufferHandle ptShiftBuf_{};
+    // Immutable pairing textures (paired spatial reuse), generated once on first use
+    rhi::BufferHandle ptPairingBuf_{};
+    std::array<u32, 3> ptPairingSize_{};
+    std::array<u32, 3> ptPairingBase_{};
+    bool rtPtUsesRestirPt_ = false; // technique the realtime PT resources were allocated for
     Extent2D rtPtExtent_{0u, 0u};
     bool rtPtHistoryValid_ = false;   // normal/depth + ReSTIR reservoir history of prev slot
     bool svgfHistoryValid_ = false;   // SVGF color/moments history of prev slot
     u32 rtPtPingPong_ = 0u;
 
     rhi::TextureHandle taaHistoryTex_{};
+    // FrameDataMask::FinalWithoutUi: two persistent display-resolution images (this frame's and
+    // the previous frame's final image before UiOverlay); only while the mask asks for them.
+    rhi::TextureHandle finalNoUiTex_[2]{};
+    Extent2D finalNoUiExtent_{0u, 0u};
+    rhi::Format finalNoUiFormat_ = rhi::Format::Undefined;
+    u32 finalNoUiCur_ = 0u;        // index written by the next frame
+    bool finalNoUiPrevValid_ = false; // finalNoUiTex_[finalNoUiCur_ ^ 1] holds the last frame's
+    rhi::PipelineHandle copyTexturePipeline_{};
     Extent2D taaHistoryExtent_{0u, 0u};
     bool taaHistoryValid_ = false;
     RenderMode taaHistoryMode_ = RenderMode::RasterPure;
@@ -552,6 +653,11 @@ private:
     Extent2D upscalerHistoryRenderExtent_{0u, 0u};
     Extent2D upscalerHistoryDisplayExtent_{0u, 0u};
     RenderMode upscalerHistoryMode_ = RenderMode::RasterPure;
+    bool reconHistoryValid_ = false;
+    ReconstructionHook* reconHistoryHook_ = nullptr;
+    Extent2D reconHistoryRenderExtent_{0u, 0u};
+    Extent2D reconHistoryDisplayExtent_{0u, 0u};
+    RenderMode reconHistoryMode_ = RenderMode::RasterPure;
 
     rhi::TextureHandle ptAccumTex_{};
     Extent2D ptAccumExtent_{0u, 0u};

@@ -2,6 +2,7 @@
 
 #include "cyveyl/core/Types.h"
 #include "cyveyl/graph/RenderGraph.h"
+#include "cyveyl/renderer/FrameData.h"
 #include "cyveyl/renderer/RenderSettings.h"
 #include "cyveyl/rhi/BindlessHeap.h"
 #include "cyveyl/rhi/Device.h"
@@ -65,6 +66,12 @@ struct FrameBlackboard {
     graph::RgBufferHandle visibleCount{};
     graph::RgBufferHandle indirectDrawArgs{};
     u32 maxVisibleClusters = 0u;
+
+    // Frame data (cyveyl/renderer/FrameData.h): images of the requested FrameDataMask (valid from
+    // TransparentAndVolumetric on; reactiveMask is written at TransparentAndVolumetric), and the
+    // frame parameters (filled from FrameUpload on; exposure from TransparentAndVolumetric on).
+    FrameDataImages frameData{};
+    FrameParameters frameParams{};
 
     // Stereo (renderStereoFrame): color/depth targets are 2-layer Texture2DArrays (layer = eye)
     bool isStereo = false;

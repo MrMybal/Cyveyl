@@ -4,7 +4,7 @@ title: Intégrer Cyveyl à une application
 description: Lier le SDK, initialiser le moteur et gérer une cible hors écran ou une swapchain.
 section: Intégration
 order: 7
-sourceRevision: 2
+sourceRevision: 3
 previous: large-worlds
 next: api
 ---
@@ -57,6 +57,21 @@ Créez le périphérique avec `rhi::createVulkanDevice(DeviceDesc)` et examinez 
 Envoyez un asset Cyprisme à `GpuScene`, ajoutez les matériaux, les instances et les lumières, puis configurez `Camera`. Créez une texture de couleur avec les usages requis par le moteur ou acquérez l'image suivante de la swapchain. Remplissez `RenderTargetDesc` avec son handle, ses dimensions, son format et ses layouts initial/final, puis appelez `renderFrame(scene, camera, target, settings)` et vérifiez le statut renvoyé.
 
 Le moteur soumet et synchronise son travail. Présentez l'image selon l'API de la swapchain ou utilisez la texture hors écran dans votre application avec les bons layout et synchronisation. Conservez le périphérique, la scène, les shaders, la cible et les hooks tant qu'ils sont utilisés. Arrêtez le moteur avant de détruire son périphérique.
+
+## Intégrer à un moteur hôte {#host-engine}
+
+Un moteur qui embarque Cyveyl peut garder la main sur ce que la bibliothèque posséderait sinon :
+
+| Besoin | API |
+| --- | --- |
+| Votre fenêtre et votre surface | `DeviceDesc::headless = false`, `DeviceDesc::instanceExtensions`, `SwapchainDesc::createSurface` |
+| Aucun fil créé par Cyveyl | `RenderGraph::setRecordingExecutor`, `StreamingManager::setPageExecutor` |
+| Votre journal et votre compte de la mémoire | `setLogSink`, `DeviceDesc::hostAllocation` (allocations CPU de Vulkan et de VMA) |
+| Aucun processus lancé à l'exécution | construire avec `CYVEYL_RUNTIME_SLANGC=OFF` (SPIR-V précompilé seulement) |
+| Des entités qui disparaissent | `GpuScene::removeInstance` (identifiants à génération) |
+| Une image en mémoire | `Renderer::captureLdrTexture` |
+
+Le rendu neuronal passe lui aussi par l'hôte : Cyveyl n'exécute aucun réseau et lui fournit des extensions de périphérique (`hostDeviceRequest`), ses objets Vulkan (`cyveyl/interop/VulkanInterop.h`), des passes en Vulkan brut dans le graphe de rendu (`addNativePass`), des conversions entre textures et tampons plats FP32 (`FlatBufferPasses`), des données d'image, un crochet de reconstruction, l'image finale sans interface et le rythme de présentation (`Swapchain::presentWithId`, `waitForPresent`), des crochets dans les shaders du traceur de chemins compilés depuis le module Slang de l'hôte, ses propres textures et fournisseurs de mips. Rien de tout cela ne coûte quoi que ce soit s'il n'est pas utilisé. Le fichier `docs/NeuralHostIntegration.md` du dépôt des sources décrit chaque point d'entrée.
 
 ## Utiliser les exemples {#examples}
 

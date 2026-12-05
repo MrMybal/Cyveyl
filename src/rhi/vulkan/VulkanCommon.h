@@ -227,6 +227,36 @@ private:
         return VK_FORMAT_D32_SFLOAT;
     case Format::D32_FLOAT_S8_UINT:
         return VK_FORMAT_D32_SFLOAT_S8_UINT;
+    case Format::BC1_UNORM:
+        return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+    case Format::BC1_SRGB:
+        return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+    case Format::BC2_UNORM:
+        return VK_FORMAT_BC2_UNORM_BLOCK;
+    case Format::BC2_SRGB:
+        return VK_FORMAT_BC2_SRGB_BLOCK;
+    case Format::BC3_UNORM:
+        return VK_FORMAT_BC3_UNORM_BLOCK;
+    case Format::BC3_SRGB:
+        return VK_FORMAT_BC3_SRGB_BLOCK;
+    case Format::BC4_UNORM:
+        return VK_FORMAT_BC4_UNORM_BLOCK;
+    case Format::BC4_SNORM:
+        return VK_FORMAT_BC4_SNORM_BLOCK;
+    case Format::BC5_SNORM:
+        return VK_FORMAT_BC5_SNORM_BLOCK;
+    case Format::BC6H_UFLOAT:
+        return VK_FORMAT_BC6H_UFLOAT_BLOCK;
+    case Format::BC6H_SFLOAT:
+        return VK_FORMAT_BC6H_SFLOAT_BLOCK;
+    case Format::ASTC_6x6_UNORM:
+        return VK_FORMAT_ASTC_6x6_UNORM_BLOCK;
+    case Format::ASTC_6x6_SRGB:
+        return VK_FORMAT_ASTC_6x6_SRGB_BLOCK;
+    case Format::ASTC_8x8_UNORM:
+        return VK_FORMAT_ASTC_8x8_UNORM_BLOCK;
+    case Format::ASTC_8x8_SRGB:
+        return VK_FORMAT_ASTC_8x8_SRGB_BLOCK;
     }
     return VK_FORMAT_UNDEFINED;
 }
@@ -283,6 +313,36 @@ private:
         return Format::D32_FLOAT;
     case VK_FORMAT_D32_SFLOAT_S8_UINT:
         return Format::D32_FLOAT_S8_UINT;
+    case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+        return Format::BC1_UNORM;
+    case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+        return Format::BC1_SRGB;
+    case VK_FORMAT_BC2_UNORM_BLOCK:
+        return Format::BC2_UNORM;
+    case VK_FORMAT_BC2_SRGB_BLOCK:
+        return Format::BC2_SRGB;
+    case VK_FORMAT_BC3_UNORM_BLOCK:
+        return Format::BC3_UNORM;
+    case VK_FORMAT_BC3_SRGB_BLOCK:
+        return Format::BC3_SRGB;
+    case VK_FORMAT_BC4_UNORM_BLOCK:
+        return Format::BC4_UNORM;
+    case VK_FORMAT_BC4_SNORM_BLOCK:
+        return Format::BC4_SNORM;
+    case VK_FORMAT_BC5_SNORM_BLOCK:
+        return Format::BC5_SNORM;
+    case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+        return Format::BC6H_UFLOAT;
+    case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+        return Format::BC6H_SFLOAT;
+    case VK_FORMAT_ASTC_6x6_UNORM_BLOCK:
+        return Format::ASTC_6x6_UNORM;
+    case VK_FORMAT_ASTC_6x6_SRGB_BLOCK:
+        return Format::ASTC_6x6_SRGB;
+    case VK_FORMAT_ASTC_8x8_UNORM_BLOCK:
+        return Format::ASTC_8x8_UNORM;
+    case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
+        return Format::ASTC_8x8_SRGB;
     default:
         return Format::Undefined;
     }
@@ -483,6 +543,15 @@ private:
         flags |= VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR;
     }
     return flags;
+}
+
+[[nodiscard]] inline VkSampleCountFlagBits toVkSampleCount(u32 samples) noexcept {
+    switch (samples) {
+    case 2u: return VK_SAMPLE_COUNT_2_BIT;
+    case 4u: return VK_SAMPLE_COUNT_4_BIT;
+    case 8u: return VK_SAMPLE_COUNT_8_BIT;
+    default: return VK_SAMPLE_COUNT_1_BIT;
+    }
 }
 
 [[nodiscard]] inline VkImageUsageFlags toVkImageUsage(TextureUsage usage) noexcept {

@@ -20,6 +20,20 @@ CYVEYL_TRACE_VALUE_DEFINE(kTraceGraphPasses, "Cyveyl.RenderGraph.passes", "passe
 namespace cyveyl::graph {
 
 namespace {
+// Who records command batches in parallel: the host's executor, or nullptr for the library's own
+// recording pool (standalone use).
+std::atomic<IRecordingExecutor*> gRecordingExecutor{nullptr};
+} // namespace
+
+void setRecordingExecutor(IRecordingExecutor* executor) noexcept {
+    gRecordingExecutor.store(executor, std::memory_order_release);
+}
+
+IRecordingExecutor* recordingExecutor() noexcept {
+    return gRecordingExecutor.load(std::memory_order_acquire);
+}
+
+namespace {
 
 constexpr usize kQueueCount = 3u;
 
@@ -200,7 +214,7 @@ bool sameTextureDesc(const rhi::TextureDesc& a, const rhi::TextureDesc& b) noexc
            a.extent.depth == b.extent.depth && a.mipLevels == b.mipLevels &&
            a.arrayLayers == b.arrayLayers && a.format == b.format &&
            a.dimension == b.dimension && a.usage == b.usage &&
-           a.registerBindless == b.registerBindless;
+           a.registerBindless == b.registerBindless && a.sampleCount == b.sampleCount;
 }
 
 bool sameBufferDesc(const rhi::BufferDesc& a, const rhi::BufferDesc& b) noexcept {
@@ -214,8 +228,9 @@ template <typename Tag>
 }
 
 // ---------------------------------------------------------------------------------------------
-// Persistent worker pool for parallel command recording (replaces one std::async per batch per
-// frame). Intentionally leaked so no thread is joined during static destruction.
+// Persistent worker pool for parallel command recording when the host gives no executor
+// (standalone use; created on first use only). Intentionally leaked so no thread is joined during
+// static destruction. With setRecordingExecutor() the library never creates it.
 // ---------------------------------------------------------------------------------------------
 class RecordingWorkerPool {
 public:
@@ -321,6 +336,27 @@ private:
     std::deque<std::shared_ptr<Job>> queue_;
     std::vector<std::thread> threads_;
 };
+
+// Runs fn(i) for every i in [0, count) on the host's executor and returns when all returned. The
+// first exception thrown by fn is rethrown here, on the calling thread.
+void recordInParallel(IRecordingExecutor& executor, u32 count, const std::function<void(u32)>& fn) {
+    std::mutex errorMutex;
+    std::exception_ptr error;
+    const std::function<void(u32)> guarded = [&](u32 i) {
+        try {
+            fn(i);
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(errorMutex);
+            if (!error) {
+                error = std::current_exception();
+            }
+        }
+    };
+    executor.parallelFor(count, guarded);
+    if (error) {
+        std::rethrow_exception(error);
+    }
+}
 
 } // namespace
 
@@ -840,6 +876,28 @@ u32 RenderGraph::addPass(std::string name, rhi::QueueType queue, const SetupFn& 
     if (setup) {
         PassBuilder builder(*this, idx);
         setup(builder);
+    }
+    return idx;
+}
+
+u32 RenderGraph::addNativePass(std::string name, rhi::QueueType queue, const SetupFn& setup,
+                               NativeExecuteFn execute) {
+    // The declared layouts are known once `setup` ran: the callback reads them from this list.
+    auto textures = std::make_shared<std::vector<NativePassContext::TextureState>>();
+    const u32 idx = addPass(
+        std::move(name), queue, setup,
+        [textures, queue, fn = std::move(execute)](const RenderGraphContext& ctx,
+                                                   rhi::CommandList& cmd) {
+            if (fn) {
+                NativePassContext native{ctx, cmd, queue, ctx.frameSlot(),
+                                         std::span<const NativePassContext::TextureState>(
+                                             textures->data(), textures->size())};
+                fn(native);
+            }
+            cmd.invalidateBoundState();
+        });
+    for (const TextureAccess& a : passes_[idx].textureAccesses) {
+        textures->push_back({a.handle, a.layout});
     }
     return idx;
 }
@@ -1958,7 +2016,7 @@ Result<TransientAllocationSet> RenderGraph::execute(rhi::Device& device, rhi::Co
         return matSt;
     }
 
-    RenderGraphContext ctx(liveTextures, liveBuffers);
+    RenderGraphContext ctx(liveTextures, liveBuffers, frameSlot_);
 
     if (profiler != nullptr) {
         profiler->beginFrame(cmd);
@@ -2014,7 +2072,7 @@ Result<ExecutionReceipt> RenderGraph::executeMultiQueue(
         return matSt;
     }
 
-    RenderGraphContext ctx(liveTextures, liveBuffers);
+    RenderGraphContext ctx(liveTextures, liveBuffers, frameSlot_);
     const u32 batchCount = static_cast<u32>(report_.submissionBatches.size());
     std::vector<u64> batchSignalValues(batchCount, 0ull);
     const bool computeCanTimestamp = device.capabilities().computeQueueSupportsTimestamps;
@@ -2133,7 +2191,11 @@ Result<ExecutionReceipt> RenderGraph::executeMultiQueue(
                 recordedCmds[bIdx] = r.takeValue();
             }
         };
-        RecordingWorkerPool::instance().parallelFor(batchCount, job);
+        if (IRecordingExecutor* const host = recordingExecutor()) {
+            recordInParallel(*host, batchCount, job); // no thread of the library
+        } else {
+            RecordingWorkerPool::instance().parallelFor(batchCount, job);
+        }
         for (u32 bIdx = 0u; bIdx < batchCount; ++bIdx) {
             if (!recordStatus[bIdx].isOk()) {
                 return failWith(recordStatus[bIdx]);

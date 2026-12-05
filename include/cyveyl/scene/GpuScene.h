@@ -230,6 +230,13 @@ public:
                                rhi::BufferHandle deformedMeshletsBuf = {});
 
     [[nodiscard]] Result<InstanceHandle> addInstance(const InstanceDesc& desc);
+    // Cyngine: removes an instance. Its slot (the index the GPU and the picking results use)
+    // is given to a later addInstance(), with a new generation: the handle removed here, and
+    // every copy of it, is refused from now on. The other instances keep their slots, so their
+    // motion vectors and temporal history are untouched. Returns false for a handle that is not
+    // (or no longer) an instance of this scene. Frames already submitted are not affected.
+    bool removeInstance(InstanceHandle handle);
+    [[nodiscard]] bool isInstanceAlive(InstanceHandle handle) const noexcept;
     // Sets the current transform. The previous-frame transform used for motion vectors is the one
     // uploaded by the last syncToGpu() (refreshed once per frame), so several updates within a
     // frame keep the true previous-frame transform and stopped objects get zero motion.
@@ -331,8 +338,13 @@ public:
     [[nodiscard]] u32 totalClusterTasks() const noexcept {
         return totalClusterTasks_;
     }
+    // Instance slots, removed ones included: the size of the GPU instance table.
     [[nodiscard]] u32 instanceCount() const noexcept {
         return static_cast<u32>(instances_.size());
+    }
+    // Instances that are in the scene now.
+    [[nodiscard]] u32 liveInstanceCount() const noexcept {
+        return static_cast<u32>(instances_.size() - freeInstanceSlots_.size());
     }
     [[nodiscard]] u32 meshCount() const noexcept {
         return static_cast<u32>(meshes_.size());
@@ -343,6 +355,11 @@ public:
     // (e.g. used as a path-tracing accumulation key; the camera is not part of it).
     [[nodiscard]] u64 contentVersion() const noexcept {
         return contentVersion_;
+    }
+    // Box enclosing the bounding spheres of the live instances, camera-relative, in centimetres,
+    // as of the last syncToGpu() (massive instance batches are not included); empty without any.
+    [[nodiscard]] const cyskalyr::Aabb& instanceBoundsCameraRelative() const noexcept {
+        return instanceBoundsCamRel_;
     }
     // Frame slot selected by the last syncToGpu() (RtScene uses it for its per-slot tables).
     [[nodiscard]] u32 activeFrameSlot() const noexcept {
@@ -364,6 +381,8 @@ public:
     [[nodiscard]] rhi::BufferHandle meshletVerticesBuffer(MeshHandle handle) const noexcept;
     [[nodiscard]] rhi::BufferHandle dagNodesBuffer(MeshHandle handle) const noexcept;
     [[nodiscard]] const InstanceDesc* instanceDesc(InstanceHandle handle) const noexcept;
+    // The instance in a slot, whatever its generation; nullptr for a free slot.
+    [[nodiscard]] const InstanceDesc* instanceAt(u32 slot) const noexcept;
 
     void clear();
 
@@ -421,9 +440,12 @@ private:
         cyskalyr::Quat prevRotation = cyskalyr::Quat::identity();
         cyskalyr::Vec3 prevScale{1.0f, 1.0f, 1.0f};
         bool hasPrev = false;
+        bool alive = true;
+        u32 generation = 1u;
         u32 firstClusterTask = 0u;
         u32 clusterTaskCount = 0u;
     };
+    [[nodiscard]] SceneInstance* liveInstance(InstanceHandle handle) noexcept;
 
     struct MassiveBatch {
         MassiveInstanceBatchDesc desc{};
@@ -441,6 +463,7 @@ private:
     rhi::Device& device_;
     std::vector<UploadedMesh> meshes_;
     std::vector<SceneInstance> instances_;
+    std::vector<u32> freeInstanceSlots_; // removed slots, reused last-freed first
     std::vector<MassiveBatch> massiveBatches_;
 
     std::array<rhi::BufferHandle, kMaxFrameSlots> cameraBuffer_{};
@@ -479,6 +502,7 @@ private:
     // Per-frame instance table, kept between frames: reallocating 240 bytes x instances every frame
     // (12 MB for 50k instances) cost a third of syncToGpu.
     std::vector<GpuInstanceData> instanceUploadScratch_;
+    cyskalyr::Aabb instanceBoundsCamRel_{};
     bool clusterTasksDirty_ = true;
 };
 #if defined(_MSC_VER)

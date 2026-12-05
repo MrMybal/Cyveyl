@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cyveyl/core/Log.h"
 #include "cyveyl/core/Status.h"
 #include "cyveyl/core/Types.h"
 #include "cyveyl/core/Version.h"
@@ -8,6 +9,9 @@
 #include "cyveyl/graph/RenderGraph.h"
 #include "cyveyl/renderer/BuiltInHooks.h"
 #include "cyveyl/renderer/DenoiserHook.h"
+#include "cyveyl/renderer/FlatBufferPasses.h"
+#include "cyveyl/renderer/FrameData.h"
+#include "cyveyl/renderer/ReconstructionHook.h"
 #include "cyveyl/renderer/FrameBlackboard.h"
 #include "cyveyl/renderer/RenderExtension.h"
 #include "cyveyl/renderer/RenderSettings.h"

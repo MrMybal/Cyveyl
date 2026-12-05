@@ -35,7 +35,9 @@ namespace cyveyl::renderer {
 //                         entries appended atomically at `visibleCount[0]` into `visibleClusters`
 //                         (capacity `maxVisibleClusters`); depth-only geometry may skip that.
 //                         `hiZPyramid` is NOT yet rebuilt for the current frame here.
-//   5. TransparentAndVolumetric, 6. DebugOverlay (pre tone-map HDR), 7. UiOverlay (LDR output).
+//   5. TransparentAndVolumetric (render resolution HDR; the frame data guides are available),
+//   6. PostReconstruction (display resolution HDR after TAA / upscaler / reconstruction hook),
+//   7. DebugOverlay (pre tone-map HDR), 8. UiOverlay (LDR output).
 // renderStereoFrame() dispatches the same stages; the blackboard then exposes 2-layer array
 // targets (`isStereo`/`viewCount`), no VisibilityBuffer and no Hi-Z.
 enum class RenderStage : u32 {
@@ -46,7 +48,12 @@ enum class RenderStage : u32 {
     TransparentAndVolumetric = 4u, // Sprites, ribbons, volumetric smoke/fire rendered into HDR before post-process
     DebugOverlay = 5u,             // Cyphys/CyPhonyr debug shapes & lines (depth-tested or overlay) before ToneMap AgX
     UiOverlay = 6u,                // In-game HUD & CyUI/ImGui viewport overlays after ToneMap AgX on LDR output
-    Count = 7u,
+    // After the temporal reconstruction (ReconstructionHook, UpscalerHook or native TAA), before
+    // auto-exposure and bloom, at display resolution: image enhancement on the reconstructed HDR
+    // (hdrColorTarget; FrameBlackboard::renderExtent is the display extent here, depthBuffer and
+    // the frame data stay at render resolution). PathTraceOffline: after accumulation.
+    PostReconstruction = 7u,
+    Count = 8u,
 };
 
 enum class RenderStageMask : u32 {
@@ -58,7 +65,8 @@ enum class RenderStageMask : u32 {
     TransparentAndVolumetric = 1u << 4,
     DebugOverlay = 1u << 5,
     UiOverlay = 1u << 6,
-    All = (1u << 7) - 1u,
+    PostReconstruction = 1u << 7,
+    All = (1u << 8) - 1u,
 };
 
 [[nodiscard]] constexpr RenderStageMask operator|(RenderStageMask a, RenderStageMask b) noexcept {

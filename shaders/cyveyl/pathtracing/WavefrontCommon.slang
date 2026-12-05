@@ -14,6 +14,46 @@ public struct GpuPrimarySurface {
     public float4 emissionAndMeta; // rgb = direct emission, w = metallic
 };
 
+// ReSTIR PT primary vertex x1 (48 bytes), written by csWavefrontPrimary when ReSTIR PT runs.
+// Initial sampling AND every shift into this pixel rebuild x1 from this record (same quantized
+// frame, same material resolve), so the pixel's path space is identical in every pass. The
+// previous frame's copy (ping-pong) is the temporal domain.
+public struct GpuPtPrimaryVertex {
+    public float4 posAndMat;  // xyz = camera-relative position, w = asfloat(materialIndex)
+                              //       (0xFFFFFFFF = sky: no primary vertex)
+    public uint4 frame;       // x/y/z = shading N / T / B BEFORE normal mapping, flipped to face the
+                              // camera; w = geometric normal facing the camera (ptEncodeOct each)
+    public float4 uvMvFlags;  // xy = uv, z = asfloat(f16x2 motion vector, prevUv - curUv),
+                              // w = asfloat(flags: bit0 = frontFace)
+};
+
+public static const uint kPtNoMaterial = 0xFFFFFFFFu;
+
+// Octahedral unit-vector encoding on 2 x 16 bits.
+public uint ptEncodeOct(float3 n) {
+    float l1 = abs(n.x) + abs(n.y) + abs(n.z);
+    if (!(l1 > 0.0)) {
+        return 0x7FFF7FFFu; // +Z
+    }
+    n /= l1;
+    float2 o = n.xy;
+    if (n.z < 0.0) {
+        float2 s = float2(o.x >= 0.0 ? 1.0 : -1.0, o.y >= 0.0 ? 1.0 : -1.0);
+        o = (1.0 - abs(n.yx)) * s;
+    }
+    uint2 q = uint2(round(saturate(o * 0.5 + 0.5) * 65535.0));
+    return q.x | (q.y << 16u);
+}
+
+public float3 ptDecodeOct(uint packed) {
+    float2 o = float2(float(packed & 0xFFFFu), float(packed >> 16u)) * (2.0 / 65535.0) - 1.0;
+    float3 n = float3(o, 1.0 - abs(o.x) - abs(o.y));
+    float t = saturate(-n.z);
+    n.x += (n.x >= 0.0) ? -t : t;
+    n.y += (n.y >= 0.0) ? -t : t;
+    return normalize(n);
+}
+
 public float primarySurfaceRoughness(GpuPrimarySurface s) {
     return abs(s.albedoAndRough.w);
 }

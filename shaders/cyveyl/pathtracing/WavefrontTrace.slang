@@ -9,6 +9,11 @@ import cyveyl.material.MaterialSampling;
 import cyveyl.atmosphere.SkyAndMultiScale;
 import cyveyl.pathtracing.RayQueryCommon;
 import cyveyl.pathtracing.WavefrontCommon;
+#if defined(CYVEYL_PATH_HOOKS)
+import cyveyl.common.FrameData;
+import cyveyl.material.BsdfAdapter;
+import cyveyl.hooks.PathHooks;
+#endif
 
 struct WavefrontTraceParams {
     GpuCameraData* camera;
@@ -26,8 +31,12 @@ struct WavefrontTraceParams {
     uint maxBounces;
     uint flags; // bit0=multiScaleAtmosphere
     uint pad0;
+#if defined(CYVEYL_PATH_HOOKS)
+    uint64_t pathHookData; // Renderer::setPathHookData()
+#else
     uint pad1;
     uint pad2;
+#endif
 };
 
 struct WavefrontTracePush {
@@ -112,10 +121,33 @@ void csWavefrontTrace(uint3 tid : SV_DispatchThreadID) {
     uint bounces = max(1u, min(p.maxBounces, 5u));
     bool prevSpecular = primaryDelta; // vertex that emitted curDir had no NEE for that lobe
 
+#if defined(CYVEYL_PATH_HOOKS)
+    GpuCameraData hookCam = p.camera[0];
+    uint hookWidth = max(uint(hookCam.viewportAndInv.x), 1u);
+    PathHookContext hctx;
+    hctx.hostData = p.pathHookData;
+    hctx.pixel = uint2(pixelIdx % hookWidth, pixelIdx / hookWidth);
+    hctx.pixelIndex = pixelIdx;
+    hctx.width = hookWidth;
+    hctx.frameIndex = hookCam.frameIndex;
+    hctx.sampleIndex = 0u;
+    hctx.seed = 0u;
+    hctx.program = kPathHookWavefront;
+    uint hookRecorded = 0u;
+#endif
+
     for (uint b = 0u; b < bounces; ++b) {
         ResolvedSurfaceMaterial rm = resolveMaterialTextures(
             p.materials[hit.materialIndex], hit.uv, hit.normal, hit.tangent, hit.bitangent, 1.0);
         GpuMaterial mat = rm.mat;
+#if defined(CYVEYL_PATH_HOOKS)
+        hctx.seed = pcgHash(pixelIdx * 9781u + hctx.frameIndex * 6271u + b * 26699u + 7u);
+        uint hostMat = hostMaterialFromFlags(mat.surfaceFlags);
+        if (hostMat != 0u) {
+            pathHookResolveMaterial(hctx, hostMat, hit.uv, rm.normal, rm.tangent, rm.bitangent,
+                                    -curDir, mat);
+        }
+#endif
         OpenPbrSlab bsdf;
         bsdf.mat = mat;
 
@@ -126,6 +158,31 @@ void csWavefrontTrace(uint3 tid : SV_DispatchThreadID) {
         float3 T = rm.tangent;
         float3 B = rm.bitangent;
         float3 P = hit.posCamRel;
+
+#if defined(CYVEYL_PATH_HOOKS)
+        PathVertex hv;
+        hv.position = P;
+        hv.normal = N;
+        hv.tangent = T;
+        hv.bitangent = B;
+        hv.geomNormal = dot(hit.geomNormal, V) >= 0.0 ? hit.geomNormal : -hit.geomNormal;
+        hv.wo = V;
+        hv.roughness = clamp(mat.baseParams.y, 0.0, 1.0);
+        FrameDataAlbedos hAlb = frameDataAlbedos(mat, max(abs(dot(N, V)), 1e-4));
+        hv.diffuseAlbedo = hAlb.diffuse;
+        hv.specularAlbedo = hAlb.specular;
+        hv.throughput = subThroughput;
+        hv.materialIndex = hit.materialIndex;
+        hv.hostMaterialId = hostMat;
+        hv.bounce = b + 1u;
+        hv.frontFace = hit.frontFace;
+        CyveylBsdf hBsdf = CyveylBsdf(bsdf, N, T, B, hit.frontFace);
+        float3 cachedRadiance;
+        if (pathHookTerminate(hctx, hv, cachedRadiance)) {
+            Lo += subThroughput * cachedRadiance;
+            break;
+        }
+#endif
 
         // NEE at the bounce vertex (shared light model & selection; BSDF rays below never
         // count analytic lights except after a delta lobe -> NEE weight is exactly 1)
@@ -158,11 +215,24 @@ void csWavefrontTrace(uint3 tid : SV_DispatchThreadID) {
             break;
         }
 
+#if defined(CYVEYL_PATH_HOOKS)
+        float2 hu = rng.nextFloat2();
+        float huLobe = rng.nextFloat();
+        BsdfSample smp;
+        if (!pathHookSampleDirection(hctx, hv, hBsdf, hu, huLobe, smp)) {
+            smp = bsdf.sampleWithSide(V, N, T, B, hu, huLobe, hit.frontFace);
+        }
+#else
         BsdfSample smp = bsdf.sampleWithSide(V, N, T, B, rng.nextFloat2(), rng.nextFloat(),
                                              hit.frontFace);
+#endif
         if (smp.pdf <= 0.0 || all(smp.weight <= float3(0.0))) {
             break;
         }
+#if defined(CYVEYL_PATH_HOOKS)
+        pathHookRecordVertex(hctx, hv, smp, Lo);
+        ++hookRecorded;
+#endif
         subThroughput *= smp.weight;
         prevSpecular = smp.isDelta || !didNee;
         if (b >= 1u) {
@@ -211,6 +281,9 @@ void csWavefrontTrace(uint3 tid : SV_DispatchThreadID) {
         hit = nextHit;
     }
 
+#if defined(CYVEYL_PATH_HOOKS)
+    pathHookEndPath(hctx, Lo, hookRecorded);
+#endif
     Lo *= segmentT;
     if (any(isnan(Lo)) || any(isinf(Lo))) {
         Lo = float3(0.0);

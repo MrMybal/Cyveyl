@@ -22,6 +22,8 @@ The camera's view space is its own frame (depth along +X) with an infinite rever
 
 Choose budgets and level-of-detail targets for your scene. A pinned root maintains a coarse representation; it does not make higher-detail pages resident without memory and transfer work.
 
+Pages are decoded in the background. By default each streamed mesh's loader decodes on one thread of its own. An engine with its own task system passes an executor with `StreamingManager::setPageExecutor` (a `cyprisme::IPageExecutor`): Cyveyl then creates no thread and hands the decoding work to that executor. The executor must outlive the manager.
+
 ## Animate and refit {#animation}
 
 `SkeletalRefitPipeline` consumes Cyprisme GPU skin weights, performs linear-blend skinning and updates meshlet bounds. `RtScene::refitMeshBlas` supports in-place BLAS updates for dynamic geometry. Supply valid animation inputs and keep scene acceleration data synchronized with the rendered geometry.

@@ -62,6 +62,33 @@ Status StreamingManager::initialize(rhi::Device& device, shader::ShaderSystem& s
     return Status::ok();
 }
 
+void StreamingManager::startPageDecoding(StreamedEntry& entry) {
+    if (pageExecutor_ != nullptr) {
+        entry.asyncLoader.startWorker(*pageExecutor_); // no thread created
+    } else {
+        entry.asyncLoader.startWorker(); // standalone: one decode thread of the loader
+    }
+}
+
+void StreamingManager::setPageExecutor(cyprisme::IPageExecutor* executor) {
+    if (executor == pageExecutor_) {
+        return;
+    }
+    // Stop every running loader first: they may still hand work to the previous executor.
+    // stopWorker() keeps pending requests queued; the restart below serves them.
+    for (auto& e : entries_) {
+        if (e && e->ioBackend) {
+            e->asyncLoader.stopWorker();
+        }
+    }
+    pageExecutor_ = executor;
+    for (auto& e : entries_) {
+        if (e && e->ioBackend) {
+            startPageDecoding(*e);
+        }
+    }
+}
+
 void StreamingManager::shutdown() {
     if (device_ == nullptr) {
         return;
@@ -208,7 +235,7 @@ Status StreamingManager::finishRegisterEntry(GpuScene& scene, std::unique_ptr<St
 
     if (entry->ioBackend) {
         entry->asyncLoader.initialize(entry->ioBackend, entry->asset);
-        entry->asyncLoader.startWorker();
+        startPageDecoding(*entry);
     }
 
     auto makeBuf = [&](u64 bytes, rhi::MemoryUsage mem, const char* name,

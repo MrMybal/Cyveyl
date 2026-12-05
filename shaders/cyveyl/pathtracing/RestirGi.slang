@@ -29,9 +29,10 @@ struct RestirGiParams {
     uint height;
     uint historyValid;
     uint enableRestirGi;
-    uint pad0;
-    uint pad1;
-    uint pad2;
+    // Frame data diffuse / specular split (0xFFFFFFFF = none; all three set or none):
+    uint directDiffuseSampledIndex;   // diffuse share of the direct radiance (RestirDi)
+    uint outDiffuseStorageIndex;      // direct + indirect diffuse radiance (modulated)
+    uint outSpecularStorageIndex;     // direct + indirect specular radiance, w = hit distance (cm)
 };
 
 struct RestirGiPush {
@@ -69,6 +70,7 @@ struct GiTargetEval {
     float3 wi;
     float maxDist;
     bool valid;
+    float3 diffuseContrib; // share of contrib leaving through the diffuse base
 };
 
 // Reconstructs the visible-point BSDF from the G-buffer record (texture-resolved albedo,
@@ -89,6 +91,7 @@ GiTargetEval evalGiTarget(GpuPrimarySurface surf, OpenPbrSlab bsdf, float3 sampl
                           float3 sampleNormal, float3 sampleRad) {
     GiTargetEval r;
     r.contrib = float3(0.0);
+    r.diffuseContrib = float3(0.0);
     r.wi = surf.normalAndMatId.xyz;
     r.maxDist = 0.0;
     r.valid = false;
@@ -125,6 +128,7 @@ GiTargetEval evalGiTarget(GpuPrimarySurface surf, OpenPbrSlab bsdf, float3 sampl
     // Transmission samples (cos < 0) are evaluated through the BTDF (|cos|), not rejected
     BsdfEval e = bsdf.evalWithSide(V, r.wi, N, T, B, primarySurfaceFrontFace(surf));
     r.contrib = e.f * abs(cosL) * sampleRad;
+    r.diffuseContrib = e.fDiffuse * abs(cosL) * sampleRad;
     r.valid = luminanceRec709(r.contrib) > 0.0;
     return r;
 }
@@ -168,12 +172,22 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
     RWTexture2D<float4> outHdr =
         gStorageTextures[NonUniformResourceIndex(p.outNoisyHdrStorageIndex)];
 
+    bool writeSplit = p.outDiffuseStorageIndex != 0xFFFFFFFFu;
+
     GpuPrimarySurface surf = p.surfaces[pixelIdx];
     if (surf.posAndDepth.w <= 0.0) {
         // Sky pixel: emit physical sky stored in surf.emissionAndMeta
         p.outGiReservoirs[pixelIdx] = emptyReservoirGi();
         p.sampleHashes[pixelIdx] = 0u;
         outHdr[tid.xy] = float4(surf.emissionAndMeta.rgb, 1.0);
+        if (writeSplit) {
+            RWTexture2D<float4> outDiffuse =
+                gStorageTextures[NonUniformResourceIndex(p.outDiffuseStorageIndex)];
+            RWTexture2D<float4> outSpecular =
+                gStorageTextures[NonUniformResourceIndex(p.outSpecularStorageIndex)];
+            outDiffuse[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+            outSpecular[tid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        }
         return;
     }
 
@@ -185,6 +199,8 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
     GpuReservoirGi cur = p.curGiReservoirs[pixelIdx];
     GpuReservoirGi combined = emptyReservoirGi();
     float3 indirectRad = float3(0.0);
+    float3 indirectDiffuse = float3(0.0);
+    float hitDistance = 0.0; // of the indirect sample, 0 = unknown (delta paths, no sample)
     bool curIsDelta = (cur.sampleNormalAndW.w < 0.0);
 
     if (curIsDelta) {
@@ -295,6 +311,9 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
                                                p.rtMeshes, p.rtInstances, p.materials);
                 if (visible) {
                     indirectRad = t.contrib * W;
+                    indirectDiffuse = t.diffuseContrib * W;
+                    bool skySample = dot(combined.sampleNormalAndW.xyz, combined.sampleNormalAndW.xyz) < 1e-6;
+                    hitDistance = skySample ? 0.0 : length(combined.samplePosAndM.xyz - surf.posAndDepth.xyz);
                 } else {
                     combined.sampleNormalAndW.w = 0.0;
                 }
@@ -319,6 +338,26 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
     }
     // Real-time firefly guard on the final noisy estimate only (denoiser input)
     outHdr[tid.xy] = float4(min(max(totalRad, float3(0.0)), float3(64.0)), 1.0);
+
+    if (writeSplit) {
+        Texture2D<float4> directDiffTex =
+            gSampledTextures[NonUniformResourceIndex(p.directDiffuseSampledIndex)];
+        float3 directDiffuse = directDiffTex.Load(int3(int(tid.x), int(tid.y), 0)).rgb;
+        float3 diffuseRad = directDiffuse + indirectDiffuse;
+        float3 specularRad = (directRad - directDiffuse) + (indirectRad - indirectDiffuse);
+        if (any(isnan(diffuseRad)) || any(isinf(diffuseRad)) || any(isnan(specularRad)) ||
+            any(isinf(specularRad))) {
+            diffuseRad = float3(0.0);
+            specularRad = float3(0.0);
+        }
+        RWTexture2D<float4> outDiffuse =
+            gStorageTextures[NonUniformResourceIndex(p.outDiffuseStorageIndex)];
+        RWTexture2D<float4> outSpecular =
+            gStorageTextures[NonUniformResourceIndex(p.outSpecularStorageIndex)];
+        outDiffuse[tid.xy] = float4(min(max(diffuseRad, float3(0.0)), float3(64.0)), 1.0);
+        outSpecular[tid.xy] =
+            float4(min(max(specularRad, float3(0.0)), float3(64.0)), hitDistance);
+    }
 }
 
 // Duplication map (ReSTIR PT Enhanced, Lin, Kettunen, Wyman 2026, Section 5): for each pixel, the

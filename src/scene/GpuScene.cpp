@@ -174,6 +174,7 @@ void GpuScene::clear() {
     }
     meshes_.clear();
     instances_.clear();
+    freeInstanceSlots_.clear();
     clearMassiveInstanceBatches();
     auto retire = [this](rhi::BufferHandle& h) {
         if (h.valid()) {
@@ -636,27 +637,68 @@ Result<InstanceHandle> GpuScene::addInstance(const InstanceDesc& desc) {
     if (!desc.mesh.valid() || desc.mesh.index >= meshes_.size()) {
         return Result<InstanceHandle>::error(StatusCode::InvalidArgument, "Invalid MeshHandle");
     }
-    const u32 idx = static_cast<u32>(instances_.size());
     SceneInstance inst{};
     inst.desc = desc;
     inst.prevWorldPos = desc.worldPos;
     inst.prevRotation = desc.rotation;
     inst.prevScale = desc.scale;
     inst.hasPrev = false;
-    instances_.push_back(inst);
+    u32 idx = 0u;
+    if (!freeInstanceSlots_.empty()) {
+        // A removed slot: same index, next generation. No previous transform: the newcomer has
+        // no motion on its first frame.
+        idx = freeInstanceSlots_.back();
+        freeInstanceSlots_.pop_back();
+        inst.generation = instances_[idx].generation + 1u;
+        if (inst.generation == 0u) {
+            inst.generation = 1u; // 0 marks an invalid handle
+        }
+        instances_[idx] = inst;
+    } else {
+        idx = static_cast<u32>(instances_.size());
+        instances_.push_back(inst);
+    }
     clusterTasksDirty_ = true;
     ++contentVersion_;
-    return InstanceHandle{idx, 1u};
+    return InstanceHandle{idx, inst.generation};
+}
+
+GpuScene::SceneInstance* GpuScene::liveInstance(InstanceHandle handle) noexcept {
+    if (!handle.valid() || handle.index >= instances_.size()) {
+        return nullptr;
+    }
+    SceneInstance& inst = instances_[handle.index];
+    return (inst.alive && inst.generation == handle.generation) ? &inst : nullptr;
+}
+
+bool GpuScene::removeInstance(InstanceHandle handle) {
+    SceneInstance* const inst = liveInstance(handle);
+    if (inst == nullptr) {
+        return false;
+    }
+    inst->alive = false;
+    inst->hasPrev = false;
+    inst->firstClusterTask = 0u;
+    inst->clusterTaskCount = 0u;
+    freeInstanceSlots_.push_back(handle.index);
+    clusterTasksDirty_ = true;
+    ++contentVersion_;
+    return true;
+}
+
+bool GpuScene::isInstanceAlive(InstanceHandle handle) const noexcept {
+    return const_cast<GpuScene*>(this)->liveInstance(handle) != nullptr;
 }
 
 void GpuScene::updateInstanceTransform(InstanceHandle handle, const cyskalyr::DVec3& worldPos,
                                        const cyskalyr::Quat& rotation,
                                        const cyskalyr::Vec3& scale) {
-    if (!handle.valid() || handle.index >= instances_.size()) {
+    SceneInstance* const live = liveInstance(handle);
+    if (live == nullptr) {
         return;
     }
     // The previous-frame transform is refreshed by syncToGpu() (once per frame), not here.
-    auto& inst = instances_[handle.index];
+    auto& inst = *live;
     const bool same = inst.desc.worldPos.x == worldPos.x && inst.desc.worldPos.y == worldPos.y &&
                       inst.desc.worldPos.z == worldPos.z &&
                       std::memcmp(&inst.desc.rotation, &rotation, sizeof(rotation)) == 0 &&
@@ -670,13 +712,14 @@ void GpuScene::updateInstanceTransform(InstanceHandle handle, const cyskalyr::DV
 }
 
 void GpuScene::setInstanceMaterial(InstanceHandle handle, u32 materialIndex) {
-    if (!handle.valid() || handle.index >= instances_.size()) {
+    SceneInstance* const live = liveInstance(handle);
+    if (live == nullptr) {
         return;
     }
-    if (instances_[handle.index].desc.materialIndex != materialIndex) {
+    if (live->desc.materialIndex != materialIndex) {
         ++contentVersion_;
     }
-    instances_[handle.index].desc.materialIndex = materialIndex;
+    live->desc.materialIndex = materialIndex;
 }
 
 Result<u32> GpuScene::addMassiveInstanceBatch(const MassiveInstanceBatchDesc& desc,
@@ -837,6 +880,11 @@ void GpuScene::rebuildClusterTasks() {
     clusterTasksCpu_.clear();
     for (u32 i = 0u; i < static_cast<u32>(instances_.size()); ++i) {
         auto& inst = instances_[i];
+        if (!inst.alive) {
+            inst.firstClusterTask = 0u;
+            inst.clusterTaskCount = 0u;
+            continue; // a removed instance draws nothing
+        }
         const auto& mesh = meshes_[inst.desc.mesh.index];
         const u32 firstTask = static_cast<u32>(clusterTasksCpu_.size());
         if (inst.desc.forcedLodLevel == kInvalidIndex && !mesh.activeCutMeshlets.empty()) {
@@ -920,9 +968,14 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
     //     written into a table kept between frames (no per-frame allocation).
     std::vector<GpuInstanceData>& gpuInstances = instanceUploadScratch_;
     gpuInstances.resize(instances_.size());
+    instanceBoundsCamRel_ = cyskalyr::Aabb{};
 
     for (u32 i = 0u; i < static_cast<u32>(instances_.size()); ++i) {
         const auto& inst = instances_[i];
+        if (!inst.alive) {
+            gpuInstances[i] = GpuInstanceData{}; // free slot: no cluster task points at it
+            continue;
+        }
         const auto& mesh = meshes_[inst.desc.mesh.index];
 
         const cyskalyr::Vec3 relPos =
@@ -952,6 +1005,10 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
         gi.invModelMatrix = invModel;
         gi.boundingSphere = {sphereCenter.x, sphereCenter.y, sphereCenter.z,
                              mesh.localSphere.radius * maxScale};
+        const f32 worldRadius = mesh.localSphere.radius * maxScale;
+        instanceBoundsCamRel_.expand(cyskalyr::Aabb{
+            sphereCenter - cyskalyr::Vec3{worldRadius, worldRadius, worldRadius},
+            sphereCenter + cyskalyr::Vec3{worldRadius, worldRadius, worldRadius}});
         gi.meshIndex = inst.desc.mesh.index;
         gi.materialIndex = inst.desc.materialIndex;
         gi.flags = inst.desc.flags;
@@ -1218,7 +1275,18 @@ void GpuScene::rollbackTo(const GpuSceneCheckpoint& cp) {
     ++contentVersion_;
     if (cp.instanceCount < instances_.size()) {
         instances_.resize(cp.instanceCount);
+        std::erase_if(freeInstanceSlots_, [&](u32 slot) { return slot >= cp.instanceCount; });
         clusterTasksDirty_ = true;
+    }
+    // Instances of a mesh the rollback is about to drop go with it.
+    for (u32 i = 0u; i < static_cast<u32>(instances_.size()); ++i) {
+        SceneInstance& inst = instances_[i];
+        if (inst.alive && inst.desc.mesh.index >= cp.meshCount) {
+            inst.alive = false;
+            inst.hasPrev = false;
+            freeInstanceSlots_.push_back(i);
+            clusterTasksDirty_ = true;
+        }
     }
     if (cp.meshCount < meshes_.size()) {
         for (usize i = 0u; i < pendingAsyncUploads_.size();) {
@@ -1279,10 +1347,12 @@ rhi::BufferHandle GpuScene::dagNodesBuffer(MeshHandle handle) const noexcept {
 }
 
 const InstanceDesc* GpuScene::instanceDesc(InstanceHandle handle) const noexcept {
-    if (!handle.valid() || handle.index >= instances_.size()) {
-        return nullptr;
-    }
-    return &instances_[handle.index].desc;
+    const SceneInstance* const inst = const_cast<GpuScene*>(this)->liveInstance(handle);
+    return inst != nullptr ? &inst->desc : nullptr;
+}
+
+const InstanceDesc* GpuScene::instanceAt(u32 slot) const noexcept {
+    return (slot < instances_.size() && instances_[slot].alive) ? &instances_[slot].desc : nullptr;
 }
 
 } // namespace cyveyl::scene

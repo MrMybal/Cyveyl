@@ -7,6 +7,11 @@
 
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -28,6 +33,57 @@ void check(bool condition, const char* expr, int line) {
 }
 
 #define CYVEYL_CHECK(expr) check((expr), #expr, __LINE__)
+
+// A host's executor, as Cyngine gives one: work runs later, on a thread the host owns. Counts what
+// it is handed.
+class TestPageExecutor final : public cyprisme::IPageExecutor {
+public:
+    TestPageExecutor() : thread_([this] { run(); }) {}
+    ~TestPageExecutor() override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            quit_ = true;
+        }
+        cv_.notify_all();
+        thread_.join();
+    }
+    void post(std::function<void()> work) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            queue_.push_back(std::move(work));
+            ++posted_;
+        }
+        cv_.notify_one();
+    }
+    [[nodiscard]] std::uint32_t posted() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return posted_;
+    }
+
+private:
+    void run() {
+        for (;;) {
+            std::function<void()> work;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [this] { return quit_ || !queue_.empty(); });
+                if (queue_.empty()) {
+                    return;
+                }
+                work = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            work();
+        }
+    }
+
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> queue_;
+    std::uint32_t posted_ = 0u;
+    bool quit_ = false;
+    std::thread thread_;
+};
 
 cyprisme::RawMesh makeHiResSphere(float radius, int stacks, int slices) {
     cyprisme::RawMesh m;
@@ -404,6 +460,87 @@ int main() {
             }
 
             profiler.shutdown();
+            (void)device->waitIdle();
+            scene.clear();
+        }
+
+        // ---------------------------------------------------------------------
+        // Subtest 1C: page decoding on the host's executor (StreamingManager::setPageExecutor):
+        //             pages are decoded through the executor, and moving a registered mesh to
+        //             another executor in the middle of streaming keeps its pending requests.
+        // ---------------------------------------------------------------------
+        {
+            cyprisme::CookSettings cookCfg{};
+            cookCfg.buildClusterDag = true;
+            cookCfg.targetPageSizeBytes = 12u * 1024u;
+            cookCfg.buildRtMetadata = true;
+            auto cooked = cyprisme::cookMesh(makeHiResSphere(120.0f, 40, 64), cookCfg);
+            CYVEYL_CHECK(cooked.hasValue());
+            auto bytesRes = cyprisme::writeCyprismeToMemory(cooked.value().asset);
+            CYVEYL_CHECK(bytesRes.hasValue());
+            const auto serialized = bytesRes.takeValue();
+            cyprisme::ReadOptions rootOnlyOpts{};
+            rootOnlyOpts.loadAllPages = false;
+            rootOnlyOpts.loadRootPageOnly = true;
+            auto rootRes = cyprisme::readCyprismeFromMemory(
+                cyprisme::ByteSpan{serialized.data(), serialized.size()}, rootOnlyOpts);
+            CYVEYL_CHECK(rootRes.hasValue());
+            auto rootAsset = rootRes.takeValue();
+            u64 totalPageBytes = 0ull;
+            for (const auto& p : rootAsset.pageTable) {
+                totalPageBytes += p.uncompressedSize;
+            }
+
+            // Declared first: it outlives the manager, as setPageExecutor requires.
+            TestPageExecutor executorA;
+            TestPageExecutor executorB;
+            scene::StreamingManager hostStreamer;
+            CYVEYL_CHECK(
+                hostStreamer.initialize(*device, shaderSys, srcRoot / "shaders", spvRoot).isOk());
+            hostStreamer.setPageExecutor(&executorA);
+            CYVEYL_CHECK(hostStreamer.pageExecutor() == &executorA);
+
+            scene::GpuScene scene(*device);
+            const u32 mat = scene.addMaterial(scene::MaterialBuilder{}.baseColor(0.8f, 0.8f, 0.8f).build());
+            auto mesh = scene.uploadAsset(rootAsset, "ExecutorStream").takeValue();
+            (void)scene.addInstance({mesh, {0.0, 0.0, 0.0}, {}, {1, 1, 1}, mat});
+
+            cyprisme::PageStreamerConfig sCfg{};
+            sCfg.budgetBytes = totalPageBytes * 2ull; // everything fits
+            sCfg.maxLoadsPerFrame = 4u;
+            CYVEYL_CHECK(hostStreamer
+                             .registerStreamedMesh(scene, mesh, std::move(rootAsset), serialized,
+                                                   sCfg)
+                             .isOk());
+
+            scene::Camera cam;
+            cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+            u64 f = 1ull;
+            for (; f <= 4ull; ++f) {
+                cam.lookAt({-300.0, 0.0, 60.0}, {0.0, 0.0, 0.0});
+                CYVEYL_CHECK(hostStreamer
+                                 .updateMeshStreamingAsync(scene, mesh, {0.0, 0.0, 0.0}, cam, f, 1.2f)
+                                 .isOk());
+            }
+            // Move to another executor in the middle of streaming: pending pages stay queued.
+            hostStreamer.setPageExecutor(&executorB);
+            for (; f <= 10ull; ++f) {
+                CYVEYL_CHECK(hostStreamer
+                                 .updateMeshStreamingAsync(scene, mesh, {0.0, 0.0, 0.0}, cam, f, 1.2f)
+                                 .isOk());
+            }
+            CYVEYL_CHECK(hostStreamer.waitForAsyncStreamingIdle(scene, mesh, f).isOk());
+
+            const auto st = hostStreamer.stats(mesh);
+            std::printf("[V04] HostExecutor: pages=%u/%u workerLoads=%u posted(A=%u B=%u)\n",
+                        st.residentPages, st.totalPages, st.asyncWorkerLoads, executorA.posted(),
+                        executorB.posted());
+            CYVEYL_CHECK(st.totalPages > 1u);
+            CYVEYL_CHECK(st.asyncWorkerLoads > 0u);
+            CYVEYL_CHECK(executorA.posted() + executorB.posted() > 0u);
+            CYVEYL_CHECK(st.residentBytes <= st.budgetBytes);
+
+            hostStreamer.shutdown();
             (void)device->waitIdle();
             scene.clear();
         }

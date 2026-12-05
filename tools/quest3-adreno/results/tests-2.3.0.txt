@@ -1,0 +1,35 @@
+# Cyveyl 2.3.0 tests on the Quest 3 (Android arm64-v8a, Release, CYVEYL_ENABLE_VALIDATION=OFF), 2026-12-05.
+# One adb call per test (build/migration-baseline/r230/q3/run-host.sh); name, result (exit code), seconds.
+# Every 139 is the Adreno shader compiler (libllvm-qgl.so) at pipeline creation, as in 2.0.x.
+# host_interop failed (1) on this run: the last member of a dynamically indexed push-constant
+# array read as 0; fixed in FlatBuffer.slang (constant indices), then PASSED on the headset.
+cyveyl_aaa_features_v07_regression FAILED(139) 0s
+cyveyl_advanced_v03_regression FAILED(139) 0s
+cyveyl_contracts PASSED 0s
+cyveyl_cyskalyr_link_contracts PASSED 0s
+cyveyl_extension_hook_regression FAILED(139) 1s
+cyveyl_fake_neural_consumer_regression FAILED(139) 0s
+cyveyl_forward_plus_regression FAILED(139) 0s
+cyveyl_frame_interpolation_regression FAILED(139) 1s
+cyveyl_host_allocation_regression FAILED(139) 0s
+cyveyl_host_integration_regression FAILED(139) 0s
+cyveyl_host_interop_regression FAILED(1) 1s  -> PASSED after the FlatBuffer.slang fix
+cyveyl_material_bsdf_regression FAILED(139) 0s
+cyveyl_neural_contracts PASSED 0s
+cyveyl_neural_op_parity_regression FAILED(1) 8s
+cyveyl_neural_texture_regression FAILED(139) 0s
+cyveyl_nextgen_v06_regression FAILED(139) 1s
+cyveyl_path_hooks_regression FAILED(139) 0s
+cyveyl_pipelining_cinematic_v05_regression FAILED(139) 0s
+cyveyl_raster_vs_pathtrace_regression FAILED(139) 1s
+cyveyl_realtime_pathtrace_regression FAILED(139) 0s
+cyveyl_reconstruction_hook_regression FAILED(139) 0s
+cyveyl_restir_pt_regression FAILED(139) 1s
+cyveyl_rhi_headless_regression PASSED 0s
+cyveyl_runtime_async_v04_regression FAILED(139) 0s
+cyveyl_streaming_lwc_regression FAILED(139) 1s
+cyveyl_textured_pbr_picking_regression FAILED(139) 0s
+cyveyl_trace_disabled PASSED 0s
+cyveyl_upload_formats_regression PASSED 1s
+cyveyl_visibility_buffer_regression FAILED(139) 0s
+cyveyl_wboit_regression FAILED(139) 0s

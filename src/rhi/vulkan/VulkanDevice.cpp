@@ -3,10 +3,14 @@ namespace {
 CYVEYL_TRACE_VALUE_DEFINE(kTraceUploadBytes, "Cyveyl.RHI.uploadBytes", "bytes", UInt64);
 }
 #include "rhi/vulkan/VulkanDevice.h"
+
+#include "cyveyl/core/Log.h"
 #include "rhi/vulkan/VulkanCommandList.h"
+#include "rhi/vulkan/VulkanFeatureChain.h"
 #include "rhi/vulkan/VulkanSwapchain.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -18,6 +22,33 @@ CYVEYL_TRACE_VALUE_DEFINE(kTraceUploadBytes, "Cyveyl.RHI.uploadBytes", "bytes", 
 namespace cyveyl::rhi::vk {
 
 namespace {
+
+// DeviceDesc::hostAllocation behind VkAllocationCallbacks (Vulkan's realloc / free conventions)
+VKAPI_ATTR void* VKAPI_CALL hostVkAllocate(void* user, std::size_t size, std::size_t alignment,
+                                           VkSystemAllocationScope) {
+    const auto* h = static_cast<const HostAllocationCallbacks*>(user);
+    return size == 0u ? nullptr : h->allocate(h->userData, size, alignment);
+}
+
+VKAPI_ATTR void* VKAPI_CALL hostVkReallocate(void* user, void* original, std::size_t size,
+                                             std::size_t alignment, VkSystemAllocationScope) {
+    const auto* h = static_cast<const HostAllocationCallbacks*>(user);
+    if (original == nullptr) {
+        return size == 0u ? nullptr : h->allocate(h->userData, size, alignment);
+    }
+    if (size == 0u) {
+        h->free(h->userData, original);
+        return nullptr;
+    }
+    return h->reallocate(h->userData, original, size, alignment);
+}
+
+VKAPI_ATTR void VKAPI_CALL hostVkFree(void* user, void* memory) {
+    if (memory != nullptr) {
+        const auto* h = static_cast<const HostAllocationCallbacks*>(user);
+        h->free(h->userData, memory);
+    }
+}
 
 constexpr u32 kPipelineCacheFileMagic = 0x43505643u; // "CVPC"
 // Version 2 (Cyveyl 2.0): caches written by 1.x hold pipelines of the former frame and are ignored.
@@ -81,7 +112,7 @@ VkImageCreateInfo makeVkImageCreateInfo(const TextureDesc& desc, bool aliased,
                    std::max(1u, desc.extent.depth)};
     info.mipLevels = std::max(1u, desc.mipLevels);
     info.arrayLayers = std::max(1u, desc.arrayLayers);
-    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.samples = toVkSampleCount(desc.sampleCount);
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
     info.usage = toVkImageUsage(desc.usage);
     if (concurrentFamilies.size() > 1u) {
@@ -195,8 +226,8 @@ VKAPI_ATTR VkBool32 VKAPI_CALL VulkanDevice::debugMessengerCallback(
     if (self != nullptr && self->validationCallback_) {
         self->validationCallback_(sev, msg);
     } else if (sev != ValidationSeverity::Info) {
-        std::fprintf(stderr, "[Vulkan %s] %s\n",
-                     sev == ValidationSeverity::Error ? "ERROR" : "WARN", msg);
+        cyveyl::detail::log(sev == ValidationSeverity::Error ? LogLevel::Error : LogLevel::Warning,
+                            "Vulkan validation: %s", msg);
     }
     return VK_FALSE;
 }
@@ -215,6 +246,26 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     deviceLostInfo_ = {};
     pipelineCachePath_ = desc.pipelineCachePath;
     pipelineCacheLoadedFromDisk_ = false;
+
+    {
+        const HostAllocationCallbacks& ha = desc.hostAllocation;
+        const int set = (ha.allocate != nullptr ? 1 : 0) + (ha.reallocate != nullptr ? 1 : 0) +
+                        (ha.free != nullptr ? 1 : 0);
+        if (set != 0 && set != 3) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 "DeviceDesc::hostAllocation: allocate, reallocate and free are "
+                                 "all set or none");
+        }
+        hostAllocation_ = ha;
+        if (set == 3) {
+            vkAllocationCallbacksStorage_ = {};
+            vkAllocationCallbacksStorage_.pUserData = &hostAllocation_;
+            vkAllocationCallbacksStorage_.pfnAllocation = hostVkAllocate;
+            vkAllocationCallbacksStorage_.pfnReallocation = hostVkReallocate;
+            vkAllocationCallbacksStorage_.pfnFree = hostVkFree;
+            vkAllocationCallbacks_ = &vkAllocationCallbacksStorage_;
+        }
+    }
 
     const VkResult volkRes = volkInitialize();
     if (volkRes != VK_SUCCESS) {
@@ -276,6 +327,20 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
             enabledInstanceExts.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
         }
 #endif
+        // Cyngine: what the host's window library asks for (Xlib, Wayland, Win32...).
+        for (const std::string& wanted : desc.instanceExtensions) {
+            if (!hasExtension(availableExts, wanted.c_str())) {
+                return Status::error(StatusCode::UnsupportedFeature,
+                                     "Vulkan instance extension required by the window system "
+                                     "is not available: " + wanted);
+            }
+            const bool already =
+                std::any_of(enabledInstanceExts.begin(), enabledInstanceExts.end(),
+                            [&](const char* name) { return wanted == name; });
+            if (!already) {
+                enabledInstanceExts.push_back(wanted.c_str());
+            }
+        }
     }
 
     const u32 requestedApiVersion =
@@ -287,6 +352,7 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     appInfo.pEngineName = "Cyveyl";
     appInfo.engineVersion = VK_MAKE_API_VERSION(0, 0, 1, 0);
     appInfo.apiVersion = requestedApiVersion;
+    instanceApiVersion_ = requestedApiVersion;
 
     VkDebugUtilsMessengerCreateInfoEXT messengerInfo{
         VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
@@ -323,7 +389,7 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
         instanceInfo.pNext = &validationFeatures;
     }
 
-    VkResult res = vkCreateInstance(&instanceInfo, nullptr, &instance_);
+    VkResult res = vkCreateInstance(&instanceInfo, allocationCallbacks(), &instance_);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res, "vkCreateInstance");
     }
@@ -332,7 +398,7 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     if (wantMessenger && vkCreateDebugUtilsMessengerEXT != nullptr) {
         messengerInfo.pNext = nullptr;
         const VkResult msgRes =
-            vkCreateDebugUtilsMessengerEXT(instance_, &messengerInfo, nullptr, &debugMessenger_);
+            vkCreateDebugUtilsMessengerEXT(instance_, &messengerInfo, allocationCallbacks(), &debugMessenger_);
         if (msgRes != VK_SUCCESS) {
             debugMessenger_ = VK_NULL_HANDLE;
             if (desc.requireValidationLayers) {
@@ -340,9 +406,10 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
                 return vkErrorStatus(StatusCode::DeviceCreationFailed, msgRes,
                                      "vkCreateDebugUtilsMessengerEXT");
             }
-            std::fprintf(stderr, "[Cyveyl] vkCreateDebugUtilsMessengerEXT failed (%s); "
-                                 "validation messages will not be reported\n",
-                         vkResultName(msgRes));
+            cyveyl::detail::log(LogLevel::Warning,
+                                "vkCreateDebugUtilsMessengerEXT failed (%s); validation messages "
+                                "will not be reported",
+                                vkResultName(msgRes));
         }
     }
 
@@ -686,6 +753,25 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     capabilities_.hasTextureCompressionAstc =
         (query2.features.textureCompressionASTC_LDR == VK_TRUE);
 
+    {
+        const VkPhysicalDeviceLimits& lim = props2.properties.limits;
+        const VkSampleCountFlags both =
+            lim.framebufferColorSampleCounts & lim.framebufferDepthSampleCounts;
+        capabilities_.maxMsaaSamples = 1u;
+        capabilities_.msaaSampleCounts = 1u;
+        for (const u32 n : {2u, 4u, 8u}) {
+            if ((both & static_cast<VkSampleCountFlags>(n)) != 0u) {
+                capabilities_.maxMsaaSamples = n;
+                capabilities_.msaaSampleCounts |= n;
+            }
+        }
+        constexpr VkSubgroupFeatureFlags kFragmentOps =
+            VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
+            VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+        capabilities_.hasFragmentSubgroupOps =
+            (props11.subgroupSupportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0u &&
+            (props11.subgroupSupportedOperations & kFragmentOps) == kFragmentOps;
+    }
     capabilities_.timestampPeriodNs = props2.properties.limits.timestampPeriod;
     capabilities_.maxPushConstantsSize = props2.properties.limits.maxPushConstantsSize;
     capabilities_.maxBindlessSampledImages =
@@ -776,13 +862,16 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
         queueCreateInfos.push_back(qci);
     }
 
-    // Build enabled device extensions & feature chain
-    std::vector<const char*> enabledDeviceExts;
+    // Build enabled device extensions & feature chain. Both live as long as the device (the
+    // interop header hands them to the host).
+    enabledFeatures_ = std::make_unique<EnabledDeviceFeatures>();
+    EnabledDeviceFeatures& ef = *enabledFeatures_;
+    std::vector<const char*>& enabledDeviceExts = ef.extensionNames;
     if (extSwapchain) {
         enabledDeviceExts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     }
 
-    VkPhysicalDeviceFeatures2 enable2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    VkPhysicalDeviceFeatures2& enable2 = ef.features2;
     enable2.features.geometryShader = query2.features.geometryShader;
     enable2.features.independentBlend = query2.features.independentBlend;
     enable2.features.shaderInt64 = query2.features.shaderInt64;
@@ -800,14 +889,12 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     enable2.features.textureCompressionBC = query2.features.textureCompressionBC;
     enable2.features.textureCompressionASTC_LDR = query2.features.textureCompressionASTC_LDR;
 
-    VkPhysicalDeviceVulkan11Features enable11{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    VkPhysicalDeviceVulkan11Features& enable11 = ef.vulkan11;
     enable11.storageBuffer16BitAccess = query11.storageBuffer16BitAccess;
     enable11.shaderDrawParameters = query11.shaderDrawParameters;
     enable11.multiview = query11.multiview;
 
-    VkPhysicalDeviceVulkan12Features enable12{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan12Features& enable12 = ef.vulkan12;
     enable12.storageBuffer8BitAccess = query12.storageBuffer8BitAccess;
     enable12.shaderFloat16 = query12.shaderFloat16;
     enable12.shaderInt8 = query12.shaderInt8;
@@ -836,8 +923,7 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     enable12.vulkanMemoryModel = query12.vulkanMemoryModel;
     enable12.vulkanMemoryModelDeviceScope = query12.vulkanMemoryModelDeviceScope;
 
-    VkPhysicalDeviceVulkan13Features enable13{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceVulkan13Features& enable13 = ef.vulkan13;
     enable13.synchronization2 = VK_TRUE;
     enable13.dynamicRendering = VK_TRUE;
     enable13.maintenance4 = query13.maintenance4;
@@ -845,35 +931,18 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     enable13.subgroupSizeControl = query13.subgroupSizeControl;
     enable13.computeFullSubgroups = query13.computeFullSubgroups;
 
-    enable2.pNext = &enable11;
-    enable11.pNext = &enable12;
-    enable12.pNext = &enable13;
+    ef.beginChain();
+    auto appendEnable = [&](auto& featStruct) { ef.append(&featStruct, sizeof(featStruct)); };
 
-    void** enableTail = &enable13.pNext;
-    auto appendEnable = [&](void* featStruct, void*& nextField) {
-        *enableTail = featStruct;
-        nextField = nullptr;
-        enableTail = &nextField;
-    };
-
-    VkPhysicalDeviceRayQueryFeaturesKHR enableRayQuery{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
-    VkPhysicalDeviceAccelerationStructureFeaturesKHR enableAccel{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
-    VkPhysicalDeviceRayTracingPipelineFeaturesKHR enableRtPipeline{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
-    VkPhysicalDeviceMeshShaderFeaturesEXT enableMesh{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
-    VkPhysicalDeviceClusterAccelerationStructureFeaturesNV enableClas{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CLUSTER_ACCELERATION_STRUCTURE_FEATURES_NV};
-    VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV enableSer{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV};
-    VkPhysicalDeviceOpacityMicromapFeaturesEXT enableOmm{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT};
-    VkPhysicalDeviceFragmentShadingRateFeaturesKHR enableFsr{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
-    VkPhysicalDeviceCooperativeMatrixFeaturesKHR enableCoopMatrix{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    auto& enableRayQuery = ef.rayQuery;
+    auto& enableAccel = ef.accelerationStructure;
+    auto& enableRtPipeline = ef.rayTracingPipeline;
+    auto& enableMesh = ef.meshShader;
+    auto& enableClas = ef.clusterAccelerationStructure;
+    auto& enableSer = ef.invocationReorder;
+    auto& enableOmm = ef.opacityMicromap;
+    auto& enableFsr = ef.fragmentShadingRate;
+    auto& enableCoopMatrix = ef.cooperativeMatrix;
 
     if (capabilities_.hasRayQuery) {
         enabledDeviceExts.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
@@ -883,34 +952,34 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
         enableAccel.accelerationStructure = VK_TRUE;
         enableAccel.descriptorBindingAccelerationStructureUpdateAfterBind =
             queryAccel.descriptorBindingAccelerationStructureUpdateAfterBind;
-        appendEnable(&enableRayQuery, enableRayQuery.pNext);
-        appendEnable(&enableAccel, enableAccel.pNext);
+        appendEnable(enableRayQuery);
+        appendEnable(enableAccel);
     }
     if (capabilities_.hasRayTracingPipeline) {
         enabledDeviceExts.push_back(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
         enableRtPipeline.rayTracingPipeline = VK_TRUE;
-        appendEnable(&enableRtPipeline, enableRtPipeline.pNext);
+        appendEnable(enableRtPipeline);
     }
     if (capabilities_.hasMeshShaders) {
         enabledDeviceExts.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
         enableMesh.meshShader = VK_TRUE;
         enableMesh.taskShader = VK_TRUE;
-        appendEnable(&enableMesh, enableMesh.pNext);
+        appendEnable(enableMesh);
     }
     if (capabilities_.hasClusterAccelerationStructure) {
         enabledDeviceExts.push_back(VK_NV_CLUSTER_ACCELERATION_STRUCTURE_EXTENSION_NAME);
         enableClas.clusterAccelerationStructure = VK_TRUE;
-        appendEnable(&enableClas, enableClas.pNext);
+        appendEnable(enableClas);
     }
     if (capabilities_.hasShaderExecutionReordering) {
         enabledDeviceExts.push_back(VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME);
         enableSer.rayTracingInvocationReorder = VK_TRUE;
-        appendEnable(&enableSer, enableSer.pNext);
+        appendEnable(enableSer);
     }
     if (capabilities_.hasOpacityMicromap) {
         enabledDeviceExts.push_back(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
         enableOmm.micromap = VK_TRUE;
-        appendEnable(&enableOmm, enableOmm.pNext);
+        appendEnable(enableOmm);
     }
     // VK_EXT_descriptor_buffer is only probed (hasDescriptorBuffer): the bindless heap is built on
     // classic descriptor sets, so the extension is not enabled.
@@ -922,7 +991,7 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     if (capabilities_.hasFragmentShadingRate) {
         enabledDeviceExts.push_back(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
         enableFsr.pipelineFragmentShadingRate = VK_TRUE;
-        appendEnable(&enableFsr, enableFsr.pNext);
+        appendEnable(enableFsr);
     }
     if (capabilities_.hasDiagnosticCheckpoints) {
         enabledDeviceExts.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
@@ -930,7 +999,69 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     if (capabilities_.hasCooperativeMatrixKhr) {
         enabledDeviceExts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
         enableCoopMatrix.cooperativeMatrix = VK_TRUE;
-        appendEnable(&enableCoopMatrix, enableCoopMatrix.pNext);
+        appendEnable(enableCoopMatrix);
+    }
+
+    // Cyngine: what the host needs on top (neural rendering, DeviceDesc::hostDeviceRequest).
+    if (desc.hostDeviceRequest) {
+        HostDeviceQuery hostQuery{};
+        hostQuery.instance = instance_;
+        hostQuery.physicalDevice = physicalDevice_;
+        hostQuery.getInstanceProcAddr = reinterpret_cast<void (*)()>(vkGetInstanceProcAddr);
+        const HostDeviceRequest hostRequest = desc.hostDeviceRequest(hostQuery);
+        HostMergeContext mergeCtx{};
+        mergeCtx.physicalDevice = physicalDevice_;
+        mergeCtx.deviceExtensions = &devExts;
+        mergeCtx.allowVulkan14 = requestedApiVersion >= VK_API_VERSION_1_4 &&
+                                 props2.properties.apiVersion >= VK_API_VERSION_1_4;
+        mergeCtx.disableCooperativeVector = desc.disableCooperativeVector;
+        const HostMergeReport report = mergeHostDeviceRequest(hostRequest, mergeCtx, ef);
+        for (const std::string& name : report.missingExtensions) {
+            cyveyl::detail::log(LogLevel::Info, "Host device extension not available, skipped: %s",
+                                name.c_str());
+        }
+        for (const std::string& name : report.refusedExtensions) {
+            cyveyl::detail::log(LogLevel::Info,
+                                "Host device extension refused (disableCooperativeVector, or "
+                                "presentation without VK_KHR_swapchain / present_id): %s",
+                                name.c_str());
+        }
+        for (const std::string& what : report.droppedStructures) {
+            cyveyl::detail::log(LogLevel::Info, "Host feature structure dropped: %s", what.c_str());
+        }
+    }
+    {
+        auto featureOn = [&](VkStructureType sType, usize memberOffset) {
+            const VkBaseOutStructure* st = ef.find(sType);
+            return st != nullptr &&
+                   *reinterpret_cast<const VkBool32*>(reinterpret_cast<const u8*>(st) +
+                                                      memberOffset) == VK_TRUE;
+        };
+        capabilities_.hasCooperativeVectorNv =
+            ef.extensionEnabled(VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME) &&
+            featureOn(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV,
+                      offsetof(VkPhysicalDeviceCooperativeVectorFeaturesNV, cooperativeVector));
+        capabilities_.hasPresentId =
+            ef.extensionEnabled(VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
+            featureOn(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
+                      offsetof(VkPhysicalDevicePresentIdFeaturesKHR, presentId));
+        capabilities_.hasPresentWait =
+            capabilities_.hasPresentId && ef.extensionEnabled(VK_KHR_PRESENT_WAIT_EXTENSION_NAME) &&
+            featureOn(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR,
+                      offsetof(VkPhysicalDevicePresentWaitFeaturesKHR, presentWait));
+        capabilities_.hasPushDescriptor = ef.extensionEnabled(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+        capabilities_.hasShaderAtomicFloat =
+            ef.extensionEnabled(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME) &&
+            featureOn(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT,
+                      offsetof(VkPhysicalDeviceShaderAtomicFloatFeaturesEXT,
+                               shaderBufferFloat32AtomicAdd));
+        capabilities_.hasReplicatedComposites =
+            ef.extensionEnabled(VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME) &&
+            featureOn(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_REPLICATED_COMPOSITES_FEATURES_EXT,
+                      offsetof(VkPhysicalDeviceShaderReplicatedCompositesFeaturesEXT,
+                               shaderReplicatedComposites));
+        capabilities_.hasShaderIntegerDotProduct = (enable13.shaderIntegerDotProduct == VK_TRUE);
+        capabilities_.hasShaderInt16 = (enable2.features.shaderInt16 == VK_TRUE);
     }
 
     VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
@@ -941,7 +1072,7 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     deviceInfo.ppEnabledExtensionNames =
         enabledDeviceExts.empty() ? nullptr : enabledDeviceExts.data();
 
-    res = vkCreateDevice(physicalDevice_, &deviceInfo, nullptr, &device_);
+    res = vkCreateDevice(physicalDevice_, &deviceInfo, allocationCallbacks(), &device_);
     if (res != VK_SUCCESS) {
         shutdown();
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res, "vkCreateDevice");
@@ -968,7 +1099,7 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
 
         VkSemaphoreCreateInfo semInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         semInfo.pNext = &typeInfo;
-        res = vkCreateSemaphore(device_, &semInfo, nullptr, &queues_[i].timelineSemaphore);
+        res = vkCreateSemaphore(device_, &semInfo, allocationCallbacks(), &queues_[i].timelineSemaphore);
         if (res != VK_SUCCESS) {
             shutdown();
             return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
@@ -987,6 +1118,8 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     vmaInfo.device = device_;
     vmaInfo.instance = instance_;
     vmaInfo.pVulkanFunctions = &vmaFuncs;
+    // The host's allocation functions: VMA's bookkeeping and the memory objects it creates
+    vmaInfo.pAllocationCallbacks = allocationCallbacks();
     vmaInfo.vulkanApiVersion = VK_API_VERSION_1_3;
 
     res = vmaCreateAllocator(&vmaInfo, &allocator_);
@@ -1055,7 +1188,8 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
             heapLimits.maxStageAccelerationStructures = 0u;
         }
         Status bindlessStatus =
-            bindlessHeap_.initialize(device_, desc.bindlessConfig, heapLimits, heapFeatures);
+            bindlessHeap_.initialize(device_, desc.bindlessConfig, heapLimits, heapFeatures,
+                                     allocationCallbacks());
         if (!bindlessStatus.isOk()) {
             shutdown();
             return bindlessStatus;
@@ -1185,44 +1319,44 @@ void VulkanDevice::shutdown() {
     // Destroy all remaining tracked resources cleanly
     pipelines_.forEachAlive([&](PipelineHandle, VulkanPipeline& p) {
         if (p.pipeline != VK_NULL_HANDLE) {
-            vkDestroyPipeline(device_, p.pipeline, nullptr);
+            vkDestroyPipeline(device_, p.pipeline, allocationCallbacks());
         }
     });
     pipelines_.clear();
 
     if (pipelineCache_ != VK_NULL_HANDLE) {
-        vkDestroyPipelineCache(device_, pipelineCache_, nullptr);
+        vkDestroyPipelineCache(device_, pipelineCache_, allocationCallbacks());
         pipelineCache_ = VK_NULL_HANDLE;
     }
 
     shaders_.forEachAlive([&](ShaderHandle, VulkanShader& s) {
         if (s.module != VK_NULL_HANDLE) {
-            vkDestroyShaderModule(device_, s.module, nullptr);
+            vkDestroyShaderModule(device_, s.module, allocationCallbacks());
         }
     });
     shaders_.clear();
 
     queryPools_.forEachAlive([&](QueryPoolHandle, VulkanQueryPool& qp) {
         if (qp.pool != VK_NULL_HANDLE) {
-            vkDestroyQueryPool(device_, qp.pool, nullptr);
+            vkDestroyQueryPool(device_, qp.pool, allocationCallbacks());
         }
     });
     queryPools_.clear();
 
     accelStructs_.forEachAlive([&](AccelerationStructureHandle, VulkanAccelerationStructure& as) {
         if (as.handle != VK_NULL_HANDLE && vkDestroyAccelerationStructureKHR != nullptr) {
-            vkDestroyAccelerationStructureKHR(device_, as.handle, nullptr);
+            vkDestroyAccelerationStructureKHR(device_, as.handle, allocationCallbacks());
         }
         // Micromaps must be destroyed before their storage buffers (swept with buffers_ below).
         if (as.micromap != VK_NULL_HANDLE && vkDestroyMicromapEXT != nullptr) {
-            vkDestroyMicromapEXT(device_, as.micromap, nullptr);
+            vkDestroyMicromapEXT(device_, as.micromap, allocationCallbacks());
         }
     });
     accelStructs_.clear();
 
     samplers_.forEachAlive([&](SamplerHandle, VulkanSampler& s) {
         if (s.sampler != VK_NULL_HANDLE) {
-            vkDestroySampler(device_, s.sampler, nullptr);
+            vkDestroySampler(device_, s.sampler, allocationCallbacks());
         }
     });
     samplers_.clear();
@@ -1230,15 +1364,15 @@ void VulkanDevice::shutdown() {
     textures_.forEachAlive([&](TextureHandle, VulkanTexture& t) {
         for (VkImageView mv : t.mipViews) {
             if (mv != VK_NULL_HANDLE) {
-                vkDestroyImageView(device_, mv, nullptr);
+                vkDestroyImageView(device_, mv, allocationCallbacks());
             }
         }
         if (t.view != VK_NULL_HANDLE) {
-            vkDestroyImageView(device_, t.view, nullptr);
+            vkDestroyImageView(device_, t.view, allocationCallbacks());
         }
         if (t.ownsImage && t.image != VK_NULL_HANDLE) {
             if (t.aliased) {
-                vkDestroyImage(device_, t.image, nullptr);
+                vkDestroyImage(device_, t.image, allocationCallbacks());
             } else {
                 vmaDestroyImage(allocator_, t.image, t.allocation);
             }
@@ -1266,18 +1400,18 @@ void VulkanDevice::shutdown() {
         std::lock_guard<std::mutex> poolLock(q.poolMutex);
         for (auto& b : q.freeBatches) {
             if (b.pool != VK_NULL_HANDLE) {
-                vkDestroyCommandPool(device_, b.pool, nullptr);
+                vkDestroyCommandPool(device_, b.pool, allocationCallbacks());
             }
         }
         q.freeBatches.clear();
         for (auto& b : q.inFlightBatches) {
             if (b.pool != VK_NULL_HANDLE) {
-                vkDestroyCommandPool(device_, b.pool, nullptr);
+                vkDestroyCommandPool(device_, b.pool, allocationCallbacks());
             }
         }
         q.inFlightBatches.clear();
         if (q.timelineSemaphore != VK_NULL_HANDLE) {
-            vkDestroySemaphore(device_, q.timelineSemaphore, nullptr);
+            vkDestroySemaphore(device_, q.timelineSemaphore, allocationCallbacks());
             q.timelineSemaphore = VK_NULL_HANDLE;
         }
         q.queue = VK_NULL_HANDLE;
@@ -1291,17 +1425,20 @@ void VulkanDevice::shutdown() {
         allocator_ = VK_NULL_HANDLE;
     }
     if (device_ != VK_NULL_HANDLE) {
-        vkDestroyDevice(device_, nullptr);
+        vkDestroyDevice(device_, allocationCallbacks());
         device_ = VK_NULL_HANDLE;
     }
+    enabledFeatures_.reset();
     if (debugMessenger_ != VK_NULL_HANDLE && vkDestroyDebugUtilsMessengerEXT != nullptr) {
-        vkDestroyDebugUtilsMessengerEXT(instance_, debugMessenger_, nullptr);
+        vkDestroyDebugUtilsMessengerEXT(instance_, debugMessenger_, allocationCallbacks());
         debugMessenger_ = VK_NULL_HANDLE;
     }
     if (instance_ != VK_NULL_HANDLE) {
-        vkDestroyInstance(instance_, nullptr);
+        vkDestroyInstance(instance_, allocationCallbacks());
         instance_ = VK_NULL_HANDLE;
     }
+    vkAllocationCallbacks_ = nullptr; // nothing created with them remains
+    hostAllocation_ = {};
     physicalDevice_ = VK_NULL_HANDLE;
     validationEnabled_ = false;
     pipelineCacheLoadedFromDisk_ = false;
@@ -1324,6 +1461,15 @@ u32 VulkanDevice::queueFamilyIndex(QueueType queue) const noexcept {
 
 VkQueue VulkanDevice::vkQueue(QueueType queue) const noexcept {
     return queueState(queue).queue;
+}
+
+void VulkanDevice::withQueueLock(QueueType queue, const std::function<void(VkQueue)>& fn) {
+    QueueState& q = queueState(queue);
+    if (q.submitMutex == nullptr || q.queue == VK_NULL_HANDLE) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(*q.submitMutex);
+    fn(q.queue);
 }
 
 const VulkanBuffer* VulkanDevice::getBuffer(BufferHandle handle) const noexcept {
@@ -1665,10 +1811,10 @@ Result<TextureHandle> VulkanDevice::finalizeTextureCreation(VkImage image,
     viewInfo.subresourceRange.layerCount = std::max(1u, desc.arrayLayers);
 
     VkImageView view = VK_NULL_HANDLE;
-    const VkResult res = vkCreateImageView(device_, &viewInfo, nullptr, &view);
+    const VkResult res = vkCreateImageView(device_, &viewInfo, allocationCallbacks(), &view);
     if (res != VK_SUCCESS) {
         if (aliased) {
-            vkDestroyImage(device_, image, nullptr);
+            vkDestroyImage(device_, image, allocationCallbacks());
         } else {
             vmaDestroyImage(allocator_, image, allocation);
         }
@@ -1693,8 +1839,10 @@ Result<TextureHandle> VulkanDevice::finalizeTextureCreation(VkImage image,
     tex.info.format = desc.format;
     tex.info.dimension = desc.dimension;
     tex.info.usage = desc.usage;
+    tex.info.sampleCount = std::max(1u, desc.sampleCount);
 
-    if (desc.registerBindless) {
+    // Multisampled images are attachments only (the bindless arrays hold single-sampled views)
+    if (desc.registerBindless && tex.info.sampleCount == 1u) {
         if (hasAnyFlag(desc.usage, TextureUsage::Sampled)) {
             const VkImageLayout sampledLayout = isDepthFormat(desc.format)
                                                     ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
@@ -1714,7 +1862,7 @@ Result<TextureHandle> VulkanDevice::finalizeTextureCreation(VkImage image,
                     mvInfo.subresourceRange.baseMipLevel = mip;
                     mvInfo.subresourceRange.levelCount = 1u;
                     VkImageView mv = VK_NULL_HANDLE;
-                    const VkResult mvRes = vkCreateImageView(device_, &mvInfo, nullptr, &mv);
+                    const VkResult mvRes = vkCreateImageView(device_, &mvInfo, allocationCallbacks(), &mv);
                     if (mvRes != VK_SUCCESS) {
                         // Never handed to the GPU: slots can be released immediately.
                         if (tex.info.bindlessSampledIndex != kInvalidBindlessIndex) {
@@ -1852,7 +2000,7 @@ Result<TextureHandle> VulkanDevice::createAliasedTexture(const TextureDesc& desc
 
     const VkImageCreateInfo imgInfo = makeVkImageCreateInfo(desc, true, uniqueRenderQueueFamilies_);
     VkImage image = VK_NULL_HANDLE;
-    VkResult res = vkCreateImage(device_, &imgInfo, nullptr, &image);
+    VkResult res = vkCreateImage(device_, &imgInfo, allocationCallbacks(), &image);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::AllocationFailed, res, "vkCreateImage(Aliased)");
     }
@@ -1860,18 +2008,57 @@ Result<TextureHandle> VulkanDevice::createAliasedTexture(const TextureDesc& desc
     VkMemoryRequirements memReq{};
     vkGetImageMemoryRequirements(device_, image, &memReq);
     if (offsetBytes + memReq.size > mb.size || (offsetBytes % memReq.alignment) != 0ull) {
-        vkDestroyImage(device_, image, nullptr);
+        vkDestroyImage(device_, image, allocationCallbacks());
         return Result<TextureHandle>::error(StatusCode::OutOfBounds,
                                             "Aliased texture offset/size invalid for memory block");
     }
 
     res = vmaBindImageMemory2(allocator_, mb.allocation, offsetBytes, image, nullptr);
     if (res != VK_SUCCESS) {
-        vkDestroyImage(device_, image, nullptr);
+        vkDestroyImage(device_, image, allocationCallbacks());
         return vkErrorStatus(StatusCode::AllocationFailed, res, "vmaBindImageMemory2");
     }
 
     return finalizeTextureCreation(image, VK_NULL_HANDLE, desc, true);
+}
+
+Result<TextureHandle> VulkanDevice::importHostTexture(VkImage image, VkImageView view,
+                                                     Format format, Extent3D extent,
+                                                     u32 mipLevels, u32 arrayLayers,
+                                                     TextureUsage usage,
+                                                     VkImageLayout sampledLayout) {
+    if (image == VK_NULL_HANDLE || view == VK_NULL_HANDLE || extent.width == 0u ||
+        extent.height == 0u) {
+        return Result<TextureHandle>::error(StatusCode::InvalidArgument,
+                                            "importHostTexture: image, view and extent required");
+    }
+    VulkanTexture tex{};
+    tex.image = image;
+    tex.view = view;
+    tex.ownsImage = false;
+    tex.ownsView = false;
+    tex.info.extent = Extent3D{extent.width, extent.height, std::max(1u, extent.depth)};
+    tex.info.mipLevels = std::max(1u, mipLevels);
+    tex.info.arrayLayers = std::max(1u, arrayLayers);
+    tex.info.format = format;
+    tex.info.dimension = extent.depth > 1u ? TextureDimension::Tex3D : TextureDimension::Tex2D;
+    tex.info.usage = usage;
+    tex.info.sampleCount = 1u;
+    if (hasAnyFlag(usage, TextureUsage::Sampled)) {
+        tex.info.bindlessSampledIndex = bindlessHeap_.registerSampledTexture(view, sampledLayout);
+        if (tex.info.bindlessSampledIndex == kInvalidBindlessIndex) {
+            return Result<TextureHandle>::error(StatusCode::OutOfBounds,
+                                                "importHostTexture: bindless sampled heap full");
+        }
+    }
+    if (hasAnyFlag(usage, TextureUsage::Storage) && tex.info.mipLevels == 1u) {
+        tex.info.bindlessStorageIndex = bindlessHeap_.registerStorageTexture(view);
+        if (tex.info.bindlessStorageIndex != kInvalidBindlessIndex) {
+            tex.info.bindlessMipStorageIndices.push_back(tex.info.bindlessStorageIndex);
+        }
+    }
+    ResourceWriteLock lock(resourceMutex_);
+    return textures_.insert(tex);
 }
 
 TextureHandle VulkanDevice::registerExternalTexture(VkImage image, VkImageView view, Format format,
@@ -1925,17 +2112,17 @@ void VulkanDevice::deferTextureSlotsLocked(const VulkanTexture& tex, const GpuTi
 void VulkanDevice::destroyTextureNative(VulkanTexture& tex) {
     for (VkImageView mv : tex.mipViews) {
         if (mv != VK_NULL_HANDLE) {
-            vkDestroyImageView(device_, mv, nullptr);
+            vkDestroyImageView(device_, mv, allocationCallbacks());
         }
     }
     tex.mipViews.clear();
-    if (tex.view != VK_NULL_HANDLE) {
-        vkDestroyImageView(device_, tex.view, nullptr);
-        tex.view = VK_NULL_HANDLE;
+    if (tex.view != VK_NULL_HANDLE && tex.ownsView) {
+        vkDestroyImageView(device_, tex.view, allocationCallbacks());
     }
+    tex.view = VK_NULL_HANDLE;
     if (tex.ownsImage && tex.image != VK_NULL_HANDLE) {
         if (tex.aliased) {
-            vkDestroyImage(device_, tex.image, nullptr);
+            vkDestroyImage(device_, tex.image, allocationCallbacks());
         } else {
             vmaDestroyImage(allocator_, tex.image, tex.allocation);
         }
@@ -2119,7 +2306,7 @@ Result<SamplerHandle> VulkanDevice::createSampler(const SamplerDesc& desc) {
     info.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
 
     VulkanSampler s{};
-    const VkResult res = vkCreateSampler(device_, &info, nullptr, &s.sampler);
+    const VkResult res = vkCreateSampler(device_, &info, allocationCallbacks(), &s.sampler);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::AllocationFailed, res, "vkCreateSampler");
     }
@@ -2145,7 +2332,7 @@ void VulkanDevice::destroySampler(SamplerHandle handle) {
                                currentTicketLocked());
     }
     if (removed.sampler != VK_NULL_HANDLE) {
-        vkDestroySampler(device_, removed.sampler, nullptr);
+        vkDestroySampler(device_, removed.sampler, allocationCallbacks());
     }
 }
 
@@ -2168,7 +2355,7 @@ Result<ShaderHandle> VulkanDevice::createShader(const ShaderDesc& desc) {
     VulkanShader s{};
     s.stage = desc.stage;
     s.entryPoint = desc.entryPoint.empty() ? "main" : desc.entryPoint;
-    const VkResult res = vkCreateShaderModule(device_, &info, nullptr, &s.module);
+    const VkResult res = vkCreateShaderModule(device_, &info, allocationCallbacks(), &s.module);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::InvalidSpirv, res, "vkCreateShaderModule");
     }
@@ -2188,7 +2375,7 @@ void VulkanDevice::destroyShader(ShaderHandle handle) {
         }
     }
     if (removed.module != VK_NULL_HANDLE) {
-        vkDestroyShaderModule(device_, removed.module, nullptr);
+        vkDestroyShaderModule(device_, removed.module, allocationCallbacks());
     }
 }
 
@@ -2240,7 +2427,7 @@ Result<PipelineHandle> VulkanDevice::createComputePipeline(const ComputePipeline
     VulkanPipeline p{};
     p.bindPoint = VK_PIPELINE_BIND_POINT_COMPUTE;
     const VkResult res =
-        vkCreateComputePipelines(device_, pipelineCache_, 1u, &pipeInfo, nullptr, &p.pipeline);
+        vkCreateComputePipelines(device_, pipelineCache_, 1u, &pipeInfo, allocationCallbacks(), &p.pipeline);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::PipelineCreationFailed, res, "vkCreateComputePipelines");
     }
@@ -2375,7 +2562,7 @@ Result<PipelineHandle> VulkanDevice::createGraphicsPipeline(const GraphicsPipeli
 
     VkPipelineMultisampleStateCreateInfo multisample{
         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    multisample.rasterizationSamples = toVkSampleCount(desc.sampleCount);
 
     VkPipelineDepthStencilStateCreateInfo depthStencil{
         VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
@@ -2470,7 +2657,7 @@ Result<PipelineHandle> VulkanDevice::createGraphicsPipeline(const GraphicsPipeli
     VulkanPipeline p{};
     p.bindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     const VkResult res =
-        vkCreateGraphicsPipelines(device_, pipelineCache_, 1u, &pipeInfo, nullptr, &p.pipeline);
+        vkCreateGraphicsPipelines(device_, pipelineCache_, 1u, &pipeInfo, allocationCallbacks(), &p.pipeline);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::PipelineCreationFailed, res, "vkCreateGraphicsPipelines");
     }
@@ -2612,7 +2799,7 @@ Result<PipelineHandle> VulkanDevice::createRayTracingPipeline(const RayTracingPi
     VulkanPipeline p{};
     p.bindPoint = VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR;
     VkResult res = vkCreateRayTracingPipelinesKHR(device_, VK_NULL_HANDLE, pipelineCache_, 1u,
-                                                  &pipeInfo, nullptr, &p.pipeline);
+                                                  &pipeInfo, allocationCallbacks(), &p.pipeline);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::PipelineCreationFailed, res,
                              "vkCreateRayTracingPipelinesKHR");
@@ -2630,7 +2817,7 @@ Result<PipelineHandle> VulkanDevice::createRayTracingPipeline(const RayTracingPi
     res = vkGetRayTracingShaderGroupHandlesKHR(device_, p.pipeline, 0u, groupCount,
                                                rawHandles.size(), rawHandles.data());
     if (res != VK_SUCCESS) {
-        vkDestroyPipeline(device_, p.pipeline, nullptr);
+        vkDestroyPipeline(device_, p.pipeline, allocationCallbacks());
         return vkErrorStatus(StatusCode::PipelineCreationFailed, res,
                              "vkGetRayTracingShaderGroupHandlesKHR");
     }
@@ -2652,7 +2839,7 @@ Result<PipelineHandle> VulkanDevice::createRayTracingPipeline(const RayTracingPi
 
     auto sbtRes = createBuffer(sbtDesc);
     if (!sbtRes) {
-        vkDestroyPipeline(device_, p.pipeline, nullptr);
+        vkDestroyPipeline(device_, p.pipeline, allocationCallbacks());
         return sbtRes.status();
     }
     p.sbtBuffer = sbtRes.value();
@@ -2680,7 +2867,7 @@ Result<PipelineHandle> VulkanDevice::createRayTracingPipeline(const RayTracingPi
     Status upSt = uploadBuffer(p.sbtBuffer, sbtCpu.data(), sbtCpu.size(), startPad);
     if (!upSt.isOk()) {
         destroyBuffer(p.sbtBuffer);
-        vkDestroyPipeline(device_, p.pipeline, nullptr);
+        vkDestroyPipeline(device_, p.pipeline, allocationCallbacks());
         return upSt;
     }
 
@@ -2709,7 +2896,7 @@ void VulkanDevice::destroyPipeline(PipelineHandle handle) {
         destroyBuffer(removed.sbtBuffer);
     }
     if (removed.pipeline != VK_NULL_HANDLE) {
-        vkDestroyPipeline(device_, removed.pipeline, nullptr);
+        vkDestroyPipeline(device_, removed.pipeline, allocationCallbacks());
     }
 }
 
@@ -2724,7 +2911,7 @@ Result<QueryPoolHandle> VulkanDevice::createTimestampQueryPool(u32 queryCount) {
 
     VulkanQueryPool qp{};
     qp.queryCount = queryCount;
-    const VkResult res = vkCreateQueryPool(device_, &info, nullptr, &qp.pool);
+    const VkResult res = vkCreateQueryPool(device_, &info, allocationCallbacks(), &qp.pool);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::AllocationFailed, res, "vkCreateQueryPool");
     }
@@ -2742,7 +2929,7 @@ void VulkanDevice::destroyQueryPool(QueryPoolHandle handle) {
         }
     }
     if (removed.pool != VK_NULL_HANDLE) {
-        vkDestroyQueryPool(device_, removed.pool, nullptr);
+        vkDestroyQueryPool(device_, removed.pool, allocationCallbacks());
     }
 }
 
@@ -2848,13 +3035,13 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
             return;
         }
         if (vkAs != VK_NULL_HANDLE) {
-            vkDestroyAccelerationStructureKHR(device_, vkAs, nullptr);
+            vkDestroyAccelerationStructureKHR(device_, vkAs, allocationCallbacks());
         }
         if (storageBuf.valid()) {
             destroyBuffer(storageBuf);
         }
         if (builtMicromap != VK_NULL_HANDLE && vkDestroyMicromapEXT != nullptr) {
-            vkDestroyMicromapEXT(device_, builtMicromap, nullptr);
+            vkDestroyMicromapEXT(device_, builtMicromap, allocationCallbacks());
         }
         if (micromapStorageBuf.valid()) {
             destroyBuffer(micromapStorageBuf);
@@ -3026,7 +3213,7 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
                 mmCreate.size = mmSizes.micromapSize;
                 mmCreate.type = VK_MICROMAP_TYPE_OPACITY_MICROMAP_EXT;
                 const VkResult mmRes =
-                    vkCreateMicromapEXT(device_, &mmCreate, nullptr, &builtMicromap);
+                    vkCreateMicromapEXT(device_, &mmCreate, allocationCallbacks(), &builtMicromap);
                 if (mmRes != VK_SUCCESS) {
                     builtMicromap = VK_NULL_HANDLE;
                     return vkErrorStatus(StatusCode::AllocationFailed, mmRes,
@@ -3127,7 +3314,7 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
     createInfo.size = sizeInfo.accelerationStructureSize;
     createInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 
-    const VkResult res = vkCreateAccelerationStructureKHR(device_, &createInfo, nullptr, &vkAs);
+    const VkResult res = vkCreateAccelerationStructureKHR(device_, &createInfo, allocationCallbacks(), &vkAs);
     if (res != VK_SUCCESS) {
         vkAs = VK_NULL_HANDLE;
         return vkErrorStatus(StatusCode::AllocationFailed, res,
@@ -3724,7 +3911,7 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
             return;
         }
         if (vkAs != VK_NULL_HANDLE) {
-            vkDestroyAccelerationStructureKHR(device_, vkAs, nullptr);
+            vkDestroyAccelerationStructureKHR(device_, vkAs, allocationCallbacks());
         }
         destroyBuffer(storageBuf);
     });
@@ -3740,7 +3927,7 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
     createInfo.size = sizeInfo.accelerationStructureSize;
     createInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
 
-    const VkResult res = vkCreateAccelerationStructureKHR(device_, &createInfo, nullptr, &vkAs);
+    const VkResult res = vkCreateAccelerationStructureKHR(device_, &createInfo, allocationCallbacks(), &vkAs);
     if (res != VK_SUCCESS) {
         vkAs = VK_NULL_HANDLE;
         return vkErrorStatus(StatusCode::AllocationFailed, res,
@@ -3810,11 +3997,11 @@ void VulkanDevice::destroyAccelerationStructure(AccelerationStructureHandle hand
 
 void VulkanDevice::destroyAccelerationStructureNative(VulkanAccelerationStructure& as) {
     if (as.handle != VK_NULL_HANDLE && vkDestroyAccelerationStructureKHR != nullptr) {
-        vkDestroyAccelerationStructureKHR(device_, as.handle, nullptr);
+        vkDestroyAccelerationStructureKHR(device_, as.handle, allocationCallbacks());
     }
     as.handle = VK_NULL_HANDLE;
     if (as.micromap != VK_NULL_HANDLE && vkDestroyMicromapEXT != nullptr) {
-        vkDestroyMicromapEXT(device_, as.micromap, nullptr);
+        vkDestroyMicromapEXT(device_, as.micromap, allocationCallbacks());
     }
     as.micromap = VK_NULL_HANDLE;
     for (const BufferHandle b : as.ommIndexBuffers) {
@@ -3905,7 +4092,7 @@ Result<std::unique_ptr<CommandList>> VulkanDevice::beginCommandList(QueueType qu
             VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
             poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
             poolInfo.queueFamilyIndex = q.familyIndex;
-            VkResult res = vkCreateCommandPool(device_, &poolInfo, nullptr, &batch.pool);
+            VkResult res = vkCreateCommandPool(device_, &poolInfo, allocationCallbacks(), &batch.pool);
             if (res != VK_SUCCESS) {
                 return vkErrorStatus(StatusCode::AllocationFailed, res, "vkCreateCommandPool");
             }
@@ -3916,7 +4103,7 @@ Result<std::unique_ptr<CommandList>> VulkanDevice::beginCommandList(QueueType qu
             allocInfo.commandBufferCount = 1u;
             res = vkAllocateCommandBuffers(device_, &allocInfo, &batch.cmd);
             if (res != VK_SUCCESS) {
-                vkDestroyCommandPool(device_, batch.pool, nullptr);
+                vkDestroyCommandPool(device_, batch.pool, allocationCallbacks());
                 return vkErrorStatus(StatusCode::AllocationFailed, res,
                                      "vkAllocateCommandBuffers");
             }
@@ -4287,7 +4474,7 @@ Status VulkanDevice::initializePipelineCache(const std::string& path) {
     VkPipelineCacheCreateInfo cacheInfo{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     cacheInfo.initialDataSize = initialData.size();
     cacheInfo.pInitialData = initialData.empty() ? nullptr : initialData.data();
-    const VkResult res = vkCreatePipelineCache(device_, &cacheInfo, nullptr, &pipelineCache_);
+    const VkResult res = vkCreatePipelineCache(device_, &cacheInfo, allocationCallbacks(), &pipelineCache_);
     if (res != VK_SUCCESS) {
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res, "vkCreatePipelineCache");
     }
@@ -4867,7 +5054,7 @@ void VulkanDevice::retireSampler(SamplerHandle handle) {
         const VkSampler sampler = removed.sampler;
         retiredObjects_.push_back({ticket, [this, sampler]() {
                                        if (sampler != VK_NULL_HANDLE) {
-                                           vkDestroySampler(device_, sampler, nullptr);
+                                           vkDestroySampler(device_, sampler, allocationCallbacks());
                                        }
                                    }});
     }
@@ -4954,8 +5141,8 @@ Status VulkanDevice::createFallbackResources() {
     // Best effort: a missing fallback only means the released slot keeps its stale descriptor
     // (still never recycled before the GPU is done with it).
     auto warn = [](const char* what, const Status& st) {
-        std::fprintf(stderr, "[Cyveyl] Bindless fallback %s unavailable: %s\n", what,
-                     st.message.c_str());
+        cyveyl::detail::log(LogLevel::Warning, "Bindless fallback %s unavailable: %s", what,
+                            st.message.c_str());
     };
 
     VkBuffer fbBuffer = VK_NULL_HANDLE;

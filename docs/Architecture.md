@@ -6,7 +6,7 @@ Cyveyl is a standalone C++20 (MIT) rendering engine organized into four clean, l
 | :--- | :--- | :--- |
 | `Cyveyl::Rhi` | Backend-neutral RHI abstraction + isolated Vulkan 1.3/1.4 backend (`volk`, `VMA`, `Vulkan-Headers`), BindlessHeap, BDA, Dynamic Rendering, RT BLAS/TLAS/CLAS, Swapchain & Headless, `ShaderSystem` (Slang). | Vendored `volk`, `VMA`, `Vulkan-Headers` |
 | `Cyveyl::RenderGraph` | Declarative Frame Graph: DAG compilation, cycle detection, dead-pass culling, automatic Vulkan Sync2 barriers, linear-scan transient VRAM aliasing, `GpuProfiler` (Chrome Trace JSON). | `Cyveyl::Rhi` |
-| `Cyveyl::Core` | LWC `Camera`, `GpuScene` (`Cyprisme::Runtime`), `RtScene`, `StreamingManager`, `SkeletalRefitPipeline`, `VisibilityBufferPipeline`, unified `Renderer` (4 modes), `DenoiserHook`, `UpscalerHook`. | `Cyveyl::RenderGraph`, `Cyprisme::Runtime` |
+| `Cyveyl::Core` | LWC `Camera`, `GpuScene` (`Cyprisme::Runtime`), `RtScene`, `StreamingManager`, `SkeletalRefitPipeline`, `VisibilityBufferPipeline`, unified `Renderer` (5 modes), `DenoiserHook`, `UpscalerHook`, `ReconstructionHook`, `FlatBufferPasses`. | `Cyveyl::RenderGraph`, `Cyprisme::Runtime` |
 | `Cyveyl::Cyveyl` | Umbrella interface target exporting the full rendering engine. | `Cyveyl::Core` |
 
 ## 1. Strict RHI Isolation Boundary

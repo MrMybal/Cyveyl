@@ -28,7 +28,7 @@ struct RestirDiParams {
     uint height;
     uint historyValid;
     uint enableRestir;
-    uint pad0;
+    uint outDirectDiffuseStorageIndex; // frame data split: diffuse share of outDirect (0xFFFFFFFF = none)
     uint pad1;
 };
 
@@ -43,8 +43,11 @@ ConstantBuffer<RestirDiPush> pc;
 // direction for directional lights) seen from the primary surface. Shared light model
 // (common/Lights.slang): area lights are sampled on their surface (area measure), so the
 // target is re-evaluated consistently from any pixel (spatial/temporal reuse).
-float3 evalLightContribution(GpuPrimarySurface surf, GpuMaterial mat, GpuLight l, float3 samplePos,
-                             out float3 lightDir, out float maxDist) {
+// `diffuseContrib` receives the share of the result leaving through the diffuse base.
+float3 evalLightContributionSplit(GpuPrimarySurface surf, GpuMaterial mat, GpuLight l,
+                                  float3 samplePos, out float3 lightDir, out float maxDist,
+                                  out float3 diffuseContrib) {
+    diffuseContrib = float3(0.0);
     // Use texture-resolved albedo/roughness/metallic/emission baked into GpuPrimarySurface
     mat.baseColorWeight = float4(surf.albedoAndRough.rgb, 1.0);
     mat.baseParams.y = primarySurfaceRoughness(surf);
@@ -72,7 +75,14 @@ float3 evalLightContribution(GpuPrimarySurface surf, GpuMaterial mat, GpuLight l
         return float3(0.0);
     }
     BsdfEval e = bsdf.evalWithSide(V, lightDir, N, T, B, primarySurfaceFrontFace(surf));
+    diffuseContrib = e.fDiffuse * LiG * abs(NdotL);
     return e.f * LiG * abs(NdotL);
+}
+
+float3 evalLightContribution(GpuPrimarySurface surf, GpuMaterial mat, GpuLight l, float3 samplePos,
+                             out float3 lightDir, out float maxDist) {
+    float3 diffuseContrib;
+    return evalLightContributionSplit(surf, mat, l, samplePos, lightDir, maxDist, diffuseContrib);
 }
 
 float3 shadowOrigin(GpuPrimarySurface surf, float3 L) {
@@ -163,10 +173,17 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
     RWTexture2D<float4> outDirect =
         gStorageTextures[NonUniformResourceIndex(p.outDirectStorageIndex)];
 
+    bool writeDiffuse = p.outDirectDiffuseStorageIndex != 0xFFFFFFFFu;
+
     GpuPrimarySurface surf = p.surfaces[pixelIdx];
     if (surf.posAndDepth.w <= 0.0 || p.lightCount == 0u) {
         p.outReservoirs[pixelIdx] = emptyReservoirDi();
         outDirect[tid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        if (writeDiffuse) {
+            RWTexture2D<float4> outDiffuse =
+                gStorageTextures[NonUniformResourceIndex(p.outDirectDiffuseStorageIndex)];
+            outDiffuse[tid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        }
         return;
     }
 
@@ -250,11 +267,14 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
     }
 
     float3 directRad = float3(0.0);
+    float3 directDiffuse = float3(0.0);
     if (combined.lightIndex < p.lightCount && combined.samplePosAndPdf.w > 0.0 && combined.M > 0u) {
         GpuLight selL = p.lights[combined.lightIndex];
         float3 L;
         float maxDist;
-        float3 contrib = evalLightContribution(surf, mat, selL, combined.samplePosAndPdf.xyz, L, maxDist);
+        float3 diffuseContrib;
+        float3 contrib = evalLightContributionSplit(surf, mat, selL, combined.samplePosAndPdf.xyz, L,
+                                                    maxDist, diffuseContrib);
         float pHat = luminanceRec709(contrib);
         combined.samplePosAndPdf.w = pHat;
         combined.W = (pHat > 0.0) ? combined.weightSum / (float(combined.M) * pHat) : 0.0;
@@ -263,6 +283,7 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
             !traceShadowRay(p.tlasIndex, shadowOrigin(surf, L), L, 1e-4 * kUnitsPerMetre, maxDist, p.rtMeshes,
                             p.rtInstances, p.materials)) {
             directRad = contrib * combined.W;
+            directDiffuse = diffuseContrib * combined.W;
         } else {
             combined.W = 0.0;
         }
@@ -271,8 +292,15 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
     p.outReservoirs[pixelIdx] = combined;
     if (any(isnan(directRad)) || any(isinf(directRad))) {
         directRad = float3(0.0);
+        directDiffuse = float3(0.0);
     }
-    outDirect[tid.xy] = float4(max(directRad, float3(0.0)), 1.0);
+    directRad = max(directRad, float3(0.0));
+    outDirect[tid.xy] = float4(directRad, 1.0);
+    if (writeDiffuse) {
+        RWTexture2D<float4> outDiffuse =
+            gStorageTextures[NonUniformResourceIndex(p.outDirectDiffuseStorageIndex)];
+        outDiffuse[tid.xy] = float4(clamp(directDiffuse, float3(0.0), directRad), 1.0);
+    }
 }
 
 // Pass 1b: compatibility-guided spatial neighbour selection (WavefrontCommon.

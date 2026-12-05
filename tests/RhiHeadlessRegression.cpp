@@ -98,19 +98,19 @@ int main() {
     shaderSys.addDefaultIncludeDir(srcRoot / "shaders");
 
     shader::ShaderCompileRequest csReq{};
-    csReq.sourcePath = srcRoot / "shaders/cyveyl/tests/ComputeFill.slang";
+    csReq.sourcePath = srcRoot / "tests/shaders/cyveyl/tests/ComputeFill.slang";
     csReq.entryPoint = "csMain";
     csReq.stage = rhi::ShaderStage::Compute;
     csReq.precompiledSpirvPath = spvRoot / "ComputeFill.cs.spv";
 
     shader::ShaderCompileRequest vsReq{};
-    vsReq.sourcePath = srcRoot / "shaders/cyveyl/tests/FullscreenTriangle.slang";
+    vsReq.sourcePath = srcRoot / "tests/shaders/cyveyl/tests/FullscreenTriangle.slang";
     vsReq.entryPoint = "vsMain";
     vsReq.stage = rhi::ShaderStage::Vertex;
     vsReq.precompiledSpirvPath = spvRoot / "FullscreenTriangle.vs.spv";
 
     shader::ShaderCompileRequest fsReq{};
-    fsReq.sourcePath = srcRoot / "shaders/cyveyl/tests/FullscreenTriangle.slang";
+    fsReq.sourcePath = srcRoot / "tests/shaders/cyveyl/tests/FullscreenTriangle.slang";
     fsReq.entryPoint = "fsMain";
     fsReq.stage = rhi::ShaderStage::Fragment;
     fsReq.precompiledSpirvPath = spvRoot / "FullscreenTriangle.fs.spv";

@@ -29,6 +29,7 @@ enum class StatusCode : std::uint32_t {
     SwapchainOutOfDate,
     ValidationError,
     InternalError,
+    Timeout, // a bounded wait ended before its condition (e.g. Swapchain::waitForPresent)
 };
 
 [[nodiscard]] constexpr const char* statusCodeName(StatusCode code) noexcept {
@@ -69,6 +70,8 @@ enum class StatusCode : std::uint32_t {
         return "ValidationError";
     case StatusCode::InternalError:
         return "InternalError";
+    case StatusCode::Timeout:
+        return "Timeout";
     }
     return "Unknown";
 }

@@ -24,7 +24,7 @@ Cyveyl est sous licence MIT, copyright 2026 MrMybal CyberAlien. Conservez le fic
 | Slang | Apache-2.0 avec exception LLVM et notices tierces associées | Compilateur de shaders externe ; bibliothèque d'exécution facultative |
 | Couches de validation Vulkan Khronos | Apache-2.0 | Diagnostics de développement facultatifs |
 | CyDoc 0.2.0 | MIT | Lecteur et outil de génération de ce manuel, distincts de la bibliothèque de rendu |
-| CyInsightLib 0.1.0 | MIT | Runtime partagé de débogage facultatif avec `CYVEYL_TRACE=ON` ; absent de la compilation OFF par défaut |
+| CyInsightLib 0.1.1 | MIT | Runtime partagé de débogage facultatif avec `CYVEYL_TRACE=ON` ; absent de la compilation OFF par défaut |
 
 Cyveyl fournit les notices intégrées dans `third_party/licenses/` ; le SDK les installe dans `share/Cyveyl/licenses/`. Le manifeste des sources consigne les révisions fixées et les empreintes SHA-256. La notice CyDoc du manuel est fournie dans `DocData/cydoc.LICENSE.txt`. Conservez ces notices avec les composants redistribués concernés. Le tableau est un index, sans remplacer les textes complets ni les notices des paquets externes.
 

@@ -4,9 +4,12 @@
 #include <cyprisme/cook/Cooker.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
+#include <thread>
 #include <vector>
 
 using namespace cyveyl;
@@ -116,6 +119,30 @@ std::vector<u8> readbackLayer(rhi::Device& device, rhi::TextureHandle tex, u32 w
     device.destroyBuffer(rb);
     return out;
 }
+
+// A host's recording executor: runs the batches on threads the host owns (here three short-lived
+// ones per call) and counts the calls.
+class HostRecorder final : public graph::IRecordingExecutor {
+public:
+    void parallelFor(u32 count, const std::function<void(u32)>& fn) override {
+        calls_.fetch_add(1u);
+        std::atomic<u32> next{0u};
+        auto work = [&] {
+            for (u32 i = next.fetch_add(1u); i < count; i = next.fetch_add(1u)) {
+                fn(i);
+            }
+        };
+        std::thread a(work);
+        std::thread b(work);
+        work();
+        a.join();
+        b.join();
+    }
+    [[nodiscard]] u32 calls() const noexcept { return calls_.load(); }
+
+private:
+    std::atomic<u32> calls_{0u};
+};
 
 } // namespace
 
@@ -486,6 +513,22 @@ int main() {
         const auto parallelImg = readbackLayer(*device, targetTex, kW, kH);
         const u32 parBatches = renderer.lastFrameGraphStats().parallelRecordedBatches;
         const double parVsSerPsnr = computePsnr(serialImg, parallelImg);
+
+        // The same frame recorded on the host's executor (graph::setRecordingExecutor): the
+        // library starts no thread, and the commands, hence the image, are the same.
+        HostRecorder hostRecorder;
+        graph::setRecordingExecutor(&hostRecorder);
+        CYVEYL_CHECK(renderer.renderFrame(cullScene, cam, rt, sPar).isOk());
+        const auto hostImg = readbackLayer(*device, targetTex, kW, kH);
+        graph::setRecordingExecutor(nullptr);
+        const bool hostSameAsPool = hostImg == parallelImg;
+        std::printf("[V07] PART 4 HostRecorder: calls=%u identicalToPool=%d\n",
+                    hostRecorder.calls(), hostSameAsPool ? 1 : 0);
+        if (!hostSameAsPool || (parBatches >= 2u && hostRecorder.calls() == 0u)) {
+            std::fprintf(stderr,
+                         "[V07] FAIL: recording on the host's executor changed the frame\n");
+            ok = false;
+        }
 
         std::printf("[V07] PART 4 TwoPassHiZ: p1Vis=%u p1Occ=%u p2Rescued=%u p2TrueOcc=%u "
                     "PSNR_vs_NoCull=%.2f dB\n",

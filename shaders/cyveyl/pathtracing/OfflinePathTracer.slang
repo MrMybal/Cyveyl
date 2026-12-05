@@ -8,6 +8,11 @@ import cyveyl.material.OpenPbrBsdf;
 import cyveyl.material.MaterialSampling;
 import cyveyl.atmosphere.SkyAndMultiScale;
 import cyveyl.pathtracing.RayQueryCommon;
+#if defined(CYVEYL_PATH_HOOKS)
+import cyveyl.common.FrameData;
+import cyveyl.material.BsdfAdapter;
+import cyveyl.hooks.PathHooks;
+#endif
 
 struct PathTraceParams {
     GpuCameraData* camera;
@@ -26,6 +31,9 @@ struct PathTraceParams {
     uint sampleIndex; // 0 = reset accumulation, N = progressive blend 1/(N+1)
     uint flags;       // bit0=multiScaleAtmosphere, bit1=volumetricClouds
     float cloudCoverage;
+#if defined(CYVEYL_PATH_HOOKS)
+    uint64_t pathHookData; // Renderer::setPathHookData()
+#endif
 };
 
 struct PathTracePushConstants {
@@ -80,6 +88,19 @@ void csOfflinePathTrace(uint3 tid : SV_DispatchThreadID) {
 
     uint bounces = max(1u, min(p.maxBounces, 16u));
 
+#if defined(CYVEYL_PATH_HOOKS)
+    PathHookContext hctx;
+    hctx.hostData = p.pathHookData;
+    hctx.pixel = tid.xy;
+    hctx.pixelIndex = tid.y * p.width + tid.x;
+    hctx.width = p.width;
+    hctx.frameIndex = cam.frameIndex;
+    hctx.sampleIndex = p.sampleIndex;
+    hctx.seed = 0u;
+    hctx.program = kPathHookOfflineQuery;
+    uint hookRecorded = 0u;
+#endif
+
     for (uint bounce = 0u; bounce < bounces; ++bounce) {
         RtSurfaceHit hit = traceClosestHit(p.tlasIndex, rayOrigin, rayDir, 1e-4 * kUnitsPerMetre,
                                            1e6 * kUnitsPerMetre, p.rtMeshes, p.rtInstances,
@@ -123,6 +144,14 @@ void csOfflinePathTrace(uint3 tid : SV_DispatchThreadID) {
             p.materials[hit.materialIndex], hit.uv, hit.normal, hit.tangent, hit.bitangent,
             bounce == 0u ? 0.0 : 1.0);
         GpuMaterial mat = rm.mat;
+#if defined(CYVEYL_PATH_HOOKS)
+        hctx.seed = pcgHash(hctx.pixelIndex * 9781u + p.sampleIndex * 6271u + bounce * 26699u + 1u);
+        uint hostMat = hostMaterialFromFlags(mat.surfaceFlags);
+        if (hostMat != 0u) {
+            pathHookResolveMaterial(hctx, hostMat, hit.uv, rm.normal, rm.tangent, rm.bitangent,
+                                    -rayDir, mat);
+        }
+#endif
         OpenPbrSlab bsdf;
         bsdf.mat = mat;
 
@@ -134,6 +163,31 @@ void csOfflinePathTrace(uint3 tid : SV_DispatchThreadID) {
         float3 T = rm.tangent;
         float3 B = rm.bitangent;
         float3 P = hit.posCamRel;
+
+#if defined(CYVEYL_PATH_HOOKS)
+        PathVertex hv;
+        hv.position = P;
+        hv.normal = N;
+        hv.tangent = T;
+        hv.bitangent = B;
+        hv.geomNormal = dot(hit.geomNormal, V) >= 0.0 ? hit.geomNormal : -hit.geomNormal;
+        hv.wo = V;
+        hv.roughness = clamp(mat.baseParams.y, 0.0, 1.0);
+        FrameDataAlbedos hAlb = frameDataAlbedos(mat, max(abs(dot(N, V)), 1e-4));
+        hv.diffuseAlbedo = hAlb.diffuse;
+        hv.specularAlbedo = hAlb.specular;
+        hv.throughput = throughput;
+        hv.materialIndex = hit.materialIndex;
+        hv.hostMaterialId = hostMat;
+        hv.bounce = bounce;
+        hv.frontFace = hit.frontFace;
+        CyveylBsdf hBsdf = CyveylBsdf(bsdf, N, T, B, hit.frontFace);
+        float3 cachedRadiance;
+        if (pathHookTerminate(hctx, hv, cachedRadiance)) {
+            radiance += throughput * cachedRadiance;
+            break;
+        }
+#endif
 
         // Next Event Estimation with MIS
         bool didNee = false;
@@ -155,7 +209,14 @@ void csOfflinePathTrace(uint3 tid : SV_DispatchThreadID) {
                                             : ls.dist * (1.0 - 1e-4);
                         if (!traceShadowRay(p.tlasIndex, so, ls.wi, 1e-4 * kUnitsPerMetre, maxDist, p.rtMeshes,
                                             p.rtInstances, p.materials)) {
+#if defined(CYVEYL_PATH_HOOKS)
+                            float w = ls.isDelta ? 1.0
+                                                 : powerHeuristic(pmf * ls.pdf,
+                                                                  pathHookDirectionPdf(hctx, hv, hBsdf,
+                                                                                       ls.wi, e.pdf));
+#else
                             float w = ls.isDelta ? 1.0 : powerHeuristic(pmf * ls.pdf, e.pdf);
+#endif
                             radiance += throughput * e.f * ls.Li * (abs(cosL) * w / (pmf * ls.pdf));
                         }
                     }
@@ -166,10 +227,21 @@ void csOfflinePathTrace(uint3 tid : SV_DispatchThreadID) {
         // Importance-sample the unified OpenPBR BSDF (Snell refraction + TIR)
         float2 u = rng.nextFloat2();
         float uLobe = rng.nextFloat();
+#if defined(CYVEYL_PATH_HOOKS)
+        BsdfSample smp;
+        if (!pathHookSampleDirection(hctx, hv, hBsdf, u, uLobe, smp)) {
+            smp = bsdf.sampleWithSide(V, N, T, B, u, uLobe, hit.frontFace);
+        }
+#else
         BsdfSample smp = bsdf.sampleWithSide(V, N, T, B, u, uLobe, hit.frontFace);
+#endif
         if (smp.pdf <= 0.0 || all(smp.weight <= float3(0.0))) {
             break;
         }
+#if defined(CYVEYL_PATH_HOOKS)
+        pathHookRecordVertex(hctx, hv, smp, radiance);
+        ++hookRecorded;
+#endif
 
         throughput *= smp.weight;
         prevSpecular = smp.isDelta || !didNee;
@@ -198,6 +270,10 @@ void csOfflinePathTrace(uint3 tid : SV_DispatchThreadID) {
         rayOrigin = offsetRayOrigin(P, hit.geomNormal, smp.wi);
         rayDir = smp.wi;
     }
+
+#if defined(CYVEYL_PATH_HOOKS)
+    pathHookEndPath(hctx, radiance, hookRecorded);
+#endif
 
     // NaN/Inf guard only (no firefly clamp: this is the unbiased reference)
     if (any(isnan(radiance)) || any(isinf(radiance))) {

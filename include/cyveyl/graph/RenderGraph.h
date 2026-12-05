@@ -15,6 +15,22 @@
 
 namespace cyveyl::graph {
 
+// Parallel command recording on the host's threads. With an executor the library starts no
+// thread: it asks the host to run its batches, and the host answers with its own task system.
+class IRecordingExecutor {
+public:
+    virtual ~IRecordingExecutor() = default;
+    // Calls fn(i) once for every i in [0, count), on any threads (the calling one included), and
+    // returns when every call has returned. fn does not throw.
+    virtual void parallelFor(u32 count, const std::function<void(u32)>& fn) = 0;
+};
+
+// One executor for the process; nullptr (the default) uses the library's own recording pool,
+// created on first use. Set it while no frame is being rendered; it must outlive every frame that
+// uses it. Recording on the executor or on the pool gives the same commands.
+void setRecordingExecutor(IRecordingExecutor* executor) noexcept;
+[[nodiscard]] IRecordingExecutor* recordingExecutor() noexcept;
+
 struct RgTextureTag {};
 struct RgBufferTag {};
 
@@ -84,8 +100,8 @@ struct CompiledGraphReport {
 class RenderGraphContext {
 public:
     RenderGraphContext(const std::vector<rhi::TextureHandle>& textures,
-                       const std::vector<rhi::BufferHandle>& buffers)
-        : textures_(textures), buffers_(buffers) {}
+                       const std::vector<rhi::BufferHandle>& buffers, u32 frameSlot = 0u)
+        : textures_(textures), buffers_(buffers), frameSlot_(frameSlot) {}
 
     [[nodiscard]] rhi::TextureHandle texture(RgTextureHandle handle) const noexcept {
         if (!handle.valid() || handle.index >= textures_.size()) {
@@ -101,9 +117,40 @@ public:
         return buffers_[handle.index];
     }
 
+    // Frame-in-flight slot of the frame being recorded (RenderGraph::setFrameSlot()).
+    [[nodiscard]] u32 frameSlot() const noexcept {
+        return frameSlot_;
+    }
+
 private:
     const std::vector<rhi::TextureHandle>& textures_;
     const std::vector<rhi::BufferHandle>& buffers_;
+    u32 frameSlot_ = 0u;
+};
+
+// What a native pass's execute callback receives (RenderGraph::addNativePass()).
+struct NativePassContext {
+    const RenderGraphContext& resources;
+    // Record into its VkCommandBuffer: cyveyl::interop::vulkanCommandBuffer(commandList).
+    rhi::CommandList& commandList;
+    rhi::QueueType queue = rhi::QueueType::Graphics;
+    u32 frameSlot = 0u;
+
+    struct TextureState {
+        RgTextureHandle texture{};
+        rhi::TextureLayout layout = rhi::TextureLayout::Undefined;
+    };
+    // Every texture the pass declared, with the layout it is in for the whole pass.
+    std::span<const TextureState> textures;
+
+    [[nodiscard]] rhi::TextureLayout textureLayout(RgTextureHandle texture) const noexcept {
+        for (const TextureState& t : textures) {
+            if (t.texture.index == texture.index && t.texture.generation == texture.generation) {
+                return t.layout;
+            }
+        }
+        return rhi::TextureLayout::Undefined;
+    }
 };
 
 class RenderGraph;
@@ -232,6 +279,7 @@ class RenderGraph {
 public:
     using SetupFn = std::function<void(PassBuilder&)>;
     using ExecuteFn = std::function<void(const RenderGraphContext&, rhi::CommandList&)>;
+    using NativeExecuteFn = std::function<void(const NativePassContext&)>;
 
     void clear();
 
@@ -252,6 +300,25 @@ public:
                  rhi::AccessFlags initialAccess = rhi::AccessFlags::None);
 
     u32 addPass(std::string name, rhi::QueueType queue, const SetupFn& setup, ExecuteFn execute);
+
+    // Cyngine: a pass that records with raw Vulkan (a library working in the host's command
+    // buffer, e.g. CyNNL's record*()). Resources are declared in `setup` as for any pass: the
+    // graph places the barriers before the pass, and takes each declared access (stage, access,
+    // layout) as the state the pass leaves the resource in. The pass therefore
+    //  - finds every declared texture in its declared layout and leaves it there;
+    //  - synchronizes its own internal resources itself, not the declared ones;
+    //  - may bind anything: what Cyveyl had bound is forgotten after the pass.
+    // `queue` may be AsyncCompute. The context gives the frame-in-flight slot.
+    u32 addNativePass(std::string name, rhi::QueueType queue, const SetupFn& setup,
+                      NativeExecuteFn execute);
+
+    // Frame-in-flight slot given to the passes (RenderGraphContext::frameSlot()); survives clear().
+    void setFrameSlot(u32 slot) noexcept {
+        frameSlot_ = slot;
+    }
+    [[nodiscard]] u32 frameSlot() const noexcept {
+        return frameSlot_;
+    }
 
     // Compile pass DAG, cull dead passes, plan VRAM aliasing, and synthesize Sync2 barriers.
     // Works with device == nullptr (pure CPU contract validation) or a live rhi::Device.
@@ -274,8 +341,9 @@ public:
     // concurrently with Graphics passes on the dedicated hardware compute queue when available.
     // `externalWaits` are applied to the FIRST submission of EACH queue used by the graph (e.g.
     // the previous frame's graphics and compute timelines).
-    // Set `enableParallelRecording = true` to record submission batches concurrently on a
-    // persistent worker-thread pool (each batch uses its own VkCommandPool). Pass execute
+    // Set `enableParallelRecording = true` to record submission batches concurrently on the
+    // host's executor (see setRecordingExecutor) or, without one, on the library's own pool; each
+    // batch uses its own VkCommandPool. Pass execute
     // callbacks must then be thread-safe with respect to each other. Profiling stays enabled:
     // timestamp scopes are reserved up front on the calling thread.
     [[nodiscard]] Result<ExecutionReceipt>
@@ -353,6 +421,7 @@ private:
     // Maps buffer index -> alive flag
     std::vector<bool> bufferUsed_;
     TransientResourcePool* transientPool_ = nullptr;
+    u32 frameSlot_ = 0u;
 };
 
 } // namespace cyveyl::graph

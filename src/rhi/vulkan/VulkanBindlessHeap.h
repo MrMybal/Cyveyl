@@ -54,7 +54,8 @@ public:
 
     [[nodiscard]] Status initialize(VkDevice device, const BindlessHeapConfig& requestedConfig,
                                     const BindlessHeapLimits& limits,
-                                    const BindlessHeapFeatures& features);
+                                    const BindlessHeapFeatures& features,
+                                    const VkAllocationCallbacks* allocationCallbacks = nullptr);
     void shutdown();
 
     [[nodiscard]] BindlessHeapStats stats() const noexcept override;
@@ -126,6 +127,7 @@ private:
     void writeFallbackLocked(BindlessSlotKind kind, u32 index);
 
     VkDevice device_ = VK_NULL_HANDLE;
+    const VkAllocationCallbacks* allocCallbacks_ = nullptr;
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;

@@ -61,16 +61,92 @@ enum class Format : u32 {
     ASTC_4x4_SRGB,
     D32_FLOAT,
     D32_FLOAT_S8_UINT,
+    // Block-compressed formats added for Cyngine's neural textures (CyNTC transcoding). BC1 is the
+    // RGBA variant (1-bit alpha). Appended: the values above are unchanged.
+    BC1_UNORM,
+    BC1_SRGB,
+    BC2_UNORM,
+    BC2_SRGB,
+    BC3_UNORM,
+    BC3_SRGB,
+    BC4_UNORM,
+    BC4_SNORM,
+    BC5_SNORM,
+    BC6H_UFLOAT,
+    BC6H_SFLOAT,
+    ASTC_6x6_UNORM,
+    ASTC_6x6_SRGB,
+    ASTC_8x8_UNORM,
+    ASTC_8x8_SRGB,
 };
 
-[[nodiscard]] constexpr bool isCompressedFormat(Format format) noexcept {
-    return format == Format::BC5_UNORM || format == Format::BC7_UNORM ||
-           format == Format::BC7_SRGB || format == Format::ASTC_4x4_UNORM ||
-           format == Format::ASTC_4x4_SRGB;
+// textureCompressionBC (DeviceCapabilities::hasTextureCompressionBc)
+[[nodiscard]] constexpr bool isBcFormat(Format format) noexcept {
+    switch (format) {
+    case Format::BC1_UNORM:
+    case Format::BC1_SRGB:
+    case Format::BC2_UNORM:
+    case Format::BC2_SRGB:
+    case Format::BC3_UNORM:
+    case Format::BC3_SRGB:
+    case Format::BC4_UNORM:
+    case Format::BC4_SNORM:
+    case Format::BC5_UNORM:
+    case Format::BC5_SNORM:
+    case Format::BC6H_UFLOAT:
+    case Format::BC6H_SFLOAT:
+    case Format::BC7_UNORM:
+    case Format::BC7_SRGB:
+        return true;
+    default:
+        return false;
+    }
 }
 
+// textureCompressionASTC_LDR (DeviceCapabilities::hasTextureCompressionAstc)
+[[nodiscard]] constexpr bool isAstcFormat(Format format) noexcept {
+    switch (format) {
+    case Format::ASTC_4x4_UNORM:
+    case Format::ASTC_4x4_SRGB:
+    case Format::ASTC_6x6_UNORM:
+    case Format::ASTC_6x6_SRGB:
+    case Format::ASTC_8x8_UNORM:
+    case Format::ASTC_8x8_SRGB:
+        return true;
+    default:
+        return false;
+    }
+}
+
+[[nodiscard]] constexpr bool isCompressedFormat(Format format) noexcept {
+    return isBcFormat(format) || isAstcFormat(format);
+}
+
+// Texels per block side (square blocks); 1 for uncompressed formats.
+[[nodiscard]] constexpr u32 formatBlockExtent(Format format) noexcept {
+    switch (format) {
+    case Format::ASTC_6x6_UNORM:
+    case Format::ASTC_6x6_SRGB:
+        return 6u;
+    case Format::ASTC_8x8_UNORM:
+    case Format::ASTC_8x8_SRGB:
+        return 8u;
+    default:
+        return isCompressedFormat(format) ? 4u : 1u;
+    }
+}
+
+// Bytes per block; 0 for uncompressed formats.
 [[nodiscard]] constexpr u32 formatBlockSizeBytes(Format format) noexcept {
-    return isCompressedFormat(format) ? 16u : 0u;
+    switch (format) {
+    case Format::BC1_UNORM:
+    case Format::BC1_SRGB:
+    case Format::BC4_UNORM:
+    case Format::BC4_SNORM:
+        return 8u;
+    default:
+        return isCompressedFormat(format) ? 16u : 0u;
+    }
 }
 
 [[nodiscard]] constexpr bool isDepthFormat(Format format) noexcept {
@@ -114,6 +190,21 @@ enum class Format : u32 {
     case Format::BC7_SRGB:
     case Format::ASTC_4x4_UNORM:
     case Format::ASTC_4x4_SRGB:
+    case Format::BC1_UNORM:
+    case Format::BC1_SRGB:
+    case Format::BC2_UNORM:
+    case Format::BC2_SRGB:
+    case Format::BC3_UNORM:
+    case Format::BC3_SRGB:
+    case Format::BC4_UNORM:
+    case Format::BC4_SNORM:
+    case Format::BC5_SNORM:
+    case Format::BC6H_UFLOAT:
+    case Format::BC6H_SFLOAT:
+    case Format::ASTC_6x6_UNORM:
+    case Format::ASTC_6x6_SRGB:
+    case Format::ASTC_8x8_UNORM:
+    case Format::ASTC_8x8_SRGB:
     case Format::Undefined:
         return 0u;
     }
@@ -126,8 +217,9 @@ enum class Format : u32 {
     const u64 h = height > 0u ? height : 1u;
     const u64 d = depth > 0u ? depth : 1u;
     if (isCompressedFormat(format)) {
-        const u64 blocksX = (w + 3ull) / 4ull;
-        const u64 blocksY = (h + 3ull) / 4ull;
+        const u64 be = formatBlockExtent(format);
+        const u64 blocksX = (w + be - 1ull) / be;
+        const u64 blocksY = (h + be - 1ull) / be;
         return blocksX * blocksY * d * static_cast<u64>(formatBlockSizeBytes(format));
     }
     return w * h * d * static_cast<u64>(formatBytesPerPixel(format));
@@ -351,6 +443,9 @@ struct TextureDesc {
     TextureDimension dimension = TextureDimension::Tex2D;
     TextureUsage usage = TextureUsage::Sampled | TextureUsage::ColorAttachment;
     bool registerBindless = true;
+    // MSAA sample count (1, 2, 4 or 8; one of DeviceCapabilities::msaaSampleCounts). A
+    // multisampled texture is an attachment only: it never receives a bindless slot.
+    u32 sampleCount = 1u;
     std::string debugName;
 };
 
@@ -361,6 +456,7 @@ struct TextureInfo {
     Format format = Format::Undefined;
     TextureDimension dimension = TextureDimension::Tex2D;
     TextureUsage usage = TextureUsage::None;
+    u32 sampleCount = 1u;
     u32 bindlessSampledIndex = kInvalidBindlessIndex;
     u32 bindlessStorageIndex = kInvalidBindlessIndex;
     std::vector<u32> bindlessMipStorageIndices;
@@ -415,6 +511,7 @@ struct GraphicsPipelineDesc {
     std::vector<BlendMode> attachmentBlendModes; // Optional per-attachment blend override (requires independentBlend)
     u32 viewMask = 0u;                           // Non-zero enables VK_KHR_multiview (e.g. 0x3u for stereo 2 eyes)
     bool enableFragmentShadingRate = false;      // Enables dynamic VRS (VK_KHR_fragment_shading_rate) when supported
+    u32 sampleCount = 1u;                        // MSAA rasterization samples (matches the attachments)
     std::string debugName;
 };
 

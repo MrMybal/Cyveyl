@@ -23,6 +23,23 @@ struct SurfaceHit {
 
 // Perspective-correct screen-space barycentric reconstruction from Visibility Buffer triangle
 float3 computePerspectiveBarycentrics(float4 clip0, float4 clip1, float4 clip2, float2 ndcPos) {
+    if (clip0.w <= 0.0 || clip1.w <= 0.0 || clip2.w <= 0.0) {
+        // A vertex lies behind the eye (large triangle crossing the camera plane): its projection
+        // is not a point of the screen and the 2D formula below fails. Homogeneous
+        // rasterization (Olano & Greer 1997) holds for any sign of w: the weights of the point
+        // whose (x, y, w) is proportional to (ndc.x, ndc.y, 1) are the edge functions of the
+        // (x, y, w) vertex columns, normalized.
+        float3 p = float3(ndcPos, 1.0);
+        float3 h0 = clip0.xyw;
+        float3 h1 = clip1.xyw;
+        float3 h2 = clip2.xyw;
+        float3 a = float3(dot(cross(h1, h2), p), dot(cross(h2, h0), p), dot(cross(h0, h1), p));
+        float aSum = a.x + a.y + a.z;
+        if (abs(aSum) < 1e-20) {
+            return float3(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
+        }
+        return a / aSum;
+    }
     float invW0 = 1.0 / max(abs(clip0.w), 1e-6);
     float invW1 = 1.0 / max(abs(clip1.w), 1e-6);
     float invW2 = 1.0 / max(abs(clip2.w), 1e-6);

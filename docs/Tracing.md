@@ -6,7 +6,7 @@ Cyveyl can emit CPU scopes, frame markers, numeric values, Vulkan validation log
 
 `CYVEYL_TRACE=OFF` is the default. Macros disappear without evaluating their arguments, no CyInsightLib headers/runtime are needed, and configuration does not fetch it. This choice is independent of Release/Debug optimization.
 
-For tracing, add `-DCYVEYL_TRACE=ON` to the normal Cyveyl CMake configuration. Cyveyl first reuses an existing `CyInsightLib::CyInsightLib` target or an installed CyInsightLib 0.1.0 package. Otherwise it fetches the official private repository at revision `fc67532b4e4d4a848820e537b594ccb003ef3895`, as specified by the [integration guide](https://github.com/MrMybal/CyInsightLib/blob/main/docs/Integration.md). Use your normal Git credential manager; credentials do not belong in CMake variables or URLs.
+For tracing, add `-DCYVEYL_TRACE=ON` to the normal Cyveyl CMake configuration. Cyveyl first reuses an existing `CyInsightLib::CyInsightLib` target or an installed CyInsightLib 0.1.1 package. Otherwise it fetches the official private repository at revision `bc844721f2c1be0d037cc506be4f7d0d921329a4`, as specified by the [integration guide](https://github.com/MrMybal/CyInsightLib/blob/main/docs/Integration.md). Use your normal Git credential manager; credentials do not belong in CMake variables or URLs.
 
 ```powershell
 cmake -S . -B build/trace -DCYVEYL_TRACE=ON -DCYVEYL_BUILD_SANDBOX=ON -DCYVEYL_BUILD_EXAMPLES=ON -DCMAKE_PREFIX_PATH="$env:CYPRISME_PREFIX;$env:CYSKALYR_PREFIX;$env:CYSOKL_PREFIX"
@@ -28,7 +28,7 @@ Frame guards close markers on early exits. The application session outlives rend
 
 A host application can include `<CyInsightLib/CyInsight.hpp>`, create its own `cyi::Session`, and bracket its frames with the CyInsightLib macros. Instrumented Cyveyl modules then emit into that same runtime. Do not start a second session for Cyveyl. Stop the host session after joining producers and closing scopes, and before unloading modules containing trace metadata. Read live snapshots outside measured frame work; Cyveyl does not poll the application's session from rendering functions.
 
-The installed Cyveyl package calls `find_dependency(CyInsightLib 0.1.0 CONFIG)` only for an ON SDK. Rebuild Cyveyl with tracing OFF to remove instrumentation from its binaries. An OFF build does not depend on the trace runtime even if the host uses CyInsightLib for another component.
+The installed Cyveyl package calls `find_dependency(CyInsightLib 0.1.1 CONFIG)` only for an ON SDK. Rebuild Cyveyl with tracing OFF to remove instrumentation from its binaries. An OFF build does not depend on the trace runtime even if the host uses CyInsightLib for another component.
 
 ## Recorded data
 
@@ -37,4 +37,4 @@ The installed Cyveyl package calls `find_dependency(CyInsightLib 0.1.0 CONFIG)` 
 - `GpuProfiler::resolve()` emits named GPU zones using its real timestamp queries. Queues are explicitly **uncalibrated** and GPU zones use `NoFrame`; Cyveyl does not invent CPU/GPU alignment or associate delayed results with the current CPU frame. A host must pass/resolve its `GpuProfiler` to collect these GPU timings; enabling CPU tracing does not add GPU waits or queries automatically.
 - Immutable GPU pass metadata remains alive until the instrumented module unloads. Stop the session before unloading it, even if its `GpuProfiler` has already been destroyed.
 
-CyInsightLib retains its [MIT license](https://github.com/MrMybal/CyInsightLib/blob/fc67532b4e4d4a848820e537b594ccb003ef3895/LICENSE). It is an optional debugging runtime, separate from the renderer's normal runtime requirements.
+CyInsightLib retains its [MIT license](https://github.com/MrMybal/CyInsightLib/blob/bc844721f2c1be0d037cc506be4f7d0d921329a4/LICENSE). It is an optional debugging runtime, separate from the renderer's normal runtime requirements.

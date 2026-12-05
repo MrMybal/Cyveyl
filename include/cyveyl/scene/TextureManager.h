@@ -48,6 +48,41 @@ struct MipStreamingConfig {
     u32 pinnedTailMaxExtent = 32u;
 };
 
+// Cyngine (CyNTC neural textures): the mips of a texture produced by the host (neural decoding,
+// transcoding to BCn / ASTC) instead of uploaded from CPU data. The streaming calls it whenever it
+// (re)builds the texture at a new top mip.
+struct TextureMipRequest {
+    // A new texture (Sampled | TransferDst, every mip in TextureLayout::Undefined) holding the
+    // resident mips: its mip i is the source mip (topMip + i), for i < mipCount.
+    rhi::TextureHandle texture{};
+    u32 topMip = 0u;
+    u32 mipCount = 0u;
+    rhi::Format format = rhi::Format::Undefined;
+    u32 width = 0u;  // source mip 0
+    u32 height = 0u;
+    u64 userData = 0ull; // ProvidedTextureDesc::userData
+};
+
+class TextureMipProvider {
+public:
+    virtual ~TextureMipProvider() = default;
+    // Writes every mip of `request.texture` and leaves it in TextureLayout::ShaderReadOnly before
+    // returning, its work complete (e.g. interop::runOnQueue: a decode into a buffer then
+    // copyBufferToTexture, or a copy from the host's own image). Called on the thread calling
+    // TextureManager (creation, updateMipStreaming / processMipFeedbackFrame). An error keeps the
+    // previous resident mips.
+    [[nodiscard]] virtual Status provideMips(rhi::Device& device,
+                                             const TextureMipRequest& request) = 0;
+};
+
+struct ProvidedTextureDesc {
+    rhi::Format format = rhi::Format::RGBA8_UNORM;
+    u32 width = 0u;
+    u32 height = 0u;
+    u32 mipLevels = 1u; // full chain: 1 + floor(log2(max(width, height)))
+    u64 userData = 0ull;
+};
+
 struct TextureStreamingStats {
     u32 totalTextures = 0u;
     u32 streamableTextures = 0u;
@@ -58,7 +93,8 @@ struct TextureStreamingStats {
 };
 
 // Bindless PBR Texture Manager with automatic mip generation, native KTX2 v2.0 loading
-// (RGBA8 / BC5 / BC7 / ASTC_4x4), and strict-budget LRU Mip Streaming.
+// (RGBA8, BC1-BC7, ASTC 4x4 / 6x6 / 8x8), and strict-budget LRU Mip Streaming. The mips of a
+// streamable texture come from its CPU source, or from a host TextureMipProvider.
 class TextureManager {
 public:
     explicit TextureManager(rhi::Device& device);
@@ -85,7 +121,8 @@ public:
         bool generateMips = true, bool streamable = true,
         std::string_view debugName = "PbrTexture");
 
-    // Loads a GPU-ready KTX2 v2.0 container (RGBA8, BC5, BC7, ASTC_4x4; supercompression = None).
+    // Loads a GPU-ready KTX2 v2.0 container (RGBA8, BC1-BC7, ASTC 4x4 / 6x6 / 8x8;
+    // supercompression = None).
     [[nodiscard]] Result<TextureAssetHandle> loadKtx2FromMemory(
         std::span<const u8> ktx2Bytes, bool streamable = true,
         std::string_view debugName = "Ktx2Texture");
@@ -93,6 +130,12 @@ public:
         const std::filesystem::path& path, bool streamable = true);
 
     // Pure CPU KTX2 v2.0 container helpers (zero external dependencies; usable offline & in tests).
+    // A texture whose mips the host provides (TextureMipProvider, not owned: it outlives the
+    // texture). Streamed like the others under the same budget when `streamable`.
+    [[nodiscard]] Result<TextureAssetHandle> createProvidedTexture(
+        const ProvidedTextureDesc& desc, TextureMipProvider& provider, bool streamable = true,
+        std::string_view debugName = "ProvidedTexture");
+
     [[nodiscard]] static Result<Ktx2ImageData> parseKtx2(std::span<const u8> bytes);
     [[nodiscard]] static Result<std::vector<u8>> writeKtx2ToMemory(const Ktx2ImageData& img);
 
@@ -160,7 +203,9 @@ public:
 
 private:
     struct ManagedTexture {
-        Ktx2ImageData source;
+        Ktx2ImageData source; // with a provider: format, extent and mip count only
+        TextureMipProvider* provider = nullptr;
+        u64 providerUserData = 0ull;
         rhi::TextureHandle gpuTexture{};
         // Stable bindless sampled slot (reserved via Device::reserveSampledTextureSlot()).
         u32 bindlessSampledIndex = kInvalidBindlessIndex;

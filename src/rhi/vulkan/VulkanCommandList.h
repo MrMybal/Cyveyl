@@ -29,6 +29,13 @@ public:
 
     [[nodiscard]] Status endRecording();
 
+    // The host recorded into vkCommandBuffer(): what Cyveyl had bound is unknown now.
+    void invalidateBoundState() noexcept override {
+        graphicsBindlessBound_ = false;
+        computeBindlessBound_ = false;
+        rtBindlessBound_ = false;
+    }
+
     void pipelineBarrier(const BarrierBatch& batch) override;
     void beginRendering(const RenderingInfo& info) override;
     void endRendering() override;

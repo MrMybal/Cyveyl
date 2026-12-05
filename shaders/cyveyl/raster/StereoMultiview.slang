@@ -163,7 +163,9 @@ struct StereoToneMapPush {
     uint eyeWidth;
     uint eyeHeight;
     float exposure;
-    uint flags; // bit0=multiScaleAtmosphere, bits 8..9 = ToneMapOperator (0 AgX, 1 ACES, 2 None)
+    // bit0 = multiScaleAtmosphere, bit1 = the HDR already holds the sky (Forward+ stereo: depth
+    // not read), bits 8..9 = ToneMapOperator (0 AgX, 1 ACES, 2 None)
+    uint flags;
     uint pad0;
 };
 
@@ -180,14 +182,17 @@ void csStereoToneMap(uint3 tid : SV_DispatchThreadID) {
 
     Texture2DArray<float4> hdrArr =
         gSampledTextureArrays[NonUniformResourceIndex(pcTm.hdrArraySampledIndex)];
-    Texture2DArray<float4> depthArr =
-        gSampledTextureArrays[NonUniformResourceIndex(pcTm.depthArraySampledIndex)];
     RWTexture2DArray<float4> outArr =
         gStorageTextureArrays[NonUniformResourceIndex(pcTm.outLdrArrayStorageIndex)];
 
     int4 coord = int4(int(tid.x), int(tid.y), int(eye), 0);
-    float depth = depthArr.Load(coord).x;
     float3 hdr = hdrArr.Load(coord).rgb;
+    float depth = 1.0;
+    if ((pcTm.flags & 2u) == 0u) {
+        Texture2DArray<float4> depthArr =
+            gSampledTextureArrays[NonUniformResourceIndex(pcTm.depthArraySampledIndex)];
+        depth = depthArr.Load(coord).x;
+    }
 
     if (depth <= 1e-6) {
         GpuCameraData cam = pcTm.eyeCameras[eye];

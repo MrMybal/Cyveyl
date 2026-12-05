@@ -8,6 +8,7 @@
 #include "cyveyl/rhi/Swapchain.h"
 
 #include <array>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <span>
@@ -95,9 +96,8 @@ struct DeviceCapabilities {
     u32 maxOpacity2StateSubdivisionLevel = 0u;
     u32 maxClusterGeometryIndex = 0u;
 
-    // Compute numerics & matrix units (probed for Cyveyl Neural, enabled whenever present).
-    // VK_KHR_cooperative_matrix is the cross-vendor Khronos extension; vendor-specific matrix
-    // extensions (VK_NV_cooperative_vector / VK_NV_cooperative_matrix*) are never enabled.
+    // Compute numerics & matrix units (enabled whenever present). VK_KHR_cooperative_matrix is
+    // the cross-vendor Khronos extension. Cyveyl's own code depends on no vendor extension.
     bool hasShaderFloat16 = false;
     bool hasVulkanMemoryModel = false; // vulkanMemoryModel + vulkanMemoryModelDeviceScope
     u32 subgroupSize = 0u;             // default subgroup size
@@ -106,6 +106,22 @@ struct DeviceCapabilities {
     bool hasSubgroupSizeControl = false; // subgroupSizeControl + computeFullSubgroups (compute)
     bool hasCooperativeMatrixKhr = false;
     std::vector<CooperativeMatrixShape> cooperativeMatrixShapes;
+
+    // Enabled only when the host asks for them (DeviceDesc::hostDeviceRequest) and the device has
+    // them: each flag says the extension and its feature were really enabled.
+    // VK_NV_cooperative_vector (cooperativeVector); never when DeviceDesc::disableCooperativeVector.
+    bool hasCooperativeVectorNv = false;
+    // VK_KHR_present_id / VK_KHR_present_wait (presentId / presentWait), for the host's frame
+    // pacing (Swapchain::presentWithId, waitForPresent). Only on a device with VK_KHR_swapchain
+    // (DeviceDesc::headless = false); present_wait also needs present_id.
+    bool hasPresentId = false;
+    bool hasPresentWait = false;
+    bool hasPushDescriptor = false;          // VK_KHR_push_descriptor
+    bool hasShaderAtomicFloat = false;       // VK_EXT_shader_atomic_float (shaderBufferFloat32AtomicAdd)
+    bool hasReplicatedComposites = false;    // VK_EXT_shader_replicated_composites
+    bool hasShaderIntegerDotProduct = false; // Vulkan 1.3 shaderIntegerDotProduct
+    // Enabled by Cyveyl whenever present.
+    bool hasShaderInt16 = false;
 
     // Queue capabilities
     bool hasDedicatedComputeQueue = false;
@@ -122,6 +138,13 @@ struct DeviceCapabilities {
     std::array<u32, 3> maxComputeWorkGroupCount{0u, 0u, 0u};
     u32 maxComputeWorkGroupInvocations = 0u;
     u64 minStorageBufferOffsetAlignment = 16ull;
+    // Highest MSAA sample count usable for color AND depth attachments (1, 2, 4 or 8)
+    u32 maxMsaaSamples = 1u;
+    // Every MSAA sample count usable for color AND depth attachments: bit n is set when n samples
+    // are (1 always). A device may lack a count below its maximum (llvmpipe has 1 and 4).
+    u32 msaaSampleCounts = 1u;
+    // Subgroup ballot and arithmetic operations available in fragment shaders
+    bool hasFragmentSubgroupOps = false;
 };
 
 struct DeviceLostInfo {
@@ -136,12 +159,65 @@ struct DeviceLostInfo {
 
 using DeviceLostCallback = std::function<void(const DeviceLostInfo& info)>;
 
+// Cyngine (neural rendering, CyNNL): what the host asks to enable on the VkDevice on top of what
+// Cyveyl enables itself. The Vulkan objects are opaque here so that this header needs no Vulkan
+// header; cyveyl/interop/VulkanInterop.h gives typed access.
+struct HostDeviceQuery {
+    void* instance = nullptr;       // VkInstance
+    void* physicalDevice = nullptr; // VkPhysicalDevice: the one Cyveyl selected
+    // PFN_vkGetInstanceProcAddr, to be cast back by the host.
+    void (*getInstanceProcAddr)() = nullptr;
+};
+
+struct HostDeviceRequest {
+    // Device extensions to enable. One the device does not have is skipped, not an error:
+    // Device::enabledDeviceExtensions() lists what was enabled.
+    std::vector<std::string> extensions;
+    // Head of a pNext chain of Vulkan feature structures (VkPhysicalDeviceFeatures2,
+    // VkPhysicalDeviceVulkan11/12/13/14Features, extension feature structures), as from
+    // cynnl::vk::DeviceRequirements::featureChain(). Cyveyl merges it into its own chain:
+    // - a structure Cyveyl already chains, or one promoted into Vulkan 1.1-1.3 (e.g.
+    //   VkPhysicalDeviceShaderFloat16Int8Features), is ORed into Cyveyl's structure;
+    // - a known extension structure is copied, and dropped when its extension is not enabled;
+    // - an unknown structure is linked as it is (Cyveyl rewrites its pNext): the host keeps it
+    //   alive as long as the device.
+    // Every feature is then limited to what the device supports. Only read during
+    // createVulkanDevice(), apart from the unknown structures.
+    void* featureChain = nullptr;
+};
+
+// Called once, after Cyveyl selected the physical device and before vkCreateDevice.
+using HostDeviceRequestCallback = std::function<HostDeviceRequest(const HostDeviceQuery& query)>;
+
+// Cyngine: the host's CPU allocation functions (its memory accounting). Either all three are set
+// or none. They may be called from any thread, at any time between createVulkanDevice() and the
+// device's destruction, and must be thread-safe.
+//   allocate:   `size` bytes aligned to `alignment` (a power of two), nullptr on failure;
+//   reallocate: `memory` (never nullptr) resized to `size` (never 0) with the same alignment,
+//               its first min(old, new) bytes kept, nullptr on failure (`memory` then untouched);
+//   free:       releases `memory` (never nullptr).
+// Cyveyl gives them to Vulkan as VkAllocationCallbacks for every object it creates (the instance
+// and the device included, so the driver's CPU memory is counted) and to VMA for its own
+// bookkeeping. interop::VulkanDeviceInfo::allocationCallbacks hands the same callbacks to the
+// host, which must use them for the objects Cyveyl destroys (SwapchainDesc::createSurface).
+struct HostAllocationCallbacks {
+    void* userData = nullptr;
+    void* (*allocate)(void* userData, std::size_t size, std::size_t alignment) = nullptr;
+    void* (*reallocate)(void* userData, void* memory, std::size_t size,
+                        std::size_t alignment) = nullptr;
+    void (*free)(void* userData, void* memory) = nullptr;
+};
+
 struct DeviceDesc {
     std::string applicationName = "Cyveyl";
     bool enableValidation = true;
     bool requireValidationLayers = false;
     bool enableGpuAssistedValidation = false;
     bool headless = true;
+    // Cyngine: instance extensions the host's window library needs to present to its windows
+    // (CySlyn: requiredVulkanInstanceExtensions). Used when headless is false; an extension the
+    // system does not have is an error.
+    std::vector<std::string> instanceExtensions;
     bool preferDiscreteGpu = true;
     i32 preferredDeviceIndex = -1; // -1 = automatic selection
     BindlessHeapConfig bindlessConfig{};
@@ -151,6 +227,15 @@ struct DeviceDesc {
     std::string pipelineCachePath;
     // Persistent host-visible staging ring-buffer size for async Transfer queue uploads (default 32 MiB).
     u64 stagingRingSizeBytes = 32ull * 1024ull * 1024ull;
+    // Cyngine: extensions and features the host needs (see HostDeviceRequest). Empty: Cyveyl
+    // creates the device exactly as without it.
+    HostDeviceRequestCallback hostDeviceRequest{};
+    // Never enable VK_NV_cooperative_vector, even when the host asks for it and the device has it:
+    // forces the path without it (comparisons, tests, faulty drivers).
+    bool disableCooperativeVector = false;
+    // Cyngine: the host's allocation functions (see HostAllocationCallbacks). Empty: the
+    // driver's and VMA's defaults.
+    HostAllocationCallbacks hostAllocation{};
 };
 
 struct AsyncBufferUpload {
@@ -190,6 +275,8 @@ public:
 
     [[nodiscard]] virtual const DeviceCapabilities& capabilities() const noexcept = 0;
     [[nodiscard]] virtual const BindlessHeap& bindlessHeap() const noexcept = 0;
+    // Device extensions really enabled (Cyveyl's and the host's), valid as long as the device.
+    [[nodiscard]] virtual std::span<const char* const> enabledDeviceExtensions() const noexcept = 0;
 
     // Validation diagnostics
     [[nodiscard]] virtual bool validationEnabled() const noexcept = 0;

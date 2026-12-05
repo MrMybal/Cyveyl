@@ -1,6 +1,8 @@
 # Quest 3 / Adreno 740: why Cyveyl's GPU passes fail
 
-Open work, separate from the CySkalyr migration. Cyveyl 1.0.0, 2.0.0 and 2.0.1 behave the same way.
+Open work, separate from the CySkalyr migration. Cyveyl 1.0.0, 2.0.0, 2.0.1 and 2.3.0 behave the same
+way: in 2.3.0 every test that creates the renderer's pipelines (the 11 new ones included) crashes in
+the same compiler, see `results/tests-2.3.0.txt`.
 
 ## What is known (2026-12-01)
 
