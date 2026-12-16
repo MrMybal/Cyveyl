@@ -38,8 +38,8 @@ message(STATUS "Cyveyl: Found Cyprisme shaders at ${Cyprisme_SHADERS_DIR}")
 
 # Cyngine foundation: CySokl (base types) and CySkalyr (deterministic maths). Use one flavour,
 # static or shared, for both prefixes: a shared CySkalyr requires a shared CySokl.
-find_package(CySokl 0.3.1 CONFIG REQUIRED)
-find_package(CySkalyr 0.12.0 CONFIG REQUIRED)
+find_package(CySokl 0.4.0 CONFIG REQUIRED)
+find_package(CySkalyr 0.12.1 CONFIG REQUIRED)
 get_target_property(CYVEYL_CYSKALYR_TYPE CySkalyr::CySkalyr TYPE)
 message(STATUS "Cyveyl: CySkalyr ${CySkalyr_VERSION} (${CYVEYL_CYSKALYR_TYPE}), CySokl ${CySokl_VERSION}")
 
