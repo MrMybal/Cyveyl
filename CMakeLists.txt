@@ -14,8 +14,10 @@ option(CYVEYL_BUILD_MEASUREMENTS "Build Cyveyl GPU timestamp measurement benchma
 option(CYVEYL_ENABLE_VALIDATION "Enable Vulkan Validation Layers by default in tests/debug builds" ON)
 option(CYVEYL_ENABLE_SLANG_RUNTIME "Enable optional in-process libslang runtime hot-reload if found" OFF)
 option(CYVEYL_SANITIZE_ADDRESS "Enable AddressSanitizer/UBSan for validation builds" OFF)
+option(CYVEYL_LIBRARY_THREADS "Let the library start threads of its own when the host gives no executor: the RenderGraph recording pool and one page-decoding thread per streamed mesh (OFF: that work runs on the calling thread)" ON)
 option(CYVEYL_RUNTIME_SLANGC "Let ShaderSystem launch slangc at run time when a SPIR-V file is missing or older than its source (OFF: precompiled SPIR-V only, no process launched)" ON)
 set(CYVEYL_HOST_SHADER_HOOKS_DIR "" CACHE PATH "Cyngine neural rendering: host directory holding cyveyl/hooks/PathHooks.slang. The path tracers are built with CYVEYL_PATH_HOOKS and this directory before Cyveyl's shaders (docs/NeuralHostIntegration.md)")
+set(CYVEYL_HOST_SHADER_HOOKS_MODULE "" CACHE STRING "Name of the host's hooks module (e.g. MyPathHooks, or a dotted name), imported by the hooked path tracers instead of cyveyl.hooks.PathHooks (-DCYVEYL_PATH_HOOKS_MODULE): it is then chosen by name, whatever the include order. Empty: the host overrides cyveyl/hooks/PathHooks.slang by putting CYVEYL_HOST_SHADER_HOOKS_DIR first")
 option(CYVEYL_PATH_HOOKS "Build the path tracers with their shader hook call sites and Cyveyl's default (no-op) hooks module (implied by CYVEYL_HOST_SHADER_HOOKS_DIR)" OFF)
 option(CYVEYL_PATH_HOOKS_COOPVEC "Also build the VK_NV_cooperative_vector variant (<name>.coopvec.spv, CYVEYL_COOPVEC=1) of each hooked path tracer" OFF)
 option(CYVEYL_ENABLE_NEURAL "Build the frozen, experimental Cyveyl::Neural inference library (separate, used by no pass and included by no Cyveyl header; Cyngine runs its networks with CyNNL: docs/NeuralRenderingPlan.md)" OFF)
@@ -48,6 +50,21 @@ function(cyveyl_apply_strict_warnings target_name)
         target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic)
     endif()
 endfunction()
+
+# Cyngine's own compile conditions (Engine/docs/libraries/handoff/Construction.md): warnings are
+# errors in every target and the floating-point model never contracts. Use it with Cyngine's Clang
+# toolchain file; docs/BuildManifest.md lists what the engine needs to know.
+option(CYVEYL_CYNGINE_STRICT "Build with Cyngine's conditions: warnings as errors, -ffp-contract=off, -fno-fast-math" OFF)
+if(CYVEYL_CYNGINE_STRICT)
+    set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
+    if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        add_compile_options(/clang:-ffp-contract=off /clang:-fno-fast-math)
+    elseif(MSVC)
+        add_compile_options(/fp:precise)
+    else()
+        add_compile_options(-ffp-contract=off -fno-fast-math)
+    endif()
+endif()
 
 # MSVC: AddressSanitizer is incompatible with the run-time checks (/RTC1, /RTCs, /RTCu) that CMake
 # adds to the Debug configuration by default -> strip them globally when ASan is requested.
@@ -97,6 +114,7 @@ add_library(CyveylRhi STATIC
     src/rhi/vulkan/VulkanSwapchain.cpp
     src/rhi/vulkan/VulkanDevice.cpp
     src/rhi/vulkan/VulkanFeatureChain.cpp
+    src/rhi/vulkan/AdrenoSpirv.cpp
     src/interop/VulkanInterop.cpp
     src/shader/ShaderSystem.cpp
     src/core/Log.cpp
@@ -156,8 +174,8 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
 endif()
 cyveyl_apply_strict_warnings(CyveylRhi)
 # Vulkan structures are written `VkXxx info{VK_STRUCTURE_TYPE_XXX};`: every other member is meant
-# to start at zero, which GCC and Clang report member by member.
-if(NOT MSVC)
+# to start at zero, which GCC and Clang (clang-cl included) report member by member.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     target_compile_options(CyveylRhi PRIVATE -Wno-missing-field-initializers)
 endif()
 cyveyl_apply_sanitizer(CyveylRhi)
@@ -178,6 +196,7 @@ set_target_properties(CyveylRenderGraph PROPERTIES
 )
 target_compile_features(CyveylRenderGraph PUBLIC cxx_std_20)
 target_link_libraries(CyveylRenderGraph PUBLIC Cyveyl::Rhi)
+target_compile_definitions(CyveylRenderGraph PRIVATE CYVEYL_LIBRARY_THREADS=$<BOOL:${CYVEYL_LIBRARY_THREADS}>)
 target_include_directories(CyveylRenderGraph
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -201,6 +220,7 @@ add_library(CyveylCore STATIC
     src/renderer/FlatBufferPasses.cpp
 )
 add_library(Cyveyl::Core ALIAS CyveylCore)
+target_compile_definitions(CyveylCore PRIVATE CYVEYL_LIBRARY_THREADS=$<BOOL:${CYVEYL_LIBRARY_THREADS}>)
 set_target_properties(CyveylCore PROPERTIES
     EXPORT_NAME Core
     DEBUG_POSTFIX "d"
@@ -365,9 +385,21 @@ set(_cyveyl_path_hook_includes ${_cyveyl_shader_includes})
 set(_cyveyl_path_hook_defines)
 if(CYVEYL_HOST_SHADER_HOOKS_DIR OR CYVEYL_PATH_HOOKS)
     set(_cyveyl_path_hook_defines CYVEYL_PATH_HOOKS=1)
+    if(CYVEYL_HOST_SHADER_HOOKS_MODULE)
+        if(NOT CYVEYL_HOST_SHADER_HOOKS_DIR)
+            message(FATAL_ERROR "CYVEYL_HOST_SHADER_HOOKS_MODULE needs CYVEYL_HOST_SHADER_HOOKS_DIR")
+        endif()
+        string(REPLACE "." "/" _cyveyl_hooks_module_file "${CYVEYL_HOST_SHADER_HOOKS_MODULE}")
+        set(_cyveyl_hooks_module_file "${_cyveyl_hooks_module_file}.slang")
+        list(APPEND _cyveyl_path_hook_defines "CYVEYL_PATH_HOOKS_MODULE=${CYVEYL_HOST_SHADER_HOOKS_MODULE}")
+        target_compile_definitions(CyveylCore PRIVATE
+            CYVEYL_BUILD_HOST_SHADER_HOOKS_MODULE="${CYVEYL_HOST_SHADER_HOOKS_MODULE}")
+    else()
+        set(_cyveyl_hooks_module_file "cyveyl/hooks/PathHooks.slang")
+    endif()
     if(CYVEYL_HOST_SHADER_HOOKS_DIR)
-        if(NOT EXISTS "${CYVEYL_HOST_SHADER_HOOKS_DIR}/cyveyl/hooks/PathHooks.slang")
-            message(FATAL_ERROR "CYVEYL_HOST_SHADER_HOOKS_DIR: ${CYVEYL_HOST_SHADER_HOOKS_DIR}/cyveyl/hooks/PathHooks.slang not found")
+        if(NOT EXISTS "${CYVEYL_HOST_SHADER_HOOKS_DIR}/${_cyveyl_hooks_module_file}")
+            message(FATAL_ERROR "CYVEYL_HOST_SHADER_HOOKS_DIR: ${CYVEYL_HOST_SHADER_HOOKS_DIR}/${_cyveyl_hooks_module_file} not found")
         endif()
         list(PREPEND _cyveyl_path_hook_includes "${CYVEYL_HOST_SHADER_HOOKS_DIR}")
     endif()
@@ -678,6 +710,12 @@ if(CYVEYL_HAS_SLANGC)
     _cyveyl_compile_path_hook_variants("${_cyveyl_hook_test_dir}" ".coopvec"
         "${_cyveyl_hook_test_includes}" "CYVEYL_PATH_HOOKS=1" TRUE _hook_test_coopvec_outs)
     list(APPEND _cyveyl_spv_test_outputs ${_hook_test_outs} ${_hook_test_coopvec_outs})
+    # The same hooks module chosen by name (CYVEYL_PATH_HOOKS_MODULE), Cyveyl's shaders first in the
+    # include path: what a host does with Renderer::setPathTracerSpvDir().
+    _cyveyl_compile_path_hook_variants("${CMAKE_CURRENT_BINARY_DIR}/shaders-pathhooks-named" ""
+        "${_cyveyl_shader_includes};${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/pathhooks/cyveyl/hooks"
+        "CYVEYL_PATH_HOOKS=1;CYVEYL_PATH_HOOKS_MODULE=PathHooks" FALSE _hook_named_outs)
+    list(APPEND _cyveyl_spv_test_outputs ${_hook_named_outs})
 
     list(APPEND _cyveyl_spv_test_outputs
         "${_spv_compute}" "${_spv_vs}" "${_spv_fs}"
@@ -847,7 +885,8 @@ if(CYVEYL_BUILD_TESTS)
     # Path-tracer shader hooks with a test hooks module (handoff B8)
     cyveyl_add_test(cyveyl_path_hooks_regression tests/PathHooksRegression.cpp Cyprisme::Cook)
     target_compile_definitions(cyveyl_path_hooks_regression PRIVATE
-        CYVEYL_PATH_HOOKS_TEST_SPV_DIR="${CMAKE_CURRENT_BINARY_DIR}/shaders-pathhooks-test")
+        CYVEYL_PATH_HOOKS_TEST_SPV_DIR="${CMAKE_CURRENT_BINARY_DIR}/shaders-pathhooks-test"
+        CYVEYL_PATH_HOOKS_NAMED_SPV_DIR="${CMAKE_CURRENT_BINARY_DIR}/shaders-pathhooks-named")
     target_include_directories(cyveyl_path_hooks_regression SYSTEM PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include")
     # Neural textures: compressed formats, host images, provided mips (handoff B9)
@@ -874,7 +913,7 @@ if(CYVEYL_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vma/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include")
     # These tests write raw Vulkan structures like CyveylRhi: `VkXxx info{VK_STRUCTURE_TYPE_XXX};`.
-    if(NOT MSVC)
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
         foreach(raw_vulkan_test cyveyl_host_interop_regression cyveyl_path_hooks_regression
                 cyveyl_feature_chain_merge_regression
                 cyveyl_neural_texture_regression cyveyl_host_allocation_regression
@@ -914,6 +953,10 @@ if(CYVEYL_BUILD_TESTS)
     cyveyl_add_test(cyveyl_aaa_features_v07_regression tests/AaaFeaturesV07Regression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_upload_formats_regression tests/UploadAndFormatsRegression.cpp)
     cyveyl_add_test(cyveyl_host_integration_regression tests/HostIntegrationRegression.cpp Cyprisme::Cook)
+    # Textures, meshes and materials created and destroyed one at a time; GPU memory given back.
+    cyveyl_add_test(cyveyl_scene_lifecycle_regression tests/SceneLifecycleRegression.cpp Cyprisme::Cook)
+    # Ray-traced techniques: pipelines created on first use or by prepareTechniques(), not at init.
+    cyveyl_add_test(cyveyl_renderer_techniques_regression tests/RendererTechniquesRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_forward_plus_regression tests/ForwardPlusRegression.cpp Cyprisme::Cook)
     # Stereo light frame, auto-exposure rate, DoF radius, FXAA + aberration, SSR, sky motion
     # vectors, clustered far slice (audit of 2026-12-05)

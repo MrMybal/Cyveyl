@@ -68,8 +68,18 @@ struct PathHookTestData {
     u32 badContextBits;
     u32 badVertexBits;
     u32 pad;
+    u32 maxVertexRadiance; // float bits
+    u32 maxPathRadiance;   // float bits
+    u32 badRadiance;
+    u32 pad3;
 };
-static_assert(sizeof(PathHookTestData) == 64);
+static_assert(sizeof(PathHookTestData) == 80);
+
+float floatFromBits(u32 bits) {
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
 
 constexpr u32 kModeTerminate = 1u;
 constexpr u32 kModeGuideThroughAdapter = 2u;
@@ -372,6 +382,9 @@ int runDevice(bool requestCoopVec, const std::filesystem::path& hookedSpvDir, bo
     rDesc.shaderSourceRoot = hookedSpvDir / "no-sources";
     rDesc.precompiledSpvDir = hookedSpvDir;
     CYVEYL_CHECK(renderer.initialize(*device, shaderSys, rDesc).isOk());
+    // The tracers are loaded with their technique (first frame, or prepareTechniques()).
+    CYVEYL_CHECK(!renderer.pathTracerCoopVec());
+    CYVEYL_CHECK(renderer.prepareTechniques(renderer::RendererTechnique::All).isOk());
     CYVEYL_CHECK(renderer.pathTracerCoopVec() == caps.hasCooperativeVectorNv);
     const u32 variantBit = caps.hasCooperativeVectorNv ? kProgramCoopVec : 0u;
 
@@ -412,6 +425,13 @@ int runDevice(bool requestCoopVec, const std::filesystem::path& hookedSpvDir, bo
         CYVEYL_CHECK(d.badContext == 0u);
         CYVEYL_CHECK(d.badVertex == 0u);
         CYVEYL_CHECK(d.maxBounce >= 2u && d.maxBounce < base.maxBounces + 1u);
+        // PathVertex::radiance: what the path gathered up to a vertex, never more than it ends with.
+        std::printf("[INFO] %s: largest vertex radiance %.4f, largest path radiance %.4f, bad %u\n",
+                    label, floatFromBits(d.maxVertexRadiance), floatFromBits(d.maxPathRadiance),
+                    d.badRadiance);
+        CYVEYL_CHECK(d.badRadiance == 0u);
+        CYVEYL_CHECK(floatFromBits(d.maxVertexRadiance) > 0.0f);
+        CYVEYL_CHECK(floatFromBits(d.maxVertexRadiance) <= floatFromBits(d.maxPathRadiance));
 
         // 3. Direction sampled by the host through the adapter, with Cyveyl's random numbers
         resetData(kModeGuideThroughAdapter);
@@ -457,6 +477,9 @@ int runDevice(bool requestCoopVec, const std::filesystem::path& hookedSpvDir, bo
         CYVEYL_CHECK(d.badContext == 0u && d.badVertex == 0u);
         CYVEYL_CHECK(d.maxBounce >= 1u);
         CYVEYL_CHECK(stats(img).luminance > 1.0);
+        CYVEYL_CHECK(d.badRadiance == 0u);
+        CYVEYL_CHECK(floatFromBits(d.maxVertexRadiance) > 0.0f);
+        CYVEYL_CHECK(floatFromBits(d.maxVertexRadiance) <= floatFromBits(d.maxPathRadiance));
 
         resetData(kModeTerminate);
         (void)renderRealtime(renderer, 2u);
@@ -469,6 +492,39 @@ int runDevice(bool requestCoopVec, const std::filesystem::path& hookedSpvDir, bo
     }
 
     renderer.shutdown();
+
+    // ---- The host's tracers from their own directory, their hooks module chosen by name
+    // (Renderer::setPathTracerSpvDir; built with CYVEYL_PATH_HOOKS_MODULE=PathHooks and Cyveyl's
+    // shader folder first): every other program from Cyveyl's SPIR-V, same image, same calls.
+    {
+        renderer::Renderer named;
+        renderer::RendererDesc nDesc{};
+        nDesc.shaderSourceRoot = srcRoot / "shaders";
+        nDesc.precompiledSpvDir = spvRoot;
+        named.setPathTracerSpvDir(CYVEYL_PATH_HOOKS_NAMED_SPV_DIR, "PathHooks");
+        CYVEYL_CHECK(named.initialize(*device, shaderSys, nDesc).isOk());
+        CYVEYL_CHECK(!named.pathTracerCoopVec()); // no .coopvec.spv in that directory
+        named.setPathHookData(dataAddr);
+        resetData(0u);
+        const Image img = renderOffline(named, false);
+        CYVEYL_CHECK(img == reference[0]);
+        const PathHookTestData d = readData();
+        std::printf("[INFO] named hooks module: endPath %u, programs 0x%x\n", d.endPathCalls,
+                    d.programMask);
+        CYVEYL_CHECK(d.endPathCalls == kW * kH * kSpp * kOfflineFrames);
+        CYVEYL_CHECK(d.programMask == kProgramOfflineQuery);
+        CYVEYL_CHECK(d.badRadiance == 0u && d.badVertex == 0u);
+        named.shutdown();
+        // Back to Cyveyl's own tracers with the next initialize().
+        named.setPathTracerSpvDir({});
+        CYVEYL_CHECK(named.initialize(*device, shaderSys, nDesc).isOk());
+        named.setPathHookData(dataAddr);
+        resetData(0u);
+        CYVEYL_CHECK(renderOffline(named, false) == reference[0]);
+        CYVEYL_CHECK(readData().endPathCalls == 0u);
+        named.shutdown();
+    }
+
     device->destroyBuffer(dataBuf);
     device->destroyBuffer(ldrBuf);
     device->destroyTexture(outTex);

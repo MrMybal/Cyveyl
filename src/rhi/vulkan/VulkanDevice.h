@@ -224,6 +224,7 @@ public:
     void deferDestroyBuffer(BufferHandle handle, QueueType queue, u64 timelineValue) override;
     void collectGarbage() override;
     [[nodiscard]] StagingRingStats stagingRingStats() const noexcept override;
+    [[nodiscard]] DeviceMemoryStats memoryStats() const noexcept override;
 
     // GPU-safe retirement & stable sampled-texture slots
     void retireBuffer(BufferHandle handle) override;

@@ -10,6 +10,10 @@
 #include <thread>
 #include <unordered_set>
 
+#if !defined(CYVEYL_LIBRARY_THREADS)
+#define CYVEYL_LIBRARY_THREADS 1
+#endif
+
 namespace cyveyl::scene {
 
 namespace {
@@ -108,8 +112,23 @@ void StreamingManager::startPageDecoding(StreamedEntry& entry) {
     if (pageExecutor_ != nullptr) {
         entry.asyncLoader.startWorker(*pageExecutor_); // no thread created
     } else {
+#if CYVEYL_LIBRARY_THREADS
         entry.asyncLoader.startWorker(); // standalone: one decode thread of the loader
+#endif
+        // CYVEYL_LIBRARY_THREADS OFF: nothing decodes in the background; the updates decode
+        // what was asked for on the calling thread (decodePagesHere).
     }
+}
+
+void StreamingManager::decodePagesHere(StreamedEntry& entry) {
+#if !CYVEYL_LIBRARY_THREADS
+    if (pageExecutor_ == nullptr) {
+        while (entry.asyncLoader.pumpOne()) {
+        }
+    }
+#else
+    (void)entry;
+#endif
 }
 
 void StreamingManager::setPageExecutor(cyprisme::IPageExecutor* executor) {
@@ -716,6 +735,8 @@ Status StreamingManager::updateMeshStreamingAsync(GpuScene& scene, MeshHandle me
     // 1. Non-blocking poll: swap any finished dedicated Transfer queue uploads into GpuScene
     (void)scene.pollAsyncMeshUploads();
 
+    decodePagesHere(*entry); // no executor and no library thread: decode here
+
     // 2. Non-blocking poll: install pages decoded by cyprisme::AsyncPageLoader background worker
     //    (a page that failed is recorded and held back, see notePageFailure)
     const u32 newlyInstalled = installCompletions(*entry, frameIndex);
@@ -815,6 +836,7 @@ Status StreamingManager::waitForAsyncStreamingIdle(GpuScene& scene, MeshHandle m
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(maxWaitMs);
     while (std::chrono::steady_clock::now() < deadline) {
+        decodePagesHere(*entry);
         const u32 installed = installCompletions(*entry, frameIndex);
         if (installed > 0u) {
             entry->lastStats.asyncWorkerLoads += installed;

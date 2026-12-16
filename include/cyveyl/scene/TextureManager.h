@@ -100,6 +100,10 @@ struct TextureStreamingStats {
 // Bindless PBR Texture Manager with automatic mip generation, native KTX2 v2.0 loading
 // (RGBA8, BC1-BC7, ASTC 4x4 / 6x6 / 8x8), and strict-budget LRU Mip Streaming. The mips of a
 // streamable texture come from its CPU source, or from a host TextureMipProvider.
+// CPU memory: a streamable texture keeps its source (every mip, it is rebuilt from it at another
+// top mip); a texture created with streamable = false keeps nothing of its pixels once they are
+// on the GPU. A host that keeps the bytes itself passes streamable = false, or provides the mips
+// (createProvidedTexture).
 class TextureManager {
 public:
     explicit TextureManager(rhi::Device& device);
@@ -133,6 +137,27 @@ public:
         std::string_view debugName = "Ktx2Texture");
     [[nodiscard]] Result<TextureAssetHandle> loadKtx2FromFile(
         const std::filesystem::path& path, bool streamable = true);
+
+    // A texture from GPU-ready mips, finest first (RGBA8, BC1-BC7, ASTC): what
+    // loadKtx2FromMemory() makes once the container is parsed.
+    [[nodiscard]] Result<TextureAssetHandle> createTextureFromMips(
+        Ktx2ImageData image, bool streamable = true, std::string_view debugName = "MipTexture");
+
+    // Gives a texture other mips (its file changed). Size, format and mip count may
+    // differ. The handle stays, and bindlessIndex() too wherever the device reserves stable
+    // slots; elsewhere the index follows the new texture and has to be read again. The previous
+    // GPU texture is retired: frames in flight may still sample it. On error the texture keeps
+    // what it had. Not for a texture whose mips come from a TextureMipProvider.
+    [[nodiscard]] Status replaceTextureMips(TextureAssetHandle handle, Ktx2ImageData image);
+
+    // Destroys one texture. Its GPU texture is retired, its bindless slot released, its
+    // CPU source freed. The handle, and every copy of it, is refused from now on; its place
+    // serves a later texture under another generation. A material that still names the bindless
+    // index samples the device's fallback texture (black) until another texture takes the slot,
+    // then that texture: change the materials first. Returns false for a handle that is not (or
+    // no longer) a texture of this manager.
+    bool destroyTexture(TextureAssetHandle handle);
+    [[nodiscard]] bool isTextureAlive(TextureAssetHandle handle) const noexcept;
 
     // Pure CPU KTX2 v2.0 container helpers (zero external dependencies; usable offline & in tests).
     // A texture whose mips the host provides (TextureMipProvider, not owned: it outlives the
@@ -233,7 +258,13 @@ private:
         u64 demotionFrame = 0ull;
         bool streamable = false;
         std::string debugName;
+        // The handle of the texture in this place; another one after destroyTexture().
+        u32 generation = 1u;
+        bool destroyed = false;
     };
+
+    // Puts a texture in a place left by destroyTexture(), or in a new one.
+    [[nodiscard]] TextureAssetHandle insertTexture(ManagedTexture&& entry);
 
     [[nodiscard]] Status rebuildTextureAtTopMip(ManagedTexture& tex, u32 newTopMip);
     void releaseManagedTexture(ManagedTexture& tex);
@@ -245,6 +276,7 @@ private:
     rhi::SamplerHandle defaultSampler_{};
     u32 defaultSamplerIndex_ = kInvalidBindlessIndex;
     std::vector<ManagedTexture> textures_;
+    std::vector<u32> freeSlots_; // places of destroyed textures
     u32 totalPromotions_ = 0u;
     u32 totalEvictions_ = 0u;
     // Set when the device cannot reserve / write stable sampled slots (fallback path).

@@ -4,8 +4,10 @@
 #include <cyprisme/cook/Cooker.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <vector>
 
@@ -34,8 +36,8 @@ struct FurnacePushConstants {
     cyveyl::u64 casesAddr = 0ull;
     cyveyl::u64 outResultsAddr = 0ull;
     cyveyl::u32 caseCount = 0u;
-    cyveyl::u32 pad0 = 0u;
-    cyveyl::u32 pad1 = 0u;
+    cyveyl::u32 passIndex = 0u;      // see FurnacePushConstants in OpenPbrBsdf.slang
+    cyveyl::u32 samplesPerPass = 0u;
     cyveyl::u32 pad2 = 0u;
 };
 
@@ -324,24 +326,49 @@ int main() {
     outBufDesc.memory = rhi::MemoryUsage::GpuToCpu;
     auto outBuf = device->createBuffer(outBufDesc).takeValue();
 
-    {
+    // The 65 536 samples of a case are drawn over sixteen submissions of 4 096 samples,
+    // each a fraction of the two seconds after which Windows resets a card that does not answer
+    // (one submission of everything lost the device on an RTX 3090). The shader adds its sums to
+    // the results, cleared here and divided below.
+    constexpr u32 kSamplesPerPass = 4096u;
+    constexpr u32 kPasses = 65536u / kSamplesPerPass;
+    auto* furnaceSums = static_cast<cyskalyr::Vec4*>(device->bufferInfo(outBuf).value().mappedData);
+    CYVEYL_CHECK(furnaceSums != nullptr);
+    std::memset(furnaceSums, 0, static_cast<usize>(outBufDesc.size));
+    double longestPassMs = 0.0;
+    double allPassesMs = 0.0;
+    bool passesOk = true;
+    for (u32 pass = 0; pass < kPasses && passesOk; ++pass) {
         auto cmdRes = device->beginCommandList(rhi::QueueType::Graphics);
         auto& cmd = *cmdRes.value();
         FurnacePushConstants pc{};
         pc.casesAddr = device->getBufferDeviceAddress(caseBuf);
         pc.outResultsAddr = device->getBufferDeviceAddress(outBuf);
         pc.caseCount = static_cast<u32>(cases.size());
+        pc.passIndex = pass;
+        pc.samplesPerPass = kSamplesPerPass;
         cmd.bindComputePipeline(fPipeRes.value());
         cmd.pushConstants(pc);
         cmd.dispatch((pc.caseCount + 63u) / 64u, 1u, 1u);
-        CYVEYL_CHECK(device->submitAndWait(cmdRes.takeValue()).isOk());
+        const auto passStart = std::chrono::steady_clock::now();
+        passesOk = device->submitAndWait(cmdRes.takeValue()).isOk();
+        const double passMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - passStart).count();
+        longestPassMs = std::max(longestPassMs, passMs);
+        allPassesMs += passMs;
     }
+    CYVEYL_CHECK(passesOk);
+    std::printf("[INFO] Furnace: %u cases, %u passes of %u samples, %.1f ms in all, longest pass %.1f ms\n",
+                static_cast<u32>(cases.size()), kPasses, kSamplesPerPass, allPassesMs, longestPassMs);
+    // A submission stays far from the two seconds of the reset.
+    CYVEYL_CHECK(longestPassMs < 1000.0);
 
-    const auto* furnaceResults =
-        static_cast<const cyskalyr::Vec4*>(device->bufferInfo(outBuf).value().mappedData);
     f32 maxFurnaceErr = 0.0f;
     for (usize i = 0; i < cases.size(); ++i) {
-        const f32 rgb[3] = {furnaceResults[i].x, furnaceResults[i].y, furnaceResults[i].z};
+        const cyskalyr::Vec4 total = furnaceSums[i];
+        CYVEYL_CHECK(total.w == static_cast<f32>(kSamplesPerPass * kPasses));
+        const f32 count = total.w > 0.0f ? total.w : 1.0f;
+        const f32 rgb[3] = {total.x / count, total.y / count, total.z / count};
         f32 err = 0.0f;
         for (const f32 c : rgb) {
             err = std::max(err, std::abs(c - 1.0f));

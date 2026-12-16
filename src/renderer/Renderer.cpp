@@ -809,6 +809,482 @@ Renderer::~Renderer() {
     shutdown();
 }
 
+Result<rhi::ShaderHandle> Renderer::loadStage(std::string key, std::string rel, std::string entry,
+                                             rhi::ShaderStage stage, std::string spv,
+                                             std::vector<std::string> capabilities,
+                                             std::vector<std::string> defines,
+                                             std::vector<std::filesystem::path> includeDirs,
+                                             const std::filesystem::path& spvDir,
+                                             const std::filesystem::path& sourceRoot) {
+    shader::ShaderCompileRequest req{};
+    req.sourcePath = (sourceRoot.empty() ? shaderSourceRoot_ : sourceRoot) / rel;
+    req.entryPoint = std::move(entry);
+    req.stage = stage;
+    req.includeDirs = std::move(includeDirs);
+    req.defines = std::move(defines);
+    req.capabilities = std::move(capabilities);
+    req.precompiledSpirvPath = (spvDir.empty() ? precompiledSpvDir_ : spvDir) / spv;
+    return shaderSys_->registerShader(std::move(key), req);
+}
+
+    // Path tracers that call the host's shader hooks (handoff B1 / B8): a build with
+    // CYVEYL_PATH_HOOKS_COOPVEC also ships <name>.coopvec.spv (VK_NV_cooperative_vector). That
+    // variant is loaded only when the device enabled the extension; otherwise <name>.spv.
+    // setPathTracerSpvDir(): the host's own builds of these programs, from its directory, under
+    // shader keys of their own (".Host") so that a renderer with Cyveyl's programs can share the
+    // ShaderSystem. They are loaded from SPIR-V only: their sources are given as missing, so no
+    // runtime recompile can build them without the host's hooks module.
+Result<rhi::ShaderHandle> Renderer::loadPathTracerStage(std::string key, std::string rel,
+                                                       std::string entry, rhi::ShaderStage stage,
+                                                       std::string spv,
+                                                       std::vector<std::string> capabilities,
+                                                       std::vector<std::string> defines) {
+    const bool hostPathTracers = !pathTracerSpvDir_.empty();
+    const std::filesystem::path pathTracerSpvDir =
+        hostPathTracers ? pathTracerSpvDir_ : precompiledSpvDir_;
+    const std::filesystem::path pathTracerSourceRoot =
+        hostPathTracers ? pathTracerSpvDir_ / "no-sources" : shaderSourceRoot_;
+    // A runtime recompile (SPIR-V older than a source, hot-reload) must build what CMake
+    // built: with the host's hooks directory before Cyveyl's shaders, and with the hook call
+    // sites when the build has them (CYVEYL_HOST_SHADER_HOOKS_DIR / CYVEYL_PATH_HOOKS).
+    std::vector<std::filesystem::path> hookIncludes;
+#if defined(CYVEYL_BUILD_HOST_SHADER_HOOKS_DIR)
+    hookIncludes.emplace_back(CYVEYL_BUILD_HOST_SHADER_HOOKS_DIR);
+#endif
+#if defined(CYVEYL_BUILD_HOST_SHADER_HOOKS_MODULE)
+    if (!hostPathTracers) {
+        defines.emplace_back(std::string("CYVEYL_PATH_HOOKS_MODULE=") +
+                             CYVEYL_BUILD_HOST_SHADER_HOOKS_MODULE);
+    }
+#endif
+    if (hostPathTracers) {
+        key += ".Host";
+        if (!pathTracerHooksModule_.empty()) {
+            defines.emplace_back("CYVEYL_PATH_HOOKS_MODULE=" + pathTracerHooksModule_);
+        }
+    }
+    if (device_->capabilities().hasCooperativeVectorNv) {
+        std::string coopSpv = spv;
+        coopSpv.insert(coopSpv.size() - 4u, ".coopvec"); // X.cs.spv -> X.cs.coopvec.spv
+        std::error_code ec;
+        if (std::filesystem::exists(pathTracerSpvDir / coopSpv, ec)) {
+            std::vector<std::string> caps = capabilities;
+            if (caps.empty()) {
+                caps.emplace_back("spvCooperativeVectorNV");
+            } else {
+                caps.front() += "+spvCooperativeVectorNV";
+            }
+            std::vector<std::string> defs = defines;
+            defs.emplace_back("CYVEYL_PATH_HOOKS=1");
+            defs.emplace_back("CYVEYL_COOPVEC=1");
+            auto sh = loadStage(key + ".CoopVec", rel, entry, stage, std::move(coopSpv),
+                                std::move(caps), std::move(defs), hookIncludes,
+                                pathTracerSpvDir, pathTracerSourceRoot);
+            if (sh) {
+                pathTracerCoopVec_ = true;
+                return sh;
+            }
+        }
+    }
+#if defined(CYVEYL_BUILD_PATH_HOOKS)
+    defines.emplace_back("CYVEYL_PATH_HOOKS=1");
+#else
+    if (hostPathTracers) {
+        defines.emplace_back("CYVEYL_PATH_HOOKS=1");
+    }
+#endif
+    return loadStage(std::move(key), std::move(rel), std::move(entry), stage, std::move(spv),
+                     std::move(capabilities), std::move(defines), std::move(hookIncludes),
+                     pathTracerSpvDir, pathTracerSourceRoot);
+}
+
+void Renderer::destroyRing(SlotBuffers& ring) {
+    for (auto& b : ring) {
+        if (b.valid()) {
+            device_->destroyBuffer(b);
+        }
+        b = {};
+    }
+}
+
+// Creates one host-visible parameter buffer per frame slot; all-or-nothing.
+Status Renderer::createRingParamBuf(u64 sz, const char* name, SlotBuffers& ring) {
+    rhi::BufferDesc bd{};
+    bd.size = alignUp(sz, 16ull);
+    bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
+               rhi::BufferUsage::TransferDst;
+    bd.memory = rhi::MemoryUsage::CpuToGpu;
+    bd.debugName = name;
+    for (u32 i = 0u; i < kMaxFramesInFlight; ++i) {
+        auto r = device_->createBuffer(bd);
+        if (!r) {
+            destroyRing(ring);
+            return r.status();
+        }
+        ring[i] = r.value();
+    }
+    return Status::ok();
+}
+
+// Optional feature whose per-frame resources failed to allocate: disable it (pipelines
+// destroyed, so every `pipeline.valid()` gate turns the feature off) with a logged warning.
+void Renderer::disableFeature(const char* feature, const Status& why,
+                              std::initializer_list<rhi::PipelineHandle*> pipelines,
+                              std::initializer_list<SlotBuffers*> rings) {
+    cyveyl::detail::log(LogLevel::Warning, "%s disabled (resource allocation failed: %s)", feature,
+                        why.message.c_str());
+    for (rhi::PipelineHandle* p : pipelines) {
+        if (p->valid()) {
+            device_->destroyPipeline(*p);
+        }
+        *p = {};
+    }
+    for (SlotBuffers* r : rings) {
+        destroyRing(*r);
+    }
+}
+
+Status Renderer::prepareTechniques(RendererTechnique techniques) {
+    if (device_ == nullptr) {
+        return Status::error(StatusCode::InvalidArgument, "prepareTechniques: renderer not initialized");
+    }
+    ensureTechniques(static_cast<u32>(techniques));
+    return Status::ok();
+}
+
+RendererTechnique Renderer::preparedTechniques() const noexcept {
+    u32 ready = 0u;
+    if (hybridPipeline_.valid()) {
+        ready |= static_cast<u32>(RendererTechnique::Hybrid);
+    }
+    if (offlinePtPipeline_.valid()) {
+        ready |= static_cast<u32>(RendererTechnique::OfflinePathTracer);
+    }
+    if (hwRtPathTracePipeline_.valid()) {
+        ready |= static_cast<u32>(RendererTechnique::HardwareRtPathTracer);
+    }
+    const bool base = wfPrimaryPipeline_.valid() && restirGiDuplicationPipeline_.valid() &&
+                      svgfTemporalPipeline_.valid() && svgfAtrousPipeline_.valid();
+    if (base && wfTracePipeline_.valid() && restirDiInitialPipeline_.valid() &&
+        restirDiReusePipeline_.valid() && restirGiReusePipeline_.valid()) {
+        ready |= static_cast<u32>(RendererTechnique::RealtimePathTracer);
+    }
+    if (base && restirPtInitialPipeline_.valid() && restirPtShiftPipeline_.valid() &&
+        restirPtResamplePipeline_.valid()) {
+        ready |= static_cast<u32>(RendererTechnique::RestirPt);
+    }
+    if (ddgiTracePipeline_.valid() && ddgiIrradianceTex_.valid()) {
+        ready |= static_cast<u32>(RendererTechnique::Ddgi);
+    }
+    return static_cast<RendererTechnique>(ready);
+}
+
+// Creates the pipelines and resources of the requested ray-traced techniques that were not tried
+// yet. A technique that fails stays without pipelines (its mode falls back like before) and is
+// not tried again until the next initialize().
+void Renderer::ensureTechniques(u32 wanted) {
+    if (device_ == nullptr || !device_->capabilities().hasRayQuery || rtScene_ == nullptr) {
+        return;
+    }
+    // ReSTIR PT and ReSTIR DI + GI share the wavefront primary pass, the GI duplication map and
+    // the SVGF denoiser.
+    constexpr u32 kRealtimeBase = 1u << 31u;
+    if ((wanted & (static_cast<u32>(RendererTechnique::RealtimePathTracer) |
+                   static_cast<u32>(RendererTechnique::RestirPt))) != 0u) {
+        wanted |= kRealtimeBase;
+    }
+    const u32 todo = wanted & ~techniquesTried_;
+    if (todo == 0u) {
+        return;
+    }
+    techniquesTried_ |= todo;
+    const auto has = [todo](u32 bit) { return (todo & bit) != 0u; };
+    const auto has_ = [&](RendererTechnique t) { return has(static_cast<u32>(t)); };
+    CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.ensureTechniques");
+
+    auto createOptionalCompute = [&](const char* key, const char* rel, const char* entry,
+                                     const char* spv, const char* pipeName,
+                                     rhi::PipelineHandle& dst) {
+        auto sh = loadStage(key, rel, entry, rhi::ShaderStage::Compute, spv);
+        if (sh) {
+            auto p = device_->createComputePipeline({sh.value(), pipeName});
+            if (p) {
+                dst = p.value();
+            }
+        }
+    };
+
+    if (has_(RendererTechnique::Hybrid)) {
+        auto csHybrid =
+            loadStage("Cyveyl.HybridLightingCS", "cyveyl/raster/HybridLighting.slang",
+                      "csHybridLighting", rhi::ShaderStage::Compute, "HybridLighting.cs.spv");
+        if (csHybrid) {
+            auto pHyb =
+                device_->createComputePipeline({csHybrid.value(), "Cyveyl.Pipeline.HybridLighting"});
+            if (pHyb) {
+                hybridPipeline_ = pHyb.value();
+            }
+        }
+        if (hybridPipeline_.valid()) {
+            Status s = createRingParamBuf(sizeof(HybridParamsGpu), "Cyveyl.HybridParams",
+                                          hybridParamsBuf_);
+            if (!s.isOk()) {
+                disableFeature("Hybrid lighting", s, {&hybridPipeline_}, {&hybridParamsBuf_});
+            }
+        }
+    }
+
+    if (has_(RendererTechnique::OfflinePathTracer)) {
+        auto csOfflinePt = loadPathTracerStage(
+            "Cyveyl.OfflinePathTracerCS", "cyveyl/pathtracing/OfflinePathTracer.slang",
+            "csOfflinePathTrace", rhi::ShaderStage::Compute, "OfflinePathTracer.cs.spv");
+        if (csOfflinePt) {
+            auto pPt = device_->createComputePipeline(
+                {csOfflinePt.value(), "Cyveyl.Pipeline.OfflinePathTracer"});
+            if (pPt) {
+                offlinePtPipeline_ = pPt.value();
+            }
+        }
+    }
+
+    // Hardware Ray Tracing Pipeline (VK_KHR_ray_tracing_pipeline) + optional SER.
+    // Two ray-gen binaries exist: plain TraceRay (portable) and SER (needs
+    // VK_NV_ray_tracing_invocation_reorder). The SER variant is only used when supported.
+    if (has_(RendererTechnique::HardwareRtPathTracer) &&
+        device_->capabilities().hasRayTracingPipeline) {
+        const bool ser = device_->capabilities().hasShaderExecutionReordering;
+        const std::vector<std::string> rtCaps = {"spvRayTracingKHR"};
+        auto rgSh =
+            ser ? loadPathTracerStage("Cyveyl.HwRtRgenSer",
+                                      "cyveyl/pathtracing/HardwareRtPathTracer.slang",
+                                      "rgHardwareRtPathTrace", rhi::ShaderStage::RayGen,
+                                      "HardwareRtPathTraceSer.rgen.spv",
+                                      {"spvRayTracingKHR+spvShaderInvocationReorderNV"},
+                                      {"CYVEYL_HW_SER=1"})
+                : loadPathTracerStage("Cyveyl.HwRtRgen",
+                                      "cyveyl/pathtracing/HardwareRtPathTracer.slang",
+                                      "rgHardwareRtPathTrace", rhi::ShaderStage::RayGen,
+                                      "HardwareRtPathTrace.rgen.spv", rtCaps);
+        auto chSh = loadStage("Cyveyl.HwRtChit", "cyveyl/pathtracing/HardwareRtPathTracer.slang",
+                              "chHardwareRtHit", rhi::ShaderStage::ClosestHit,
+                              "HardwareRtHit.rchit.spv", rtCaps);
+        auto msSh = loadStage("Cyveyl.HwRtMiss", "cyveyl/pathtracing/HardwareRtPathTracer.slang",
+                              "msHardwareRtMiss", rhi::ShaderStage::Miss,
+                              "HardwareRtMiss.rmiss.spv", rtCaps);
+        auto shCh = loadStage("Cyveyl.HwRtShadowChit",
+                              "cyveyl/pathtracing/HardwareRtPathTracer.slang",
+                              "chHardwareRtShadow", rhi::ShaderStage::ClosestHit,
+                              "HardwareRtShadow.rchit.spv", rtCaps);
+        auto shMs = loadStage("Cyveyl.HwRtShadowMiss",
+                              "cyveyl/pathtracing/HardwareRtPathTracer.slang",
+                              "msHardwareRtShadowMiss", rhi::ShaderStage::Miss,
+                              "HardwareRtShadowMiss.rmiss.spv", rtCaps);
+        // Optional alpha-test any-hit shaders (missing binaries are non-fatal)
+        auto ahSh = loadStage("Cyveyl.HwRtAlphaTestAhit",
+                              "cyveyl/pathtracing/HardwareRtPathTracer.slang",
+                              "ahHardwareRtAlphaTest", rhi::ShaderStage::AnyHit,
+                              "HardwareRtAlphaTest.rahit.spv", rtCaps);
+        auto ahShadowSh = loadStage("Cyveyl.HwRtShadowAlphaTestAhit",
+                                    "cyveyl/pathtracing/HardwareRtPathTracer.slang",
+                                    "ahHardwareRtShadowAlphaTest", rhi::ShaderStage::AnyHit,
+                                    "HardwareRtShadowAlphaTest.rahit.spv", rtCaps);
+        if (rgSh && chSh && msSh && shCh && shMs) {
+            rhi::RayTracingPipelineDesc rtDesc{};
+            rtDesc.rayGenShader = rgSh.value();
+            rtDesc.missShaders = {msSh.value(), shMs.value()};
+            rtDesc.hitGroups = {
+                {chSh.value(), ahSh ? ahSh.value() : rhi::ShaderHandle{}},
+                {shCh.value(), ahShadowSh ? ahShadowSh.value() : rhi::ShaderHandle{}}};
+            rtDesc.maxRecursionDepth = 2u;
+            rtDesc.debugName = ser ? "Cyveyl.Pipeline.HardwareRtSerPathTracer"
+                                   : "Cyveyl.Pipeline.HardwareRtPathTracer";
+            if (auto pRt = device_->createRayTracingPipeline(rtDesc)) {
+                hwRtPathTracePipeline_ = pRt.value();
+                hwRtPipelineUsesSer_ = ser;
+            }
+        }
+    }
+
+    if ((offlinePtPipeline_.valid() || hwRtPathTracePipeline_.valid()) && !ptParamsBuf_[0].valid()) {
+        Status s = createRingParamBuf(
+            sizeof(PathTraceParamsGpu) * static_cast<u64>(kMaxPathTraceSamplesPerFrame),
+            "Cyveyl.PathTraceParams", ptParamsBuf_);
+        if (!s.isOk()) {
+            disableFeature("Offline path tracer", s,
+                           {&offlinePtPipeline_, &hwRtPathTracePipeline_}, {&ptParamsBuf_});
+            hwRtPipelineUsesSer_ = false;
+        }
+    }
+
+    // Real-time wavefront path tracing: shared passes, then ReSTIR DI + GI and / or ReSTIR PT.
+    if (has(kRealtimeBase)) {
+        createOptionalCompute("Cyveyl.WfPrimaryCS", "cyveyl/pathtracing/WavefrontPrimary.slang",
+                              "csWavefrontPrimary", "WavefrontPrimary.cs.spv",
+                              "Cyveyl.Pipeline.WfPrimary", wfPrimaryPipeline_);
+        createOptionalCompute("Cyveyl.WfPrefixCS", "cyveyl/pathtracing/WavefrontPrimary.slang",
+                              "csWavefrontBucketPrefix", "WavefrontBucketPrefix.cs.spv",
+                              "Cyveyl.Pipeline.WfBucketPrefix", wfBucketPrefixPipeline_);
+        createOptionalCompute("Cyveyl.WfScatterCS", "cyveyl/pathtracing/WavefrontPrimary.slang",
+                              "csWavefrontBucketScatter", "WavefrontBucketScatter.cs.spv",
+                              "Cyveyl.Pipeline.WfBucketScatter", wfBucketScatterPipeline_);
+        createOptionalCompute("Cyveyl.RestirSelectNeighboursCS", "cyveyl/pathtracing/RestirDi.slang",
+                              "csRestirSelectNeighbours", "RestirSelectNeighbours.cs.spv",
+                              "Cyveyl.Pipeline.RestirSelectNeighbours",
+                              restirSelectNeighboursPipeline_);
+        createOptionalCompute("Cyveyl.RestirGiDuplicationCS", "cyveyl/pathtracing/RestirGi.slang",
+                              "csRestirGiDuplication", "RestirGiDuplication.cs.spv",
+                              "Cyveyl.Pipeline.RestirGiDuplication",
+                              restirGiDuplicationPipeline_);
+        createOptionalCompute("Cyveyl.SvgfTemporalCS", "cyveyl/denoise/Svfg.slang",
+                              "csSvgfTemporal", "SvgfTemporal.cs.spv",
+                              "Cyveyl.Pipeline.SvgfTemporal", svgfTemporalPipeline_);
+        createOptionalCompute("Cyveyl.SvgfAtrousCS", "cyveyl/denoise/Svfg.slang", "csSvgfAtrous",
+                              "SvgfAtrous.cs.spv", "Cyveyl.Pipeline.SvgfAtrous",
+                              svgfAtrousPipeline_);
+    }
+    if (has_(RendererTechnique::RealtimePathTracer)) {
+        createOptionalCompute("Cyveyl.RestirDiInitCS", "cyveyl/pathtracing/RestirDi.slang",
+                              "csRestirDiInitial", "RestirDiInitial.cs.spv",
+                              "Cyveyl.Pipeline.RestirDiInit", restirDiInitialPipeline_);
+        createOptionalCompute("Cyveyl.RestirDiReuseCS", "cyveyl/pathtracing/RestirDi.slang",
+                              "csRestirDiSpatioTemporal", "RestirDiReuse.cs.spv",
+                              "Cyveyl.Pipeline.RestirDiReuse", restirDiReusePipeline_);
+        if (auto sh = loadPathTracerStage("Cyveyl.WfTraceCS",
+                                          "cyveyl/pathtracing/WavefrontTrace.slang",
+                                          "csWavefrontTrace", rhi::ShaderStage::Compute,
+                                          "WavefrontTrace.cs.spv")) {
+            auto p = device_->createComputePipeline({sh.value(), "Cyveyl.Pipeline.WfTrace"});
+            if (p) {
+                wfTracePipeline_ = p.value();
+            }
+        }
+        createOptionalCompute("Cyveyl.RestirGiReuseCS", "cyveyl/pathtracing/RestirGi.slang",
+                              "csRestirGiReuse", "RestirGiReuse.cs.spv",
+                              "Cyveyl.Pipeline.RestirGiReuse", restirGiReusePipeline_);
+    }
+    if (has_(RendererTechnique::RestirPt)) {
+        createOptionalCompute("Cyveyl.RestirPtInitialCS", "cyveyl/pathtracing/RestirPt.slang",
+                              "csRestirPtInitialTemporal", "RestirPtInitialTemporal.cs.spv",
+                              "Cyveyl.Pipeline.RestirPtInitialTemporal", restirPtInitialPipeline_);
+        createOptionalCompute("Cyveyl.RestirPtShiftCS", "cyveyl/pathtracing/RestirPt.slang",
+                              "csRestirPtSpatialShift", "RestirPtSpatialShift.cs.spv",
+                              "Cyveyl.Pipeline.RestirPtSpatialShift", restirPtShiftPipeline_);
+        createOptionalCompute("Cyveyl.RestirPtResampleCS", "cyveyl/pathtracing/RestirPt.slang",
+                              "csRestirPtSpatialResample", "RestirPtSpatialResample.cs.spv",
+                              "Cyveyl.Pipeline.RestirPtSpatialResample", restirPtResamplePipeline_);
+    }
+    if (has(kRealtimeBase)) {
+        Status s = createRingParamBuf(sizeof(WavefrontPrimaryParamsGpu), "Cyveyl.WfPrimaryParams",
+                                      wfPrimaryParamsBuf_);
+        if (s.isOk()) {
+            s = createRingParamBuf(sizeof(WavefrontSortParamsGpu), "Cyveyl.WfSortParams",
+                                   wfSortParamsBuf_);
+        }
+        if (s.isOk()) {
+            s = createRingParamBuf(sizeof(RestirDiParamsGpu), "Cyveyl.RestirDiParams",
+                                   restirDiParamsBuf_);
+        }
+        if (s.isOk()) {
+            s = createRingParamBuf(sizeof(WavefrontTraceParamsGpu), "Cyveyl.WfTraceParams",
+                                   wfTraceParamsBuf_);
+        }
+        if (s.isOk()) {
+            s = createRingParamBuf(sizeof(RestirGiParamsGpu), "Cyveyl.RestirGiParams",
+                                   restirGiParamsBuf_);
+        }
+        if (s.isOk()) {
+            s = createRingParamBuf(sizeof(RestirPtParamsGpu), "Cyveyl.RestirPtParams",
+                                   restirPtParamsBuf_);
+        }
+        if (!s.isOk()) {
+            disableFeature("Real-time wavefront path tracing", s,
+                           {&wfPrimaryPipeline_, &wfBucketPrefixPipeline_,
+                            &wfBucketScatterPipeline_, &restirDiInitialPipeline_,
+                            &restirSelectNeighboursPipeline_, &restirDiReusePipeline_,
+                            &wfTracePipeline_, &restirGiReusePipeline_,
+                            &restirGiDuplicationPipeline_, &restirPtInitialPipeline_,
+                            &restirPtShiftPipeline_, &restirPtResamplePipeline_,
+                            &svgfTemporalPipeline_, &svgfAtrousPipeline_},
+                           {&wfPrimaryParamsBuf_, &wfSortParamsBuf_, &restirDiParamsBuf_,
+                            &wfTraceParamsBuf_, &restirGiParamsBuf_, &restirPtParamsBuf_});
+            // The base failed: neither ReSTIR technique can run, whichever is asked for later.
+            techniquesTried_ |= static_cast<u32>(RendererTechnique::RealtimePathTracer) |
+                                static_cast<u32>(RendererTechnique::RestirPt);
+        }
+    }
+
+    if (has_(RendererTechnique::Ddgi)) {
+            // v0.6 — DDGI Ray-Traced Irradiance & Chebyshev Visibility Probes (8x8x4 = 256 probes)
+            createOptionalCompute("Cyveyl.DdgiTraceCS", "cyveyl/lighting/Ddgi.slang",
+                                  "csDdgiTraceProbes", "DdgiTraceProbes.cs.spv",
+                                  "Cyveyl.Pipeline.DdgiTrace", ddgiTracePipeline_);
+            createOptionalCompute("Cyveyl.DdgiIrrCS", "cyveyl/lighting/Ddgi.slang",
+                                  "csDdgiUpdateIrradiance", "DdgiUpdateIrradiance.cs.spv",
+                                  "Cyveyl.Pipeline.DdgiIrradiance", ddgiIrrPipeline_);
+            createOptionalCompute("Cyveyl.DdgiVisCS", "cyveyl/lighting/Ddgi.slang",
+                                  "csDdgiUpdateVisibility", "DdgiUpdateVisibility.cs.spv",
+                                  "Cyveyl.Pipeline.DdgiVisibility", ddgiVisPipeline_);
+            if (ddgiTracePipeline_.valid() && ddgiIrrPipeline_.valid() && ddgiVisPipeline_.valid()) {
+                Status s = createRingParamBuf(sizeof(DdgiUpdateParamsGpu), "Cyveyl.DdgiParams",
+                                              ddgiParamsBuf_);
+                constexpr u32 kDdgiProbes = kDdgiGridX * kDdgiGridY * kDdgiGridZ;
+                constexpr u32 kDdgiRaysPerProbe = 64u;
+                if (s.isOk()) {
+                    rhi::BufferDesc rayBd{};
+                    rayBd.size = static_cast<u64>(kDdgiProbes) * kDdgiRaysPerProbe * 16ull;
+                    rayBd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress;
+                    rayBd.memory = rhi::MemoryUsage::GpuOnly;
+                    rayBd.debugName = "Cyveyl.DdgiRayBuffer";
+                    auto r = device_->createBuffer(rayBd);
+                    if (r) {
+                        ddgiRayBuf_ = r.value();
+                    } else {
+                        s = r.status();
+                    }
+                }
+                if (s.isOk()) {
+                    rhi::TextureDesc irrTd{};
+                    // Atlas: (X * Z) columns x Y rows of 8x8 octahedral tiles (DdgiCommon.slang).
+                    irrTd.extent = {kDdgiGridX * kDdgiGridZ * 8u, kDdgiGridY * 8u, 1u};
+                    irrTd.format = rhi::Format::RGBA16_FLOAT;
+                    irrTd.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
+                    irrTd.debugName = "Cyveyl.DdgiIrradianceAtlas";
+                    auto t = device_->createTexture(irrTd);
+                    if (t) {
+                        ddgiIrradianceTex_ = t.value();
+                    } else {
+                        s = t.status();
+                    }
+                }
+                if (s.isOk()) {
+                    rhi::TextureDesc visTd{};
+                    visTd.extent = {kDdgiGridX * kDdgiGridZ * 16u, kDdgiGridY * 16u, 1u}; // 16x16 tiles
+                    visTd.format = rhi::Format::RG16_FLOAT;
+                    visTd.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
+                    visTd.debugName = "Cyveyl.DdgiVisibilityAtlas";
+                    auto t = device_->createTexture(visTd);
+                    if (t) {
+                        ddgiVisibilityTex_ = t.value();
+                    } else {
+                        s = t.status();
+                    }
+                }
+                if (!s.isOk()) {
+                    disableFeature("DDGI", s,
+                                   {&ddgiTracePipeline_, &ddgiIrrPipeline_, &ddgiVisPipeline_},
+                                   {&ddgiParamsBuf_});
+                    device_->destroyBuffer(ddgiRayBuf_);
+                    device_->destroyTexture(ddgiIrradianceTex_);
+                    device_->destroyTexture(ddgiVisibilityTex_);
+                    ddgiRayBuf_ = {};
+                    ddgiIrradianceTex_ = {};
+                    ddgiVisibilityTex_ = {};
+                }
+                ddgiHistoryValid_ = false;
+            }
+    }
+}
+
 Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys,
                             const RendererDesc& desc) {
     CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.initialize");
@@ -835,67 +1311,7 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
         return fail(st);
     }
 
-    auto loadStage = [&](std::string key, std::string rel, std::string entry,
-                         rhi::ShaderStage stage, std::string spv,
-                         std::vector<std::string> capabilities = {},
-                         std::vector<std::string> defines = {},
-                         std::vector<std::filesystem::path> includeDirs = {})
-        -> Result<rhi::ShaderHandle> {
-        shader::ShaderCompileRequest req{};
-        req.sourcePath = desc.shaderSourceRoot / rel;
-        req.entryPoint = std::move(entry);
-        req.stage = stage;
-        req.includeDirs = std::move(includeDirs);
-        req.defines = std::move(defines);
-        req.capabilities = std::move(capabilities);
-        req.precompiledSpirvPath = desc.precompiledSpvDir / spv;
-        return shaderSys.registerShader(std::move(key), req);
-    };
-    // Path tracers that call the host's shader hooks (handoff B1 / B8): a build with
-    // CYVEYL_PATH_HOOKS_COOPVEC also ships <name>.coopvec.spv (VK_NV_cooperative_vector). That
-    // variant is loaded only when the device enabled the extension; otherwise <name>.spv.
     pathTracerCoopVec_ = false;
-    auto loadPathTracerStage = [&](std::string key, std::string rel, std::string entry,
-                                   rhi::ShaderStage stage, std::string spv,
-                                   std::vector<std::string> capabilities = {},
-                                   std::vector<std::string> defines = {})
-        -> Result<rhi::ShaderHandle> {
-        // A runtime recompile (SPIR-V older than a source, hot-reload) must build what CMake
-        // built: with the host's hooks directory before Cyveyl's shaders, and with the hook call
-        // sites when the build has them (CYVEYL_HOST_SHADER_HOOKS_DIR / CYVEYL_PATH_HOOKS).
-        std::vector<std::filesystem::path> hookIncludes;
-#if defined(CYVEYL_BUILD_HOST_SHADER_HOOKS_DIR)
-        hookIncludes.emplace_back(CYVEYL_BUILD_HOST_SHADER_HOOKS_DIR);
-#endif
-        if (device_->capabilities().hasCooperativeVectorNv) {
-            std::string coopSpv = spv;
-            coopSpv.insert(coopSpv.size() - 4u, ".coopvec"); // X.cs.spv -> X.cs.coopvec.spv
-            std::error_code ec;
-            if (std::filesystem::exists(desc.precompiledSpvDir / coopSpv, ec)) {
-                std::vector<std::string> caps = capabilities;
-                if (caps.empty()) {
-                    caps.emplace_back("spvCooperativeVectorNV");
-                } else {
-                    caps.front() += "+spvCooperativeVectorNV";
-                }
-                std::vector<std::string> defs = defines;
-                defs.emplace_back("CYVEYL_PATH_HOOKS=1");
-                defs.emplace_back("CYVEYL_COOPVEC=1");
-                auto sh = loadStage(key + ".CoopVec", rel, entry, stage, std::move(coopSpv),
-                                    std::move(caps), std::move(defs), hookIncludes);
-                if (sh) {
-                    pathTracerCoopVec_ = true;
-                    return sh;
-                }
-            }
-        }
-#if defined(CYVEYL_BUILD_PATH_HOOKS)
-        defines.emplace_back("CYVEYL_PATH_HOOKS=1");
-#endif
-        return loadStage(std::move(key), std::move(rel), std::move(entry), stage, std::move(spv),
-                         std::move(capabilities), std::move(defines), std::move(hookIncludes));
-    };
-
     auto vsShadow = loadStage("Cyveyl.ShadowVS", "cyveyl/raster/Shadows.slang", "vsShadowDepth",
                               rhi::ShaderStage::Vertex, "Shadows.vs.spv");
     auto fsShadow = loadStage("Cyveyl.ShadowFS", "cyveyl/raster/Shadows.slang", "fsShadowDepth",
@@ -1017,49 +1433,6 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
     }
     linearSampler_ = sampRes.value();
 
-    auto destroyRing = [this](SlotBuffers& ring) {
-        for (auto& b : ring) {
-            if (b.valid()) {
-                device_->destroyBuffer(b);
-            }
-            b = {};
-        }
-    };
-    // Creates one host-visible parameter buffer per frame slot; all-or-nothing.
-    auto createRingParamBuf = [&](u64 sz, const char* name, SlotBuffers& ring) -> Status {
-        rhi::BufferDesc bd{};
-        bd.size = alignUp(sz, 16ull);
-        bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
-                   rhi::BufferUsage::TransferDst;
-        bd.memory = rhi::MemoryUsage::CpuToGpu;
-        bd.debugName = name;
-        for (u32 i = 0u; i < kMaxFramesInFlight; ++i) {
-            auto r = device_->createBuffer(bd);
-            if (!r) {
-                destroyRing(ring);
-                return r.status();
-            }
-            ring[i] = r.value();
-        }
-        return Status::ok();
-    };
-    // Optional feature whose per-frame resources failed to allocate: disable it (pipelines
-    // destroyed, so every `pipeline.valid()` gate turns the feature off) with a logged warning.
-    auto disableFeature = [&](const char* feature, const Status& why,
-                              std::initializer_list<rhi::PipelineHandle*> pipelines,
-                              std::initializer_list<SlotBuffers*> rings) {
-        cyveyl::detail::log(LogLevel::Warning, "%s disabled (resource allocation failed: %s)",
-                            feature, why.message.c_str());
-        for (rhi::PipelineHandle* p : pipelines) {
-            if (p->valid()) {
-                device_->destroyPipeline(*p);
-            }
-            *p = {};
-        }
-        for (SlotBuffers* r : rings) {
-            destroyRing(*r);
-        }
-    };
 
     {
         Status ringSt = createRingParamBuf(sizeof(ResolveScenePointers), "Cyveyl.ResolveParams",
@@ -1134,275 +1507,10 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
         return fail(st);
     }
 
-    // Optional VK_KHR_ray_query pipelines (Hybrid + Offline Ground-Truth Path Tracer)
+    // Ray-traced techniques (Hybrid, path tracers, ReSTIR, DDGI): only the scene is created here,
+    // their pipelines when a frame first asks for them (ensureTechniques) or prepareTechniques().
     if (device_->capabilities().hasRayQuery) {
         rtScene_ = std::make_unique<scene::RtScene>(*device_);
-
-        auto csHybrid =
-            loadStage("Cyveyl.HybridLightingCS", "cyveyl/raster/HybridLighting.slang",
-                      "csHybridLighting", rhi::ShaderStage::Compute, "HybridLighting.cs.spv");
-        auto csOfflinePt =
-            loadPathTracerStage("Cyveyl.OfflinePathTracerCS", "cyveyl/pathtracing/OfflinePathTracer.slang",
-                      "csOfflinePathTrace", rhi::ShaderStage::Compute, "OfflinePathTracer.cs.spv");
-
-        if (csHybrid) {
-            auto pHyb =
-                device_->createComputePipeline({csHybrid.value(), "Cyveyl.Pipeline.HybridLighting"});
-            if (pHyb) {
-                hybridPipeline_ = pHyb.value();
-            }
-        }
-        if (csOfflinePt) {
-            auto pPt = device_->createComputePipeline(
-                {csOfflinePt.value(), "Cyveyl.Pipeline.OfflinePathTracer"});
-            if (pPt) {
-                offlinePtPipeline_ = pPt.value();
-            }
-        }
-
-        if (hybridPipeline_.valid()) {
-            Status s = createRingParamBuf(sizeof(HybridParamsGpu), "Cyveyl.HybridParams",
-                                          hybridParamsBuf_);
-            if (!s.isOk()) {
-                disableFeature("Hybrid lighting", s, {&hybridPipeline_}, {&hybridParamsBuf_});
-            }
-        }
-
-        // Jalon 4 — Real-Time Wavefront Path Tracing + ReSTIR DI/GI + SVGF Denoiser pipelines
-        auto createOptionalCompute = [&](const char* key, const char* rel, const char* entry,
-                                         const char* spv, const char* pipeName,
-                                         rhi::PipelineHandle& dst) {
-            auto sh = loadStage(key, rel, entry, rhi::ShaderStage::Compute, spv);
-            if (sh) {
-                auto p = device_->createComputePipeline({sh.value(), pipeName});
-                if (p) {
-                    dst = p.value();
-                }
-            }
-        };
-
-        createOptionalCompute("Cyveyl.WfPrimaryCS", "cyveyl/pathtracing/WavefrontPrimary.slang",
-                              "csWavefrontPrimary", "WavefrontPrimary.cs.spv",
-                              "Cyveyl.Pipeline.WfPrimary", wfPrimaryPipeline_);
-        createOptionalCompute("Cyveyl.WfPrefixCS", "cyveyl/pathtracing/WavefrontPrimary.slang",
-                              "csWavefrontBucketPrefix", "WavefrontBucketPrefix.cs.spv",
-                              "Cyveyl.Pipeline.WfBucketPrefix", wfBucketPrefixPipeline_);
-        createOptionalCompute("Cyveyl.WfScatterCS", "cyveyl/pathtracing/WavefrontPrimary.slang",
-                              "csWavefrontBucketScatter", "WavefrontBucketScatter.cs.spv",
-                              "Cyveyl.Pipeline.WfBucketScatter", wfBucketScatterPipeline_);
-        createOptionalCompute("Cyveyl.RestirDiInitCS", "cyveyl/pathtracing/RestirDi.slang",
-                              "csRestirDiInitial", "RestirDiInitial.cs.spv",
-                              "Cyveyl.Pipeline.RestirDiInit", restirDiInitialPipeline_);
-        createOptionalCompute("Cyveyl.RestirSelectNeighboursCS", "cyveyl/pathtracing/RestirDi.slang",
-                              "csRestirSelectNeighbours", "RestirSelectNeighbours.cs.spv",
-                              "Cyveyl.Pipeline.RestirSelectNeighbours",
-                              restirSelectNeighboursPipeline_);
-        createOptionalCompute("Cyveyl.RestirDiReuseCS", "cyveyl/pathtracing/RestirDi.slang",
-                              "csRestirDiSpatioTemporal", "RestirDiReuse.cs.spv",
-                              "Cyveyl.Pipeline.RestirDiReuse", restirDiReusePipeline_);
-        if (auto sh = loadPathTracerStage("Cyveyl.WfTraceCS", "cyveyl/pathtracing/WavefrontTrace.slang",
-                                          "csWavefrontTrace", rhi::ShaderStage::Compute,
-                                          "WavefrontTrace.cs.spv")) {
-            auto p = device_->createComputePipeline({sh.value(), "Cyveyl.Pipeline.WfTrace"});
-            if (p) {
-                wfTracePipeline_ = p.value();
-            }
-        }
-        createOptionalCompute("Cyveyl.RestirGiReuseCS", "cyveyl/pathtracing/RestirGi.slang",
-                              "csRestirGiReuse", "RestirGiReuse.cs.spv",
-                              "Cyveyl.Pipeline.RestirGiReuse", restirGiReusePipeline_);
-        createOptionalCompute("Cyveyl.RestirGiDuplicationCS", "cyveyl/pathtracing/RestirGi.slang",
-                              "csRestirGiDuplication", "RestirGiDuplication.cs.spv",
-                              "Cyveyl.Pipeline.RestirGiDuplication",
-                              restirGiDuplicationPipeline_);
-        createOptionalCompute("Cyveyl.RestirPtInitialCS", "cyveyl/pathtracing/RestirPt.slang",
-                              "csRestirPtInitialTemporal", "RestirPtInitialTemporal.cs.spv",
-                              "Cyveyl.Pipeline.RestirPtInitialTemporal", restirPtInitialPipeline_);
-        createOptionalCompute("Cyveyl.RestirPtShiftCS", "cyveyl/pathtracing/RestirPt.slang",
-                              "csRestirPtSpatialShift", "RestirPtSpatialShift.cs.spv",
-                              "Cyveyl.Pipeline.RestirPtSpatialShift", restirPtShiftPipeline_);
-        createOptionalCompute("Cyveyl.RestirPtResampleCS", "cyveyl/pathtracing/RestirPt.slang",
-                              "csRestirPtSpatialResample", "RestirPtSpatialResample.cs.spv",
-                              "Cyveyl.Pipeline.RestirPtSpatialResample", restirPtResamplePipeline_);
-        createOptionalCompute("Cyveyl.SvgfTemporalCS", "cyveyl/denoise/Svfg.slang",
-                              "csSvgfTemporal", "SvgfTemporal.cs.spv",
-                              "Cyveyl.Pipeline.SvgfTemporal", svgfTemporalPipeline_);
-        createOptionalCompute("Cyveyl.SvgfAtrousCS", "cyveyl/denoise/Svfg.slang", "csSvgfAtrous",
-                              "SvgfAtrous.cs.spv", "Cyveyl.Pipeline.SvgfAtrous",
-                              svgfAtrousPipeline_);
-
-        {
-            Status s = createRingParamBuf(sizeof(WavefrontPrimaryParamsGpu),
-                                          "Cyveyl.WfPrimaryParams", wfPrimaryParamsBuf_);
-            if (s.isOk()) {
-                s = createRingParamBuf(sizeof(WavefrontSortParamsGpu), "Cyveyl.WfSortParams",
-                                       wfSortParamsBuf_);
-            }
-            if (s.isOk()) {
-                s = createRingParamBuf(sizeof(RestirDiParamsGpu), "Cyveyl.RestirDiParams",
-                                       restirDiParamsBuf_);
-            }
-            if (s.isOk()) {
-                s = createRingParamBuf(sizeof(WavefrontTraceParamsGpu), "Cyveyl.WfTraceParams",
-                                       wfTraceParamsBuf_);
-            }
-            if (s.isOk()) {
-                s = createRingParamBuf(sizeof(RestirGiParamsGpu), "Cyveyl.RestirGiParams",
-                                       restirGiParamsBuf_);
-            }
-            if (s.isOk()) {
-                s = createRingParamBuf(sizeof(RestirPtParamsGpu), "Cyveyl.RestirPtParams",
-                                       restirPtParamsBuf_);
-            }
-            if (!s.isOk()) {
-                disableFeature("Real-time wavefront path tracing", s,
-                               {&wfPrimaryPipeline_, &wfBucketPrefixPipeline_,
-                                &wfBucketScatterPipeline_, &restirDiInitialPipeline_,
-                                &restirSelectNeighboursPipeline_,
-                                &restirDiReusePipeline_, &wfTracePipeline_,
-                                &restirGiReusePipeline_, &restirGiDuplicationPipeline_,
-                                &restirPtInitialPipeline_, &restirPtShiftPipeline_,
-                                &restirPtResamplePipeline_, &svgfTemporalPipeline_,
-                                &svgfAtrousPipeline_},
-                               {&wfPrimaryParamsBuf_, &wfSortParamsBuf_, &restirDiParamsBuf_,
-                                &wfTraceParamsBuf_, &restirGiParamsBuf_, &restirPtParamsBuf_});
-            }
-        }
-
-        // v0.6 — DDGI Ray-Traced Irradiance & Chebyshev Visibility Probes (8x8x4 = 256 probes)
-        createOptionalCompute("Cyveyl.DdgiTraceCS", "cyveyl/lighting/Ddgi.slang",
-                              "csDdgiTraceProbes", "DdgiTraceProbes.cs.spv",
-                              "Cyveyl.Pipeline.DdgiTrace", ddgiTracePipeline_);
-        createOptionalCompute("Cyveyl.DdgiIrrCS", "cyveyl/lighting/Ddgi.slang",
-                              "csDdgiUpdateIrradiance", "DdgiUpdateIrradiance.cs.spv",
-                              "Cyveyl.Pipeline.DdgiIrradiance", ddgiIrrPipeline_);
-        createOptionalCompute("Cyveyl.DdgiVisCS", "cyveyl/lighting/Ddgi.slang",
-                              "csDdgiUpdateVisibility", "DdgiUpdateVisibility.cs.spv",
-                              "Cyveyl.Pipeline.DdgiVisibility", ddgiVisPipeline_);
-        if (ddgiTracePipeline_.valid() && ddgiIrrPipeline_.valid() && ddgiVisPipeline_.valid()) {
-            Status s = createRingParamBuf(sizeof(DdgiUpdateParamsGpu), "Cyveyl.DdgiParams",
-                                          ddgiParamsBuf_);
-            constexpr u32 kDdgiProbes = kDdgiGridX * kDdgiGridY * kDdgiGridZ;
-            constexpr u32 kDdgiRaysPerProbe = 64u;
-            if (s.isOk()) {
-                rhi::BufferDesc rayBd{};
-                rayBd.size = static_cast<u64>(kDdgiProbes) * kDdgiRaysPerProbe * 16ull;
-                rayBd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress;
-                rayBd.memory = rhi::MemoryUsage::GpuOnly;
-                rayBd.debugName = "Cyveyl.DdgiRayBuffer";
-                auto r = device_->createBuffer(rayBd);
-                if (r) {
-                    ddgiRayBuf_ = r.value();
-                } else {
-                    s = r.status();
-                }
-            }
-            if (s.isOk()) {
-                rhi::TextureDesc irrTd{};
-                // Atlas: (X * Z) columns x Y rows of 8x8 octahedral tiles (DdgiCommon.slang).
-                irrTd.extent = {kDdgiGridX * kDdgiGridZ * 8u, kDdgiGridY * 8u, 1u};
-                irrTd.format = rhi::Format::RGBA16_FLOAT;
-                irrTd.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
-                irrTd.debugName = "Cyveyl.DdgiIrradianceAtlas";
-                auto t = device_->createTexture(irrTd);
-                if (t) {
-                    ddgiIrradianceTex_ = t.value();
-                } else {
-                    s = t.status();
-                }
-            }
-            if (s.isOk()) {
-                rhi::TextureDesc visTd{};
-                visTd.extent = {kDdgiGridX * kDdgiGridZ * 16u, kDdgiGridY * 16u, 1u}; // 16x16 tiles
-                visTd.format = rhi::Format::RG16_FLOAT;
-                visTd.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage;
-                visTd.debugName = "Cyveyl.DdgiVisibilityAtlas";
-                auto t = device_->createTexture(visTd);
-                if (t) {
-                    ddgiVisibilityTex_ = t.value();
-                } else {
-                    s = t.status();
-                }
-            }
-            if (!s.isOk()) {
-                disableFeature("DDGI", s,
-                               {&ddgiTracePipeline_, &ddgiIrrPipeline_, &ddgiVisPipeline_},
-                               {&ddgiParamsBuf_});
-                device_->destroyBuffer(ddgiRayBuf_);
-                device_->destroyTexture(ddgiIrradianceTex_);
-                device_->destroyTexture(ddgiVisibilityTex_);
-                ddgiRayBuf_ = {};
-                ddgiIrradianceTex_ = {};
-                ddgiVisibilityTex_ = {};
-            }
-            ddgiHistoryValid_ = false;
-        }
-
-        // v0.6 — Hardware Ray Tracing Pipeline (VK_KHR_ray_tracing_pipeline) + optional SER.
-        // Two ray-gen binaries exist: plain TraceRay (portable) and SER (needs
-        // VK_NV_ray_tracing_invocation_reorder). The SER variant is only used when supported.
-        if (device_->capabilities().hasRayTracingPipeline) {
-            const bool ser = device_->capabilities().hasShaderExecutionReordering;
-            const std::vector<std::string> rtCaps = {"spvRayTracingKHR"};
-            auto rgSh =
-                ser ? loadPathTracerStage("Cyveyl.HwRtRgenSer", "cyveyl/pathtracing/HardwareRtPathTracer.slang",
-                                "rgHardwareRtPathTrace", rhi::ShaderStage::RayGen,
-                                "HardwareRtPathTraceSer.rgen.spv",
-                                {"spvRayTracingKHR+spvShaderInvocationReorderNV"},
-                                {"CYVEYL_HW_SER=1"})
-                    : loadPathTracerStage("Cyveyl.HwRtRgen", "cyveyl/pathtracing/HardwareRtPathTracer.slang",
-                                "rgHardwareRtPathTrace", rhi::ShaderStage::RayGen,
-                                "HardwareRtPathTrace.rgen.spv", rtCaps);
-            auto chSh = loadStage("Cyveyl.HwRtChit", "cyveyl/pathtracing/HardwareRtPathTracer.slang",
-                                  "chHardwareRtHit", rhi::ShaderStage::ClosestHit,
-                                  "HardwareRtHit.rchit.spv", rtCaps);
-            auto msSh = loadStage("Cyveyl.HwRtMiss", "cyveyl/pathtracing/HardwareRtPathTracer.slang",
-                                  "msHardwareRtMiss", rhi::ShaderStage::Miss,
-                                  "HardwareRtMiss.rmiss.spv", rtCaps);
-            auto shCh = loadStage("Cyveyl.HwRtShadowChit",
-                                  "cyveyl/pathtracing/HardwareRtPathTracer.slang",
-                                  "chHardwareRtShadow", rhi::ShaderStage::ClosestHit,
-                                  "HardwareRtShadow.rchit.spv", rtCaps);
-            auto shMs = loadStage("Cyveyl.HwRtShadowMiss",
-                                  "cyveyl/pathtracing/HardwareRtPathTracer.slang",
-                                  "msHardwareRtShadowMiss", rhi::ShaderStage::Miss,
-                                  "HardwareRtShadowMiss.rmiss.spv", rtCaps);
-            // Optional alpha-test any-hit shaders (missing binaries are non-fatal)
-            auto ahSh = loadStage("Cyveyl.HwRtAlphaTestAhit",
-                                  "cyveyl/pathtracing/HardwareRtPathTracer.slang",
-                                  "ahHardwareRtAlphaTest", rhi::ShaderStage::AnyHit,
-                                  "HardwareRtAlphaTest.rahit.spv", rtCaps);
-            auto ahShadowSh = loadStage("Cyveyl.HwRtShadowAlphaTestAhit",
-                                        "cyveyl/pathtracing/HardwareRtPathTracer.slang",
-                                        "ahHardwareRtShadowAlphaTest", rhi::ShaderStage::AnyHit,
-                                        "HardwareRtShadowAlphaTest.rahit.spv", rtCaps);
-            if (rgSh && chSh && msSh && shCh && shMs) {
-                rhi::RayTracingPipelineDesc rtDesc{};
-                rtDesc.rayGenShader = rgSh.value();
-                rtDesc.missShaders = {msSh.value(), shMs.value()};
-                rtDesc.hitGroups = {
-                    {chSh.value(), ahSh ? ahSh.value() : rhi::ShaderHandle{}},
-                    {shCh.value(), ahShadowSh ? ahShadowSh.value() : rhi::ShaderHandle{}}};
-                rtDesc.maxRecursionDepth = 2u;
-                rtDesc.debugName = ser ? "Cyveyl.Pipeline.HardwareRtSerPathTracer"
-                                       : "Cyveyl.Pipeline.HardwareRtPathTracer";
-                if (auto pRt = device_->createRayTracingPipeline(rtDesc)) {
-                    hwRtPathTracePipeline_ = pRt.value();
-                    hwRtPipelineUsesSer_ = ser;
-                }
-            }
-        }
-
-        if (offlinePtPipeline_.valid() || hwRtPathTracePipeline_.valid()) {
-            Status s = createRingParamBuf(
-                sizeof(PathTraceParamsGpu) * static_cast<u64>(kMaxPathTraceSamplesPerFrame),
-                "Cyveyl.PathTraceParams", ptParamsBuf_);
-            if (!s.isOk()) {
-                disableFeature("Offline path tracer", s,
-                               {&offlinePtPipeline_, &hwRtPathTracePipeline_}, {&ptParamsBuf_});
-                hwRtPipelineUsesSer_ = false;
-            }
-        }
     }
 
     // v0.6 — Paged Virtual Shadow Maps (VSM: 4 clipmaps x 8x8 virtual pages -> 2048x2048 physical pool)
@@ -2917,6 +3025,7 @@ void Renderer::shutdown() {
         *p = {};
     }
     hwRtPipelineUsesSer_ = false;
+    techniquesTried_ = 0u;
     device_->destroySampler(linearSampler_);
     linearSampler_ = {};
 
@@ -3679,13 +3788,27 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
 
     // Resolve the render mode ONCE: capability + pipeline availability now, TLAS readiness after
     // RtScene::syncFromScene() below. Every later decision uses fc.effectiveMode only.
+    // The pipelines of a ray-traced technique are created by the first frame that asks for it
+    // (ensureTechniques); the other technique of a mode only when the one asked for cannot run.
     const bool rtCapable = device_->capabilities().hasRayQuery && rtScene_ != nullptr;
     RenderMode candidate = settings.mode;
     switch (candidate) {
     case RenderMode::Hybrid:
+        if (rtCapable) ensureTechniques(static_cast<u32>(RendererTechnique::Hybrid));
         if (!rtCapable || !hybridPipeline_.valid()) candidate = RenderMode::RasterPure;
         break;
     case RenderMode::PathTraceRealtime: {
+        const bool wantPt = settings.realtimePathTracer == RealtimePathTracer::RestirPt;
+        if (rtCapable) {
+            ensureTechniques(static_cast<u32>(wantPt ? RendererTechnique::RestirPt
+                                                     : RendererTechnique::RealtimePathTracer));
+            const auto ready = preparedTechniques();
+            if ((ready & (RendererTechnique::RestirPt | RendererTechnique::RealtimePathTracer)) ==
+                RendererTechnique::None) {
+                ensureTechniques(static_cast<u32>(wantPt ? RendererTechnique::RealtimePathTracer
+                                                         : RendererTechnique::RestirPt));
+            }
+        }
         const bool diGiReady =
             wfBucketPrefixPipeline_.valid() && wfBucketScatterPipeline_.valid() &&
             restirDiInitialPipeline_.valid() && restirSelectNeighboursPipeline_.valid() &&
@@ -3705,6 +3828,16 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
         break;
     }
     case RenderMode::PathTraceOffline:
+        if (rtCapable) {
+            const RendererTechnique first = settings.preferHardwareRtPipeline
+                                                ? RendererTechnique::HardwareRtPathTracer
+                                                : RendererTechnique::OfflinePathTracer;
+            ensureTechniques(static_cast<u32>(first));
+            if (!offlinePtPipeline_.valid() && !hwRtPathTracePipeline_.valid()) {
+                ensureTechniques(static_cast<u32>(RendererTechnique::OfflinePathTracer |
+                                                  RendererTechnique::HardwareRtPathTracer));
+            }
+        }
         if (!rtCapable || (!offlinePtPipeline_.valid() && !hwRtPathTracePipeline_.valid())) {
             candidate = RenderMode::RasterPure;
         }
@@ -3724,6 +3857,10 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
     fc.vp = computeRenderExtent(fc.displayVp, settings.renderScale,
                                 (upscalerHook_ != nullptr || reconstructionHook_ != nullptr) &&
                                     candidate != RenderMode::PathTraceOffline);
+    if (settings.enableDdgi && rtCapable &&
+        (isRasterMode(candidate) || candidate == RenderMode::Hybrid)) {
+        ensureTechniques(static_cast<u32>(RendererTechnique::Ddgi));
+    }
     fc.useDdgi = settings.enableDdgi && rtCapable && ddgiTracePipeline_.valid() &&
                  ddgiIrradianceTex_.valid() && ddgiVisibilityTex_.valid() &&
                  (isRasterMode(candidate) || candidate == RenderMode::Hybrid);

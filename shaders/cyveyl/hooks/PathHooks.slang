@@ -67,6 +67,12 @@ public struct PathVertex {
     public float3 diffuseAlbedo;  // frameDataAlbedos() of common/FrameData.slang
     public float3 specularAlbedo;
     public float3 throughput;     // path weight from the path origin to this vertex
+    // Radiance the path gathered when it reached this vertex (path weighted, like pathRadiance):
+    // this vertex's emission included, its light sampling not yet. pathHookTerminate's answer
+    // excludes what is already in it, so a host that trains a cache leaves the same things out
+    // of its records (otherwise the emission of a vertex is in the record and added by the
+    // tracer too). Kept by the default hooks: they do not read it.
+    public float3 radiance;
     public uint materialIndex;
     public uint hostMaterialId;   // GpuMaterial::surfaceFlags bits 16..31; 0 = Cyveyl's material
     public uint bounce;           // vertex index along the path (see the program notes)

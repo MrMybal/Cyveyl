@@ -7,6 +7,7 @@ CYVEYL_TRACE_VALUE_DEFINE(kTraceUploadBytes, "Cyveyl.RHI.uploadBytes", "bytes", 
 #include "cyveyl/core/Log.h"
 #include "rhi/vulkan/VulkanCommandList.h"
 #include "rhi/vulkan/VulkanFeatureChain.h"
+#include "rhi/vulkan/AdrenoSpirv.h"
 #include "rhi/vulkan/VulkanSwapchain.h"
 
 #include <algorithm>
@@ -1171,6 +1172,9 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
         heapFeatures.updateUnusedWhilePending =
             (enable12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE);
         heapFeatures.hasAccelerationStructures = capabilities_.hasRayQuery;
+        // The Adreno driver reads the acceleration structure at the start of the set
+        // (AdrenoSpirv.h); createShader renumbers the modules to match.
+        heapFeatures.accelerationStructuresFirst = (capabilities_.vendorId == 0x5143u);
 
         const bool anyUab = heapFeatures.storageBufferUpdateAfterBind ||
                             heapFeatures.sampledImageUpdateAfterBind ||
@@ -1220,6 +1224,11 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
         if (!bindlessStatus.isOk()) {
             shutdown();
             return bindlessStatus;
+        }
+        // The Adreno driver reads element 0 of the acceleration-structure array whatever
+        // the index (VulkanBindlessHeap::mirrorAccelerationStructuresInSlotZero).
+        if (capabilities_.vendorId == 0x5143u) {
+            bindlessHeap_.mirrorAccelerationStructuresInSlotZero();
         }
     }
     asScratchAlignment_ =
@@ -2471,6 +2480,15 @@ Result<ShaderHandle> VulkanDevice::createShader(const ShaderDesc& desc) {
     VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     info.codeSize = desc.spirv.size_bytes();
     info.pCode = desc.spirv.data();
+    // The Adreno compiler crashes on forward pointers, refuses some pointer chains and
+    // mishandles per-invocation copies of constant tables (AdrenoSpirv.h); on a Qualcomm driver the
+    // module is given without them when it can be.
+    constexpr u32 kVendorQualcomm = 0x5143u;
+    std::vector<u32> adapted;
+    if (capabilities_.vendorId == kVendorQualcomm && spirv::adaptForAdreno(desc.spirv, adapted)) {
+        info.codeSize = adapted.size() * sizeof(u32);
+        info.pCode = adapted.data();
+    }
 
     VulkanShader s{};
     s.stage = desc.stage;
@@ -2549,6 +2567,10 @@ Result<PipelineHandle> VulkanDevice::createComputePipeline(const ComputePipeline
     const VkResult res =
         vkCreateComputePipelines(device_, pipelineCache_, 1u, &pipeInfo, allocationCallbacks(), &p.pipeline);
     if (res != VK_SUCCESS) {
+        // Callers often go on without an optional pipeline; the driver's refusal is logged
+        // so that the pass that renders nothing can be found (found on the Adreno driver, milestone 13).
+        cyveyl::detail::log(LogLevel::Warning, "vkCreateComputePipelines refused %s (VkResult %d)",
+                            desc.debugName.c_str(), static_cast<int>(res));
         return vkErrorStatus(StatusCode::PipelineCreationFailed, res, "vkCreateComputePipelines");
     }
     setVkObjectName(device_, VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<u64>(p.pipeline),
@@ -2784,6 +2806,10 @@ Result<PipelineHandle> VulkanDevice::createGraphicsPipeline(const GraphicsPipeli
     const VkResult res =
         vkCreateGraphicsPipelines(device_, pipelineCache_, 1u, &pipeInfo, allocationCallbacks(), &p.pipeline);
     if (res != VK_SUCCESS) {
+        // Callers often go on without an optional pipeline; the driver's refusal is logged
+        // so that the pass that renders nothing can be found (found on the Adreno driver, milestone 13).
+        cyveyl::detail::log(LogLevel::Warning, "vkCreateGraphicsPipelines refused %s (VkResult %d)",
+                            desc.debugName.c_str(), static_cast<int>(res));
         return vkErrorStatus(StatusCode::PipelineCreationFailed, res, "vkCreateGraphicsPipelines");
     }
     setVkObjectName(device_, VK_OBJECT_TYPE_PIPELINE, reinterpret_cast<u64>(p.pipeline),
@@ -4743,16 +4769,34 @@ Status VulkanDevice::savePipelineCache(std::string_view filePath) const {
         std::error_code ec;
         std::filesystem::create_directories(p.parent_path(), ec);
     }
-    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-        return Status::error(StatusCode::IoError,
-                             "Failed to open pipeline cache file for writing: " + p.string());
+    // Written beside the file, then renamed over it. A run that is killed in the middle
+    // leaves the previous cache whole instead of a cut one (which the next start refuses, and
+    // then compiles every pipeline again).
+    std::filesystem::path tmp = p;
+    tmp += ".tmp";
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return Status::error(StatusCode::IoError,
+                                 "Failed to open pipeline cache file for writing: " + tmp.string());
+        }
+        ofs.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        ofs.close();
+        if (ofs.fail()) {
+            std::error_code ignored;
+            std::filesystem::remove(tmp, ignored);
+            return Status::error(StatusCode::IoError,
+                                 "Failed to write pipeline cache file: " + tmp.string());
+        }
     }
-    ofs.write(reinterpret_cast<const char*>(bytes.data()),
-              static_cast<std::streamsize>(bytes.size()));
-    if (!ofs.good()) {
+    std::error_code ec;
+    std::filesystem::rename(tmp, p, ec);
+    if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(tmp, ignored);
         return Status::error(StatusCode::IoError,
-                             "Failed to write pipeline cache file: " + p.string());
+                             "Failed to put the pipeline cache file in place: " + p.string());
     }
     return Status::ok();
 }
@@ -5130,6 +5174,20 @@ void VulkanDevice::collectGarbage() {
         destroyBuffer(h);
     }
     reclaimRetired(false);
+}
+
+DeviceMemoryStats VulkanDevice::memoryStats() const noexcept {
+    DeviceMemoryStats out{};
+    if (allocator_ == VK_NULL_HANDLE) {
+        return out;
+    }
+    VmaTotalStatistics total{};
+    vmaCalculateStatistics(allocator_, &total);
+    out.allocationCount = total.total.statistics.allocationCount;
+    out.allocationBytes = total.total.statistics.allocationBytes;
+    out.blockCount = total.total.statistics.blockCount;
+    out.blockBytes = total.total.statistics.blockBytes;
+    return out;
 }
 
 StagingRingStats VulkanDevice::stagingRingStats() const noexcept {

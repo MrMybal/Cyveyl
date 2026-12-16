@@ -24,6 +24,7 @@
 #include <cyprisme/shared/GpuVertex.h>
 
 #include <cstddef>
+#include <memory>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -171,11 +172,30 @@ struct GpuSceneBuffers {
     u32 maxMassiveVisibleInstances = 0u;
 };
 
-// Snapshot of GpuScene object counts used to roll back a partially failed batch load (glTF).
+// Snapshot of GpuScene used to roll back a partially failed batch load (glTF): the slot counts
+// and the creation sequence at the time of checkpoint().
 struct GpuSceneCheckpoint {
     u32 meshCount = 0u;
     u32 instanceCount = 0u;
     u32 materialCount = 0u;
+    // Meshes, instances and materials created from this sequence on are the ones rollbackTo()
+    // removes, whatever slot they took (a free slot below the counts included). 0 (a checkpoint
+    // built by hand) removes by slot only: what is at or past the counts.
+    u64 sequence = 0ull;
+};
+
+// What the scene keeps of a mesh's CyprismeAsset once it is uploaded (uploadAsset() and the
+// streamed uploads). The GPU streams are the same in every case.
+enum class MeshCpuData : u8 {
+    // The scene keeps its own copy (meshAssetSnapshot()): RtScene builds the mesh's BLAS from it
+    // and SkeletalRefitPipeline its skin weights.
+    Copy,
+    // The scene keeps a pointer to the caller's asset, which must stay alive and unchanged until
+    // the mesh leaves the scene or a later streamed upload of the mesh is swapped in.
+    HostKeeps,
+    // Nothing is kept: meshAssetSnapshot() returns nullptr, so the mesh has no BLAS (it is left
+    // out of ray tracing) and SkeletalRefitPipeline refuses it.
+    None,
 };
 
 struct PlanetaryBodyDesc {
@@ -202,12 +222,22 @@ public:
     GpuScene& operator=(const GpuScene&) = delete;
 
     // Upload a CyprismeAsset directly (meshlets, quantized positions, quantized attributes, DAG).
-    // Meshes leave the scene through rollbackTo() and clear() only; a mesh uploaded later into the
-    // same slot gets another generation, so the handles of the removed mesh are refused.
+    // The mesh takes the slot last emptied by removeMesh() if there is one, else a new slot. A
+    // mesh uploaded into a slot gets another generation than the mesh that left it, so the handles
+    // of the removed mesh are refused. `cpuData`: what the scene keeps of `asset` (MeshCpuData).
     [[nodiscard]] Result<MeshHandle> uploadAsset(const cyprisme::CyprismeAsset& asset,
-                                                 std::string_view debugName = "CyprismeMesh");
+                                                 std::string_view debugName = "CyprismeMesh",
+                                                 MeshCpuData cpuData = MeshCpuData::Copy);
+    // The mesh leaves the scene: its GPU buffers are retired (freed once the frames already
+    // submitted completed), what it kept of its asset is released, and its slot goes to the next
+    // uploadAsset() under another generation. A streamed upload to it that is not swapped in yet
+    // is abandoned (its buffers retired the same way). RtScene drops the mesh's BLAS at its next
+    // syncFromScene(). Refused (false) while a live instance or a massive batch uses the mesh:
+    // remove those first. False for a handle that is not (or no longer) a mesh of this scene.
+    // Call StreamingManager::unregisterStreamedMesh() first for a streamed mesh.
+    bool removeMesh(MeshHandle handle);
     [[nodiscard]] bool isMeshAlive(MeshHandle handle) const noexcept;
-    // Handle of the mesh in slot `index` (< meshCount()), invalid otherwise.
+    // Handle of the mesh in slot `index` (< meshCount()), invalid otherwise and for a free slot.
     [[nodiscard]] MeshHandle meshHandleAt(u32 index) const noexcept;
 
     // Re-uploads GPU streams for a mesh after Cyprisme::PageStreamer loads/evicts streaming pages.
@@ -215,13 +245,15 @@ public:
     // by the next pollAsyncMeshUploads() / syncToGpu() once the Transfer timeline completed. Until
     // then the previous GPU streams (and the DAG cut resolved against them) keep being rendered.
     [[nodiscard]] Status updateStreamedMesh(MeshHandle handle, const cyprisme::CyprismeAsset& asset,
-                                            std::string_view debugName = "StreamedMesh");
+                                            std::string_view debugName = "StreamedMesh",
+                                            MeshCpuData cpuData = MeshCpuData::Copy);
 
     // 100% asynchronous upload via dedicated Transfer queue staging ring-buffer (zero waitIdle()).
     // Returns the Transfer timeline value; call pollAsyncMeshUploads() each frame to atomically swap.
+    // `cpuData` applies to the mesh once this upload is swapped in.
     [[nodiscard]] Result<u64> beginAsyncStreamedMeshUpload(
         MeshHandle handle, const cyprisme::CyprismeAsset& asset,
-        std::string_view debugName = "StreamedMeshAsync");
+        std::string_view debugName = "StreamedMeshAsync", MeshCpuData cpuData = MeshCpuData::Copy);
 
     // Non-blocking poll: swaps any completed Transfer uploads into active mesh slots and retires the
     // old buffers GPU-safely (Device::retireBuffer, zero waitIdle()). The active DAG cut is stored as
@@ -295,9 +327,18 @@ public:
         return instancesBuffer_[activeFrameSlot_];
     }
 
-    // OpenPBR materials, lights (camera-relative on GPU), and sky/multi-scale planetary parameters
+    // OpenPBR materials, lights (camera-relative on GPU), and sky/multi-scale planetary parameters.
+    // addMaterial() takes the index last emptied by removeMaterial() if there is one, else a new
+    // index. updateMaterial() ignores an index that holds no material.
     u32 addMaterial(const GpuMaterial& mat);
     void updateMaterial(u32 materialIndex, const GpuMaterial& mat);
+    // The material leaves the scene: its index holds a default GpuMaterial{} until a later
+    // addMaterial() takes it. Refused (false) while a live instance uses it, or a massive batch
+    // as its default material or in the materialOverride of one of its instances; false for an
+    // index that holds no material. Material indices have no generation: an instance given a
+    // removed index later (setInstanceMaterial) draws whatever material takes the index.
+    bool removeMaterial(u32 materialIndex);
+    [[nodiscard]] bool isMaterialAlive(u32 materialIndex) const noexcept;
     u32 addLight(const LightDesc& light);
     void clearLights();
     u32 addDecal(const DecalDesc& decal);
@@ -337,8 +378,17 @@ public:
     [[nodiscard]] const std::vector<DecalDesc>& decals() const noexcept {
         return decals_;
     }
+    // Every material index, free ones (GpuMaterial{}) included.
     [[nodiscard]] const std::vector<GpuMaterial>& materials() const noexcept {
         return materials_;
+    }
+    // Material indices, free ones included: the size of the GPU material table.
+    [[nodiscard]] u32 materialCount() const noexcept {
+        return static_cast<u32>(materials_.size());
+    }
+    // Materials that are in the scene now.
+    [[nodiscard]] u32 liveMaterialCount() const noexcept {
+        return static_cast<u32>(materials_.size() - freeMaterialSlots_.size());
     }
     [[nodiscard]] bool hasTranslucentMaterials() const noexcept {
         for (const auto& m : materials_) {
@@ -375,8 +425,13 @@ public:
     [[nodiscard]] u32 liveInstanceCount() const noexcept {
         return static_cast<u32>(instances_.size() - freeInstanceSlots_.size());
     }
+    // Mesh slots, free ones included: the size of the GPU mesh table.
     [[nodiscard]] u32 meshCount() const noexcept {
         return static_cast<u32>(meshes_.size());
+    }
+    // Meshes that are in the scene now.
+    [[nodiscard]] u32 liveMeshCount() const noexcept {
+        return static_cast<u32>(meshes_.size() - freeMeshSlots_.size());
     }
     // Monotonic version of everything that affects the rendered image (meshes, streamed swaps,
     // DAG cuts, skin deformation, instances, transforms, materials, lights, decals, sky / IBL /
@@ -402,12 +457,18 @@ public:
     // this slot".
     [[nodiscard]] u64 meshUid(MeshHandle handle) const noexcept;
 
-    // Batch-load rollback support (GltfSceneLoader): records current counts / removes everything
-    // created after the checkpoint (GPU buffers are retired GPU-safely).
+    // Batch-load rollback support (GltfSceneLoader): records the counts and the creation sequence /
+    // removes every mesh, instance and material created after the checkpoint, in whatever slot,
+    // with the instances of those meshes and the massive batches drawing them (GPU buffers are
+    // retired GPU-safely). Slots past the checkpoint's counts are dropped; slots below them are
+    // freed for later uploads, in the order they had at the checkpoint: the next uploads take
+    // the slots they would have taken then. What was removed after the checkpoint stays removed.
     [[nodiscard]] GpuSceneCheckpoint checkpoint() const noexcept;
     void rollbackTo(const GpuSceneCheckpoint& cp);
 
-    // Access uploaded source asset & GPU buffer metadata (RT BLAS, streaming, skeletal refit)
+    // Access uploaded source asset & GPU buffer metadata (RT BLAS, streaming, skeletal refit).
+    // meshAssetSnapshot(): the scene's copy (MeshCpuData::Copy), the caller's asset
+    // (MeshCpuData::HostKeeps), nullptr for MeshCpuData::None.
     [[nodiscard]] const cyprisme::CyprismeAsset* meshAssetSnapshot(MeshHandle handle) const noexcept;
     [[nodiscard]] const GpuMeshHeader* meshHeader(MeshHandle handle) const noexcept;
     [[nodiscard]] rhi::BufferHandle meshletsBuffer(MeshHandle handle) const noexcept;
@@ -420,12 +481,17 @@ public:
     void clear();
 
 private:
+    struct PageMeshlets {
+        u32 first = 0u;
+        u32 count = 0u;
+    };
     struct UploadedMesh {
         GpuMeshHeader header{};
         GpuMeshHeader bindPoseHeader{};
         cyskalyr::Sphere localSphere{};
         std::vector<u32> meshletLodLevels;
-        std::unordered_map<u32, u32> pageMeshletBase;
+        // Resident page -> (first flat meshlet, meshlet count) in this mesh's GPU streams.
+        std::unordered_map<u32, PageMeshlets> pageMeshlets;
         // Flat meshlet indices of the active cut, resolved against THIS mesh's page layout.
         std::vector<u32> activeCutMeshlets;
         // Latest cut requested by setMeshActiveCut() (page-relative, layout independent).
@@ -435,7 +501,14 @@ private:
         u32 minResidentLod = 0u;
         u64 geometryVersion = 0ull;
         u64 uid = 0ull; // meshUid()
-        cyprisme::CyprismeAsset assetCopy;
+        u64 createdSequence = 0ull; // rollbackTo()
+        bool alive = true;          // false for a free slot (removeMesh, rollbackTo)
+        // MeshCpuData::Copy: ownedAsset; HostKeeps: hostAsset; None: neither.
+        std::unique_ptr<const cyprisme::CyprismeAsset> ownedAsset;
+        const cyprisme::CyprismeAsset* hostAsset = nullptr;
+        [[nodiscard]] const cyprisme::CyprismeAsset* asset() const noexcept {
+            return ownedAsset ? ownedAsset.get() : hostAsset;
+        }
 
         rhi::BufferHandle meshletsBuf{};
         rhi::BufferHandle meshletVerticesBuf{};
@@ -446,10 +519,16 @@ private:
     };
 
     [[nodiscard]] Result<UploadedMesh> buildUploadedMesh(const cyprisme::CyprismeAsset& asset,
-                                                         std::string_view debugName);
+                                                         std::string_view debugName,
+                                                         MeshCpuData cpuData);
     [[nodiscard]] Result<UploadedMesh> buildUploadedMeshAsync(const cyprisme::CyprismeAsset& asset,
                                                               std::string_view debugName,
+                                                              MeshCpuData cpuData,
                                                               u64& outTransferTimeline);
+    // Empties mesh slot `index`: buffers retired, streamed uploads to it abandoned, next
+    // generation, slot added to the free list. The caller checked nothing uses the mesh.
+    void freeMeshSlot(u32 index);
+    void freeMaterialSlot(u32 index);
     void destroyUploadedMesh(UploadedMesh& um);
     void retireUploadedMesh(UploadedMesh& um);
     // Resolves `refs` against mesh's page layout; returns true when every ref resolved.
@@ -478,6 +557,7 @@ private:
         bool hasPrev = false;
         bool alive = true;
         u32 generation = 1u;
+        u64 createdSequence = 0ull; // rollbackTo()
         u32 firstClusterTask = 0u;
         u32 clusterTaskCount = 0u;
     };
@@ -491,6 +571,7 @@ private:
         u32 lod0MeshletCount = 0u;
         u32 lod1FirstMeshlet = 0u;
         u32 lod1MeshletCount = 0u;
+        std::vector<u32> overrideMaterials; // materialOverride values of its instances, sorted
     };
 
     // LOD 0 / LOD 1 meshlet ranges of `batch` in the current meshlet layout of its mesh.
@@ -501,11 +582,16 @@ private:
 
     rhi::Device& device_;
     std::vector<UploadedMesh> meshes_;
-    // Generation of every mesh slot ever used (never shrinks: a slot emptied by rollbackTo() or
-    // clear() keeps counting).
+    // Generation of every mesh slot ever used (never shrinks: a slot emptied by removeMesh(),
+    // rollbackTo() or clear() keeps counting).
     std::vector<u32> meshGenerations_;
     std::vector<SceneInstance> instances_;
     std::vector<u32> freeInstanceSlots_; // removed slots, reused last-freed first
+    std::vector<u32> freeMeshSlots_;     // same for meshes
+    std::vector<u32> freeMaterialSlots_; // same for materials
+    // Creation sequence of each material index (0 = free), parallel to materials_.
+    std::vector<u64> materialSequence_;
+    u64 nextSequence_ = 1ull; // creation sequence of the next mesh, instance or material
     std::vector<MassiveBatch> massiveBatches_;
 
     std::array<rhi::BufferHandle, kMaxFrameSlots> cameraBuffer_{};
@@ -544,6 +630,7 @@ private:
     // Per-frame instance table, kept between frames: reallocating 240 bytes x instances every frame
     // (12 MB for 50k instances) cost a third of syncToGpu.
     std::vector<GpuInstanceData> instanceUploadScratch_;
+    std::vector<cyskalyr::Aabb> instanceBoundsScratch_; // one box per range computed in parallel
     cyskalyr::Aabb instanceBoundsCamRel_{};
     bool clusterTasksDirty_ = true;
 };

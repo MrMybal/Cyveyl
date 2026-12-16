@@ -158,6 +158,7 @@ void TextureManager::shutdown() {
         releaseManagedTexture(t);
     }
     textures_.clear();
+    freeSlots_.clear();
     if (defaultSampler_.valid()) {
         device_.retireSampler(defaultSampler_);
         defaultSampler_ = {};
@@ -369,6 +370,14 @@ u32 TextureManager::computePinnedTailTopMip(const Ktx2ImageData& src) const noex
     return src.mipLevels - 1u;
 }
 
+// A texture that is not streamable is never rebuilt from its source (only replaceTextureMips()
+// gives it other mips, from the caller's bytes): once on the GPU, its pixels are not kept.
+static void dropPixelsUnlessStreamable(bool streamable, Ktx2ImageData& source) {
+    if (!streamable) {
+        source.mips = {}; // format, extent and mip count stay
+    }
+}
+
 Status TextureManager::rebuildTextureAtTopMip(ManagedTexture& tex, u32 newTopMip) {
     CYVEYL_TRACE_SCOPE("Cyveyl.TextureManager.rebuildTextureAtTopMip");
     const u32 clampedTop =
@@ -520,10 +529,9 @@ Result<TextureAssetHandle> TextureManager::createTextureRgba8(u32 width, u32 hei
         releaseManagedTexture(entry);
         return st;
     }
+    dropPixelsUnlessStreamable(entry.streamable, entry.source);
 
-    const u32 idx = static_cast<u32>(textures_.size());
-    textures_.push_back(std::move(entry));
-    return TextureAssetHandle{idx, 1u};
+    return insertTexture(std::move(entry));
 }
 
 Result<TextureAssetHandle> TextureManager::loadKtx2FromMemory(std::span<const u8> ktx2Bytes,
@@ -533,21 +541,43 @@ Result<TextureAssetHandle> TextureManager::loadKtx2FromMemory(std::span<const u8
     if (!parsed) {
         return parsed.status();
     }
-    auto img = parsed.takeValue();
+    return createTextureFromMips(parsed.takeValue(), streamable, debugName);
+}
 
+// What a set of ready mips must be before it goes to the GPU.
+static Status checkMipImage(const rhi::DeviceCapabilities& caps, const Ktx2ImageData& img) {
+    if (img.width == 0u || img.height == 0u || img.mipLevels == 0u ||
+        img.format == rhi::Format::Undefined || rhi::isDepthFormat(img.format) ||
+        img.mips.size() != img.mipLevels) {
+        return Status::error(StatusCode::InvalidArgument, "Texture mips: invalid description");
+    }
+    for (const auto& mip : img.mips) {
+        if (mip.empty()) {
+            return Status::error(StatusCode::InvalidArgument, "Texture mips: an empty mip");
+        }
+    }
     // Verify GPU format support for compressed formats
-    const auto& caps = device_.capabilities();
     if (rhi::isBcFormat(img.format) && !caps.hasTextureCompressionBc) {
-        return Result<TextureAssetHandle>::error(StatusCode::UnsupportedFeature,
-                                                 "GPU does not support BCn texture compression");
+        return Status::error(StatusCode::UnsupportedFeature,
+                             "GPU does not support BCn texture compression");
     }
     if (rhi::isAstcFormat(img.format) && !caps.hasTextureCompressionAstc) {
-        return Result<TextureAssetHandle>::error(StatusCode::UnsupportedFeature,
-                                                 "GPU does not support ASTC texture compression");
+        return Status::error(StatusCode::UnsupportedFeature,
+                             "GPU does not support ASTC texture compression");
+    }
+    return Status::ok();
+}
+
+Result<TextureAssetHandle> TextureManager::createTextureFromMips(Ktx2ImageData image,
+                                                                 bool streamable,
+                                                                 std::string_view debugName) {
+    Status valid = checkMipImage(device_.capabilities(), image);
+    if (!valid.isOk()) {
+        return valid;
     }
 
     ManagedTexture entry{};
-    entry.source = std::move(img);
+    entry.source = std::move(image);
     entry.streamable = streamable;
     entry.pinnedTailTopMip = streamable ? computePinnedTailTopMip(entry.source) : 0u;
     entry.debugName = std::string(debugName);
@@ -560,10 +590,80 @@ Result<TextureAssetHandle> TextureManager::loadKtx2FromMemory(std::span<const u8
         releaseManagedTexture(entry);
         return st;
     }
+    dropPixelsUnlessStreamable(entry.streamable, entry.source);
 
+    return insertTexture(std::move(entry));
+}
+
+Status TextureManager::replaceTextureMips(TextureAssetHandle handle, Ktx2ImageData image) {
+    if (!isTextureAlive(handle)) {
+        return Status::error(StatusCode::NotFound, "Invalid handle for replaceTextureMips");
+    }
+    ManagedTexture& tex = textures_[handle.index];
+    if (tex.provider != nullptr) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "replaceTextureMips: the mips of this texture come from a provider");
+    }
+    Status valid = checkMipImage(device_.capabilities(), image);
+    if (!valid.isOk()) {
+        return valid;
+    }
+    // The new GPU texture is built beside the one in use: a failure leaves the texture as it was.
+    Ktx2ImageData previous = std::move(tex.source);
+    const u32 previousPinned = tex.pinnedTailTopMip;
+    tex.source = std::move(image);
+    tex.pinnedTailTopMip = tex.streamable ? computePinnedTailTopMip(tex.source) : 0u;
+    const u32 topMip = tex.streamable ? tex.pinnedTailTopMip : 0u;
+    Status st = rebuildTextureAtTopMip(tex, topMip);
+    if (!st.isOk()) {
+        tex.source = std::move(previous);
+        tex.pinnedTailTopMip = previousPinned;
+        return st;
+    }
+    dropPixelsUnlessStreamable(tex.streamable, tex.source);
+    tex.requestedTopMip = topMip;
+    tex.demotionDeferred = false;
+    return Status::ok();
+}
+
+bool TextureManager::isTextureAlive(TextureAssetHandle handle) const noexcept {
+    return handle.valid() && handle.index < textures_.size() &&
+           !textures_[handle.index].destroyed &&
+           textures_[handle.index].generation == handle.generation;
+}
+
+bool TextureManager::destroyTexture(TextureAssetHandle handle) {
+    if (!isTextureAlive(handle)) {
+        return false;
+    }
+    ManagedTexture& tex = textures_[handle.index];
+    // GPU-safe: frames still in flight may sample it.
+    releaseManagedTexture(tex);
+    u32 generation = tex.generation + 1u;
+    if (generation == 0u) {
+        generation = 1u; // 0 marks an invalid handle
+    }
+    // An empty entry is not streamable and holds nothing: the streaming passes skip it.
+    tex = ManagedTexture{};
+    tex.generation = generation;
+    tex.destroyed = true;
+    freeSlots_.push_back(handle.index);
+    return true;
+}
+
+TextureAssetHandle TextureManager::insertTexture(ManagedTexture&& entry) {
+    if (!freeSlots_.empty()) {
+        const u32 idx = freeSlots_.back();
+        freeSlots_.pop_back();
+        const u32 generation = textures_[idx].generation;
+        textures_[idx] = std::move(entry);
+        textures_[idx].generation = generation;
+        textures_[idx].destroyed = false;
+        return TextureAssetHandle{idx, generation};
+    }
     const u32 idx = static_cast<u32>(textures_.size());
     textures_.push_back(std::move(entry));
-    return TextureAssetHandle{idx, 1u};
+    return TextureAssetHandle{idx, textures_[idx].generation};
 }
 
 Result<TextureAssetHandle> TextureManager::createProvidedTexture(const ProvidedTextureDesc& desc,
@@ -609,9 +709,7 @@ Result<TextureAssetHandle> TextureManager::createProvidedTexture(const ProvidedT
         releaseManagedTexture(entry);
         return st;
     }
-    const u32 idx = static_cast<u32>(textures_.size());
-    textures_.push_back(std::move(entry));
-    return TextureAssetHandle{idx, 1u};
+    return insertTexture(std::move(entry));
 }
 
 Result<TextureAssetHandle> TextureManager::loadKtx2FromFile(const std::filesystem::path& path,
@@ -635,7 +733,7 @@ Result<TextureAssetHandle> TextureManager::loadKtx2FromFile(const std::filesyste
 
 void TextureManager::requestTargetTopMip(TextureAssetHandle handle, u32 targetTopMip,
                                          u64 frameIndex) {
-    if (!handle.valid() || handle.index >= textures_.size()) {
+    if (!isTextureAlive(handle)) {
         return;
     }
     auto& t = textures_[handle.index];
@@ -809,28 +907,28 @@ Result<u32> TextureManager::updateMipStreaming(u64 frameIndex) {
 }
 
 u32 TextureManager::bindlessIndex(TextureAssetHandle handle) const noexcept {
-    if (!handle.valid() || handle.index >= textures_.size()) {
+    if (!isTextureAlive(handle)) {
         return kInvalidBindlessIndex;
     }
     return textures_[handle.index].bindlessSampledIndex;
 }
 
 u32 TextureManager::currentTopMip(TextureAssetHandle handle) const noexcept {
-    if (!handle.valid() || handle.index >= textures_.size()) {
+    if (!isTextureAlive(handle)) {
         return 0u;
     }
     return textures_[handle.index].currentTopMip;
 }
 
 u32 TextureManager::totalMipCount(TextureAssetHandle handle) const noexcept {
-    if (!handle.valid() || handle.index >= textures_.size()) {
+    if (!isTextureAlive(handle)) {
         return 0u;
     }
     return textures_[handle.index].source.mipLevels;
 }
 
 u64 TextureManager::residentBytes(TextureAssetHandle handle) const noexcept {
-    if (!handle.valid() || handle.index >= textures_.size()) {
+    if (!isTextureAlive(handle)) {
         return 0ull;
     }
     return textures_[handle.index].residentBytes;
@@ -838,7 +936,7 @@ u64 TextureManager::residentBytes(TextureAssetHandle handle) const noexcept {
 
 TextureStreamingStats TextureManager::streamingStats() const noexcept {
     TextureStreamingStats s{};
-    s.totalTextures = static_cast<u32>(textures_.size());
+    s.totalTextures = static_cast<u32>(textures_.size() - freeSlots_.size());
     s.budgetBytes = config_.budgetBytes;
     s.totalPromotions = totalPromotions_;
     s.totalEvictions = totalEvictions_;
@@ -1238,9 +1336,7 @@ Result<TextureAssetHandle> TextureManager::loadHdrEnvironmentFromMemory(
     mt.streamable = false;
     mt.debugName = std::string(debugName);
 
-    const u32 idx = static_cast<u32>(textures_.size());
-    textures_.push_back(std::move(mt));
-    return TextureAssetHandle{idx, 1u};
+    return insertTexture(std::move(mt));
 }
 
 Result<TextureAssetHandle> TextureManager::loadHdrEnvironmentFromFile(

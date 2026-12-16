@@ -2,6 +2,7 @@
 #include "cyveyl/scene/GpuScene.h"
 
 #include "MeshletLod.h"
+#include "cyveyl/graph/RenderGraph.h" // the host's executor, for the instance table
 
 #include <cyskalyr/extra/Half.h>
 
@@ -48,7 +49,7 @@ cyskalyr::Mat4 invertRigidScaleMat4(const cyskalyr::Vec3& t, const cyskalyr::Qua
 struct FlattenedMesh {
     std::vector<cyprisme::gpu::GpuMeshlet> meshlets;
     std::vector<u32> meshletLodLevels;
-    std::unordered_map<u32, u32> pageMeshletBase;
+    std::unordered_map<u32, std::pair<u32, u32>> pageMeshlets; // page -> (first, count)
     std::vector<u32> meshletVertices;
     std::vector<u8> meshletTriangles;
     std::vector<cyprisme::gpu::GpuPositionFloat4> posF32;
@@ -82,7 +83,8 @@ Status flattenAsset(const cyprisme::CyprismeAsset& asset, FlattenedMesh& out) {
 
     for (usize pageSlot = 0u; pageSlot < asset.pages.size(); ++pageSlot) {
         const auto& page = asset.pages[pageSlot];
-        out.pageMeshletBase[page.pageIndex] = static_cast<u32>(out.meshlets.size());
+        out.pageMeshlets[page.pageIndex] = {static_cast<u32>(out.meshlets.size()),
+                                            static_cast<u32>(page.meshlets.size())};
         const u32 baseVertex =
             (posMode == cyprisme::PositionQuantizationMode::Float32)
                 ? static_cast<u32>(out.posF32.size())
@@ -174,6 +176,7 @@ void GpuScene::clear() {
     }
     retireMeshSlots(0u);
     meshes_.clear();
+    freeMeshSlots_.clear();
     instances_.clear();
     freeInstanceSlots_.clear();
     clearMassiveInstanceBatches();
@@ -198,6 +201,8 @@ void GpuScene::clear() {
         clusterTasksSlotVersion_[s] = 0ull;
     }
     materials_.clear();
+    materialSequence_.clear();
+    freeMaterialSlots_.clear();
     lights_.clear();
     decals_.clear();
     clusterTasksCpu_.clear();
@@ -239,7 +244,8 @@ void GpuScene::retireUploadedMesh(UploadedMesh& um) {
 }
 
 Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMesh(const cyprisme::CyprismeAsset& asset,
-                                                           std::string_view debugName) {
+                                                           std::string_view debugName,
+                                                           MeshCpuData cpuData) {
     FlattenedMesh flat{};
     Status flatSt = flattenAsset(asset, flat);
     if (!flatSt.isOk()) {
@@ -272,9 +278,15 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMesh(const cyprisme::Cypri
     UploadedMesh um{};
     um.localSphere = asset.boundingSphere;
     um.meshletLodLevels = std::move(flat.meshletLodLevels);
-    um.pageMeshletBase = std::move(flat.pageMeshletBase);
+    for (const auto& [pageIndex, range] : flat.pageMeshlets) {
+        um.pageMeshlets[pageIndex] = PageMeshlets{range.first, range.second};
+    }
     um.minResidentLod = flat.minResidentLod;
-    um.assetCopy = asset;
+    if (cpuData == MeshCpuData::Copy) {
+        um.ownedAsset = std::make_unique<const cyprisme::CyprismeAsset>(asset);
+    } else if (cpuData == MeshCpuData::HostKeeps) {
+        um.hostAsset = &asset;
+    }
 
     auto cleanup = [&]() { destroyUploadedMesh(um); };
 
@@ -344,7 +356,8 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMesh(const cyprisme::Cypri
 }
 
 Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMeshAsync(
-    const cyprisme::CyprismeAsset& asset, std::string_view debugName, u64& outTransferTimeline) {
+    const cyprisme::CyprismeAsset& asset, std::string_view debugName, MeshCpuData cpuData,
+    u64& outTransferTimeline) {
     outTransferTimeline = 0ull;
     // The flattened CPU streams must stay alive until enqueueAsyncBufferUploads() copied them into
     // the staging ring (it copies synchronously before returning).
@@ -379,9 +392,15 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMeshAsync(
     UploadedMesh um{};
     um.localSphere = asset.boundingSphere;
     um.meshletLodLevels = std::move(flat.meshletLodLevels);
-    um.pageMeshletBase = std::move(flat.pageMeshletBase);
+    for (const auto& [pageIndex, range] : flat.pageMeshlets) {
+        um.pageMeshlets[pageIndex] = PageMeshlets{range.first, range.second};
+    }
     um.minResidentLod = flat.minResidentLod;
-    um.assetCopy = asset;
+    if (cpuData == MeshCpuData::Copy) {
+        um.ownedAsset = std::make_unique<const cyprisme::CyprismeAsset>(asset);
+    } else if (cpuData == MeshCpuData::HostKeeps) {
+        um.hostAsset = &asset;
+    }
 
     auto cleanup = [&]() { destroyUploadedMesh(um); };
 
@@ -461,30 +480,84 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMeshAsync(
 }
 
 Result<MeshHandle> GpuScene::uploadAsset(const cyprisme::CyprismeAsset& asset,
-                                         std::string_view debugName) {
+                                         std::string_view debugName, MeshCpuData cpuData) {
     CYVEYL_TRACE_SCOPE("Cyveyl.GpuScene.uploadAsset");
-    auto res = buildUploadedMesh(asset, debugName);
+    auto res = buildUploadedMesh(asset, debugName, cpuData);
     if (!res) {
         return res.status();
     }
-    const u32 idx = static_cast<u32>(meshes_.size());
-    meshes_.push_back(res.takeValue());
-    meshes_.back().uid = meshes_.back().geometryVersion; // first version: unique, then kept
+    UploadedMesh mesh = res.takeValue();
+    mesh.uid = mesh.geometryVersion; // first version: unique, then kept
+    mesh.createdSequence = nextSequence_++;
+    u32 idx = 0u;
+    if (!freeMeshSlots_.empty()) {
+        // A removed slot: its generation was moved on when the previous mesh left.
+        idx = freeMeshSlots_.back();
+        freeMeshSlots_.pop_back();
+        meshes_[idx] = std::move(mesh);
+    } else {
+        idx = static_cast<u32>(meshes_.size());
+        meshes_.push_back(std::move(mesh));
+    }
     if (idx >= meshGenerations_.size()) {
         meshGenerations_.resize(idx + 1u, 1u);
     }
     ++meshesVersion_;
+    clusterTasksDirty_ = true;
     ++contentVersion_;
     return MeshHandle{idx, meshGenerations_[idx]};
 }
 
 bool GpuScene::isMeshAlive(MeshHandle handle) const noexcept {
-    return handle.valid() && handle.index < meshes_.size() &&
+    return handle.valid() && handle.index < meshes_.size() && meshes_[handle.index].alive &&
            meshGenerations_[handle.index] == handle.generation;
 }
 
 MeshHandle GpuScene::meshHandleAt(u32 index) const noexcept {
-    return index < meshes_.size() ? MeshHandle{index, meshGenerations_[index]} : MeshHandle{};
+    return (index < meshes_.size() && meshes_[index].alive)
+               ? MeshHandle{index, meshGenerations_[index]}
+               : MeshHandle{};
+}
+
+void GpuScene::freeMeshSlot(u32 index) {
+    for (usize i = 0u; i < pendingAsyncUploads_.size();) {
+        if (pendingAsyncUploads_[i].mesh.index == index) {
+            // Retired, not destroyed: the Transfer queue may still be writing these buffers.
+            retireUploadedMesh(pendingAsyncUploads_[i].stagedMesh);
+            pendingAsyncUploads_.erase(pendingAsyncUploads_.begin() +
+                                       static_cast<std::ptrdiff_t>(i));
+        } else {
+            ++i;
+        }
+    }
+    retireUploadedMesh(meshes_[index]);
+    meshes_[index] = UploadedMesh{}; // zero GPU header, CPU data released
+    meshes_[index].alive = false;
+    if (++meshGenerations_[index] == 0u) {
+        meshGenerations_[index] = 1u; // 0 marks an invalid handle
+    }
+    freeMeshSlots_.push_back(index);
+    ++meshesVersion_;
+    clusterTasksDirty_ = true;
+    ++contentVersion_;
+}
+
+bool GpuScene::removeMesh(MeshHandle handle) {
+    if (!isMeshAlive(handle)) {
+        return false;
+    }
+    for (const SceneInstance& inst : instances_) {
+        if (inst.alive && inst.desc.mesh.index == handle.index) {
+            return false;
+        }
+    }
+    for (const MassiveBatch& batch : massiveBatches_) {
+        if (batch.desc.mesh.index == handle.index) {
+            return false;
+        }
+    }
+    freeMeshSlot(handle.index);
+    return true;
 }
 
 void GpuScene::retireMeshSlots(u32 firstIndex) noexcept {
@@ -498,12 +571,12 @@ void GpuScene::retireMeshSlots(u32 firstIndex) noexcept {
 }
 
 Status GpuScene::updateStreamedMesh(MeshHandle handle, const cyprisme::CyprismeAsset& asset,
-                                    std::string_view debugName) {
+                                    std::string_view debugName, MeshCpuData cpuData) {
     if (!isMeshAlive(handle)) {
         return Status::error(StatusCode::NotFound, "Invalid MeshHandle for updateStreamedMesh");
     }
     // No CPU wait on the Transfer timeline: the swap is performed by pollAsyncMeshUploads().
-    auto res = beginAsyncStreamedMeshUpload(handle, asset, debugName);
+    auto res = beginAsyncStreamedMeshUpload(handle, asset, debugName, cpuData);
     if (!res) {
         return res.status();
     }
@@ -513,14 +586,15 @@ Status GpuScene::updateStreamedMesh(MeshHandle handle, const cyprisme::CyprismeA
 
 Result<u64> GpuScene::beginAsyncStreamedMeshUpload(MeshHandle handle,
                                                    const cyprisme::CyprismeAsset& asset,
-                                                   std::string_view debugName) {
+                                                   std::string_view debugName,
+                                                   MeshCpuData cpuData) {
     CYVEYL_TRACE_SCOPE("Cyveyl.GpuScene.beginAsyncStreamedMeshUpload");
     if (!isMeshAlive(handle)) {
         return Result<u64>::error(StatusCode::NotFound,
                                   "Invalid MeshHandle for beginAsyncStreamedMeshUpload");
     }
     u64 transferTimeline = 0ull;
-    auto res = buildUploadedMeshAsync(asset, debugName, transferTimeline);
+    auto res = buildUploadedMeshAsync(asset, debugName, cpuData, transferTimeline);
     if (!res) {
         return res.status();
     }
@@ -536,15 +610,13 @@ bool GpuScene::resolveCut(const UploadedMesh& mesh,
     outFlat.reserve(refs.size());
     bool all = true;
     for (const auto& c : refs) {
-        const auto it = mesh.pageMeshletBase.find(c.pageIndex);
-        if (it == mesh.pageMeshletBase.end()) {
+        const auto it = mesh.pageMeshlets.find(c.pageIndex);
+        if (it == mesh.pageMeshlets.end()) {
             all = false;
             continue;
         }
-        const u32 flatIdx = it->second + c.localMeshletIndex;
-        const auto* page = mesh.assetCopy.findResidentPage(c.pageIndex);
-        if (flatIdx >= mesh.header.meshletCount ||
-            (page != nullptr && c.localMeshletIndex >= page->meshlets.size())) {
+        const u32 flatIdx = it->second.first + c.localMeshletIndex;
+        if (flatIdx >= mesh.header.meshletCount || c.localMeshletIndex >= it->second.count) {
             all = false;
             continue;
         }
@@ -575,6 +647,7 @@ void GpuScene::swapInMesh(u32 meshIndex, UploadedMesh&& newMesh) {
     newMesh.requestedCutRefs = std::move(old.requestedCutRefs);
     newMesh.resolvedCutRefs = std::move(old.resolvedCutRefs);
     newMesh.uid = old.uid;
+    newMesh.createdSequence = old.createdSequence;
     retireUploadedMesh(old);
     old = std::move(newMesh);
     reresolveCutAfterSwap(old);
@@ -655,7 +728,7 @@ void GpuScene::bindDeformedPositions(MeshHandle handle,
                                      rhi::BufferHandle deformedNormalsFloat4Buf,
                                      rhi::BufferHandle deformedTangentsBuf,
                                      rhi::BufferHandle prevPositionsFloat4Buf) {
-    if (!handle.valid() || handle.index >= meshes_.size() || !deformedPositionsFloat4Buf.valid()) {
+    if (!isMeshAlive(handle) || !deformedPositionsFloat4Buf.valid()) {
         return;
     }
     auto& mesh = meshes_[handle.index];
@@ -685,6 +758,7 @@ Result<InstanceHandle> GpuScene::addInstance(const InstanceDesc& desc) {
     inst.prevRotation = desc.rotation;
     inst.prevScale = desc.scale;
     inst.hasPrev = false;
+    inst.createdSequence = nextSequence_++;
     u32 idx = 0u;
     if (!freeInstanceSlots_.empty()) {
         // A removed slot: same index, next generation. No previous transform: the newcomer has
@@ -798,6 +872,15 @@ Result<u32> GpuScene::addMassiveInstanceBatch(const MassiveInstanceBatchDesc& de
     batch.desc = desc;
     batch.compactInstancesBuf = bufRes.value();
     batch.instanceCount = static_cast<u32>(instances.size());
+    for (const CompactInstanceData& ci : instances) {
+        if (ci.materialOverride != 0xFFFFFFFFu) {
+            batch.overrideMaterials.push_back(ci.materialOverride);
+        }
+    }
+    std::sort(batch.overrideMaterials.begin(), batch.overrideMaterials.end());
+    batch.overrideMaterials.erase(
+        std::unique(batch.overrideMaterials.begin(), batch.overrideMaterials.end()),
+        batch.overrideMaterials.end());
     updateMassiveBatchLodRanges(batch, meshes_[desc.mesh.index]);
 
     const u32 batchIdx = static_cast<u32>(massiveBatches_.size());
@@ -852,15 +935,56 @@ void GpuScene::clearMassiveInstanceBatches() {
 }
 
 u32 GpuScene::addMaterial(const GpuMaterial& mat) {
-    const u32 idx = static_cast<u32>(materials_.size());
-    materials_.push_back(mat);
+    u32 idx = 0u;
+    if (!freeMaterialSlots_.empty()) {
+        idx = freeMaterialSlots_.back();
+        freeMaterialSlots_.pop_back();
+        materials_[idx] = mat;
+        materialSequence_[idx] = nextSequence_++;
+    } else {
+        idx = static_cast<u32>(materials_.size());
+        materials_.push_back(mat);
+        materialSequence_.push_back(nextSequence_++);
+    }
     ++materialsVersion_;
     ++contentVersion_;
     return idx;
 }
 
+bool GpuScene::isMaterialAlive(u32 materialIndex) const noexcept {
+    return materialIndex < materialSequence_.size() && materialSequence_[materialIndex] != 0ull;
+}
+
+void GpuScene::freeMaterialSlot(u32 index) {
+    materials_[index] = GpuMaterial{};
+    materialSequence_[index] = 0ull;
+    freeMaterialSlots_.push_back(index);
+    ++materialsVersion_;
+    ++contentVersion_;
+}
+
+bool GpuScene::removeMaterial(u32 materialIndex) {
+    if (!isMaterialAlive(materialIndex)) {
+        return false;
+    }
+    for (const SceneInstance& inst : instances_) {
+        if (inst.alive && inst.desc.materialIndex == materialIndex) {
+            return false;
+        }
+    }
+    for (const MassiveBatch& batch : massiveBatches_) {
+        if (batch.desc.materialIndex == materialIndex ||
+            std::binary_search(batch.overrideMaterials.begin(), batch.overrideMaterials.end(),
+                               materialIndex)) {
+            return false;
+        }
+    }
+    freeMaterialSlot(materialIndex);
+    return true;
+}
+
 void GpuScene::updateMaterial(u32 materialIndex, const GpuMaterial& mat) {
-    if (materialIndex < materials_.size()) {
+    if (isMaterialAlive(materialIndex)) {
         materials_[materialIndex] = mat;
         ++materialsVersion_;
         ++contentVersion_;
@@ -1014,50 +1138,76 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
     gpuInstances.resize(instances_.size());
     instanceBoundsCamRel_ = cyskalyr::Aabb{};
 
-    for (u32 i = 0u; i < static_cast<u32>(instances_.size()); ++i) {
-        const auto& inst = instances_[i];
-        if (!inst.alive) {
-            gpuInstances[i] = GpuInstanceData{}; // free slot: no cluster task points at it
-            continue;
+    // The transforms are relative to the camera, so every instance is computed again each frame
+    // the camera moves: three matrices and an inverse each (about 10 ms for 100 000 instances on
+    // one thread). From 2 x kInstancesPerRange instances they go by ranges to the host's
+    // executor (graph::setRecordingExecutor), when there is one; without it, the calling thread
+    // does them all and no thread is created. Each instance only writes its own entry, and a box
+    // is a min and a max: the table and the bounds are the same whoever computes them.
+    const auto fillInstances = [&](u32 firstInstance, u32 endInstance, cyskalyr::Aabb& bounds) {
+        for (u32 i = firstInstance; i < endInstance; ++i) {
+            const auto& inst = instances_[i];
+            if (!inst.alive) {
+                gpuInstances[i] = GpuInstanceData{}; // free slot: no cluster task points at it
+                continue;
+            }
+            const auto& mesh = meshes_[inst.desc.mesh.index];
+
+            const cyskalyr::Vec3 relPos =
+                cyskalyr::toCameraRelative(inst.desc.worldPos, camera.worldPosition());
+            const cyskalyr::Vec3 prevRelPos =
+                cyskalyr::toCameraRelative(inst.hasPrev ? inst.prevWorldPos : inst.desc.worldPos,
+                                           camera.prevWorldPosition());
+
+            const cyskalyr::Quat rotation = unitRotation(inst.desc.rotation);
+            const cyskalyr::Mat4 model = cyskalyr::Mat4::fromTRS(relPos, rotation, inst.desc.scale);
+            const cyskalyr::Mat4 prevModel = cyskalyr::Mat4::fromTRS(
+                prevRelPos, inst.hasPrev ? unitRotation(inst.prevRotation) : rotation,
+                inst.hasPrev ? inst.prevScale : inst.desc.scale);
+            const cyskalyr::Mat4 invModel =
+                invertRigidScaleMat4(relPos, inst.desc.rotation, inst.desc.scale);
+
+            const cyskalyr::Vec3 sphereCenter =
+                cyskalyr::transformPoint(model, mesh.localSphere.center);
+            const f32 maxScale =
+                std::max({std::abs(inst.desc.scale.x), std::abs(inst.desc.scale.y),
+                          std::abs(inst.desc.scale.z)});
+
+            GpuInstanceData& gi = gpuInstances[i];
+            gi = GpuInstanceData{};
+            gi.modelMatrix = model;
+            gi.prevModelMatrix = prevModel;
+            gi.invModelMatrix = invModel;
+            gi.boundingSphere = {sphereCenter.x, sphereCenter.y, sphereCenter.z,
+                                 mesh.localSphere.radius * maxScale};
+            const f32 worldRadius = mesh.localSphere.radius * maxScale;
+            bounds.expand(cyskalyr::Aabb{
+                sphereCenter - cyskalyr::Vec3{worldRadius, worldRadius, worldRadius},
+                sphereCenter + cyskalyr::Vec3{worldRadius, worldRadius, worldRadius}});
+            gi.meshIndex = inst.desc.mesh.index;
+            gi.materialIndex = inst.desc.materialIndex;
+            gi.flags = inst.desc.flags;
+            gi.firstClusterTask = inst.firstClusterTask;
+            gi.clusterTaskCount = inst.clusterTaskCount;
         }
-        const auto& mesh = meshes_[inst.desc.mesh.index];
-
-        const cyskalyr::Vec3 relPos =
-            cyskalyr::toCameraRelative(inst.desc.worldPos, camera.worldPosition());
-        const cyskalyr::Vec3 prevRelPos =
-            cyskalyr::toCameraRelative(inst.hasPrev ? inst.prevWorldPos : inst.desc.worldPos,
-                                       camera.prevWorldPosition());
-
-        const cyskalyr::Quat rotation = unitRotation(inst.desc.rotation);
-        const cyskalyr::Mat4 model = cyskalyr::Mat4::fromTRS(relPos, rotation, inst.desc.scale);
-        const cyskalyr::Mat4 prevModel = cyskalyr::Mat4::fromTRS(
-            prevRelPos, inst.hasPrev ? unitRotation(inst.prevRotation) : rotation,
-            inst.hasPrev ? inst.prevScale : inst.desc.scale);
-        const cyskalyr::Mat4 invModel =
-            invertRigidScaleMat4(relPos, inst.desc.rotation, inst.desc.scale);
-
-        const cyskalyr::Vec3 sphereCenter =
-            cyskalyr::transformPoint(model, mesh.localSphere.center);
-        const f32 maxScale =
-            std::max({std::abs(inst.desc.scale.x), std::abs(inst.desc.scale.y),
-                      std::abs(inst.desc.scale.z)});
-
-        GpuInstanceData& gi = gpuInstances[i];
-        gi = GpuInstanceData{};
-        gi.modelMatrix = model;
-        gi.prevModelMatrix = prevModel;
-        gi.invModelMatrix = invModel;
-        gi.boundingSphere = {sphereCenter.x, sphereCenter.y, sphereCenter.z,
-                             mesh.localSphere.radius * maxScale};
-        const f32 worldRadius = mesh.localSphere.radius * maxScale;
-        instanceBoundsCamRel_.expand(cyskalyr::Aabb{
-            sphereCenter - cyskalyr::Vec3{worldRadius, worldRadius, worldRadius},
-            sphereCenter + cyskalyr::Vec3{worldRadius, worldRadius, worldRadius}});
-        gi.meshIndex = inst.desc.mesh.index;
-        gi.materialIndex = inst.desc.materialIndex;
-        gi.flags = inst.desc.flags;
-        gi.firstClusterTask = inst.firstClusterTask;
-        gi.clusterTaskCount = inst.clusterTaskCount;
+    };
+    constexpr u32 kInstancesPerRange = 2048u;
+    const u32 instanceCount = static_cast<u32>(instances_.size());
+    graph::IRecordingExecutor* const executor = graph::recordingExecutor();
+    if (executor != nullptr && instanceCount >= 2u * kInstancesPerRange) {
+        const u32 ranges = (instanceCount + kInstancesPerRange - 1u) / kInstancesPerRange;
+        instanceBoundsScratch_.assign(ranges, cyskalyr::Aabb{});
+        executor->parallelFor(ranges, [&](u32 range) {
+            const u32 first = range * kInstancesPerRange;
+            cyskalyr::Aabb bounds; // on the stack: neighbours in the scratch share cache lines
+            fillInstances(first, std::min(instanceCount, first + kInstancesPerRange), bounds);
+            instanceBoundsScratch_[range] = bounds;
+        });
+        for (const cyskalyr::Aabb& bounds : instanceBoundsScratch_) {
+            instanceBoundsCamRel_.expand(bounds);
+        }
+    } else {
+        fillInstances(0u, instanceCount, instanceBoundsCamRel_);
     }
 
     if (gpuInstances.empty()) {
@@ -1331,59 +1481,94 @@ GpuSceneCheckpoint GpuScene::checkpoint() const noexcept {
     cp.meshCount = static_cast<u32>(meshes_.size());
     cp.instanceCount = static_cast<u32>(instances_.size());
     cp.materialCount = static_cast<u32>(materials_.size());
+    cp.sequence = nextSequence_;
     return cp;
 }
 
 void GpuScene::rollbackTo(const GpuSceneCheckpoint& cp) {
     ++contentVersion_;
-    if (cp.instanceCount < instances_.size()) {
-        instances_.resize(cp.instanceCount);
-        std::erase_if(freeInstanceSlots_, [&](u32 slot) { return slot >= cp.instanceCount; });
-        clusterTasksDirty_ = true;
+    // Created after the checkpoint: in a slot past its counts, or (any slot) from its sequence on.
+    const auto createdAfter = [&](u64 sequence) {
+        return cp.sequence != 0ull && sequence >= cp.sequence;
+    };
+    std::vector<bool> dropMesh(meshes_.size(), false);
+    for (u32 i = 0u; i < static_cast<u32>(meshes_.size()); ++i) {
+        dropMesh[i] =
+            meshes_[i].alive && (i >= cp.meshCount || createdAfter(meshes_[i].createdSequence));
     }
-    // Instances of a mesh the rollback is about to drop go with it.
+    // Instances created after the checkpoint, and those of a mesh about to be dropped, go.
     for (u32 i = 0u; i < static_cast<u32>(instances_.size()); ++i) {
         SceneInstance& inst = instances_[i];
-        if (inst.alive && inst.desc.mesh.index >= cp.meshCount) {
+        if (!inst.alive) {
+            continue;
+        }
+        const bool meshDropped =
+            inst.desc.mesh.index < dropMesh.size() && dropMesh[inst.desc.mesh.index];
+        if (i >= cp.instanceCount || createdAfter(inst.createdSequence) || meshDropped) {
             inst.alive = false;
             inst.hasPrev = false;
+            inst.firstClusterTask = 0u;
+            inst.clusterTaskCount = 0u;
             freeInstanceSlots_.push_back(i);
             clusterTasksDirty_ = true;
         }
     }
+    if (cp.instanceCount < instances_.size()) {
+        // Every slot past the count was created after the checkpoint: all free now.
+        instances_.resize(cp.instanceCount);
+        std::erase_if(freeInstanceSlots_, [&](u32 slot) { return slot >= cp.instanceCount; });
+        clusterTasksDirty_ = true;
+    }
+    // Batches of a dropped mesh go with it (syncToGpu reads the mesh of every batch).
+    for (usize i = 0u; i < massiveBatches_.size();) {
+        MassiveBatch& batch = massiveBatches_[i];
+        if (batch.desc.mesh.index >= dropMesh.size() || !dropMesh[batch.desc.mesh.index]) {
+            ++i;
+            continue;
+        }
+        if (batch.compactInstancesBuf.valid()) {
+            device_.retireBuffer(batch.compactInstancesBuf);
+        }
+        massiveTotalInstances_ -= batch.instanceCount;
+        massiveBatches_.erase(massiveBatches_.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+    // Freed newest first: the free slots the dropped meshes had taken go back on the free list in
+    // the order they left it, so the next uploads take the slots they would have taken at the
+    // checkpoint.
+    std::vector<u32> droppedMeshes;
+    for (u32 i = 0u; i < static_cast<u32>(dropMesh.size()); ++i) {
+        if (dropMesh[i]) {
+            droppedMeshes.push_back(i);
+        }
+    }
+    std::sort(droppedMeshes.begin(), droppedMeshes.end(), [&](u32 a, u32 b) {
+        return meshes_[a].createdSequence > meshes_[b].createdSequence;
+    });
+    for (const u32 i : droppedMeshes) {
+        freeMeshSlot(i); // abandons its streamed uploads, next generation
+    }
     if (cp.meshCount < meshes_.size()) {
-        for (usize i = 0u; i < pendingAsyncUploads_.size();) {
-            if (pendingAsyncUploads_[i].mesh.index >= cp.meshCount) {
-                retireUploadedMesh(pendingAsyncUploads_[i].stagedMesh);
-                pendingAsyncUploads_.erase(pendingAsyncUploads_.begin() +
-                                           static_cast<std::ptrdiff_t>(i));
-            } else {
-                ++i;
-            }
-        }
-        // Batches of a dropped mesh go with it (syncToGpu reads the mesh of every batch).
-        for (usize i = 0u; i < massiveBatches_.size();) {
-            MassiveBatch& batch = massiveBatches_[i];
-            if (batch.desc.mesh.index < cp.meshCount) {
-                ++i;
-                continue;
-            }
-            if (batch.compactInstancesBuf.valid()) {
-                device_.retireBuffer(batch.compactInstancesBuf);
-            }
-            massiveTotalInstances_ -= batch.instanceCount;
-            massiveBatches_.erase(massiveBatches_.begin() + static_cast<std::ptrdiff_t>(i));
-        }
-        for (usize i = cp.meshCount; i < meshes_.size(); ++i) {
-            retireUploadedMesh(meshes_[i]);
-        }
-        retireMeshSlots(cp.meshCount);
-        meshes_.resize(cp.meshCount);
+        meshes_.resize(cp.meshCount); // free slots only, their generations keep counting
+        std::erase_if(freeMeshSlots_, [&](u32 slot) { return slot >= cp.meshCount; });
         ++meshesVersion_;
         clusterTasksDirty_ = true;
     }
+    std::vector<u32> droppedMaterials; // newest first, as the meshes
+    for (u32 i = 0u; i < static_cast<u32>(materials_.size()); ++i) {
+        if (materialSequence_[i] != 0ull &&
+            (i >= cp.materialCount || createdAfter(materialSequence_[i]))) {
+            droppedMaterials.push_back(i);
+        }
+    }
+    std::sort(droppedMaterials.begin(), droppedMaterials.end(),
+              [&](u32 a, u32 b) { return materialSequence_[a] > materialSequence_[b]; });
+    for (const u32 i : droppedMaterials) {
+        freeMaterialSlot(i);
+    }
     if (cp.materialCount < materials_.size()) {
         materials_.resize(cp.materialCount);
+        materialSequence_.resize(cp.materialCount);
+        std::erase_if(freeMaterialSlots_, [&](u32 slot) { return slot >= cp.materialCount; });
         ++materialsVersion_;
     }
 }
@@ -1392,7 +1577,7 @@ const cyprisme::CyprismeAsset* GpuScene::meshAssetSnapshot(MeshHandle handle) co
     if (!isMeshAlive(handle)) {
         return nullptr;
     }
-    return &meshes_[handle.index].assetCopy;
+    return meshes_[handle.index].asset();
 }
 
 const GpuMeshHeader* GpuScene::meshHeader(MeshHandle handle) const noexcept {

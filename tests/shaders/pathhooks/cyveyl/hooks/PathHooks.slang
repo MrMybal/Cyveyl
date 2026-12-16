@@ -40,6 +40,7 @@ public struct PathVertex {
     public float3 diffuseAlbedo;
     public float3 specularAlbedo;
     public float3 throughput;
+    public float3 radiance;
     public uint materialIndex;
     public uint hostMaterialId;
     public uint bounce;
@@ -64,6 +65,10 @@ struct PathHookTestData {
     uint badContextBits;   // pad0: which context check failed
     uint badVertexBits;    // pad1: which vertex check failed
     uint pad2;
+    uint maxVertexRadiance; // float bits of the largest PathVertex::radiance component (>= 0)
+    uint maxPathRadiance;   // float bits of the largest pathHookEndPath radiance component
+    uint badRadiance;       // PathVertex::radiance negative or not finite
+    uint pad3;
 };
 
 void markCall(PathHookContext ctx, PathHookTestData* d) {
@@ -92,6 +97,12 @@ void checkVertex(PathVertex v, PathHookTestData* d) {
         InterlockedOr(d->badVertexBits, bad);
     }
     InterlockedMax(d->maxBounce, v.bounce);
+    // The radiance gathered up to a vertex is part of what the path ends with: never more.
+    if (any(isnan(v.radiance)) || any(isinf(v.radiance)) || any(v.radiance < float3(0.0))) {
+        InterlockedAdd(d->badRadiance, 1u);
+    } else {
+        InterlockedMax(d->maxVertexRadiance, asuint(max(v.radiance.x, max(v.radiance.y, v.radiance.z))));
+    }
 }
 
 public void pathHookResolveMaterial(PathHookContext ctx, uint hostMaterialId, float2 uv,
@@ -163,4 +174,8 @@ public void pathHookEndPath(PathHookContext ctx, float3 pathRadiance, uint recor
     PathHookTestData* d = (PathHookTestData*)ctx.hostData;
     InterlockedAdd(d->endPathCalls, 1u);
     InterlockedAdd(d->recordedVertices, recordedVertices);
+    const float pathMax = max(pathRadiance.x, max(pathRadiance.y, pathRadiance.z));
+    if (pathMax >= 0.0 && !isinf(pathMax)) {
+        InterlockedMax(d->maxPathRadiance, asuint(pathMax));
+    }
 }

@@ -554,6 +554,56 @@ int main() {
         cullScene.clear();
     }
 
+    // ---- PART 5: the camera-relative instance table of a large scene, computed by ranges on the
+    // host's executor (from 4096 instances) or on the calling thread: same bytes, same bounds.
+    {
+        constexpr u32 kGrid = 80u; // 6400 instances: four ranges of 2048 at least
+        scene::Camera cam;
+        cam.setPerspective(1.0471976f, kW, kH, 10.0f);
+        cam.lookAt({-900.0, 40.0, 300.0}, {0.0, 0.0, 0.0});
+        auto buildScene = [&](scene::GpuScene& sc) {
+            auto mesh = sc.uploadAsset(smallBoxAsset, "TableBox").takeValue();
+            const u32 mat = sc.addMaterial(scene::MaterialBuilder{}.baseColor(0.5f, 0.5f, 0.5f).build());
+            for (u32 i = 0u; i < kGrid * kGrid; ++i) {
+                const double x = static_cast<double>(i % kGrid) * 120.0 - 4800.0;
+                const double y = static_cast<double>(i / kGrid) * 120.0 - 4800.0;
+                const f32 angle = static_cast<f32>(i % 17u) * 0.37f;
+                const f32 scale = 0.5f + static_cast<f32>(i % 5u) * 0.25f;
+                (void)sc.addInstance({mesh, {x, y, static_cast<double>(i % 7u) * 30.0},
+                                      cyskalyr::Quat::fromAxisAngle({0.0f, 0.0f, 1.0f}, angle),
+                                      {scale, scale, scale}, mat});
+            }
+        };
+        auto tableBytes = [&](const scene::GpuScene& sc) {
+            const u64 bytes = static_cast<u64>(sc.instanceCount()) * sizeof(scene::GpuInstanceData);
+            const auto* p = static_cast<const u8*>(device->bufferInfo(sc.instancesBuffer()).value().mappedData);
+            return std::vector<u8>(p, p + bytes);
+        };
+        scene::GpuScene serialScene(*device);
+        scene::GpuScene hostScene(*device);
+        buildScene(serialScene);
+        buildScene(hostScene);
+        CYVEYL_CHECK(serialScene.syncToGpu(cam).isOk());
+        HostRecorder tableRecorder;
+        graph::setRecordingExecutor(&tableRecorder);
+        CYVEYL_CHECK(hostScene.syncToGpu(cam).isOk());
+        graph::setRecordingExecutor(nullptr);
+        const bool sameTable = tableBytes(serialScene) == tableBytes(hostScene);
+        const cyskalyr::Aabb& a = serialScene.instanceBoundsCameraRelative();
+        const cyskalyr::Aabb& b = hostScene.instanceBoundsCameraRelative();
+        const bool sameBounds = a.lower.x == b.lower.x && a.lower.y == b.lower.y && a.lower.z == b.lower.z &&
+                                a.upper.x == b.upper.x && a.upper.y == b.upper.y && a.upper.z == b.upper.z;
+        std::printf("[V07] PART 5 InstanceTable: instances=%u executorCalls=%u sameTable=%d "
+                    "sameBounds=%d\n", hostScene.instanceCount(), tableRecorder.calls(),
+                    sameTable ? 1 : 0, sameBounds ? 1 : 0);
+        CYVEYL_CHECK(tableRecorder.calls() == 1u);
+        CYVEYL_CHECK(sameTable);
+        CYVEYL_CHECK(sameBounds);
+        CYVEYL_CHECK(device->waitIdle().isOk());
+        serialScene.clear();
+        hostScene.clear();
+    }
+
     device->destroyTexture(targetTex);
     renderer.shutdown();
     texMgr.shutdown();

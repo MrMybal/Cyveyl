@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -157,22 +158,40 @@ double meanLuminance(const std::vector<float>& img) {
     return sum / static_cast<double>(img.size() / 3u);
 }
 
-// Debug aid: CYVEYL_RESTIR_PT_DUMP=<dir> writes the linear images as PFM files.
+std::string envString(const char* name) {
+#ifdef _MSC_VER
+    char* buf = nullptr;
+    size_t len = 0u;
+    std::string value;
+    if (_dupenv_s(&buf, &len, name) == 0 && buf != nullptr) {
+        value = buf;
+    }
+    std::free(buf);
+    return value;
+#else
+    const char* v = std::getenv(name);
+    return v != nullptr ? std::string(v) : std::string();
+#endif
+}
+
+// Debug aid: CYVEYL_RESTIR_PT_DUMP=<dir> writes the linear images as PFM files. Read through
+// _dupenv_s and std::ofstream: clang-cl refuses std::getenv and std::fopen under /W4 /WX.
 void dumpImage(const char* name, const std::vector<float>& img, cyveyl::u32 w, cyveyl::u32 h) {
-    const char* dir = std::getenv("CYVEYL_RESTIR_PT_DUMP");
-    if (dir == nullptr || img.empty()) {
+    const std::string dir = envString("CYVEYL_RESTIR_PT_DUMP");
+    if (dir.empty() || img.empty()) {
         return;
     }
     const std::filesystem::path path = std::filesystem::path(dir) / (std::string(name) + ".pfm");
-    std::FILE* f = std::fopen(path.string().c_str(), "wb");
-    if (f == nullptr) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f.is_open()) {
         return;
     }
-    std::fprintf(f, "PF\n%u %u\n-1.0\n", w, h);
+    const std::string header = "PF\n" + std::to_string(w) + " " + std::to_string(h) + "\n-1.0\n";
+    f.write(header.data(), static_cast<std::streamsize>(header.size()));
     for (cyveyl::u32 y = h; y-- > 0u;) { // PFM rows are bottom-to-top
-        std::fwrite(&img[static_cast<size_t>(y) * w * 3u], sizeof(float), static_cast<size_t>(w) * 3u, f);
+        f.write(reinterpret_cast<const char*>(&img[static_cast<size_t>(y) * w * 3u]),
+                static_cast<std::streamsize>(static_cast<size_t>(w) * 3u * sizeof(float)));
     }
-    std::fclose(f);
 }
 
 bool allFinite(const std::vector<float>& img) {

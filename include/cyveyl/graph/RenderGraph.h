@@ -26,8 +26,9 @@ public:
 };
 
 // One executor for the process; nullptr (the default) uses the library's own recording pool,
-// created on first use. Set it while no frame is being rendered; it must outlive every frame that
-// uses it. Recording on the executor or on the pool gives the same commands.
+// created on first use, or, in a build with CYVEYL_LIBRARY_THREADS OFF, the calling thread. Set it
+// while no frame is being rendered; it must outlive every frame that uses it. Recording on the
+// executor, on the pool or on the calling thread gives the same commands.
 void setRecordingExecutor(IRecordingExecutor* executor) noexcept;
 [[nodiscard]] IRecordingExecutor* recordingExecutor() noexcept;
 

@@ -61,7 +61,9 @@ public:
     // Who decodes streamed pages in the background. With an executor (a host engine gives the
     // background threads of its pool), the manager creates no thread: each mesh's
     // cyprisme::AsyncPageLoader hands its work to `executor`. Null (the default): each loader
-    // decodes on one thread of its own. Meshes already registered move to the new choice; their
+    // decodes on one thread of its own, or, in a build with CYVEYL_LIBRARY_THREADS OFF, the
+    // updates decode the pages they ask for on the calling thread. Meshes already registered move
+    // to the new choice; their
     // pending pages are kept. The executor must outlive the manager (or the next call).
     void setPageExecutor(cyprisme::IPageExecutor* executor);
     [[nodiscard]] cyprisme::IPageExecutor* pageExecutor() const noexcept { return pageExecutor_; }
@@ -83,7 +85,7 @@ public:
 
     // Ends the streaming of `mesh`: stops its page decoding and releases its GPU buffers (GPU-safe).
     // The mesh keeps the pages it has. Call it before the mesh leaves the scene
-    // (GpuScene::rollbackTo / clear); unknown handles are ignored.
+    // (GpuScene::removeMesh / rollbackTo / clear); unknown handles are ignored.
     void unregisterStreamedMesh(MeshHandle mesh);
 
     // Frame streaming update with synchronous page I/O (CPU PageStreamer + DAG cut). Pages come from
@@ -187,6 +189,7 @@ private:
     void removeEntryOfMeshIndex(u32 meshIndex);
 
     void startPageDecoding(StreamedEntry& entry);
+    void decodePagesHere(StreamedEntry& entry); // CYVEYL_LIBRARY_THREADS OFF, no executor
 
     rhi::Device* device_ = nullptr;
     cyprisme::IPageExecutor* pageExecutor_ = nullptr;

@@ -609,6 +609,31 @@ int main() {
                     static_cast<int>(device->pipelineCacheLoadedFromDisk()),
                     static_cast<unsigned long long>(diskCacheFileSize), coldInitMs, warmInitMs);
 
+        // The cache is written beside the file, then renamed over it: when the write cannot be
+        // finished the previous cache stays whole (a cut file is refused at the next start, and
+        // every pipeline compiled again), and no temporary file is left behind.
+        {
+            const std::filesystem::path tmpPath = cachePath.string() + ".tmp";
+            auto readAll = [](const std::filesystem::path& p) {
+                std::ifstream f(p, std::ios::binary);
+                return std::vector<char>((std::istreambuf_iterator<char>(f)),
+                                         std::istreambuf_iterator<char>());
+            };
+            CYVEYL_CHECK(!std::filesystem::exists(tmpPath));
+            const std::vector<char> before = readAll(cachePath);
+            std::error_code ec;
+            std::filesystem::create_directory(tmpPath, ec); // the temporary file cannot be opened
+            CYVEYL_CHECK(!ec);
+            CYVEYL_CHECK(!device->savePipelineCache(cachePath.string()).isOk());
+            CYVEYL_CHECK(readAll(cachePath) == before);
+            std::filesystem::remove(tmpPath, ec);
+            CYVEYL_CHECK(device->savePipelineCache(cachePath.string()).isOk());
+            CYVEYL_CHECK(!std::filesystem::exists(tmpPath));
+            CYVEYL_CHECK(std::filesystem::file_size(cachePath, ec) > 32ull);
+            std::printf("[V04] PipelineCache save: refused write keeps the previous %zu bytes, "
+                        "no temporary file left\n", before.size());
+        }
+
         // Simulate VK_ERROR_DEVICE_LOST and verify clean detection, callback, error propagation & shutdown
         CYVEYL_CHECK(!device->isDeviceLost());
         device->simulateDeviceLostForTesting("SimulatedGpuTdrTimeout");

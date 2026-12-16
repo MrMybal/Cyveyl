@@ -1,10 +1,15 @@
 #include "cyveyl/Cyveyl.h"
 
+#include "../src/rhi/vulkan/AdrenoSpirv.h" // private: the rewrites are tested without a GPU
+
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -106,6 +111,333 @@ void testSpirvReflectionContract() {
             CYVEYL_CHECK(r.entryPoints[0].name == "csMain");
         }
     }
+}
+
+// The rewrites that spare the Adreno compiler what it cannot take (AdrenoSpirv.h).
+void testSpirvWithoutForwardPointers() {
+    using cyveyl::u32;
+    constexpr u32 kPsb = 5349u; // PhysicalStorageBuffer
+    auto op = [](u32 count, u32 code) { return (count << 16u) | code; };
+    // %2 (a struct) uses the pointer %5 before %5 is declared: Slang's order, with a forward pointer.
+    const std::vector<u32> module = {
+        0x07230203u, 0x00010600u, 0u, 8u, 0u,
+        op(2, 17), 5347u,              // OpCapability PhysicalStorageBufferAddresses
+        op(3, 39), 5u, kPsb,           // OpTypeForwardPointer %5 PhysicalStorageBuffer
+        op(4, 21), 1u, 32u, 0u,        // %1 = OpTypeInt 32 0
+        op(4, 30), 2u, 5u, 1u,         // %2 = OpTypeStruct %5 %1
+        op(4, 32), 3u, 9u, 2u,         // %3 = OpTypePointer PushConstant %2
+        op(4, 30), 4u, 1u, 1u,         // %4 = OpTypeStruct %1 %1
+        op(4, 32), 5u, kPsb, 4u,       // %5 = OpTypePointer PhysicalStorageBuffer %4
+        op(4, 59), 3u, 6u, 9u,         // %6 = OpVariable %3 PushConstant
+        op(5, 54), 0u, 7u, 0u, 0u,     // OpFunction (the global section ends here)
+    };
+    std::vector<u32> rewritten;
+    CYVEYL_CHECK(cyveyl::rhi::vk::spirv::withoutForwardPointers(module, rewritten));
+    CYVEYL_CHECK(rewritten.size() + 3u == module.size());
+    // Declared in this order: every type after what it uses.
+    const std::vector<u32> expected = {
+        0x07230203u, 0x00010600u, 0u, 8u, 0u, op(2, 17), 5347u,
+        op(4, 21), 1u, 32u, 0u, op(4, 30), 4u, 1u, 1u, op(4, 32), 5u, kPsb, 4u,
+        op(4, 30), 2u, 5u, 1u, op(4, 32), 3u, 9u, 2u, op(4, 59), 3u, 6u, 9u, op(5, 54), 0u, 7u, 0u, 0u,
+    };
+    CYVEYL_CHECK(rewritten == expected);
+
+    // A struct that points to itself keeps its forward pointer: the module is left as it is.
+    std::vector<u32> recursive = module;
+    recursive[24] = 5u; // %4 = OpTypeStruct %5 %1
+    std::vector<u32> untouched = {1u};
+    CYVEYL_CHECK(!cyveyl::rhi::vk::spirv::withoutForwardPointers(recursive, untouched));
+    CYVEYL_CHECK(untouched.size() == 1u);
+    // So is a module without forward pointer.
+    CYVEYL_CHECK(!cyveyl::rhi::vk::spirv::withoutForwardPointers(expected, untouched));
+
+    // A shader of the renderer: same instructions, none of them a forward pointer.
+    std::ifstream file(std::filesystem::path(CYVEYL_SHADER_BINARY_DIR) / "ClusterCull.cs.spv", std::ios::binary);
+    std::vector<char> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    CYVEYL_CHECK(bytes.size() > 20u && bytes.size() % 4u == 0u);
+    std::vector<u32> shader(bytes.size() / 4u);
+    std::memcpy(shader.data(), bytes.data(), shader.size() * 4u);
+    CYVEYL_CHECK(cyveyl::rhi::vk::spirv::withoutForwardPointers(shader, rewritten));
+    u32 forwardBefore = 0u;
+    u32 forwardAfter = 0u;
+    for (std::size_t i = 5u; i < shader.size(); i += shader[i] >> 16u) {
+        forwardBefore += (shader[i] & 0xFFFFu) == 39u ? 1u : 0u;
+        if ((shader[i] >> 16u) == 0u) break;
+    }
+    for (std::size_t i = 5u; i < rewritten.size(); i += rewritten[i] >> 16u) {
+        forwardAfter += (rewritten[i] & 0xFFFFu) == 39u ? 1u : 0u;
+        if ((rewritten[i] >> 16u) == 0u) break;
+    }
+    CYVEYL_CHECK(forwardBefore > 0u && forwardAfter == 0u);
+    CYVEYL_CHECK(rewritten.size() + 3u * forwardBefore == shader.size());
+
+    // Then no chain indexes a buffer-address pointer to a struct: each is an explicit address.
+    std::vector<u32> adapted;
+    CYVEYL_CHECK(cyveyl::rhi::vk::spirv::adaptForAdreno(shader, adapted));
+    u32 chainsBefore = 0u;
+    u32 chainsAfter = 0u;
+    u32 toPointer = 0u;
+    for (std::size_t i = 5u; i < shader.size() && (shader[i] >> 16u) != 0u; i += shader[i] >> 16u) {
+        chainsBefore += (shader[i] & 0xFFFFu) == 67u ? 1u : 0u;
+    }
+    for (std::size_t i = 5u; i < adapted.size() && (adapted[i] >> 16u) != 0u; i += adapted[i] >> 16u) {
+        chainsAfter += (adapted[i] & 0xFFFFu) == 67u ? 1u : 0u;
+        toPointer += (adapted[i] & 0xFFFFu) == 120u ? 1u : 0u;
+        CYVEYL_CHECK((adapted[i] & 0xFFFFu) != 39u);
+    }
+    CYVEYL_CHECK(chainsAfter < chainsBefore);
+    CYVEYL_CHECK(toPointer >= chainsBefore - chainsAfter);
+}
+
+// One chain on a buffer-address pointer to a struct, element not constant, member 1.
+void testSpirvExplicitAddresses() {
+    using cyveyl::u32;
+    constexpr u32 kPsb = 5349u;
+    auto op = [](u32 count, u32 code) { return (count << 16u) | code; };
+    const std::vector<u32> module = {
+        0x07230203u, 0x00010600u, 0u, 13u, 0u,
+        op(2, 17), 1u,                 // OpCapability Shader
+        op(2, 17), 5347u,              // OpCapability PhysicalStorageBufferAddresses
+        op(4, 71), 3u, 6u, 8u,         // OpDecorate %3 ArrayStride 8
+        op(4, 21), 1u, 32u, 0u,        // %1 = OpTypeInt 32 0
+        op(4, 30), 2u, 1u, 1u,         // %2 = OpTypeStruct %1 %1
+        op(4, 32), 3u, kPsb, 2u,       // %3 = OpTypePointer PhysicalStorageBuffer %2
+        op(4, 32), 4u, kPsb, 1u,       // %4 = OpTypePointer PhysicalStorageBuffer %1
+        op(2, 19), 5u,                 // %5 = OpTypeVoid
+        op(3, 33), 6u, 5u,             // %6 = OpTypeFunction %5
+        op(4, 43), 1u, 7u, 1u,         // %7 = OpConstant %1 1
+        op(3, 1), 3u, 8u,              // %8 = OpUndef %3 (the base)
+        op(3, 1), 1u, 9u,              // %9 = OpUndef %1 (the element)
+        op(5, 54), 5u, 10u, 0u, 6u,    // OpFunction
+        op(2, 248), 11u,               // OpLabel
+        op(6, 67), 4u, 12u, 8u, 9u, 7u, // %12 = OpPtrAccessChain %4 %8 %9 %7
+        op(1, 253),                    // OpReturn
+        op(1, 56),                     // OpFunctionEnd
+    };
+    std::vector<u32> rewritten;
+    CYVEYL_CHECK(cyveyl::rhi::vk::spirv::withExplicitAddresses(module, rewritten));
+    // Int64 added; in the function: ConvertPtrToU, UConvert, IMul, IAdd, ConvertUToPtr, AccessChain
+    // whose result is still %12.
+    std::vector<u32> ops;
+    bool int64 = false;
+    u32 chainResult = 0u;
+    for (std::size_t i = 5u; i < rewritten.size() && (rewritten[i] >> 16u) != 0u; i += rewritten[i] >> 16u) {
+        const u32 code = rewritten[i] & 0xFFFFu;
+        int64 = int64 || (code == 17u && rewritten[i + 1u] == 11u);
+        if (code == 117u || code == 113u || code == 132u || code == 128u || code == 120u || code == 65u ||
+            code == 67u) {
+            ops.push_back(code);
+        }
+        if (code == 65u) {
+            chainResult = rewritten[i + 2u];
+        }
+    }
+    CYVEYL_CHECK(int64);
+    CYVEYL_CHECK((ops == std::vector<u32>{117u, 113u, 132u, 128u, 120u, 65u}));
+    CYVEYL_CHECK(chainResult == 12u);
+    CYVEYL_CHECK(rewritten[3] > module[3]);
+    // A chain on a pointer to a scalar is left alone.
+    std::vector<u32> scalar = module;
+    scalar[39] = 4u; // %8 = OpUndef %4: the base points to a uint
+    CYVEYL_CHECK(!cyveyl::rhi::vk::spirv::withExplicitAddresses(scalar, rewritten));
+}
+
+void testSpirvSelectedArrayElements() {
+    using cyveyl::u32;
+    constexpr u32 kFunction = 7u;
+    auto op = [](u32 count, u32 code) { return (count << 16u) | code; };
+    const std::vector<u32> module = {
+        0x07230203u, 0x00010600u, 0u, 20u, 0u,
+        op(2, 17), 1u,                         // OpCapability Shader
+        op(4, 15), 5u, 10u, 0x6Du,             // OpEntryPoint GLCompute %10 "m"
+        op(3, 22), 1u, 32u,                    // %1 = OpTypeFloat 32
+        op(4, 21), 2u, 32u, 0u,                // %2 = OpTypeInt 32 0
+        op(4, 43), 2u, 3u, 4u,                 // %3 = OpConstant %2 4
+        op(4, 28), 4u, 1u, 3u,                 // %4 = OpTypeArray %1 %3
+        op(4, 32), 5u, kFunction, 4u,          // %5 = OpTypePointer Function %4
+        op(4, 32), 6u, kFunction, 1u,          // %6 = OpTypePointer Function %1
+        op(2, 19), 9u,                         // %9 = OpTypeVoid
+        op(3, 33), 11u, 9u,                    // %11 = OpTypeFunction %9
+        op(3, 1), 2u, 12u,                     // %12 = OpUndef %2 (a dynamic index)
+        op(5, 54), 9u, 10u, 0u, 11u,           // OpFunction
+        op(2, 248), 13u,                       // OpLabel
+        op(4, 59), 5u, 14u, kFunction,         // %14 = OpVariable %5 Function
+        op(5, 65), 6u, 15u, 14u, 12u,          // %15 = OpAccessChain %6 %14 %12
+        op(4, 61), 1u, 16u, 15u,               // %16 = OpLoad %1 %15
+        op(5, 65), 6u, 17u, 14u, 3u,           // %17 = OpAccessChain %6 %14 %3 (constant: kept)
+        op(4, 61), 1u, 18u, 17u,               // %18 = OpLoad %1 %17
+        op(1, 253),                            // OpReturn
+        op(1, 56),                             // OpFunctionEnd
+    };
+    std::vector<u32> rewritten;
+    CYVEYL_CHECK(cyveyl::rhi::vk::spirv::withSelectedArrayElements(module, rewritten));
+    u32 loads = 0u, equals = 0u, selects = 0u, lastSelect = 0u, bools = 0u, dynamicChains = 0u;
+    std::vector<u32> chainIndexes;
+    for (std::size_t i = 5u; i < rewritten.size() && (rewritten[i] >> 16u) != 0u; i += rewritten[i] >> 16u) {
+        const u32 code = rewritten[i] & 0xFFFFu;
+        if (code == 61u) {
+            ++loads;
+        } else if (code == 170u) {
+            ++equals;
+            CYVEYL_CHECK(rewritten[i + 3u] == 12u);
+        } else if (code == 169u) {
+            ++selects;
+            lastSelect = rewritten[i + 2u];
+        } else if (code == 20u) {
+            ++bools;
+        } else if (code == 65u) {
+            chainIndexes.push_back(rewritten[i + 4u]);
+            dynamicChains += rewritten[i + 4u] == 12u ? 1u : 0u;
+        }
+    }
+    // Four element loads (indexes 0 to 3, the existing %3 reused) and the kept one, three
+    // comparisons and three selects, the last one giving the id of the replaced load.
+    CYVEYL_CHECK(dynamicChains == 0u);
+    CYVEYL_CHECK(chainIndexes.size() == 5u);
+    CYVEYL_CHECK(loads == 5u);
+    CYVEYL_CHECK(equals == 3u);
+    CYVEYL_CHECK(selects == 3u);
+    CYVEYL_CHECK(lastSelect == 16u);
+    CYVEYL_CHECK(bools == 1u);
+    CYVEYL_CHECK(rewritten[3] > module[3]);
+    // A chain used otherwise than by loads, or a module before SPIR-V 1.4, is left alone.
+    std::vector<u32> stored = module;
+    const std::size_t returnAt = stored.size() - 2u;
+    stored.insert(stored.begin() + static_cast<std::ptrdiff_t>(returnAt), {op(3, 62), 15u, 18u});
+    std::vector<u32> unchanged;
+    CYVEYL_CHECK(!cyveyl::rhi::vk::spirv::withSelectedArrayElements(stored, unchanged));
+    std::vector<u32> older = module;
+    older[1] = 0x00010300u;
+    CYVEYL_CHECK(!cyveyl::rhi::vk::spirv::withSelectedArrayElements(older, unchanged));
+}
+
+void testSpirvAccelerationStructuresFirst() {
+    using cyveyl::u32;
+    namespace spirv = cyveyl::rhi::vk::spirv;
+    CYVEYL_CHECK(spirv::accelerationStructuresFirstBinding(4u) == 0u);
+    CYVEYL_CHECK(spirv::accelerationStructuresFirstBinding(0u) == 1u);
+    CYVEYL_CHECK(spirv::accelerationStructuresFirstBinding(3u) == 4u);
+    CYVEYL_CHECK(spirv::accelerationStructuresFirstBinding(7u) == 7u);
+    auto op = [](u32 count, u32 code) { return (count << 16u) | code; };
+    const std::vector<u32> module = {
+        0x07230203u, 0x00010600u, 0u, 20u, 0u,
+        op(2, 17), 1u,                 // OpCapability Shader
+        op(4, 71), 10u, 34u, 0u,       // OpDecorate %10 DescriptorSet 0
+        op(4, 71), 10u, 33u, 4u,       // OpDecorate %10 Binding 4 (acceleration structures)
+        op(4, 71), 11u, 34u, 0u,       // OpDecorate %11 DescriptorSet 0
+        op(4, 71), 11u, 33u, 0u,       // OpDecorate %11 Binding 0 (storage buffers)
+        op(4, 71), 12u, 34u, 1u,       // OpDecorate %12 DescriptorSet 1
+        op(4, 71), 12u, 33u, 0u,       // OpDecorate %12 Binding 0 (another set: left alone)
+        op(4, 71), 13u, 6u, 16u,       // OpDecorate %13 ArrayStride 16
+    };
+    std::vector<u32> rewritten;
+    CYVEYL_CHECK(spirv::withAccelerationStructuresFirst(module, rewritten));
+    CYVEYL_CHECK(rewritten.size() == module.size());
+    CYVEYL_CHECK(rewritten[14] == 0u); // %10: 4 -> 0
+    CYVEYL_CHECK(rewritten[22] == 1u); // %11: 0 -> 1
+    CYVEYL_CHECK(rewritten[30] == 0u); // %12 in set 1: unchanged
+    CYVEYL_CHECK(rewritten[34] == 16u);
+    for (std::size_t i = 0u; i < module.size(); ++i) {
+        if (i != 14u && i != 22u) {
+            CYVEYL_CHECK(rewritten[i] == module[i]);
+        }
+    }
+    // Nothing in set 0 to move: the module is used as it is.
+    std::vector<u32> unchanged;
+    const std::vector<u32> otherSet(module.begin(), module.begin() + 7);
+    CYVEYL_CHECK(!spirv::withAccelerationStructuresFirst(otherSet, unchanged));
+    CYVEYL_CHECK(unchanged.empty());
+}
+
+void testSpirvSharedConstantTables() {
+    using cyveyl::u32;
+    constexpr u32 kFunction = 7u;
+    constexpr u32 kPrivate = 6u;
+    auto op = [](u32 count, u32 code) { return (count << 16u) | code; };
+    const std::vector<u32> module = {
+        0x07230203u, 0x00010600u, 0u, 29u, 0u,
+        op(2, 17), 1u,                         // OpCapability Shader
+        op(4, 15), 5u, 10u, 0x6Du,             // OpEntryPoint GLCompute %10 "m"
+        op(3, 22), 1u, 32u,                    // %1 = OpTypeFloat 32
+        op(4, 21), 2u, 32u, 0u,                // %2 = OpTypeInt 32 0
+        op(4, 43), 2u, 3u, 4u,                 // %3 = OpConstant %2 4
+        op(4, 28), 4u, 1u, 3u,                 // %4 = OpTypeArray %1 %3 (a row)
+        op(4, 32), 5u, kFunction, 4u,          // %5 = OpTypePointer Function %4
+        op(4, 32), 6u, kFunction, 1u,          // %6 = OpTypePointer Function %1
+        op(4, 43), 1u, 7u, 0x3F000000u,        // %7 = OpConstant %1 0.5
+        op(7, 44), 4u, 8u, 7u, 7u, 7u, 7u,     // %8 = OpConstantComposite %4 %7 %7 %7 %7
+        op(2, 19), 9u,                         // %9 = OpTypeVoid
+        op(3, 33), 11u, 9u,                    // %11 = OpTypeFunction %9
+        op(3, 1), 2u, 12u,                     // %12 = OpUndef %2 (a dynamic index)
+        op(4, 28), 20u, 4u, 3u,                // %20 = OpTypeArray %4 %3 (a table)
+        op(4, 32), 21u, kFunction, 20u,        // %21 = OpTypePointer Function %20
+        op(7, 44), 20u, 22u, 8u, 8u, 8u, 8u,   // %22 = OpConstantComposite %20 %8 %8 %8 %8
+        op(5, 54), 9u, 10u, 0u, 11u,           // OpFunction
+        op(2, 248), 13u,                       // OpLabel
+        op(4, 59), 5u, 14u, kFunction,         // %14 = OpVariable %5 Function
+        op(4, 59), 5u, 15u, kFunction,         // %15 = OpVariable %5 Function
+        op(4, 59), 21u, 23u, kFunction,        // %23 = OpVariable %21 Function
+        op(4, 59), 5u, 24u, kFunction,         // %24 = OpVariable %5 Function (a row copy)
+        op(3, 62), 14u, 8u,                    // OpStore %14 %8
+        op(3, 62), 15u, 8u,                    // OpStore %15 %8 (the same constant: one table)
+        op(5, 65), 6u, 16u, 14u, 12u,          // %16 = OpAccessChain %6 %14 %12
+        op(4, 61), 1u, 17u, 16u,               // %17 = OpLoad %1 %16
+        op(5, 65), 6u, 18u, 15u, 12u,          // %18 = OpAccessChain %6 %15 %12
+        op(4, 61), 1u, 19u, 18u,               // %19 = OpLoad %1 %18
+        op(3, 62), 23u, 22u,                   // OpStore %23 %22
+        op(5, 65), 5u, 25u, 23u, 12u,          // %25 = OpAccessChain %5 %23 %12
+        op(4, 61), 4u, 26u, 25u,               // %26 = OpLoad %4 %25
+        op(3, 62), 24u, 26u,                   // OpStore %24 %26
+        op(5, 65), 6u, 27u, 24u, 12u,          // %27 = OpAccessChain %6 %24 %12
+        op(4, 61), 1u, 28u, 27u,               // %28 = OpLoad %1 %27
+        op(1, 253),                            // OpReturn
+        op(1, 56),                             // OpFunctionEnd
+    };
+    std::vector<u32> rewritten;
+    CYVEYL_CHECK(cyveyl::rhi::vk::spirv::withSharedConstantTables(module, rewritten));
+    std::unordered_map<u32, u32> pointerStorage; // pointer type -> storage class
+    std::unordered_map<u32, u32> chainBase, chainType;
+    u32 functionVariables = 0u, privateTables = 0u, stores = 0u, entryWords = 0u;
+    std::vector<u32> tableInitializers;
+    for (std::size_t i = 5u; i < rewritten.size() && (rewritten[i] >> 16u) != 0u; i += rewritten[i] >> 16u) {
+        const u32 code = rewritten[i] & 0xFFFFu;
+        if (code == 32u) {
+            pointerStorage[rewritten[i + 1u]] = rewritten[i + 2u];
+        } else if (code == 59u && rewritten[i + 3u] == kFunction) {
+            ++functionVariables;
+        } else if (code == 59u && rewritten[i + 3u] == kPrivate) {
+            ++privateTables;
+            tableInitializers.push_back(rewritten[i + 4u]);
+        } else if (code == 62u) {
+            ++stores;
+        } else if (code == 65u) {
+            chainBase[rewritten[i + 2u]] = rewritten[i + 3u];
+            chainType[rewritten[i + 2u]] = rewritten[i + 1u];
+        } else if (code == 15u) {
+            entryWords = rewritten[i] >> 16u;
+        }
+    }
+    // Two tables (the row constant %8 and the table constant %22), no Function variable or store
+    // left, every chain typed Private, and the row copy read through the chain it was loaded from.
+    CYVEYL_CHECK(functionVariables == 0u);
+    CYVEYL_CHECK(stores == 0u);
+    CYVEYL_CHECK(privateTables == 2u);
+    CYVEYL_CHECK((tableInitializers == std::vector<u32>{8u, 22u}));
+    CYVEYL_CHECK(chainBase[16u] == chainBase[18u]);
+    CYVEYL_CHECK(chainBase[27u] == 25u);
+    for (const u32 chain : {16u, 18u, 25u, 27u}) {
+        CYVEYL_CHECK(pointerStorage[chainType[chain]] == kPrivate);
+    }
+    CYVEYL_CHECK(entryWords == 4u + 2u); // the two tables join the interface
+    CYVEYL_CHECK(rewritten[3] > module[3]);
+    // A copy stored with something else than a constant is left alone.
+    std::vector<u32> notConstant = module;
+    for (std::size_t i = 5u; i < notConstant.size(); i += notConstant[i] >> 16u) {
+        if ((notConstant[i] & 0xFFFFu) == 62u && (notConstant[i + 2u] == 8u || notConstant[i + 2u] == 22u)) {
+            notConstant[i + 2u] = 12u;
+        }
+    }
+    CYVEYL_CHECK(!cyveyl::rhi::vk::spirv::withSharedConstantTables(notConstant, rewritten));
 }
 
 void testRenderGraphCullingBarriersAndAliasing() {
@@ -530,6 +862,11 @@ void testSchedulerPerf() {
 int main() {
     testCoreVersionTypesAndStatus();
     testSpirvReflectionContract();
+    testSpirvWithoutForwardPointers();
+    testSpirvExplicitAddresses();
+    testSpirvSharedConstantTables();
+    testSpirvAccelerationStructuresFirst();
+    testSpirvSelectedArrayElements();
     testRenderGraphCullingBarriersAndAliasing();
     testRenderGraphCycleDetection();
     rgc::testAliasExecOrder();

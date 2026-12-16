@@ -1,5 +1,7 @@
 #include "rhi/vulkan/VulkanBindlessHeap.h"
 
+#include "rhi/vulkan/AdrenoSpirv.h"
+
 #include <algorithm>
 #include <array>
 
@@ -63,6 +65,15 @@ Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig&
     device_ = device;
     allocCallbacks_ = allocationCallbacks;
     hasAccelerationStructures_ = features.hasAccelerationStructures;
+    auto bindingFor = [&](u32 binding) {
+        return features.accelerationStructuresFirst ? spirv::accelerationStructuresFirstBinding(binding)
+                                                    : binding;
+    };
+    storageBuffersBinding_ = bindingFor(kBindlessStorageBuffersBinding);
+    sampledTexturesBinding_ = bindingFor(kBindlessSampledTexturesBinding);
+    storageTexturesBinding_ = bindingFor(kBindlessStorageTexturesBinding);
+    samplersBinding_ = bindingFor(kBindlessSamplersBinding);
+    accelerationStructuresBinding_ = bindingFor(kBindlessAccelerationStructuresBinding);
 
     u32 maxStorageBuffers = clampCount(requestedConfig.maxStorageBuffers,
                                        limits.maxSetStorageBuffers, limits.maxStageStorageBuffers);
@@ -119,7 +130,7 @@ Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig&
 
     // Binding 0: Storage Buffers
     bindings.push_back(VkDescriptorSetLayoutBinding{
-        kBindlessStorageBuffersBinding,
+        storageBuffersBinding_,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         maxStorageBuffers,
         VK_SHADER_STAGE_ALL,
@@ -130,7 +141,7 @@ Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig&
 
     // Binding 1: Sampled Textures
     bindings.push_back(VkDescriptorSetLayoutBinding{
-        kBindlessSampledTexturesBinding,
+        sampledTexturesBinding_,
         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
         maxSampledTextures,
         VK_SHADER_STAGE_ALL,
@@ -141,7 +152,7 @@ Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig&
 
     // Binding 2: Storage Textures
     bindings.push_back(VkDescriptorSetLayoutBinding{
-        kBindlessStorageTexturesBinding,
+        storageTexturesBinding_,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
         maxStorageTextures,
         VK_SHADER_STAGE_ALL,
@@ -152,7 +163,7 @@ Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig&
 
     // Binding 3: Samplers (UPDATE_AFTER_BIND for samplers is gated by the sampled-image feature)
     bindings.push_back(VkDescriptorSetLayoutBinding{
-        kBindlessSamplersBinding,
+        samplersBinding_,
         VK_DESCRIPTOR_TYPE_SAMPLER,
         maxSamplers,
         VK_SHADER_STAGE_ALL,
@@ -165,7 +176,7 @@ Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig&
     // UPDATE_AFTER_BIND only when descriptorBindingAccelerationStructureUpdateAfterBind is enabled)
     if (hasAccelerationStructures_ && maxAccelStructs > 0u) {
         bindings.push_back(VkDescriptorSetLayoutBinding{
-            kBindlessAccelerationStructuresBinding,
+            accelerationStructuresBinding_,
             VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
             maxAccelStructs,
             VK_SHADER_STAGE_ALL,
@@ -277,6 +288,8 @@ void VulkanBindlessHeap::shutdown() {
     fallbackStorageView_ = VK_NULL_HANDLE;
     fallbackSampler_ = VK_NULL_HANDLE;
     fallbackAccelerationStructure_ = VK_NULL_HANDLE;
+    mirrorSlotZero_ = false;
+    slotZeroSource_ = kInvalidBindlessIndex;
     device_ = VK_NULL_HANDLE;
 }
 
@@ -312,6 +325,21 @@ void VulkanBindlessHeap::setFallbackDescriptors(VkBuffer storageBuffer,
     fallbackStorageView_ = storageView;
     fallbackSampler_ = sampler;
     fallbackAccelerationStructure_ = accelerationStructure;
+    if (mirrorSlotZero_ && slotZeroSource_ == kInvalidBindlessIndex) {
+        writeFallbackLocked(BindlessSlotKind::AccelerationStructure, 0u);
+    }
+}
+
+void VulkanBindlessHeap::mirrorAccelerationStructuresInSlotZero() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!hasAccelerationStructures_ || mirrorSlotZero_ || accelerationStructureSlots_.allocated() != 0u) {
+        return;
+    }
+    if (accelerationStructureSlots_.allocate() != 0u) {
+        return; // nothing was allocated: the first slot handed out is 0
+    }
+    mirrorSlotZero_ = true;
+    writeFallbackLocked(BindlessSlotKind::AccelerationStructure, 0u);
 }
 
 void VulkanBindlessHeap::writeStorageBufferLocked(u32 index, VkBuffer buffer, VkDeviceSize offset,
@@ -323,7 +351,7 @@ void VulkanBindlessHeap::writeStorageBufferLocked(u32 index, VkBuffer buffer, Vk
 
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = descriptorSet_;
-    write.dstBinding = kBindlessStorageBuffersBinding;
+    write.dstBinding = storageBuffersBinding_;
     write.dstArrayElement = index;
     write.descriptorCount = 1u;
     write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -356,7 +384,7 @@ void VulkanBindlessHeap::writeSamplerLocked(u32 index, VkSampler sampler) {
 
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.dstSet = descriptorSet_;
-    write.dstBinding = kBindlessSamplersBinding;
+    write.dstBinding = samplersBinding_;
     write.dstArrayElement = index;
     write.descriptorCount = 1u;
     write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
@@ -374,7 +402,7 @@ void VulkanBindlessHeap::writeAccelerationStructureLocked(u32 index,
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.pNext = &asInfo;
     write.dstSet = descriptorSet_;
-    write.dstBinding = kBindlessAccelerationStructuresBinding;
+    write.dstBinding = accelerationStructuresBinding_;
     write.dstArrayElement = index;
     write.descriptorCount = 1u;
     write.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
@@ -393,13 +421,13 @@ void VulkanBindlessHeap::writeFallbackLocked(BindlessSlotKind kind, u32 index) {
         break;
     case BindlessSlotKind::SampledTexture:
         if (fallbackSampledView_ != VK_NULL_HANDLE) {
-            writeImageLocked(kBindlessSampledTexturesBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            writeImageLocked(sampledTexturesBinding_, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                              index, fallbackSampledView_, fallbackSampledLayout_);
         }
         break;
     case BindlessSlotKind::StorageTexture:
         if (fallbackStorageView_ != VK_NULL_HANDLE) {
-            writeImageLocked(kBindlessStorageTexturesBinding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            writeImageLocked(storageTexturesBinding_, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                              index, fallbackStorageView_, VK_IMAGE_LAYOUT_GENERAL);
         }
         break;
@@ -433,7 +461,7 @@ u32 VulkanBindlessHeap::registerSampledTexture(VkImageView imageView, VkImageLay
     if (index == kInvalidBindlessIndex) {
         return kInvalidBindlessIndex;
     }
-    writeImageLocked(kBindlessSampledTexturesBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, index,
+    writeImageLocked(sampledTexturesBinding_, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, index,
                      imageView, layout);
     return index;
 }
@@ -444,7 +472,7 @@ u32 VulkanBindlessHeap::registerStorageTexture(VkImageView imageView) {
     if (index == kInvalidBindlessIndex) {
         return kInvalidBindlessIndex;
     }
-    writeImageLocked(kBindlessStorageTexturesBinding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, index,
+    writeImageLocked(storageTexturesBinding_, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, index,
                      imageView, VK_IMAGE_LAYOUT_GENERAL);
     return index;
 }
@@ -469,6 +497,10 @@ u32 VulkanBindlessHeap::registerAccelerationStructure(VkAccelerationStructureKHR
         return kInvalidBindlessIndex;
     }
     writeAccelerationStructureLocked(index, tlas);
+    if (mirrorSlotZero_) {
+        writeAccelerationStructureLocked(0u, tlas);
+        slotZeroSource_ = index;
+    }
     return index;
 }
 
@@ -488,7 +520,7 @@ void VulkanBindlessHeap::writeSampledTexture(u32 index, VkImageView imageView,
     if (index == kInvalidBindlessIndex || index >= sampledTextureSlots_.capacity()) {
         return;
     }
-    writeImageLocked(kBindlessSampledTexturesBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, index,
+    writeImageLocked(sampledTexturesBinding_, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, index,
                      imageView, layout);
 }
 
@@ -517,6 +549,15 @@ void VulkanBindlessHeap::releaseSlot(BindlessSlotKind kind, u32 index) {
     }
     if (alloc == nullptr || index >= alloc->capacity()) {
         return;
+    }
+    if (kind == BindlessSlotKind::AccelerationStructure && mirrorSlotZero_) {
+        if (index == 0u) {
+            return; // the reserved slot is never released
+        }
+        if (index == slotZeroSource_) {
+            writeFallbackLocked(kind, 0u);
+            slotZeroSource_ = kInvalidBindlessIndex;
+        }
     }
     writeFallbackLocked(kind, index);
     alloc->free(index);

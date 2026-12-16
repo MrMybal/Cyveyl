@@ -259,6 +259,15 @@ struct StagingRingStats {
     u64 deferredDestroysPending = 0ull;
 };
 
+// Device::memoryStats(): GPU memory the device holds through its allocator, every heap together
+// (buffers, images, acceleration structures, staging, transient blocks).
+struct DeviceMemoryStats {
+    u64 allocationCount = 0ull; // live allocations
+    u64 allocationBytes = 0ull; // bytes of those allocations
+    u64 blockCount = 0ull;      // driver memory objects behind them
+    u64 blockBytes = 0ull;      // bytes of those memory objects (allocations plus free space)
+};
+
 struct TextureMipUpload {
     u32 mipLevel = 0u;
     u32 arrayLayer = 0u;
@@ -396,6 +405,12 @@ public:
     [[nodiscard]] virtual Status writeSampledTextureSlot(u32 slot, TextureHandle texture) = 0;
     virtual void releaseSampledTextureSlot(u32 slot) = 0;
     [[nodiscard]] virtual StagingRingStats stagingRingStats() const noexcept = 0;
+    // What the allocator holds now. An object retired (retireBuffer...) still counts until the
+    // frames that used it completed and collectGarbage() released it. A Device that does not
+    // count returns zeros.
+    [[nodiscard]] virtual DeviceMemoryStats memoryStats() const noexcept {
+        return {};
+    }
 
     // Disk-backed pipeline cache serialization (instant startup across runs)
     [[nodiscard]] virtual Status savePipelineCache(std::string_view filePath) const = 0;

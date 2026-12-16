@@ -13,7 +13,12 @@ CYVEYL_TRACE_VALUE_DEFINE(kTraceGraphPasses, "Cyveyl.RenderGraph.passes", "passe
 #include <mutex>
 #include <queue>
 #include <set>
+#if !defined(CYVEYL_LIBRARY_THREADS)
+#define CYVEYL_LIBRARY_THREADS 1
+#endif
+#if CYVEYL_LIBRARY_THREADS
 #include <thread>
+#endif
 #include <unordered_map>
 #include <unordered_set>
 
@@ -232,6 +237,7 @@ template <typename Tag>
 // (standalone use; created on first use only). Intentionally leaked so no thread is joined during
 // static destruction. With setRecordingExecutor() the library never creates it.
 // ---------------------------------------------------------------------------------------------
+#if CYVEYL_LIBRARY_THREADS // OFF: no pool; without the host's executor, the calling thread records
 class RecordingWorkerPool {
 public:
     static RecordingWorkerPool& instance() {
@@ -336,6 +342,7 @@ private:
     std::deque<std::shared_ptr<Job>> queue_;
     std::vector<std::thread> threads_;
 };
+#endif
 
 // Runs fn(i) for every i in [0, count) on the host's executor and returns when all returned. The
 // first exception thrown by fn is rethrown here, on the calling thread.
@@ -2328,7 +2335,11 @@ Result<ExecutionReceipt> RenderGraph::executeMultiQueue(
 
     // Record batches (optionally in parallel on the persistent worker pool)
     std::vector<std::unique_ptr<rhi::CommandList>> recordedCmds(batchCount);
-    const bool runParallel = enableParallelRecording && (batchCount > 1u);
+    IRecordingExecutor* const host = recordingExecutor();
+    // Without the host's executor: the library's pool, or (CYVEYL_LIBRARY_THREADS OFF) the
+    // calling thread.
+    const bool runParallel = enableParallelRecording && (batchCount > 1u) &&
+                             (host != nullptr || CYVEYL_LIBRARY_THREADS != 0);
     if (runParallel) {
         std::vector<Status> recordStatus(batchCount, Status::ok());
         const std::function<void(u32)> job = [&](u32 bIdx) {
@@ -2339,10 +2350,12 @@ Result<ExecutionReceipt> RenderGraph::executeMultiQueue(
                 recordedCmds[bIdx] = r.takeValue();
             }
         };
-        if (IRecordingExecutor* const host = recordingExecutor()) {
+        if (host != nullptr) {
             recordInParallel(*host, batchCount, job); // no thread of the library
         } else {
+#if CYVEYL_LIBRARY_THREADS
             RecordingWorkerPool::instance().parallelFor(batchCount, job);
+#endif
         }
         for (u32 bIdx = 0u; bIdx < batchCount; ++bIdx) {
             if (!recordStatus[bIdx].isOk()) {

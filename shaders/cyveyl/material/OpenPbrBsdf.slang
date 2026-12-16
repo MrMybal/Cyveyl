@@ -886,12 +886,18 @@ public struct FurnaceTestCase {
     public uint pad0;
 };
 
+// The samples of a case are drawn over several dispatches. One dispatch of every sample
+// (a hundred threads of 65 536 samples each) is one submission of about two seconds on an
+// RTX 3090, and Windows resets a card that does not answer for two seconds (TDR): the test lost
+// the device. With samplesPerPass != 0 a dispatch draws that many samples per case, from a
+// stream of its own (passIndex), and adds (sum, count) to outResults, which the host clears
+// first and divides at the end. With samplesPerPass == 0 the dispatch is the one of before.
 struct FurnacePushConstants {
     FurnaceTestCase* cases;
     float4* outResults; // rgb = hemispherical reflectance integral, w = valid sample ratio
     uint caseCount;
-    uint pad0;
-    uint pad1;
+    uint passIndex;
+    uint samplesPerPass;
     uint pad2;
 };
 
@@ -913,9 +919,10 @@ void csFurnaceTest(uint3 tid : SV_DispatchThreadID) {
     float3 B = float3(0.0, 1.0, 0.0);
     float3 wo = float3(sqrt(max(0.0, 1.0 - NdotV * NdotV)), 0.0, NdotV);
 
-    uint Nsamp = max(tc.sampleCount, 1024u);
+    bool accumulate = furnacePc.samplesPerPass != 0u;
+    uint Nsamp = accumulate ? furnacePc.samplesPerPass : max(tc.sampleCount, 1024u);
     float3 sum = float3(0.0);
-    RngState rng = RngState(idx * 9781u + 1337u);
+    RngState rng = RngState(idx * 9781u + 1337u + furnacePc.passIndex * 0x9E3779B9u);
 
     if (tc.useVerticalLayer != 0u) {
         VerticalLayer<CoatSlab, OpenPbrSlab> layered;
@@ -943,5 +950,9 @@ void csFurnaceTest(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    furnacePc.outResults[idx] = float4(sum / float(Nsamp), 1.0);
+    if (accumulate) {
+        furnacePc.outResults[idx] += float4(sum, float(Nsamp));
+    } else {
+        furnacePc.outResults[idx] = float4(sum / float(Nsamp), 1.0);
+    }
 }

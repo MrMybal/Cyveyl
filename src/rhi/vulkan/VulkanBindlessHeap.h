@@ -27,6 +27,10 @@ struct BindlessHeapFeatures {
     bool accelerationStructureUpdateAfterBind = false;
     bool updateUnusedWhilePending = false;
     bool hasAccelerationStructures = false;
+    // Number the acceleration-structure binding 0 and the others after it
+    // (spirv::accelerationStructuresFirstBinding), for the Adreno driver; every shader module is
+    // then renumbered the same way (spirv::withAccelerationStructuresFirst).
+    bool accelerationStructuresFirst = false;
 };
 
 // Descriptor count limits that apply to the global set. The device selects the
@@ -89,6 +93,15 @@ public:
     [[nodiscard]] u32 registerSampler(VkSampler sampler);
     [[nodiscard]] u32 registerAccelerationStructure(VkAccelerationStructureKHR tlas);
 
+    // The Adreno driver (Meta Quest 3, Adreno 740, 512.837.9) ignores the index into an
+    // array of acceleration-structure descriptors: every ray query reads element 0, whatever the
+    // index (uniform or not, update-after-bind or not), and the device is lost when element 0 was
+    // never written. It refuses OpConvertUToAccelerationStructureKHR too. With this call, made right
+    // after initialize(), slot 0 is reserved and holds the acceleration structure registered last
+    // (the fallback once that one is released): the scene TLAS reaches every ray query. Only one
+    // TLAS can then be traced at a time, and a frame still in flight traces the newest one.
+    void mirrorAccelerationStructuresInSlotZero();
+
     // Stable sampled slot: allocated and initialized with the fallback descriptor.
     [[nodiscard]] u32 reserveSampledTexture();
     // Rewrites an already allocated sampled slot.
@@ -141,6 +154,14 @@ private:
     VkImageView fallbackStorageView_ = VK_NULL_HANDLE;
     VkSampler fallbackSampler_ = VK_NULL_HANDLE;
     VkAccelerationStructureKHR fallbackAccelerationStructure_ = VK_NULL_HANDLE;
+    // The binding numbers of the set (BindlessHeapFeatures::accelerationStructuresFirst).
+    u32 storageBuffersBinding_ = kBindlessStorageBuffersBinding;
+    u32 sampledTexturesBinding_ = kBindlessSampledTexturesBinding;
+    u32 storageTexturesBinding_ = kBindlessStorageTexturesBinding;
+    u32 samplersBinding_ = kBindlessSamplersBinding;
+    u32 accelerationStructuresBinding_ = kBindlessAccelerationStructuresBinding;
+    bool mirrorSlotZero_ = false;                  // see mirrorAccelerationStructuresInSlotZero()
+    u32 slotZeroSource_ = kInvalidBindlessIndex;   // the slot whose structure slot 0 holds
 
     mutable std::mutex mutex_;
     SlotAllocator storageBufferSlots_;

@@ -11,7 +11,13 @@ import cyveyl.pathtracing.RayQueryCommon;
 #if defined(CYVEYL_PATH_HOOKS)
 import cyveyl.common.FrameData;
 import cyveyl.material.BsdfAdapter;
+#if defined(CYVEYL_PATH_HOOKS_MODULE)
+// The host's hooks module, chosen by name (-DCYVEYL_PATH_HOOKS_MODULE=MyPathHooks) rather than by
+// include order: a host that puts Cyveyl's shader folder first still gets its own module.
+import CYVEYL_PATH_HOOKS_MODULE;
+#else
 import cyveyl.hooks.PathHooks;
+#endif
 #endif
 
 struct PathTraceParams {
@@ -176,6 +182,7 @@ void csOfflinePathTrace(uint3 tid : SV_DispatchThreadID) {
         hv.diffuseAlbedo = hAlb.diffuse;
         hv.specularAlbedo = hAlb.specular;
         hv.throughput = throughput;
+        hv.radiance = radiance; // see PathVertex::radiance
         hv.materialIndex = hit.materialIndex;
         hv.hostMaterialId = hostMat;
         hv.bounce = bounce;

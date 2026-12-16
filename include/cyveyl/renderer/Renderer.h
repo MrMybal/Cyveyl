@@ -19,8 +19,10 @@
 
 #include <array>
 #include <filesystem>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace cyveyl::scene {
@@ -75,6 +77,27 @@ struct FrameGraphStats {
     // ReSTIR DI + GI passes
     bool usedRestirPt = false;
 };
+
+// Ray-traced techniques whose pipelines are created when they are first needed: by the first
+// frame that asks for them (RenderSettings::mode, realtimePathTracer, preferHardwareRtPipeline,
+// enableDdgi), or ahead of time by Renderer::prepareTechniques(). Creating them takes from a few
+// hundred milliseconds to seconds; a game that never asks for one never pays for it.
+enum class RendererTechnique : u32 {
+    None = 0u,
+    Hybrid = 1u << 0u,               // RenderMode::Hybrid
+    OfflinePathTracer = 1u << 1u,    // RenderMode::PathTraceOffline, compute (ray query) tracer
+    HardwareRtPathTracer = 1u << 2u, // RenderMode::PathTraceOffline, VK_KHR_ray_tracing_pipeline
+    RealtimePathTracer = 1u << 3u,   // RenderMode::PathTraceRealtime, ReSTIR DI + GI
+    RestirPt = 1u << 4u,             // RenderMode::PathTraceRealtime, RealtimePathTracer::RestirPt
+    Ddgi = 1u << 5u,                 // RenderSettings::enableDdgi
+    All = (1u << 6u) - 1u,
+};
+[[nodiscard]] constexpr RendererTechnique operator|(RendererTechnique a, RendererTechnique b) noexcept {
+    return static_cast<RendererTechnique>(static_cast<u32>(a) | static_cast<u32>(b));
+}
+[[nodiscard]] constexpr RendererTechnique operator&(RendererTechnique a, RendererTechnique b) noexcept {
+    return static_cast<RendererTechnique>(static_cast<u32>(a) & static_cast<u32>(b));
+}
 
 struct ExtensionStagePriorities {
     std::array<i32, static_cast<usize>(RenderStage::Count)> priorities{};
@@ -147,6 +170,28 @@ public:
     // initialize()/shutdown() cycle) are re-registered (onRegister) against the new device.
     [[nodiscard]] Status initialize(rhi::Device& device, shader::ShaderSystem& shaderSys,
                                     const RendererDesc& desc);
+    // Path tracers built by the host with its own shader hooks module, without touching Cyveyl's
+    // sources: `directory` holds the host's OfflinePathTracer.cs.spv, WavefrontTrace.cs.spv and
+    // HardwareRtPathTrace(Ser).rgen.spv (and their .coopvec variants), compiled from Cyveyl's
+    // sources with CYVEYL_PATH_HOOKS=1 and CYVEYL_PATH_HOOKS_MODULE=<hooksModule> (the name of
+    // the host's module, e.g. "MyPathHooks"; empty when the host overrides
+    // cyveyl.hooks.PathHooks by include order). Every other program still comes from
+    // RendererDesc::precompiledSpvDir. These are loaded from SPIR-V only (no runtime recompile).
+    // Read by the next initialize(); an empty directory (the default) gives Cyveyl's own tracers.
+    // Not a field of RendererDesc, which callers fill positionally.
+    void setPathTracerSpvDir(std::filesystem::path directory, std::string hooksModule = {}) {
+        pathTracerSpvDir_ = std::move(directory);
+        pathTracerHooksModule_ = std::move(hooksModule);
+    }
+    [[nodiscard]] const std::filesystem::path& pathTracerSpvDir() const noexcept {
+        return pathTracerSpvDir_;
+    }
+    // Creates now the pipelines of `techniques` (e.g. during a loading screen) instead of in the
+    // first frame that needs them. Blocks while the driver compiles them. A technique the device
+    // cannot run, or whose pipelines fail, is left out without error (its mode falls back as
+    // before); preparedTechniques() tells which are ready. Every initialize() starts with none.
+    [[nodiscard]] Status prepareTechniques(RendererTechnique techniques);
+    [[nodiscard]] RendererTechnique preparedTechniques() const noexcept;
     // Releases every GPU resource. Registered extensions receive onUnregister() but stay in the
     // registration list (re-registered by the next initialize()); call unregisterExtension() to
     // drop them for good.
@@ -265,6 +310,7 @@ public:
     }
     // True when the path tracers were loaded from their VK_NV_cooperative_vector variant
     // (<name>.coopvec.spv, built with CYVEYL_PATH_HOOKS_COOPVEC; the device enabled the extension).
+    // False until a path tracer is loaded: by the first frame that needs it, or prepareTechniques().
     [[nodiscard]] bool pathTracerCoopVec() const noexcept {
         return pathTracerCoopVec_;
     }
@@ -343,6 +389,19 @@ public:
 
 private:
     struct FrameContext; // per-frame recording state (defined in Renderer.cpp)
+
+    // --- Shaders, pipelines and per-slot parameter buffers -------------------------------------
+    [[nodiscard]] Result<rhi::ShaderHandle> loadStage(
+        std::string key, std::string rel, std::string entry, rhi::ShaderStage stage,
+        std::string spv, std::vector<std::string> capabilities = {},
+        std::vector<std::string> defines = {}, std::vector<std::filesystem::path> includeDirs = {},
+        const std::filesystem::path& spvDir = {}, const std::filesystem::path& sourceRoot = {});
+    [[nodiscard]] Result<rhi::ShaderHandle> loadPathTracerStage(
+        std::string key, std::string rel, std::string entry, rhi::ShaderStage stage,
+        std::string spv, std::vector<std::string> capabilities = {},
+        std::vector<std::string> defines = {});
+    // Pipelines of the ray-traced techniques in `techniques` (RendererTechnique bits) not tried yet.
+    void ensureTechniques(u32 techniques);
 
     // --- Resource management ---------------------------------------------------------------
     [[nodiscard]] Status ensureTaaHistory(Extent2D viewport);
@@ -462,6 +521,8 @@ private:
 
     rhi::Device* device_ = nullptr;
     shader::ShaderSystem* shaderSys_ = nullptr;
+    std::filesystem::path pathTracerSpvDir_; // setPathTracerSpvDir()
+    std::string pathTracerHooksModule_;
     // Recycles RenderGraph transient textures/buffers/memory blocks across frames (GPU-safe)
     std::unique_ptr<graph::TransientResourcePool> transientPool_;
     std::filesystem::path shaderSourceRoot_;
@@ -558,8 +619,14 @@ private:
     rhi::PipelineHandle toneMapPipeline_{};
 
     rhi::SamplerHandle linearSampler_{};
+    u32 techniquesTried_ = 0u; // ensureTechniques(): RendererTechnique bits already attempted
     // Per-frame-slot parameter buffers (safe for up to 3 Frames-in-Flight without CPU/GPU stalls)
     using SlotBuffers = std::array<rhi::BufferHandle, kMaxFramesInFlight>;
+    void destroyRing(SlotBuffers& ring);
+    [[nodiscard]] Status createRingParamBuf(u64 sz, const char* name, SlotBuffers& ring);
+    void disableFeature(const char* feature, const Status& why,
+                        std::initializer_list<rhi::PipelineHandle*> pipelines,
+                        std::initializer_list<SlotBuffers*> rings);
     SlotBuffers resolveParamsBuf_{};
     SlotBuffers ssRefractionParamsBuf_{};
     SlotBuffers wboitParamsBuf_{};
