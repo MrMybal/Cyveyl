@@ -1,5 +1,6 @@
 #include "debug/ApplicationTrace.h"
 #include "cyveyl/Cyveyl.h"
+#include "cyveyl/renderer/BuiltInHooks.h"
 #if defined(CYVEYL_HAS_GLTF) && CYVEYL_HAS_GLTF
 #include "cyveyl/scene/GltfSceneLoader.h"
 #endif
@@ -255,11 +256,14 @@ int main(int argc, char** argv) {
     using namespace cyveyl;
 
     bool headless = false;
+    bool gameUpscale = false;
     u32 maxFrames = 0u;
     std::filesystem::path gltfPath;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--headless") == 0) {
             headless = true;
+        } else if (std::strcmp(argv[i], "--game-upscale") == 0) {
+            gameUpscale = true;
         } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             maxFrames = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
         } else if (std::strcmp(argv[i], "--gltf") == 0 && i + 1 < argc) {
@@ -267,8 +271,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    constexpr u32 kWidth = 960u;
-    constexpr u32 kHeight = 540u;
+    const u32 kWidth = headless && gameUpscale ? 2560u : 960u;
+    const u32 kHeight = headless && gameUpscale ? 1440u : 540u;
 
     SandboxState state{};
     state.settings.mode = renderer::RenderMode::RasterPure;
@@ -319,11 +323,40 @@ int main(int argc, char** argv) {
     shaderSys.addDefaultIncludeDir(std::filesystem::path(CYPRISME_SHADERS_DIR));
     shaderSys.addDefaultIncludeDir(std::filesystem::path(CYPRISME_SHARED_HEADERS_DIR));
 
+    renderer::SpatialTemporalUpscalerHook gameUpscaler;
     renderer::Renderer renderer;
     if (!renderer.initialize(*device, shaderSys, {srcRoot / "shaders", spvRoot, 1024u}).isOk()) {
         std::fprintf(stderr, "[CyveylSandbox] Renderer init failed\n");
         return 1;
     }
+
+    if (gameUpscale) {
+        Status st = gameUpscaler.initialize(*device, shaderSys, srcRoot / "shaders", spvRoot);
+        if (!st.isOk()) {
+            std::fprintf(stderr, "[CyveylSandbox] Game upscaler init failed: %s\n", st.message.c_str());
+            return 1;
+        }
+        std::puts("[CyveylSandbox] --game-upscale: native Cyveyl reconstruction at 75% per axis, offline unchanged");
+    }
+    // Let Cyveyl own the final reconstruction. Its native path handles jitter
+    // and invalidates history on render mode, viewport or hook changes.
+    auto prepareOutput = [&](u32 width, u32 height) {
+        if (!gameUpscale) return;
+        auto& settings = state.settings;
+        const bool active = settings.mode != renderer::RenderMode::PathTraceOffline;
+        renderer.setUpscalerHook(active ? &gameUpscaler : nullptr);
+        settings.renderScale = active ? .75f : 1.f;
+        settings.enableTaa = !active;
+        if (settings.enablePick && active && width && height) {
+            const auto renderPixels = [](u32 n) { return std::max(16u, u32(cyskalyr::roundToInt(n*.75f))); };
+            const auto pick = [&](u32 p, u32 n) {
+                u32 r = renderPixels(n);
+                return std::min(r-1u, u32((u64(p)*2u+1u)*r/(u64(n)*2u)));
+            };
+            settings.pickPixelX = pick(settings.pickPixelX, width);
+            settings.pickPixelY = pick(settings.pickPixelY, height);
+        }
+    };
 
     scene::TextureManager texMgr(*device);
     if (!texMgr.initialize().isOk()) {
@@ -450,10 +483,13 @@ int main(int argc, char** argv) {
         const u32 framesToRun = (maxFrames > 0u) ? maxFrames : 4u;
         for (u32 f = 0u; f < framesToRun; ++f) {
             cyveyl::debug::ApplicationTraceFrame traceFrame(f);
-            state.settings.mode = modes[f % 4u];
+            // Hold the same realtime mode so the second frame can actually
+            // exercise upscaler history. The default smoke test still cycles.
+            state.settings.mode = gameUpscale ? renderer::RenderMode::RasterPure : modes[f % 4u];
             state.settings.enablePick = (f == 0u);
             state.settings.pickPixelX = kWidth / 2u;
             state.settings.pickPixelY = kHeight / 2u;
+            prepareOutput(kWidth, kHeight);
             // Start behind the target (-X) and circle it toward +Y, slightly above.
             const f32 orbitAngle = static_cast<f32>(f) * 0.2f;
             cam.lookAt({state.targetPos.x - cyskalyr::cos(orbitAngle) * state.orbitDist,
@@ -473,7 +509,14 @@ int main(int argc, char** argv) {
                             pk.triangleIndex, pk.materialIndex, pk.linearDepth);
             }
         }
+        if (gameUpscale && gameUpscaler.upscaledFrameCount() != framesToRun) {
+            std::fprintf(stderr, "[CyveylSandbox] Missing committed upscale pass\n");
+            device->destroyTexture(targetTex);
+            return 1;
+        }
         device->destroyTexture(targetTex);
+        renderer.setUpscalerHook(nullptr);
+        gameUpscaler.shutdown();
         renderer.shutdown();
         texMgr.shutdown();
         scene.clear();
@@ -590,6 +633,7 @@ int main(int argc, char** argv) {
         rt.format = swapchain->format();
         rt.initialLayout = rhi::TextureLayout::Undefined;
         rt.finalLayout = rhi::TextureLayout::PresentSrc;
+        prepareOutput(rt.extent.width, rt.extent.height);
         Status renderSt = renderer.renderFrame(scene, cam, rt, state.settings);
         if (renderSt.code == StatusCode::DeviceLost) {
             break;
@@ -647,6 +691,8 @@ int main(int argc, char** argv) {
     DestroyWindow(hwnd);
 #endif
 
+    renderer.setUpscalerHook(nullptr);
+    gameUpscaler.shutdown();
     renderer.shutdown();
     texMgr.shutdown();
     scene.clear();

@@ -6740,6 +6740,13 @@ void Renderer::recordDepthOfFieldAndMotionBlur(FrameContext& fc, Extent2D extent
                 dp.apertureFStop = cfg->dofApertureFStop;
                 dp.focalLengthMm = cfg->dofFocalLengthMm;
                 dp.maxBlurPixels = cfg->dofMaxBlurPixels;
+#if defined(CYVEYL_ENABLE_CYNDOF)
+                if(cfg->cyndofWeights && !(cfg->cyndofWeights & 7u) && dp.focusDistance > .1f*dp.focalLengthMm &&
+                   dp.focalLengthMm>0 && dp.apertureFStop>0 && dp.maxBlurPixels>0 && dp.maxBlurPixels<=24){
+                    dp.pad0=static_cast<u32>(cfg->cyndofWeights);
+                    dp.pad1=static_cast<u32>(cfg->cyndofWeights>>32);
+                }
+#endif
                 (void)device_->uploadBuffer(dofParamsBuf_[frameSlot], &dp, sizeof(dp));
                 ResolvePushConstants push{device_->getBufferDeviceAddress(dofParamsBuf_[frameSlot])};
                 cmd.bindComputePipeline(dofPipeline_);

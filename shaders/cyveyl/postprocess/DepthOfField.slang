@@ -43,6 +43,20 @@ float computeCoCPixels(float linearDepth, float focusDist, float fStop, float fo
     return clamp(cocRadiusPixels, 0.0, maxBlurPx);
 }
 
+#if defined(CYVEYL_ENABLE_CYNDOF)
+float3 ndColor(int2 q) {
+    return gSampledTextures[NonUniformResourceIndex(pc.params[0].hdrInSampledIndex)].Load(int3(q,0)).rgb;
+}
+float ndCoc(int2 q) {
+    DepthOfFieldParams p=pc.params[0];
+    float d=gSampledTextures[NonUniformResourceIndex(p.depthSampledIndex)].Load(int3(q,0)).x;
+    float invZ=max(d,0)/max(p.camera[0].cameraDeltaAndNear.w,.0001);
+    float f=p.focalLengthMm*.1, a=f/(2*p.apertureFStop);
+    return (p.height/2.4)*a*f*(1-p.focusDistance*invZ)/(p.focusDistance-f);
+}
+#include "CyNDOF.slang"
+#endif
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csDepthOfField(uint3 tid : SV_DispatchThreadID) {
@@ -56,6 +70,17 @@ void csDepthOfField(uint3 tid : SV_DispatchThreadID) {
     SamplerState samp = gSamplers[NonUniformResourceIndex(p.linearSamplerIndex)];
     RWTexture2D<float4> outTex = gStorageTextures[NonUniformResourceIndex(p.hdrOutStorageIndex)];
 
+#if defined(CYVEYL_ENABLE_CYNDOF)
+    uint64_t address=uint64_t(p.pad0)|(uint64_t(p.pad1)<<32);
+    if(address!=0){
+        int2 pixel=int2(tid.xy);
+        float radius=min(p.maxBlurPixels,7.0);
+        NdOutput o=ndSpatial(pixel,int2(p.width,p.height)-1,clamp(ndCoc(pixel),-radius,radius),
+            radius,0,0,(float*)address,32,nullptr,0,0,0);
+        outTex[tid.xy]=float4(o.color,1);
+        return;
+    }
+#endif
     GpuCameraData cam = p.camera[0];
     float2 invRes = 1.0 / float2(float(p.width), float(p.height));
     float2 uv = (float2(tid.xy) + 0.5) * invRes;

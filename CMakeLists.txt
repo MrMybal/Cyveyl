@@ -5,6 +5,8 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 include(cmake/CyveylTracing.cmake)
 
+option(CYVEYL_ENABLE_CYNDOF "Enable optional CyNDOF shader in the HDR pass" OFF)
+set(CYNDOF_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../CyNDOF" CACHE PATH "CyNDOF sources")
 option(CYVEYL_BUILD_TESTS "Build Cyveyl contract and headless GPU regression tests" OFF)
 option(CYVEYL_BUILD_EXAMPLES "Build Cyveyl integration examples" OFF)
 option(CYVEYL_BUILD_SANDBOX "Build Cyveyl interactive viewer sandbox" OFF)
@@ -340,6 +342,15 @@ install(DIRECTORY Documentation/
 # Shader Compilation Target (built whenever slangc is available; installed to share/Cyveyl/spv
 # so consumers get the exact precompiled SPIR-V; also used by Tests, Measurements, Examples, Sandbox)
 # ---------------------------------------------------------------------------
+if(CYVEYL_ENABLE_CYNDOF)
+    if(NOT EXISTS "${CYNDOF_DIR}/shaders/CyNDOF.slang")
+        message(FATAL_ERROR "CYNDOF_DIR needs shaders/CyNDOF.slang")
+    endif()
+    target_compile_definitions(CyveylCore PUBLIC CYVEYL_ENABLE_CYNDOF=1)
+    set(_cyveyl_dof_opts DEFINES CYVEYL_ENABLE_CYNDOF=1)
+    set(_cyveyl_dof_include "${CYNDOF_DIR}/shaders")
+    set(_cyveyl_dof_dep "${CYNDOF_DIR}/shaders/CyNDOF.slang")
+endif()
 set(_cyveyl_shader_out_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(_cyveyl_shader_includes
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
@@ -551,7 +562,7 @@ if(CYVEYL_HAS_SLANGC)
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/MotionBlur.slang" ENTRY csMotionBlur STAGE compute OUTPUT "${_spv_motion_blur_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/interop/FlatBuffer.slang" ENTRY csTextureToFlatBuffer STAGE compute OUTPUT "${_spv_flat_to_buffer_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/interop/FlatBuffer.slang" ENTRY csFlatBufferToTexture STAGE compute OUTPUT "${_spv_flat_to_texture_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
-    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/DepthOfField.slang" ENTRY csDepthOfField STAGE compute OUTPUT "${_spv_dof_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/DepthOfField.slang" ENTRY csDepthOfField STAGE compute OUTPUT "${_spv_dof_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} ${_cyveyl_dof_include} DEPENDS ${_common_shader_deps} ${_cyveyl_dof_dep} ${_cyveyl_dof_opts})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/MassiveInstancing.slang" ENTRY csMassiveInstanceCull STAGE compute OUTPUT "${_spv_massive_cull_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VirtualShadowMap.slang" ENTRY csVsmMarkPages STAGE compute OUTPUT "${_spv_vsm_mark_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VirtualShadowMap.slang" ENTRY csVsmAllocatePages STAGE compute OUTPUT "${_spv_vsm_alloc_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})

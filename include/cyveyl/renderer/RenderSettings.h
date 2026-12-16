@@ -140,6 +140,10 @@ struct RenderSettings {
 
     // Cinematic Post-Processing: Depth of Field, Motion Blur & 3D Color Grading LUT (v0.5)
     bool enableDepthOfField = false;
+#if defined(CYVEYL_ENABLE_CYNDOF)
+    // Borrowed device address of the validated 8-32-32-3 FP32 model. Zero keeps native DOF.
+    u64 cyndofWeights = 0;
+#endif
     f32 dofFocusDistance = 400.0f; // centimetres
     f32 dofApertureFStop = 2.8f;
     f32 dofFocalLengthMm = 50.0f;
