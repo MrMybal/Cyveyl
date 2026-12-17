@@ -4,7 +4,7 @@
 
 ## Distribution actuelle
 
-La version **2.4.0** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **40 suites de tests CTest automatisées** (42 avec la bibliothèque neuronale gelée). Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
+La version **2.5.0** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **44 suites de tests CTest automatisées** (46 avec la bibliothèque neuronale gelée). Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
 
 ### Périmètre & notes
 
@@ -13,6 +13,53 @@ La version **2.4.0** est distribuée sous forme de sources avec export CMake com
 - Les toolchains externes `Cyprisme` et `Slang` doivent être installées avant une compilation hors ligne (zéro téléchargement pendant le configure CMake).
 
 Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pour les signalements.
+
+## 2.5.0 — Envoi Cyngine du 13/12/2026 : durée de vie des textures et des maillages, mips à la demande, textures virtuelles
+
+- **Recompiler tous les consommateurs** : `RenderSettings` (`enableVirtualTextureFeedback`),
+  `GpuScene`, `TextureManager` et `Renderer` changent de disposition ; un indice de texture de
+  `GpuMaterial` peut désormais désigner une texture virtuelle (bit de poids fort). Requiert
+  CySokl 0.4.0 et CySkalyr 0.12.1.
+- **Textures** : `TextureManager::createTextureFromMips`, `replaceTextureMips`, `destroyTexture`,
+  `isTextureAlive` ; les emplacements portent une génération et sont réutilisés, un emplacement
+  détruit échantillonne la texture de repli. Les textures non diffusées ne gardent aucun pixel
+  côté CPU.
+- **Mips chargés par l'hôte** (coupé tant qu'inutilisé) : `createTextureTail` crée une texture à
+  partir de ses mips grossiers, `addFinerMips` et `dropFinerMips` changent son mip le plus fin,
+  `isTextureReady`, `targetTopMip`, `pollTextureUploads`. Les envois sont enregistrés dans l'ordre
+  sur la file graphique, jamais attendus dans une image ; les nouveaux mips sont échantillonnés
+  une fois leur envoi terminé. La passe de retour des mips (`enableTextureMipFeedback`) dit à
+  l'hôte quel mip chaque texture demande.
+- **Textures virtuelles éparses** (nouveau `scene/VirtualTextures.h`, coupé tant qu'aucune n'est
+  créée) : l'hôte tient la table des pages et le plan du cache de tuiles (disposition de CyTexyr,
+  sans dépendance) ; Cyveyl tient le cache physique, la queue de mips et les entrées de pages,
+  prend les tuiles (`uploadTiles`) et les entrées (`updatePageEntries`), et donne l'indice de
+  matériau (`materialTextureIndex`). Tous les chemins qui lisent une texture de matériau les
+  échantillonnent : résolution du tampon de visibilité, éclairage hybride, Forward+, stéréo,
+  WBOIT, SSR et réfraction, guides d'image, primaire du wavefront (trilinéaire, avec les dérivées
+  écran), et traceurs, rebonds, DDGI et ReSTIR (tuile résidente la plus fine).
+  `RenderSettings::enableVirtualTextureFeedback` écrit les tuiles que chaque vue demande
+  (`Renderer::readVirtualTextureFeedback`, triées, une image de latence).
+- **Maillages et matériaux** : `GpuScene::removeMesh` et `removeMaterial` à n'importe quelle
+  position, `liveMeshCount`, `liveMaterialCount`, `isMaterialAlive` ; `MeshCpuData` (`Copy`,
+  `HostKeeps`, `None`) : aucune copie CPU quand l'hôte n'en veut pas. `rollbackTo` libère les
+  emplacements abandonnés du plus récent au plus ancien. `Device::memoryStats()` donne les
+  allocations VMA.
+- **Pipelines** : les pipelines d'une technique sont créés à la première image qui en a besoin ;
+  `Renderer::prepareTechniques` les crée à l'avance.
+- **Corrections du moteur** : écriture atomique du cache de pipelines, table d'instances
+  construite sur l'exécuteur de l'hôte, test du four blanc en 16 passes, `PathVertex::radiance`
+  pour les crochets, crochets des traceurs choisis par l'hôte (`CYVEYL_HOST_SHADER_HOOKS_MODULE`,
+  `Renderer::setPathTracerSpvDir`), deux réécritures SPIR-V pour les pilotes Adreno,
+  `CYVEYL_LIBRARY_THREADS` (ON par défaut ; OFF enregistre et décode sur le fil appelant quand
+  l'hôte ne donne pas d'exécuteur), `CYVEYL_CYNGINE_STRICT`.
+- **Shaders** : nouveaux modules `material/VirtualTexture.slang` et
+  `raster/VirtualTextureFeedback.slang`, nouveau SPIR-V `VirtualTextureFeedback.cs.spv`.
+- **Tests** : 4 nouvelles suites (`cyveyl_scene_lifecycle_regression`,
+  `cyveyl_renderer_techniques_regression`, `cyveyl_texture_on_demand_regression`,
+  `cyveyl_virtual_texture_regression`), 44 au total, 46 avec la bibliothèque neuronale, toutes
+  réussies sous Windows avec la validation Vulkan propre. Non passés pour cette version : Linux et
+  lavapipe, Android, Quest 3. Le manuel HTML de `Documentation/` n'a pas été régénéré.
 
 ## 2.4.0 — Corrections de l'audit du 05/12/2026
 

@@ -141,10 +141,7 @@ WboitFsOut fsWboitAccum(WboitVsOut input) {
     // Sample optional albedo texture alpha before OpenPBR evaluation
     float texAlpha = 1.0;
     if (rawMat.albedoTexIndex != 0xFFFFFFFFu && rawMat.samplerIndex != 0xFFFFFFFFu) {
-        texAlpha = gSampledTextures[NonUniformResourceIndex(rawMat.albedoTexIndex)]
-                       .SampleLevel(gSamplers[NonUniformResourceIndex(rawMat.samplerIndex)],
-                                    input.uv, 0.0)
-                       .a;
+        texAlpha = sampleMaterialTexture(rawMat.albedoTexIndex, rawMat.samplerIndex, input.uv, 0.0).a;
         if (!materialAlphaTestPasses(rawMat, input.uv, 0.0)) {
             discard; // shared alpha test (MaterialSampling)
         }
@@ -167,7 +164,8 @@ WboitFsOut fsWboitAccum(WboitVsOut input) {
     }
 
     ResolvedSurfaceMaterial rm =
-        resolveMaterialTexturesForView(shadingRaw, input.uv, N, T, B, 0.0, V);
+        resolveMaterialTexturesForViewGrad(shadingRaw, input.uv, ddx(input.uv), ddy(input.uv), N,
+                                           T, B, 0.0, V);
     GpuMaterial mat = rm.mat;
     N = rm.normal;
     T = rm.tangent;

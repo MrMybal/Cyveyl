@@ -363,6 +363,11 @@ public:
     // Texture Mip-Feedback array (indexed by bindless sampled texture slot; 0xFFFFFFFF = unseen).
     // Pass directly to TextureManager::applyGpuMipFeedback().
     [[nodiscard]] std::vector<u32> readTextureMipFeedback() const;
+    // The virtual texture tiles the latest completed frame wanted
+    // (RenderSettings::enableVirtualTextureFeedback): CyTexyr feedback words (tile, mip, the
+    // feedback slot of VirtualTextureManager), each once, sorted. Empty when no frame with the
+    // pass has completed. Pass them to SvtPageTable::addFeedback() of every virtual texture.
+    [[nodiscard]] std::vector<u32> readVirtualTextureFeedback() const;
 
     // Cyngine: reads an RGBA8/BGRA8 LDR texture into memory as RGBA8, four bytes a pixel, top
     // row first, whatever the order of the texture's channels. Waits for the frames in flight.
@@ -423,7 +428,7 @@ private:
     [[nodiscard]] Status reclaimFrameSlot(u32 slot);
     [[nodiscard]] Status reclaimSlotsForFrame(u32 configuredFif, u32 slot);
     void buildCrossFrameWaits();
-    enum class ReadbackKind : u32 { Vsm, MipFeedback, VisTelemetry };
+    enum class ReadbackKind : u32 { Vsm, MipFeedback, VisTelemetry, VirtualTextureFeedback };
     [[nodiscard]] i32 latestCompletedReadbackSlot(ReadbackKind kind) const noexcept;
     [[nodiscard]] Status processTextureStreaming();
 
@@ -431,6 +436,8 @@ private:
     [[nodiscard]] Status recordPathTraceOffline(FrameContext& fc);
     [[nodiscard]] Status recordVisibility(FrameContext& fc);
     void recordMipFeedback(FrameContext& fc);
+    void recordVirtualTextureFeedback(FrameContext& fc);
+    [[nodiscard]] bool ensureVirtualTextureFeedback();
     void recordDdgi(FrameContext& fc);
     [[nodiscard]] Status recordPathTraceRealtime(FrameContext& fc);
     void recordHybridLighting(FrameContext& fc);
@@ -503,6 +510,7 @@ private:
         bool vsm = false;
         bool mipFeedback = false;
         bool visTelemetry = false;
+        bool virtualTextureFeedback = false;
     };
 
     // Inputs that, when changed, restart the PathTraceOffline progressive accumulation
@@ -654,6 +662,12 @@ private:
     // GPU-local telemetry targets + per-slot host readback copies
     rhi::BufferHandle mipFeedbackOutBuf_{};
     SlotBuffers mipFeedbackReadbackBuf_{};
+    // Virtual texture feedback, created with its first frame.
+    rhi::PipelineHandle vtFeedbackPipeline_{};
+    SlotBuffers vtFeedbackParamsBuf_{};
+    rhi::BufferHandle vtFeedbackOutBuf_{};
+    SlotBuffers vtFeedbackReadbackBuf_{};
+    bool vtFeedbackUnavailable_ = false;
     rhi::BufferHandle vsmStatsBuf_{};
     SlotBuffers vsmStatsReadbackBuf_{};
     std::array<FrameReadbackState, kMaxFramesInFlight> readbackState_{};

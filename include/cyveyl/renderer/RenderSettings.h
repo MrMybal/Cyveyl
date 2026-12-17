@@ -196,6 +196,10 @@ struct RenderSettings {
     f32 ssrThickness = 35.0f;     // centimetres
 
     bool enableTextureMipFeedback = false; // GPU visibility-driven texture mip feedback pass
+    // Virtual texture feedback pass (the tiles the visible surfaces want,
+    // Renderer::readVirtualTextureFeedback). Needs the visibility buffer: raster (visibility),
+    // hybrid and real-time path tracing modes; Forward+ and PathTraceOffline give none.
+    bool enableVirtualTextureFeedback = false;
 
     bool enableHistogramAutoExposure = true; // 256-bin log-luminance trimmed histogram AE (when enableAutoExposure=true)
 

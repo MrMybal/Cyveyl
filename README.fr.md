@@ -9,7 +9,7 @@
     <td width="400" align="center" valign="middle"><strong>Cyveyl</strong></td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de la bibliothèque</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>2.4.0</strong></a><br><strong>Distribution des sources</strong></p>
+      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>2.5.0</strong></a><br><strong>Distribution des sources</strong></p>
       <p><sub>C++20 · Vulkan 1.3+</sub></p>
     </td>
   </tr>
@@ -19,7 +19,7 @@
 
 Un moteur de rendu C++20 modulaire pour les développeurs qui ont besoin d'une vue Vulkan, de rendu hors écran ou d'une couche de rendu pour leur moteur. Cyveyl associe un graphe de rendu déclaratif, la géométrie virtualisée Cyprisme et un modèle de matériau OpenPBR partagé entre cinq modes de rendu.
 
-> **2.4.0 · Distribution des sources**
+> **2.5.0 · Distribution des sources**
 >
 > Compilez les bibliothèques et le sandbox facultatif depuis les sources. Consultez les [notes de version et limites actuelles](VERSION.fr.md) et signalez les problèmes dans le [suivi](https://github.com/MrMybal/Cyveyl/issues).
 

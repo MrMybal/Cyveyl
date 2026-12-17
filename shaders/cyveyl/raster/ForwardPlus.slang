@@ -420,7 +420,8 @@ ForwardShadeState forwardBeginShade(ForwardVsOut input, ForwardPlusParams fp, fl
     }
 
     ResolvedSurfaceMaterial rm =
-        resolveMaterialTexturesForView(rawMat, input.uv, st.N, st.T, st.B, 0.0, st.V);
+        resolveMaterialTexturesForViewGrad(rawMat, input.uv, ddx(input.uv), ddy(input.uv), st.N,
+                                           st.T, st.B, 0.0, st.V);
     st.mat = rm.mat;
     st.N = rm.normal;
     st.T = rm.tangent;

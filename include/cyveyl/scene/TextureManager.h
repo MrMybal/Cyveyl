@@ -88,6 +88,18 @@ struct ProvidedTextureDesc {
     u64 userData = 0ull;
 };
 
+// A texture whose mips the host loads on demand (createTextureTail): it starts with its coarse
+// mips only, the host adds finer ones (addFinerMips) and drops them (dropFinerMips).
+struct HostMipTextureDesc {
+    rhi::Format format = rhi::Format::RGBA8_UNORM;
+    u32 width = 0u;  // mip 0
+    u32 height = 0u;
+    u32 mipLevels = 1u; // the full chain, mip 0 included
+    u32 firstMip = 0u;  // the finest mip given
+    // Mips [firstMip, mipLevels), finest first, each exactly the bytes of its level.
+    std::vector<std::span<const u8>> mips;
+};
+
 struct TextureStreamingStats {
     u32 totalTextures = 0u;
     u32 streamableTextures = 0u;
@@ -158,6 +170,33 @@ public:
     // no longer) a texture of this manager.
     bool destroyTexture(TextureAssetHandle handle);
     [[nodiscard]] bool isTextureAlive(TextureAssetHandle handle) const noexcept;
+
+    // Mips loaded on demand by the host. Cyveyl keeps none of their bytes, never streams these
+    // textures itself (budget, feedback, hysteresis are the host's) and never waits for the GPU:
+    // each call copies its bytes to a staging buffer and records the GPU work, which runs after
+    // the frames already submitted. The texture keeps its bindless index; it samples the device's
+    // fallback (black) until its first mips are on the GPU (isTextureReady), then the mips the
+    // last completed call left. readTextureMipFeedback() (Renderer) gives the mip each slot wants.
+    //
+    // Creates the texture from its coarse mips [desc.firstMip, desc.mipLevels).
+    [[nodiscard]] Result<TextureAssetHandle> createTextureTail(
+        const HostMipTextureDesc& desc, std::string_view debugName = "HostMipTexture");
+    // Adds the mips [firstMip, finest mip held): `mips` holds them, finest first. The GPU keeps
+    // the mips it has (copied on the GPU into the new texture).
+    [[nodiscard]] Status addFinerMips(TextureAssetHandle handle, u32 firstMip,
+                                      std::span<const std::span<const u8>> mips);
+    // Keeps only the mips [keepFromMip, mipLevels); the memory of the others comes back once
+    // the frames that sampled them completed.
+    [[nodiscard]] Status dropFinerMips(TextureAssetHandle handle, u32 keepFromMip);
+    // True when the GPU work of every call on this texture completed and its result is what the
+    // texture samples (checks it first, like pollTextureUploads()).
+    [[nodiscard]] bool isTextureReady(TextureAssetHandle handle);
+    // The finest mip the texture will hold once its calls completed (currentTopMip() is the one
+    // it samples now).
+    [[nodiscard]] u32 targetTopMip(TextureAssetHandle handle) const noexcept;
+    // Makes the textures whose GPU work completed the ones sampled, retires the ones they
+    // replace. processMipFeedbackFrame() calls it; returns how many textures changed.
+    u32 pollTextureUploads();
 
     // Pure CPU KTX2 v2.0 container helpers (zero external dependencies; usable offline & in tests).
     // A texture whose mips the host provides (TextureMipProvider, not owned: it outlives the
@@ -261,7 +300,20 @@ private:
         // The handle of the texture in this place; another one after destroyTexture().
         u32 generation = 1u;
         bool destroyed = false;
+        // createTextureTail(): GPU textures recorded by the host calls, oldest first, each
+        // sampled once its timeline value completed (gpuTexture is the one sampled now).
+        struct HostMipChange {
+            rhi::TextureHandle texture{};
+            u32 topMip = 0u;
+            u64 graphicsTimeline = 0ull;
+        };
+        bool hostMips = false;
+        std::vector<HostMipChange> hostChanges;
     };
+
+    [[nodiscard]] Status recordHostMipChange(ManagedTexture& tex, u32 newTopMip,
+                                             std::span<const std::span<const u8>> newMips);
+    bool pollHostMipChanges(ManagedTexture& tex);
 
     // Puts a texture in a place left by destroyTexture(), or in a new one.
     [[nodiscard]] TextureAssetHandle insertTexture(ManagedTexture&& entry);

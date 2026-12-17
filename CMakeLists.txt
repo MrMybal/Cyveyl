@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Cyveyl VERSION 2.4.0 LANGUAGES C CXX)
+project(Cyveyl VERSION 2.5.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -214,6 +214,8 @@ add_library(CyveylCore STATIC
     src/scene/StreamingManager.cpp
     src/scene/SkeletalRefitPipeline.cpp
     src/scene/TextureManager.cpp
+    src/scene/OrderedUpload.cpp
+    src/scene/VirtualTextures.cpp
     src/renderer/BuiltInHooks.cpp
     src/renderer/VisibilityBufferPipeline.cpp
     src/renderer/Renderer.cpp
@@ -514,6 +516,7 @@ if(CYVEYL_HAS_SLANGC)
     set(_spv_cull_p2_cs "${_cyveyl_shader_out_dir}/ClusterCullPass2.cs.spv")
     set(_spv_ssr_cs "${_cyveyl_shader_out_dir}/HizSsr.cs.spv")
     set(_spv_mipfb_cs "${_cyveyl_shader_out_dir}/MipFeedback.cs.spv")
+    set(_spv_vtfb_cs "${_cyveyl_shader_out_dir}/VirtualTextureFeedback.cs.spv")
     set(_spv_ae_hist_cs "${_cyveyl_shader_out_dir}/AutoExposureHistogram.cs.spv")
     set(_spv_ae_red_cs "${_cyveyl_shader_out_dir}/AutoExposureReduce.cs.spv")
     set(_spv_lightshafts_cs "${_cyveyl_shader_out_dir}/LightShafts.cs.spv")
@@ -535,6 +538,7 @@ if(CYVEYL_HAS_SLANGC)
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/material/SlabInterface.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/material/OpenPbrBsdf.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/material/MaterialSampling.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/material/VirtualTexture.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/material/MaterialEval.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/OpaqueShading.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/ShadowCommon.slang"
@@ -647,6 +651,7 @@ if(CYVEYL_HAS_SLANGC)
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/ClusterCull.slang" ENTRY csClusterCullPass2Retest STAGE compute OUTPUT "${_spv_cull_p2_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/HizSsr.slang" ENTRY csHizSsr STAGE compute OUTPUT "${_spv_ssr_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/scene/MipFeedback.slang" ENTRY csTextureMipFeedback STAGE compute OUTPUT "${_spv_mipfb_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VirtualTextureFeedback.slang" ENTRY csVirtualTextureFeedback STAGE compute OUTPUT "${_spv_vtfb_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/AutoExposure.slang" ENTRY csAutoExposureHistogram STAGE compute OUTPUT "${_spv_ae_hist_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/AutoExposure.slang" ENTRY csAutoExposureReduce STAGE compute OUTPUT "${_spv_ae_red_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/CinematicPostFx.slang" ENTRY csLightShafts STAGE compute OUTPUT "${_spv_lightshafts_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
@@ -757,7 +762,7 @@ if(CYVEYL_HAS_SLANGC)
         "${_spv_fwd_vs}" "${_spv_fwd_fs}" "${_spv_fwd_wave_fs}" "${_spv_fwd_sky_vs}" "${_spv_fwd_sky_fs}"
         "${_spv_fwd_st_tiles_cs}" "${_spv_fwd_st_vs}" "${_spv_fwd_st_fs}" "${_spv_fwd_st_wave_fs}" "${_spv_fwd_st_sky_fs}"
         "${_spv_cull_p1_cs}" "${_spv_cull_p2_cs}"
-        "${_spv_ssr_cs}" "${_spv_mipfb_cs}"
+        "${_spv_ssr_cs}" "${_spv_mipfb_cs}" "${_spv_vtfb_cs}"
         "${_spv_ae_hist_cs}" "${_spv_ae_red_cs}"
         "${_spv_lightshafts_cs}" "${_spv_fxaa_lens_cs}" "${_spv_frame_guides_cs}" "${_spv_copy_texture_cs}"
     )
@@ -957,6 +962,8 @@ if(CYVEYL_BUILD_TESTS)
     cyveyl_add_test(cyveyl_scene_lifecycle_regression tests/SceneLifecycleRegression.cpp Cyprisme::Cook)
     # Ray-traced techniques: pipelines created on first use or by prepareTechniques(), not at init.
     cyveyl_add_test(cyveyl_renderer_techniques_regression tests/RendererTechniquesRegression.cpp Cyprisme::Cook)
+    cyveyl_add_test(cyveyl_texture_on_demand_regression tests/TextureOnDemandRegression.cpp Cyprisme::Cook)
+    cyveyl_add_test(cyveyl_virtual_texture_regression tests/VirtualTextureRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_forward_plus_regression tests/ForwardPlusRegression.cpp Cyprisme::Cook)
     # Stereo light frame, auto-exposure rate, DoF radius, FXAA + aberration, SSR, sky motion
     # vectors, clustered far slice (audit of 2026-12-05)

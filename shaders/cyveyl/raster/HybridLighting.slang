@@ -84,7 +84,8 @@ void csHybridLighting(uint3 tid : SV_DispatchThreadID) {
     }
 
     ResolvedSurfaceMaterial rm =
-        resolveMaterialTexturesForView(rawMat, hit.uv, N, hit.tangent, hit.bitangent, 0.0, V);
+        resolveMaterialTexturesForViewGrad(rawMat, hit.uv, hit.uvDx, hit.uvDy, N, hit.tangent,
+                                           hit.bitangent, 0.0, V);
     GpuMaterial mat = rm.mat;
     N = rm.normal;
     hit.tangent = rm.tangent;

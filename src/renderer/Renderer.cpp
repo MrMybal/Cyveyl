@@ -324,6 +324,33 @@ struct FxaaLensPushGpu {
     u32 pad1 = 0u;
 };
 
+// Mirrors VirtualTextureFeedbackParams (raster/VirtualTextureFeedback.slang).
+struct VirtualTextureFeedbackParamsGpu {
+    u64 cameraAddr = 0ull;
+    u64 meshesAddr = 0ull;
+    u64 instancesAddr = 0ull;
+    u64 visibleClustersAddr = 0ull;
+    u64 materialsAddr = 0ull;
+    u64 outAddr = 0ull;
+    u32 visBufferSampledIndex = 0u;
+    u32 width = 0u;
+    u32 height = 0u;
+    u32 stride = 0u;
+    u32 offsetX = 0u;
+    u32 offsetY = 0u;
+    u32 capacity = 0u;
+    u32 hashSize = 0u;
+};
+static_assert(sizeof(VirtualTextureFeedbackParamsGpu) == 80u);
+// Words a frame of virtual texture feedback keeps (beyond, the next frames give the rest: the
+// sampled pixels rotate) and the size of the set that removes duplicates.
+constexpr u32 kVtFeedbackCapacity = 4096u;
+constexpr u32 kVtFeedbackHashSize = 8192u;
+constexpr u32 kVtFeedbackStride = 4u;
+constexpr u64 kVtFeedbackOutBytes =
+    (1ull + kVtFeedbackCapacity + kVtFeedbackHashSize) * sizeof(u32);
+constexpr u64 kVtFeedbackReadbackBytes = (1ull + kVtFeedbackCapacity) * sizeof(u32);
+
 // Entries of the mip feedback: one per sampled-texture slot of the bindless heap, since a
 // streamable texture takes whichever slot was free when it was created (a fixed 2048 left the
 // textures of the slots above without streaming).
@@ -2424,9 +2451,10 @@ i32 Renderer::latestCompletedReadbackSlot(ReadbackKind kind) const noexcept {
     u64 bestSerial = 0ull;
     for (u32 i = 0u; i < kMaxFramesInFlight; ++i) {
         const FrameReadbackState& r = readbackState_[i];
-        const bool has = (kind == ReadbackKind::Vsm)           ? r.vsm
-                         : (kind == ReadbackKind::MipFeedback) ? r.mipFeedback
-                                                               : r.visTelemetry;
+        const bool has = (kind == ReadbackKind::Vsm)            ? r.vsm
+                         : (kind == ReadbackKind::MipFeedback)  ? r.mipFeedback
+                         : (kind == ReadbackKind::VisTelemetry) ? r.visTelemetry
+                                                                : r.virtualTextureFeedback;
         if (!has || r.frameSerial <= bestSerial) {
             continue;
         }
@@ -2501,6 +2529,24 @@ Status Renderer::processTextureStreaming() {
         return res.status();
     }
     return Status::ok();
+}
+
+std::vector<u32> Renderer::readVirtualTextureFeedback() const {
+    std::vector<u32> out;
+    const i32 slot = latestCompletedReadbackSlot(ReadbackKind::VirtualTextureFeedback);
+    if (slot < 0 || !vtFeedbackReadbackBuf_[static_cast<u32>(slot)].valid()) {
+        return out;
+    }
+    std::vector<u32> raw(1u + kVtFeedbackCapacity, 0u);
+    if (!device_->readBuffer(vtFeedbackReadbackBuf_[static_cast<u32>(slot)], raw.data(),
+                             kVtFeedbackReadbackBytes)
+             .isOk()) {
+        return out;
+    }
+    const u32 count = std::min(raw[0], kVtFeedbackCapacity);
+    out.assign(raw.begin() + 1, raw.begin() + 1 + count);
+    std::sort(out.begin(), out.end()); // the GPU appends in no fixed order
+    return out;
 }
 
 std::vector<u32> Renderer::readTextureMipFeedback() const {
@@ -3000,6 +3046,7 @@ void Renderer::shutdown() {
     for (rhi::PipelineHandle* p :
          {&shadowPipeline_, &gtaoPipeline_, &resolvePipeline_, &ssRefractionPipeline_,
           &wboitAccumPipeline_, &wboitCompositePipeline_, &hizSsrPipeline_, &mipFeedbackPipeline_,
+          &vtFeedbackPipeline_,
           &stereoMultiviewPipeline_, &stereoToneMapPipeline_, &autoExposureHistPipeline_,
           &autoExposureReducePipeline_, &lightShaftsPipeline_, &fxaaLensPipeline_,
           &volumetricInjectPipeline_, &volumetricAccumPipeline_, &volumetricCompositePipeline_,
@@ -3036,14 +3083,15 @@ void Renderer::shutdown() {
           &wfPrimaryParamsBuf_, &wfSortParamsBuf_, &restirDiParamsBuf_, &wfTraceParamsBuf_,
           &restirGiParamsBuf_, &restirPtParamsBuf_, &vsmParamsBuf_, &ddgiParamsBuf_,
           &clusterLightGridBuf_,
-          &clusterLightIndicesBuf_, &mipFeedbackReadbackBuf_, &vsmStatsReadbackBuf_}) {
+          &clusterLightIndicesBuf_, &mipFeedbackReadbackBuf_, &vsmStatsReadbackBuf_,
+          &vtFeedbackParamsBuf_, &vtFeedbackReadbackBuf_}) {
         for (auto& b : *ring) {
             device_->destroyBuffer(b);
             b = {};
         }
     }
     for (rhi::BufferHandle* b :
-         {&mipFeedbackOutBuf_, &vsmStatsBuf_, &autoExposureHistBuf_, &vsmPageRequestsBuf_,
+         {&mipFeedbackOutBuf_, &vtFeedbackOutBuf_, &vsmStatsBuf_, &autoExposureHistBuf_, &vsmPageRequestsBuf_,
           &vsmPageTableBuf_, &vsmActivePagesBuf_, &vsmDrawItemsBuf_, &vsmDrawArgsBuf_,
           &vsmDrawCountBuf_, &ddgiRayBuf_, &exposureBuf_, &taskDrawArgsBuf_, &ptPairingBuf_}) {
         device_->destroyBuffer(*b);
@@ -3068,6 +3116,7 @@ void Renderer::shutdown() {
     }
     frameSerial_ = 0ull;
     lastConsumedMipFeedbackSerial_ = 0ull;
+    vtFeedbackUnavailable_ = false;
     lastSubmittedGraphicsTimeline_ = 0ull;
     lastSubmittedComputeTimeline_ = 0ull;
     crossFrameWaits_.clear();
@@ -3656,6 +3705,7 @@ struct Renderer::FrameContext {
     bool vsmReadback = false;
     bool mipFeedbackReadback = false;
     bool visTelemetryReadback = false;
+    bool vtFeedbackReadback = false;
 };
 #if defined(_MSC_VER)
 #pragma warning(pop)
@@ -4381,6 +4431,7 @@ Status Renderer::recordVisibility(FrameContext& fc) {
         visPipeline_.addPickPass(rg, scene, visOut, fc.vp, s.pickPixelX, s.pickPixelY);
     }
     recordMipFeedback(fc);
+    recordVirtualTextureFeedback(fc);
 
     // Direct Visibility Debug Views (MeshletId, DagLodLevel, NormalCone, DepthLinear)
     if (s.debugView == debug::DebugViewMode::MeshletId ||
@@ -4505,6 +4556,148 @@ void Renderer::recordMipFeedback(FrameContext& fc) {
             cmd.copyBuffer(ctx.buffer(rgMipFb), ctx.buffer(rgReadback), fbBytes);
         });
     fc.mipFeedbackReadback = true;
+}
+
+bool Renderer::ensureVirtualTextureFeedback() {
+    if (vtFeedbackPipeline_.valid()) {
+        return true;
+    }
+    if (vtFeedbackUnavailable_) {
+        return false;
+    }
+    Status s = Status::ok();
+    if (auto cs = loadStage("Cyveyl.VirtualTextureFeedbackCS",
+                            "cyveyl/raster/VirtualTextureFeedback.slang",
+                            "csVirtualTextureFeedback", rhi::ShaderStage::Compute,
+                            "VirtualTextureFeedback.cs.spv")) {
+        if (auto pl = device_->createComputePipeline(
+                {cs.value(), "Cyveyl.Pipeline.VirtualTextureFeedback"})) {
+            vtFeedbackPipeline_ = pl.value();
+        } else {
+            s = pl.status();
+        }
+    } else {
+        s = cs.status();
+    }
+    if (s.isOk()) {
+        s = createRingParamBuf(sizeof(VirtualTextureFeedbackParamsGpu),
+                               "Cyveyl.VirtualTextureFeedbackParams", vtFeedbackParamsBuf_);
+    }
+    if (s.isOk()) {
+        rhi::BufferDesc bd{};
+        bd.size = kVtFeedbackOutBytes;
+        bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
+                   rhi::BufferUsage::TransferDst | rhi::BufferUsage::TransferSrc;
+        bd.memory = rhi::MemoryUsage::GpuOnly;
+        bd.registerBindless = false;
+        bd.debugName = "Cyveyl.VirtualTextureFeedbackOut";
+        if (auto b = device_->createBuffer(bd)) {
+            vtFeedbackOutBuf_ = b.value();
+        } else {
+            s = b.status();
+        }
+    }
+    for (u32 slot = 0u; slot < kMaxFramesInFlight && s.isOk(); ++slot) {
+        rhi::BufferDesc rb{};
+        rb.size = kVtFeedbackReadbackBytes;
+        rb.usage = rhi::BufferUsage::TransferDst;
+        rb.memory = rhi::MemoryUsage::GpuToCpu;
+        rb.registerBindless = false;
+        rb.debugName = "Cyveyl.VirtualTextureFeedbackReadback";
+        if (auto b = device_->createBuffer(rb)) {
+            vtFeedbackReadbackBuf_[slot] = b.value();
+        } else {
+            s = b.status();
+        }
+    }
+    if (!s.isOk()) {
+        disableFeature("Virtual texture feedback", s, {&vtFeedbackPipeline_},
+                       {&vtFeedbackParamsBuf_, &vtFeedbackReadbackBuf_});
+        device_->destroyBuffer(vtFeedbackOutBuf_);
+        vtFeedbackOutBuf_ = {};
+        vtFeedbackUnavailable_ = true;
+        return false;
+    }
+    return true;
+}
+
+void Renderer::recordVirtualTextureFeedback(FrameContext& fc) {
+    if (!fc.settings.enableVirtualTextureFeedback || !ensureVirtualTextureFeedback()) {
+        return;
+    }
+    graph::RenderGraph& rg = fc.rg;
+    const Extent2D vp = fc.vp;
+    const u32 frameSlot = fc.frameSlot;
+    const auto sceneBufs = fc.sceneBufs;
+    // The pixels sampled move by one each frame: stride^2 frames cover every pixel.
+    const u32 phase = static_cast<u32>(frameSerial_ % (kVtFeedbackStride * kVtFeedbackStride));
+    const u32 offsetX = phase % kVtFeedbackStride;
+    const u32 offsetY = phase / kVtFeedbackStride;
+    rhi::BufferDesc dummy{};
+    const auto rgOut = rg.importBuffer("VirtualTextureFeedbackOut", vtFeedbackOutBuf_, dummy);
+    rg.addPass(
+        "VirtualTextureFeedback_Clear", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.writeBuffer(rgOut, rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite);
+        },
+        [rgOut](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            cmd.fillBuffer(ctx.buffer(rgOut), 0ull, sizeof(u32), 0u);
+            cmd.fillBuffer(ctx.buffer(rgOut), (1ull + kVtFeedbackCapacity) * sizeof(u32),
+                           kVtFeedbackHashSize * sizeof(u32), 0xFFFFFFFFu);
+        });
+    rg.addPass(
+        "VirtualTextureFeedback_Collect", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readSampledTexture(fc.visOut.visBuffer, rhi::PipelineStage::ComputeShader);
+            b.readBuffer(fc.visOut.visibleClusters, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.writeBuffer(rgOut, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+            b.setSideEffect();
+        },
+        [this, sceneBufs, vp, frameSlot, offsetX, offsetY,
+         visH = fc.visOut.visBuffer](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            VirtualTextureFeedbackParamsGpu fp{};
+            fp.cameraAddr = sceneBufs.cameraAddr;
+            fp.meshesAddr = sceneBufs.meshesAddr;
+            fp.instancesAddr = sceneBufs.instancesAddr;
+            fp.visibleClustersAddr =
+                device_->getBufferDeviceAddress(visPipeline_.visibleClustersBuffer());
+            fp.materialsAddr = sceneBufs.materialsAddr;
+            fp.outAddr = device_->getBufferDeviceAddress(vtFeedbackOutBuf_);
+            fp.visBufferSampledIndex =
+                device_->textureInfo(ctx.texture(visH)).value().bindlessSampledIndex;
+            fp.width = vp.width;
+            fp.height = vp.height;
+            fp.stride = kVtFeedbackStride;
+            fp.offsetX = offsetX;
+            fp.offsetY = offsetY;
+            fp.capacity = kVtFeedbackCapacity;
+            fp.hashSize = kVtFeedbackHashSize;
+            (void)device_->uploadBuffer(vtFeedbackParamsBuf_[frameSlot], &fp, sizeof(fp));
+            ResolvePushConstants push{
+                device_->getBufferDeviceAddress(vtFeedbackParamsBuf_[frameSlot])};
+            cmd.bindComputePipeline(vtFeedbackPipeline_);
+            cmd.pushConstants(push);
+            const u32 gx = ((vp.width + kVtFeedbackStride - 1u) / kVtFeedbackStride + 7u) / 8u;
+            const u32 gy = ((vp.height + kVtFeedbackStride - 1u) / kVtFeedbackStride + 7u) / 8u;
+            cmd.dispatch(std::max(1u, gx), std::max(1u, gy), 1u);
+        });
+    rhi::BufferDesc rbDummy{};
+    const auto rgReadback = rg.importBuffer("VirtualTextureFeedbackReadback",
+                                            vtFeedbackReadbackBuf_[frameSlot], rbDummy);
+    rg.addPass(
+        "VirtualTextureFeedback_Readback", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readBuffer(rgOut, rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferRead);
+            b.writeBuffer(rgReadback, rhi::PipelineStage::Transfer,
+                          rhi::AccessFlags::TransferWrite);
+            b.setSideEffect();
+        },
+        [rgOut, rgReadback](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            cmd.copyBuffer(ctx.buffer(rgOut), ctx.buffer(rgReadback), kVtFeedbackReadbackBytes);
+        });
+    fc.vtFeedbackReadback = true;
 }
 
 // Optional DDGI (Dynamic Diffuse Global Illumination) Ray-Traced Probe Update (v0.6)
@@ -7585,6 +7778,7 @@ Status Renderer::submitFrame(FrameContext& fc) {
     rb.vsm = fc.vsmReadback;
     rb.mipFeedback = fc.mipFeedbackReadback;
     rb.visTelemetry = fc.visTelemetryReadback;
+    rb.virtualTextureFeedback = fc.vtFeedbackReadback;
 
     if (fc.immediateWait) {
         st = receipt.waitAll(*device_);

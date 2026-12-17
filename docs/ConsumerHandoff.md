@@ -2,6 +2,10 @@
 
 > **Known issue — Meta Quest 3 (Adreno 740).** Measured with 2.0.1 and not re-run since: 13 of the 19 tests crash in the shader compiler of the Adreno driver (`libllvm-qgl.so`) when their pipelines are created, as in 1.0.0, and `cyveyl_neural_op_parity_regression` exceeds its tolerance on two F16 convolutions. The 16 compute shaders that crash the compiler with both the 1.0.0 and the 2.0.x SPIR-V: `ClusterCull`, `ClusterCullPass1`, `ClusterCullPass2`, `ClusteredLights`, `DagCutGpu`, `DdgiTraceProbes`, `DdgiUpdateIrradiance`, `DdgiUpdateVisibility`, `DebugVisualize`, `DepthOfField`, `ExtHookSim`, `Gtao`, `HizSsr`, `HybridLighting`, `MassiveInstanceCull`, `MipFeedback`. Cyveyl's GPU passes therefore do not run on this headset. Details, probe and results: [`tools/quest3-adreno/`](../tools/quest3-adreno/README.md).
 >
+> **2.5.0 changes the layout of `RenderSettings`, `renderer::Renderer`, `scene::GpuScene` and
+> `scene::TextureManager`** (lifetime of textures, meshes and materials, mips loaded by the host,
+> virtual textures): every consumer must recompile against the 2.5.0 headers.
+>
 > **2.3.0 adds members to public structures** (`RenderSettings`, `DeviceDesc`, `DeviceCapabilities`,
 > `FrameBlackboard`, `rhi::Swapchain`, `rhi::Format`...) and changes the layout of `renderer::Renderer`,
 > `scene::GpuScene` and `scene::TextureManager`, as 2.2.0 changed `scene::StreamingManager`: every
@@ -158,3 +162,43 @@ the full guide is [`NeuralHostIntegration.md`](NeuralHostIntegration.md).
   image without UI and presentation pacing (`presentWithId`, `waitForPresent`), path tracer shader
   hooks (`CYVEYL_HOST_SHADER_HOOKS_DIR`), host textures and mip providers. None of it costs
   anything when unused.
+
+## 7. Textures, Meshes and Materials Owned by the Host
+
+Everything here is off until the host calls it, creates no thread and opens no file. Uploads are
+recorded in order on the graphics queue (after the asynchronous compute work in flight) and never
+waited for inside a frame.
+
+- **Lifetime**: `TextureManager::createTextureFromMips`, `replaceTextureMips`, `destroyTexture`,
+  `isTextureAlive` (slots carry a generation, a destroyed slot samples the fallback texture);
+  `GpuScene::removeMesh`, `removeMaterial` (anywhere; `meshCount` and `materialCount` still count
+  slots, `liveMeshCount` and `liveMaterialCount` count the living ones), `MeshCpuData::None` or
+  `HostKeeps` when the host keeps or drops the CPU data. `checkpoint` and `rollbackTo` keep their
+  meaning.
+- **Pipelines**: a technique's pipelines are created when a frame first needs them;
+  `Renderer::prepareTechniques` creates them ahead of time (loading screens).
+- **Mips loaded by the host**: `createTextureTail` with the coarse mips (`HostMipTextureDesc`,
+  `firstMip` the finest one given), then `addFinerMips(handle, firstMip, mips)` with the mips from
+  `firstMip` to the finest held, and `dropFinerMips(handle, keepFromMip)`. The new texture is
+  sampled once its upload completed: `pollTextureUploads()` (also called by the mip feedback
+  frame) installs it, `isTextureReady` and `targetTopMip` tell where it stands. With
+  `RenderSettings::enableTextureMipFeedback`, `readTextureMipFeedback()` gives the mip each slot
+  wants. Such a texture is never streamed by Cyveyl.
+- **Sparse virtual textures** (`cyveyl/scene/VirtualTextures.h`): the host keeps the page table
+  and decides which tile goes in which slot (CyTexyr's `SvtPageTable`, layouts copied in
+  `scene::svt`, no dependency). `VirtualTextureManager::createVirtualTexture` takes the
+  description, the mip tail and optionally the first page entries; `uploadTiles` copies tile
+  payloads (borders included) into slots of the physical cache; `updatePageEntries` takes the
+  changed entries (each virtual tile pointing at its finest resident ancestor). Order within a
+  frame: entries of the evicted tiles, tiles, entries of the tiles loaded. The material takes
+  `materialTextureIndex(handle)` in any of its four texture fields with a valid `samplerIndex`.
+  Filtering is trilinear without anisotropy; the tracers, bounces, DDGI and ReSTIR read the
+  finest resident tile. `RenderSettings::enableVirtualTextureFeedback` collects the tiles each
+  view wants for the first 16 virtual textures (`feedbackSlot`), read one frame later with
+  `Renderer::readVirtualTextureFeedback()` (packed words, sorted, unique).
+- **Virtual against ordinary**: with every tile resident and a view at or under one texel per
+  pixel, an RGBA8 virtual texture gives the image of the same ordinary texture within 1/255 per
+  channel, BC1 within 4/255 (bilinear weights are 8-bit fractions of a texel in a cache of a
+  different size). Further away the virtual texture filters the two nearest resident mips; the
+  ordinary texture uses the hardware's trilinear and anisotropic filtering.
+

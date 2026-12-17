@@ -2,6 +2,7 @@
 #include "cyveyl/scene/TextureManager.h"
 
 #include "cyveyl/core/Log.h"
+#include "OrderedUpload.h"
 
 #include <cyskalyr/core/Math.h>
 #include <cyskalyr/extra/Half.h>
@@ -474,6 +475,10 @@ Status TextureManager::rebuildTextureAtTopMip(ManagedTexture& tex, u32 newTopMip
 }
 
 void TextureManager::releaseManagedTexture(ManagedTexture& tex) {
+    for (const auto& change : tex.hostChanges) {
+        device_.retireTexture(change.texture); // GPU-safe: its upload may still run
+    }
+    tex.hostChanges.clear();
     if (tex.gpuTexture.valid()) {
         device_.retireTexture(tex.gpuTexture);
         tex.gpuTexture = {};
@@ -604,6 +609,11 @@ Status TextureManager::replaceTextureMips(TextureAssetHandle handle, Ktx2ImageDa
         return Status::error(StatusCode::InvalidArgument,
                              "replaceTextureMips: the mips of this texture come from a provider");
     }
+    if (tex.hostMips) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "replaceTextureMips: the host loads the mips of this texture "
+                             "(addFinerMips / dropFinerMips)");
+    }
     Status valid = checkMipImage(device_.capabilities(), image);
     if (!valid.isOk()) {
         return valid;
@@ -664,6 +674,284 @@ TextureAssetHandle TextureManager::insertTexture(ManagedTexture&& entry) {
     const u32 idx = static_cast<u32>(textures_.size());
     textures_.push_back(std::move(entry));
     return TextureAssetHandle{idx, textures_[idx].generation};
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mips loaded on demand by the host
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+Status checkHostMipFormat(const rhi::DeviceCapabilities& caps, rhi::Format format) {
+    if (format == rhi::Format::Undefined || rhi::isDepthFormat(format)) {
+        return Status::error(StatusCode::InvalidArgument, "Host mips: invalid format");
+    }
+    if (rhi::isBcFormat(format) && !caps.hasTextureCompressionBc) {
+        return Status::error(StatusCode::UnsupportedFeature,
+                             "GPU does not support BCn texture compression");
+    }
+    if (rhi::isAstcFormat(format) && !caps.hasTextureCompressionAstc) {
+        return Status::error(StatusCode::UnsupportedFeature,
+                             "GPU does not support ASTC texture compression");
+    }
+    return Status::ok();
+}
+
+u64 hostMipBytes(const Ktx2ImageData& src, u32 mip) noexcept {
+    return rhi::computeTextureMipBytes(src.format, std::max(1u, src.width >> mip),
+                                       std::max(1u, src.height >> mip));
+}
+
+constexpr u64 alignUp16(u64 v) noexcept {
+    return (v + 15ull) & ~15ull;
+}
+
+} // namespace
+
+Status TextureManager::recordHostMipChange(ManagedTexture& tex, u32 newTopMip,
+                                           std::span<const std::span<const u8>> newMips) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.TextureManager.recordHostMipChange");
+    const Ktx2ImageData& src = tex.source; // format, extent and mip count only
+    const bool pending = !tex.hostChanges.empty();
+    const rhi::TextureHandle latest = pending ? tex.hostChanges.back().texture : tex.gpuTexture;
+    const u32 latestTop = pending ? tex.hostChanges.back().topMip : tex.currentTopMip;
+    const u32 givenEnd = newTopMip + static_cast<u32>(newMips.size());
+    if (newTopMip >= src.mipLevels || givenEnd > src.mipLevels) {
+        return Status::error(StatusCode::OutOfBounds, "Host mips: mip beyond the chain");
+    }
+    for (u32 i = 0u; i < static_cast<u32>(newMips.size()); ++i) {
+        if (newMips[i].size() != hostMipBytes(src, newTopMip + i)) {
+            return Status::error(StatusCode::InvalidArgument,
+                                 "Host mips: a mip does not have the bytes of its level");
+        }
+    }
+    // The mips not given come from the texture the GPU will hold before this change.
+    const u32 copyFrom = givenEnd;
+    if (copyFrom < src.mipLevels && (!latest.valid() || copyFrom < latestTop)) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "Host mips: the mips between the given ones and the ones held are "
+                             "missing");
+    }
+
+    rhi::TextureDesc td{};
+    td.extent = {std::max(1u, src.width >> newTopMip), std::max(1u, src.height >> newTopMip), 1u};
+    td.mipLevels = src.mipLevels - newTopMip;
+    td.format = src.format;
+    td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst |
+               rhi::TextureUsage::TransferSrc;
+    td.registerBindless = false; // sampled through the texture's reserved slot
+    td.debugName = tex.debugName + ".Mip" + std::to_string(newTopMip);
+    auto texRes = device_.createTexture(td);
+    if (!texRes) {
+        return texRes.status();
+    }
+    const rhi::TextureHandle newTex = texRes.value();
+
+    const auto fail = [&](Status st) {
+        device_.destroyTexture(newTex); // never submitted
+        return st;
+    };
+
+    detail::OrderedUpload up(device_);
+    if (Status st = up.begin(); !st.isOk()) {
+        return fail(st);
+    }
+    std::vector<u64> offsets(newMips.size(), 0ull);
+    u64 stagingBytes = 0ull;
+    for (usize i = 0u; i < newMips.size(); ++i) {
+        offsets[i] = stagingBytes;
+        stagingBytes = alignUp16(stagingBytes + newMips[i].size());
+    }
+    rhi::BufferHandle staging{};
+    if (!newMips.empty()) {
+        auto stRes = up.createStaging(stagingBytes, tex.debugName + ".Staging");
+        if (!stRes) {
+            return fail(stRes.status());
+        }
+        staging = stRes.value();
+        for (usize i = 0u; i < newMips.size(); ++i) {
+            if (Status st = device_.uploadBuffer(staging, newMips[i].data(), newMips[i].size(),
+                                                 offsets[i]);
+                !st.isOk()) {
+                return fail(st);
+            }
+        }
+    }
+    rhi::BufferHandle scratch{};
+    const bool copyHeld = copyFrom < src.mipLevels;
+    if (copyHeld) {
+        auto scRes = up.createScratch(hostMipBytes(src, copyFrom), tex.debugName + ".Scratch");
+        if (!scRes) {
+            return fail(scRes.status());
+        }
+        scratch = scRes.value();
+    }
+
+    rhi::CommandList& cmd = up.cmd();
+    rhi::BarrierBatch toTransfer{};
+    toTransfer.textureBarriers.push_back(detail::wholeTextureBarrier(
+        newTex, td.mipLevels, rhi::TextureLayout::Undefined, rhi::TextureLayout::TransferDst));
+    if (copyHeld) {
+        toTransfer.textureBarriers.push_back(detail::wholeTextureBarrier(
+            latest, src.mipLevels - latestTop, rhi::TextureLayout::ShaderReadOnly,
+            rhi::TextureLayout::TransferSrc));
+    }
+    cmd.pipelineBarrier(toTransfer);
+    for (u32 i = 0u; i < static_cast<u32>(newMips.size()); ++i) {
+        const u32 m = newTopMip + i;
+        rhi::BufferTextureCopyRegion region{};
+        region.bufferOffset = offsets[i];
+        region.mipLevel = i;
+        region.textureExtent = {std::max(1u, src.width >> m), std::max(1u, src.height >> m), 1u};
+        cmd.copyBufferToTexture(staging, newTex, rhi::TextureLayout::TransferDst, region);
+    }
+    for (u32 m = copyFrom; m < src.mipLevels; ++m) {
+        detail::copyTextureMipThroughBuffer(cmd, latest, m - latestTop, newTex, m - newTopMip,
+                                            scratch, std::max(1u, src.width >> m),
+                                            std::max(1u, src.height >> m));
+    }
+    rhi::BarrierBatch toRead{};
+    toRead.textureBarriers.push_back(detail::wholeTextureBarrier(
+        newTex, td.mipLevels, rhi::TextureLayout::TransferDst, rhi::TextureLayout::ShaderReadOnly));
+    if (copyHeld) {
+        rhi::TextureBarrierDesc back = detail::wholeTextureBarrier(
+            latest, src.mipLevels - latestTop, rhi::TextureLayout::TransferSrc,
+            rhi::TextureLayout::ShaderReadOnly);
+        back.srcAccess = rhi::AccessFlags::TransferRead;
+        toRead.textureBarriers.push_back(back);
+    }
+    cmd.pipelineBarrier(toRead);
+
+    auto ticket = up.submit();
+    if (!ticket) {
+        return fail(ticket.status());
+    }
+    tex.hostChanges.push_back(ManagedTexture::HostMipChange{newTex, newTopMip, ticket.value()});
+    return Status::ok();
+}
+
+bool TextureManager::pollHostMipChanges(ManagedTexture& tex) {
+    // The changes run in submission order on one queue: the newest completed one holds the
+    // result of all the ones before it.
+    usize done = 0u;
+    for (usize i = 0u; i < tex.hostChanges.size(); ++i) {
+        if (device_.isTimelineComplete(rhi::QueueType::Graphics,
+                                       tex.hostChanges[i].graphicsTimeline)) {
+            done = i + 1u;
+        }
+    }
+    if (done == 0u) {
+        return false;
+    }
+    const ManagedTexture::HostMipChange installed = tex.hostChanges[done - 1u];
+    if (!device_.writeSampledTextureSlot(tex.bindlessSampledIndex, installed.texture).isOk()) {
+        return false; // keeps sampling the previous texture; tried again at the next poll
+    }
+    if (tex.gpuTexture.valid()) {
+        device_.retireTexture(tex.gpuTexture); // frames in flight may still sample it
+    }
+    for (usize i = 0u; i + 1u < done; ++i) {
+        device_.retireTexture(tex.hostChanges[i].texture);
+    }
+    tex.hostChanges.erase(tex.hostChanges.begin(),
+                          tex.hostChanges.begin() + static_cast<std::ptrdiff_t>(done));
+    tex.gpuTexture = installed.texture;
+    tex.currentTopMip = installed.topMip;
+    tex.residentBytes = computeBytesFromTopMip(tex.source, installed.topMip);
+    return true;
+}
+
+Result<TextureAssetHandle> TextureManager::createTextureTail(const HostMipTextureDesc& desc,
+                                                              std::string_view debugName) {
+    if (desc.width == 0u || desc.height == 0u || desc.mipLevels == 0u ||
+        desc.mipLevels > calcFullMipCount(desc.width, desc.height) ||
+        desc.firstMip >= desc.mipLevels || desc.mips.size() != desc.mipLevels - desc.firstMip) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "createTextureTail: invalid description (the mips given are "
+                             "[firstMip, mipLevels))");
+    }
+    if (Status st = checkHostMipFormat(device_.capabilities(), desc.format); !st.isOk()) {
+        return st;
+    }
+    ManagedTexture entry{};
+    entry.source.format = desc.format;
+    entry.source.width = desc.width;
+    entry.source.height = desc.height;
+    entry.source.mipLevels = desc.mipLevels;
+    entry.streamable = false;
+    entry.hostMips = true;
+    entry.currentTopMip = desc.mipLevels; // nothing on the GPU yet
+    entry.debugName = std::string(debugName);
+    auto slotRes = device_.reserveSampledTextureSlot();
+    if (!slotRes) {
+        return Status::error(StatusCode::UnsupportedFeature,
+                             "createTextureTail: the device cannot reserve a stable sampled slot");
+    }
+    entry.bindlessSampledIndex = slotRes.value();
+    entry.ownsReservedSlot = true;
+    if (Status st = recordHostMipChange(entry, desc.firstMip, desc.mips); !st.isOk()) {
+        releaseManagedTexture(entry);
+        return st;
+    }
+    return insertTexture(std::move(entry));
+}
+
+Status TextureManager::addFinerMips(TextureAssetHandle handle, u32 firstMip,
+                                    std::span<const std::span<const u8>> mips) {
+    if (!isTextureAlive(handle) || !textures_[handle.index].hostMips) {
+        return Status::error(StatusCode::NotFound,
+                             "addFinerMips: not a texture made by createTextureTail");
+    }
+    ManagedTexture& tex = textures_[handle.index];
+    const u32 held = targetTopMip(handle);
+    if (firstMip >= held || mips.size() != held - firstMip) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "addFinerMips: give the mips [firstMip, finest mip held)");
+    }
+    return recordHostMipChange(tex, firstMip, mips);
+}
+
+Status TextureManager::dropFinerMips(TextureAssetHandle handle, u32 keepFromMip) {
+    if (!isTextureAlive(handle) || !textures_[handle.index].hostMips) {
+        return Status::error(StatusCode::NotFound,
+                             "dropFinerMips: not a texture made by createTextureTail");
+    }
+    ManagedTexture& tex = textures_[handle.index];
+    if (keepFromMip >= tex.source.mipLevels) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "dropFinerMips: a texture keeps at least its coarsest mip");
+    }
+    if (keepFromMip <= targetTopMip(handle)) {
+        return Status::ok(); // nothing finer than keepFromMip is held
+    }
+    return recordHostMipChange(tex, keepFromMip, {});
+}
+
+bool TextureManager::isTextureReady(TextureAssetHandle handle) {
+    if (!isTextureAlive(handle)) {
+        return false;
+    }
+    ManagedTexture& tex = textures_[handle.index];
+    (void)pollHostMipChanges(tex);
+    return tex.hostChanges.empty() && tex.gpuTexture.valid();
+}
+
+u32 TextureManager::targetTopMip(TextureAssetHandle handle) const noexcept {
+    if (!isTextureAlive(handle)) {
+        return 0u;
+    }
+    const ManagedTexture& tex = textures_[handle.index];
+    return tex.hostChanges.empty() ? tex.currentTopMip : tex.hostChanges.back().topMip;
+}
+
+u32 TextureManager::pollTextureUploads() {
+    u32 changed = 0u;
+    for (auto& tex : textures_) {
+        if (tex.hostMips && !tex.hostChanges.empty() && pollHostMipChanges(tex)) {
+            ++changed;
+        }
+    }
+    return changed;
 }
 
 Result<TextureAssetHandle> TextureManager::createProvidedTexture(const ProvidedTextureDesc& desc,
@@ -789,6 +1077,7 @@ u32 TextureManager::applyGpuMipFeedback(std::span<const u32> minMipPerBindlessSl
 
 Result<u32> TextureManager::processMipFeedbackFrame(std::span<const u32> minMipPerBindlessSlot,
                                                     u64 frameIndex) {
+    (void)pollTextureUploads();
     if (!minMipPerBindlessSlot.empty()) {
         (void)applyGpuMipFeedback(minMipPerBindlessSlot, frameIndex);
     }

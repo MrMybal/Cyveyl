@@ -121,7 +121,8 @@ float4 fsStereoMultiview(StereoVsOut input, uint viewId : SV_ViewID) : SV_Target
         flipShadingFrame(N, T, B);
     }
 
-    ResolvedSurfaceMaterial rm = resolveMaterialTexturesForView(rawMat, input.uv, N, T, B, 0.0, V);
+    ResolvedSurfaceMaterial rm = resolveMaterialTexturesForViewGrad(
+        rawMat, input.uv, ddx(input.uv), ddy(input.uv), N, T, B, 0.0, V);
     GpuMaterial mat = rm.mat;
     N = rm.normal;
     T = rm.tangent;

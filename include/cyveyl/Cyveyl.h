@@ -31,4 +31,5 @@
 #include "cyveyl/scene/SkeletalRefitPipeline.h"
 #include "cyveyl/scene/StreamingManager.h"
 #include "cyveyl/scene/TextureManager.h"
+#include "cyveyl/scene/VirtualTextures.h"
 #include "cyveyl/shader/ShaderSystem.h"

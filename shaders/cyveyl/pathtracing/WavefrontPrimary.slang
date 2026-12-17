@@ -150,8 +150,8 @@ void csWavefrontPrimary(uint3 tid : SV_DispatchThreadID) {
                 p.outPtVertices[pixelIdx] = pv;
             }
 
-            ResolvedSurfaceMaterial rm = resolveMaterialTexturesForView(
-                rawMat, hit.uv, N, hit.tangent, hit.bitangent, 0.0, V);
+            ResolvedSurfaceMaterial rm = resolveMaterialTexturesForViewGrad(
+                rawMat, hit.uv, hit.uvDx, hit.uvDy, N, hit.tangent, hit.bitangent, 0.0, V);
             GpuMaterial mat = rm.mat;
             N = rm.normal;
             hit.tangent = rm.tangent;

@@ -6,7 +6,7 @@ All GPU tests run headless with **Vulkan Validation Layers (`VK_LAYER_KHRONOS_va
 
 | Target | Source | What It Validates |
 | :--- | :--- | :--- |
-| `cyveyl_contracts` | `tests/Contracts.cpp` | Pure CPU contracts: version `2.4.0`, types, SPIR-V reflection, RenderGraph cycle detection, dead-pass culling, Sync2 barriers, VRAM aliasing. |
+| `cyveyl_contracts` | `tests/Contracts.cpp` | Pure CPU contracts: version `2.5.0`, types, SPIR-V reflection, RenderGraph cycle detection, dead-pass culling, Sync2 barriers, VRAM aliasing. |
 | `cyveyl_trace_disabled` | `tests/TraceDisabled.cpp` | CPU only: with `CYVEYL_TRACE_ENABLED=0` the tracing macros compile to nothing and never evaluate their arguments. |
 | `cyveyl_cyskalyr_link_contracts` | `tests/CySkalyrLinkContracts.cpp` | CPU only: the CySokl / CySkalyr headers Cyveyl is compiled against match the linked libraries, a single CySokl in the process, no floating-point contraction or fast-math in Cyveyl or CySkalyr. |
 | `cyveyl_rhi_headless_regression` | `tests/RhiHeadlessRegression.cpp` | Live Vulkan 1.3/1.4 headless execution: BDA compute, BindlessHeap, Dynamic Rendering, VRAM aliasing savings, GpuProfiler timestamps, Slang hot-reload. |
@@ -34,6 +34,10 @@ All GPU tests run headless with **Vulkan Validation Layers (`VK_LAYER_KHRONOS_va
 | `cyveyl_neural_texture_regression` | `tests/NeuralTextureRegression.cpp` | B9: BC / ASTC round trips at a mip and region, a host `VkImage` in the bindless heap (sampled by a material, never destroyed by Cyveyl), host submissions between frames, mips from a `TextureMipProvider`. |
 | `cyveyl_frame_interpolation_regression` | `tests/FrameInterpolationRegression.cpp` | B7: `FinalWithoutUi` texel-exact (FXAA on and off), previous image validity, target unchanged by the bit; swapchain present ids, two presentations per frame, `waitForPresent` (Win32 window or `VK_EXT_headless_surface`, skipped without a surface). |
 | `cyveyl_fake_neural_consumer_regression` | `tests/FakeNeuralConsumerRegression.cpp` | B11 integration: a fake consumer (reconstruction hook, flat buffers, raw Vulkan native pass reading them by `VkBuffer`) gives the expected image texel for texel, without any neural library. |
+| `cyveyl_scene_lifecycle_regression` | `tests/SceneLifecycleRegression.cpp` | Texture, mesh and material lifetime: generations, slots reused, `removeMesh` / `removeMaterial` anywhere, `MeshCpuData`, `checkpoint` / `rollbackTo`, memory returned. |
+| `cyveyl_renderer_techniques_regression` | `tests/RendererTechniquesRegression.cpp` | Pipelines created on first use per technique, `prepareTechniques`, same images as pipelines created up front. |
+| `cyveyl_texture_on_demand_regression` | `tests/TextureOnDemandRegression.cpp` | Mips loaded by the host: tail only, finer mips added one by one up to the whole texture's image, mips dropped (memory back), mip feedback near and far, destruction with an upload pending. |
+| `cyveyl_virtual_texture_regression` | `tests/VirtualTextureRegression.cpp` | Sparse virtual textures with a host page table: tail, half of the tiles, RGBA8 and BC1 against the same ordinary texture (raster, Forward+, offline path tracing), feedback near and far, a feedback loop that converges and gives the same image after an eviction, destruction. `CYVEYL_VT_BENCH=1` measures GPU frame time with and without. |
 
 ### Frozen neural inference library tests (`-DCYVEYL_ENABLE_NEURAL=ON`, 2 extra targets, label `neural`)
 
