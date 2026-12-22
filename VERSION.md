@@ -52,6 +52,8 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
 - **The sun keeps its shadow in raster wherever it sits in the list of lights.** Cascades and VSM were
   only sampled for `lights[0]`. `GpuLight::shadowSlot` is now 0 for the directional light of the
   cascades. *(Rendu B1)*
+- **A rectangular light with `castShadows` no longer shifts the shadow maps of the spots and points
+  after it**, nor takes one of the four tiles. *(Rendu B2)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

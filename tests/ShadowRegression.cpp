@@ -1,6 +1,8 @@
 // Which light casts which shadow in the raster modes: a plate above a floor, seen from the side.
 //  * Rendu B1: the sun keeps its shadow (cascades, virtual shadow map) wherever it sits in the
 //    list of lights.
+//  * Rendu B2: a rectangular light that asks for shadows, which it does not have in raster, does
+//    not shift the shadow maps of the spots and points after it.
 #include "RenderFixture.h"
 
 using namespace cyveyl;
@@ -59,6 +61,18 @@ class ShadowScene {
     sun.intensity = 20.0f;
     return sun;
 }
+[[nodiscard]] scene::LightDesc spotAbove() {
+    scene::LightDesc spot{};
+    spot.type = scene::LightType::Spot;
+    spot.worldPos = {0.0, 0.0, 600.0};
+    spot.direction = {0.0f, 0.0f, -1.0f};
+    spot.intensity = 800.0f;
+    spot.range = 3000.0f;
+    spot.spotInnerConeRad = 0.6f;
+    spot.spotOuterConeRad = 0.8f;
+    spot.castShadows = true;
+    return spot;
+}
 // A light that lights nothing here, first in the list.
 [[nodiscard]] scene::LightDesc elsewhere(scene::LightType type) {
     scene::LightDesc l{};
@@ -102,6 +116,22 @@ void sunAnywhere(test::RenderFixture& fx, ShadowScene& s) {
     }
 }
 
+// Rendu B2
+void spotAfterRect(test::RenderFixture& fx, ShadowScene& s) {
+    for (const renderer::RenderMode mode : kRasterModes) {
+        renderer::RenderSettings rs = test::plainSettings(mode);
+        rs.enableLocalShadows = true;
+        s.scene.clearLights();
+        s.scene.addLight(spotAbove());
+        const auto alone = s.shoot(rs);
+        s.scene.clearLights();
+        s.scene.addLight(elsewhere(scene::LightType::AreaRect));
+        s.scene.addLight(spotAbove());
+        const auto second = s.shoot(rs);
+        check(fx, (std::string("spot, ") + test::modeName(mode)).c_str(), alone, second);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -113,6 +143,7 @@ int main() {
     {
         ShadowScene s(fx);
         sunAnywhere(fx, s);
+        spotAfterRect(fx, s);
     }
     return fx.finish();
 }

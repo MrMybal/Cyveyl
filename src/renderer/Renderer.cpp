@@ -3593,11 +3593,9 @@ void Renderer::computeCsmCascades(const scene::GpuScene& scene, const scene::Cam
 
 u32 Renderer::computeLocalShadowMatrices(const scene::GpuScene& scene, const scene::Camera& camera,
                                          std::array<cyskalyr::Mat4, 4>& outViewProj) const noexcept {
-    u32 count = 0u;
-    for (const auto& l : scene.lights()) {
-        if (!l.castShadows || l.type == scene::LightType::Directional || count >= 4u) {
-            continue;
-        }
+    const scene::ShadowMapLights shadowMaps = scene::selectShadowMapLights(scene.lights());
+    for (u32 tile = 0u; tile < shadowMaps.localCount; ++tile) {
+        const scene::LightDesc& l = scene.lights()[shadowMaps.local[tile]];
         const cyskalyr::Vec3 eye = cyskalyr::toCameraRelative(l.worldPos, camera.worldPosition());
         const cyskalyr::Vec3 dir = normalizedOr(l.direction, -cyskalyr::Vec3::up());
         const f32 fovY = (l.type == scene::LightType::Spot)
@@ -3607,9 +3605,9 @@ u32 Renderer::computeLocalShadowMatrices(const scene::GpuScene& scene, const sce
         const cyskalyr::Mat4 view = lightView(eye, eye + dir);
         const cyskalyr::Mat4 proj =
             cyskalyr::perspectiveReversedZ(fovY, 1.0f, 15.0f, zFar, cyskalyr::ClipSpaceY::Down);
-        outViewProj[count++] = proj * view;
+        outViewProj[tile] = proj * view;
     }
-    return count;
+    return shadowMaps.localCount;
 }
 
 

@@ -55,6 +55,8 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
 - **Le soleil garde son ombre en raster quelle que soit sa place dans la liste des lumières.** Les
   cascades et la VSM n'étaient lues que pour `lights[0]`. `GpuLight::shadowSlot` vaut maintenant 0
   pour la lumière directionnelle des cascades. *(Rendu B1)*
+- **Une lumière rectangulaire avec `castShadows` ne décale plus les ombres des spots et des points
+  qui la suivent**, et ne prend plus une des quatre tuiles. *(Rendu B2)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 
