@@ -2,12 +2,15 @@
 //  * An emitter of 1000 nits is 1000 in the image of every mode, alone, behind a translucent
 //    surface, with the reflections, the fog and the light shafts; one of a million nits gives a
 //    finite image.
+//  * The camera sees the sphere and rectangle lights in every path-traced mode, with their radiance
+//    and a sharp outline, in front of a surface and of the sky.
 //  * A scene in real units (sun of 98 304 lux) with its luminance unit gives the image of the same
 //    scene lit by a sun of 3: lights, sky, environment map, emission.
 //  * Auto-exposure reaches the exposure of a very bright and of a very dark scene when
 //    autoExposureMin and autoExposureMax allow it, and stops at them.
 #include "RenderFixture.h"
 
+#include "cyveyl/renderer/BuiltInHooks.h"
 #include "cyveyl/scene/TextureManager.h"
 
 using namespace cyveyl;
@@ -109,6 +112,83 @@ void emitters(test::RenderFixture& fx) {
     }
     scene.clear();
     fx.check(fx.device().waitIdle().isOk(), "waitIdle");
+}
+
+// The lights that have a surface, seen by the camera: the offline path tracer is the reference
+void lamps(test::RenderFixture& fx) {
+    scene::GpuScene scene(fx.device());
+    // Behind the lower half of the lamps; the sky is behind the other one
+    const auto wall = scene.uploadAsset(test::cookBox(5.0f, 600.0f, 300.0f), "Wall").takeValue();
+    const u32 dark = scene.addMaterial(black().build());
+    (void)scene.addInstance({wall, {300.0, 0.0, -300.0}, {}, {1.0f, 1.0f, 1.0f}, dark});
+    scene::LightDesc l{};
+    l.type = scene::LightType::AreaSphere;
+    l.worldPos = {0.0, -100.0, 0.0};
+    l.radius = 50.0f;
+    l.intensity = 40.0f;
+    scene.addLight(l);
+    l = {};
+    l.type = scene::LightType::AreaRect;
+    l.worldPos = {0.0, 100.0, 0.0};
+    l.direction = {-1.0f, 0.0f, 0.0f};
+    l.rectHalfWidth = 50.0f;
+    l.rectHalfHeight = 50.0f;
+    l.intensity = 40.0f;
+    scene.addLight(l);
+    scene::Camera camera;
+    camera.setPerspective(0.8f, kW, kH, 10.0f);
+    camera.lookAt({-500.0, 0.0, 0.0}, {0.0, 0.0, 0.0});
+
+    renderer::JointBilateralDenoiserHook bilateral;
+    fx.check(bilateral
+                 .initialize(fx.device(), fx.shaders(),
+                             std::filesystem::path(CYVEYL_SOURCE_DIR) / "shaders",
+                             std::filesystem::path(CYVEYL_SHADER_BINARY_DIR))
+                 .isOk(),
+             "JointBilateralDenoiserHook");
+    const auto shoot = [&](const renderer::RenderSettings& rs) {
+        fx.renderer().resetTemporalHistory();
+        test::HdrImage img = fx.shoot(scene, camera, rs);
+        for (u32 f = 0u; f < 3u; ++f) { // the denoisers have a history
+            img = fx.shoot(scene, camera, rs);
+        }
+        return img;
+    };
+    const test::HdrImage reference = shoot(test::plainSettings(RenderMode::PathTraceOffline));
+    enum class Denoiser { None, Svgf, Bilateral };
+    for (const auto tracer :
+         {renderer::RealtimePathTracer::RestirDiGi, renderer::RealtimePathTracer::RestirPt}) {
+        for (const Denoiser denoiser : {Denoiser::None, Denoiser::Svgf, Denoiser::Bilateral}) {
+            renderer::RenderSettings rs = settingsOf({RenderMode::PathTraceRealtime, tracer});
+            rs.enableSvgf = denoiser == Denoiser::Svgf;
+            fx.renderer().setDenoiserHook(denoiser == Denoiser::Bilateral ? &bilateral : nullptr);
+            const test::HdrImage img = shoot(rs);
+            fx.renderer().setDenoiserHook(nullptr);
+            const std::string name =
+                nameOf({RenderMode::PathTraceRealtime, tracer}) +
+                (denoiser == Denoiser::None ? "" : denoiser == Denoiser::Svgf ? ", SVGF" : ", bilateral");
+            // Before the sky and before the wall
+            for (const f64 y : {-100.0, 100.0}) {
+                for (const f64 z : {25.0, -25.0}) {
+                    const auto px = test::pixelOf(camera, {0.0, y, z}, kW, kH);
+                    near(fx,
+                         name + (y < 0.0 ? ", sphere" : ", rectangle") +
+                             (z > 0.0 ? " before the sky" : " before the wall"),
+                         img.mean(px[0], px[1], 2u).g, reference.mean(px[0], px[1], 2u).g, 0.02f);
+                }
+            }
+            // The wall is black: three pixels away from the lamp there is no light on it
+            const auto edge = test::pixelOf(camera, {0.0, 100.0, -50.0}, kW, kH);
+            const u32 below = edge[1] + (edge[1] > kH / 2u ? 3u : 0u) - (edge[1] > kH / 2u ? 0u : 3u);
+            const f32 halo = img.at(edge[0], below).g;
+            std::printf("[PhotometricRange] %s, beside the rectangle: %g (offline %g)\n",
+                        name.c_str(), halo, reference.at(edge[0], below).g);
+            fx.check(halo < 0.01f, name + ": the outline of a lamp is blurred");
+        }
+    }
+    scene.clear();
+    fx.check(fx.device().waitIdle().isOk(), "waitIdle");
+    bilateral.shutdown();
 }
 
 void realUnits(test::RenderFixture& fx) {
@@ -260,6 +340,7 @@ int main() {
         return rc;
     }
     emitters(fx);
+    lamps(fx);
     realUnits(fx);
     autoExposure(fx);
     return fx.finish();

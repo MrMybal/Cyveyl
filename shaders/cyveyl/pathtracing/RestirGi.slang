@@ -246,7 +246,7 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
         // Sky pixel: emit physical sky stored in surf.emissionAndMeta
         p.outGiReservoirs[pixelIdx] = emptyReservoirGi();
         p.sampleHashes[pixelIdx] = 0u;
-        outHdr[tid.xy] = float4(surf.emissionAndMeta.rgb, 1.0);
+        outHdr[tid.xy] = float4(toImageRadiance(surf.emissionAndMeta.rgb), 1.0);
         if (writeSplit) {
             RWTexture2D<float4> outDiffuse =
                 gStorageTextures[NonUniformResourceIndex(p.outDiffuseStorageIndex)];
@@ -556,10 +556,7 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
     // Real-time firefly guard on the final noisy estimate only (denoiser input). The surface
     // emission is exact (it is also the denoisers' emission guide): it is added after the cap, so
     // an emitter brighter than the cap keeps its radiance.
-    // Known limit: analytic area lights (sphere / rect) have no geometry, so the camera does not
-    // see them in this mode (ReSTIR PT and the reference tracers intersect them on camera rays).
-    // Showing them needs their radiance in the primary surface record and in the emission guide
-    // (WavefrontPrimary.slang), otherwise the denoisers demodulate and blur it.
+    // The area lights the camera sees are part of it (WavefrontPrimary.slang).
     outHdr[tid.xy] =
         float4(toImageRadiance(min(max(noisyRad, float3(0.0)), float3(kFireflyGuard)) +
                                max(surf.emissionAndMeta.rgb, float3(0.0))),

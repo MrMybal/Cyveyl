@@ -2,6 +2,7 @@ import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
 import cyveyl.common.Units;
+import cyveyl.common.Lights;
 import cyveyl.material.SlabInterface;
 import cyveyl.material.OpenPbrBsdf;
 import cyveyl.material.MaterialSampling;
@@ -30,8 +31,9 @@ struct WavefrontPrimaryParams {
     uint height;
     uint flags; // bit0=multiScaleAtmosphere, bit1=hardware SER enabled (reserved: not read
                 // here), bit2=ReSTIR PT (write outPtVertices, no ray queue)
-    uint pad0;
+    uint lightCount; // 0: the scene has no area light
     GpuPtPrimaryVertex* outPtVertices; // ReSTIR PT only
+    GpuLight* lights;
 };
 
 struct WavefrontPrimaryPush {
@@ -64,6 +66,26 @@ uint appendRayWaveAggregated(uint* queueCounter, uint* bucketCounts, bool emit, 
         pending = pending && !mine;
     }
     return base + laneOffset;
+}
+
+// Analytic area lights (sphere, rectangle) between the camera and the surface at `tMax` along
+// `dir`: they have no geometry, and no light sampling reaches them from the camera. Part of the
+// emission of the pixel, in its record and in the emission guide, so that no denoiser blurs them.
+float3 cameraAreaLightRadiance(GpuLight* lights, uint lightCount, float3 dir, float tMax) {
+    float3 radiance = float3(0.0);
+    for (uint i = 0u; i < lightCount; ++i) {
+        GpuLight l = lights[i];
+        if (!lightIsArea(l)) {
+            continue;
+        }
+        float tHit;
+        float3 Le;
+        float pdf;
+        if (intersectAreaLight(l, float3(0.0), dir, tMax, tHit, Le, pdf)) {
+            radiance += Le;
+        }
+    }
+    return radiance;
 }
 
 // Stage 1: Visibility Buffer -> G-Buffer guides + compacted Wavefront primary bounce ray queue.
@@ -103,7 +125,9 @@ void csWavefrontPrimary(uint3 tid : SV_DispatchThreadID) {
         uint rawVis = visTex.Load(int3(int(tid.x), int(tid.y), 0));
         if (rawVis == 0u) {
             float3 farPt = reconstructCameraRelativePos(uv, 0.0001, cam);
-            float3 skyRad = evaluatePhysicalSky(normalize(farPt), sky, (p.flags & 1u) != 0u);
+            float3 skyDir = normalize(farPt);
+            float3 skyRad = evaluatePhysicalSky(skyDir, sky, (p.flags & 1u) != 0u) +
+                            cameraAreaLightRadiance(p.lights, p.lightCount, skyDir, 1e30);
 
             GpuPrimarySurface surf;
             surf.posAndDepth = float4(0.0, 0.0, 0.0, 0.0);
@@ -118,7 +142,7 @@ void csWavefrontPrimary(uint3 tid : SV_DispatchThreadID) {
             // The sky is at infinity: it moves on screen with the camera rotation only (same
             // convention as the raster resolve), so the TAA / upscaler reproject it.
             outMotion[tid.xy] = float4(computeMotionVector(farPt, farPt, cam), 0.0, 0.0);
-            outEmission[tid.xy] = float4(skyRad, 1.0);
+            outEmission[tid.xy] = float4(toImageRadiance(skyRad), 1.0);
             if ((p.flags & 4u) != 0u) {
                 GpuPtPrimaryVertex pv;
                 pv.posAndMat = float4(0.0, 0.0, 0.0, asfloat(kPtNoMaterial));
@@ -163,7 +187,8 @@ void csWavefrontPrimary(uint3 tid : SV_DispatchThreadID) {
             float3 albedo = clamp(mat.baseColorWeight.rgb * mat.baseColorWeight.w, float3(0.0), float3(1.0));
             float metallic = clamp(mat.baseParams.x, 0.0, 1.0);
             float roughness = clamp(mat.baseParams.y, 0.04, 1.0);
-            float3 emissive = bsdf.emission();
+            float3 emissive = bsdf.emission() + cameraAreaLightRadiance(p.lights, p.lightCount, -V,
+                                                                        linearDepth);
 
             GpuPrimarySurface surf;
             surf.posAndDepth = float4(hit.posCamRel, linearDepth);
@@ -177,7 +202,7 @@ void csWavefrontPrimary(uint3 tid : SV_DispatchThreadID) {
             outNormRough[tid.xy] = float4(N, roughness);
             outDepth[tid.xy] = float4(linearDepth, 0.0, 0.0, 0.0);
             outMotion[tid.xy] = float4(mv, 0.0, 0.0);
-            outEmission[tid.xy] = float4(emissive, 1.0);
+            outEmission[tid.xy] = float4(toImageRadiance(emissive), 1.0);
 
             // Importance-sample the primary bounce via the unified OpenPBR BSDF (real frontFace:
             // the IOR side matters for refraction) and emit it into the Wavefront queue.

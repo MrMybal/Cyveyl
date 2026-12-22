@@ -186,6 +186,10 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   *(Rendu B16)*
 - **`IRenderExtension::onUnregister()` is also called after an `onRegister()` that failed**, so that
   the extension releases what it had already made. It may have made only a part of it.
+- **`PathTraceRealtime` with `RestirDiGi` shows the sphere and rectangle lights** seen directly by the
+  camera, as `PathTraceOffline` and `RestirPt` do. They are in the emission given to the denoisers
+  and to a `ReconstructionHook`: their outline stays sharp, with `RestirPt` as well. An image with an
+  area light in view changes. *(known limit)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

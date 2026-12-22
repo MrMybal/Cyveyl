@@ -600,8 +600,9 @@ struct WavefrontPrimaryParamsGpu {
     u32 width = 0u;
     u32 height = 0u;
     u32 flags = 0u; // bit0 multi-scale sky, bit1 SER, bit2 ReSTIR PT (vertices, no ray queue)
-    u32 pad0 = 0u;
+    u32 lightCount = 0u; // 0 without any area light: only those are seen by the camera
     u64 outPtVerticesAddr = 0ull;
+    u64 lightsAddr = 0ull;
 };
 
 struct WavefrontSortParamsGpu {
@@ -930,7 +931,7 @@ static_assert(offsetof(VolumetricFogParamsGpu, noiseOrigin) == 420,
 CYVEYL_ASSERT_GPU_LAYOUT(ResolvePushConstants, paramsAddr, 8);
 CYVEYL_ASSERT_GPU_LAYOUT(HybridParamsGpu, cloudCoverage, 180);
 CYVEYL_ASSERT_GPU_LAYOUT(PathTraceParamsGpu, pathHookData, 96);
-CYVEYL_ASSERT_GPU_LAYOUT(WavefrontPrimaryParamsGpu, outPtVerticesAddr, 128);
+CYVEYL_ASSERT_GPU_LAYOUT(WavefrontPrimaryParamsGpu, lightsAddr, 136);
 CYVEYL_ASSERT_GPU_LAYOUT(RestirPtParamsGpu, fireflyClamp, 220);
 CYVEYL_ASSERT_GPU_LAYOUT(WavefrontSortParamsGpu, pad1, 52);
 CYVEYL_ASSERT_GPU_LAYOUT(RestirDiParamsGpu, pad1, 132);
@@ -5245,6 +5246,11 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
     }
 
     // 2. WavefrontPrimary: Visibility Buffer -> G-Buffer guides + compacted ray queue
+    const auto& lights = fc.scene->lights();
+    const bool hasAreaLights =
+        std::any_of(lights.begin(), lights.end(), [](const scene::LightDesc& l) {
+            return l.type == scene::LightType::AreaRect || l.type == scene::LightType::AreaSphere;
+        });
     rg.addPass(
         "WavefrontPrimary", rhi::QueueType::Graphics,
         [&](graph::PassBuilder& b) {
@@ -5270,8 +5276,8 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
             b.writeStorageTexture(rgMotion);
             b.writeStorageTexture(rgEmission);
         },
-        [this, cfg, sceneBufs, vp, frameSlot, curSlot, useRestirPt, visH = visOut.visBuffer,
-         rgAlbedo, rgNormRough, rgLinDepth, rgMotion,
+        [this, cfg, sceneBufs, vp, frameSlot, curSlot, useRestirPt, hasAreaLights,
+         visH = visOut.visBuffer, rgAlbedo, rgNormRough, rgLinDepth, rgMotion,
          rgEmission](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
             WavefrontPrimaryParamsGpu wp{};
             wp.cameraAddr = sceneBufs.cameraAddr;
@@ -5281,6 +5287,8 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
                 device_->getBufferDeviceAddress(visPipeline_.visibleClustersBuffer());
             wp.materialsAddr = sceneBufs.materialsAddr;
             wp.skyAddr = sceneBufs.skyAddr;
+            wp.lightsAddr = sceneBufs.lightsAddr;
+            wp.lightCount = hasAreaLights ? sceneBufs.lightCount : 0u;
             wp.outSurfacesAddr = device_->getBufferDeviceAddress(wfSurfacesBuf_);
             if (!useRestirPt) {
                 wp.outRayQueueAddr = device_->getBufferDeviceAddress(wfRayQueueBuf_);

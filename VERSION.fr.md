@@ -198,6 +198,10 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   *(Rendu B16)*
 - **`IRenderExtension::onUnregister()` est aussi appelé après un `onRegister()` qui a échoué**, pour que
   l'extension libère ce qu'elle avait déjà créé. Elle peut n'en avoir créé qu'une partie.
+- **`PathTraceRealtime` avec `RestirDiGi` montre les lumières sphériques et rectangulaires** vues
+  directement par la caméra, comme `PathTraceOffline` et `RestirPt`. Elles sont dans l'émission donnée
+  aux débruiteurs et à un `ReconstructionHook` : leur contour reste net, avec `RestirPt` aussi. Une
+  image où une telle lumière est visible change. *(limite connue)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

@@ -1118,35 +1118,6 @@ void csRestirPtSpatialShift(uint3 tid : SV_DispatchThreadID) {
 // Pass 3: paired spatial resampling + vector-weighted shading + history store
 // ---------------------------------------------------------------------------------------------
 
-// Analytic area lights seen directly by the camera ray of the pixel (in front of x1, or of the
-// sky): the camera is a delta vertex, so these are only reachable here (no NEE strategy).
-float3 ptCameraLightRadiance(RestirPtParams p, GpuCameraData cam, uint2 px, GpuPtPrimaryVertex pv) {
-    float3 dir;
-    float tMax;
-    if (ptValidVertex(pv)) {
-        float d = length(pv.posAndMat.xyz);
-        dir = pv.posAndMat.xyz / max(d, 1e-6);
-        tMax = d;
-    } else {
-        float2 uv = (float2(px) + 0.5) * cam.viewportAndInv.zw;
-        dir = normalize(reconstructCameraRelativePos(uv, 0.0001, cam));
-        tMax = 1e30;
-    }
-    float3 Le = float3(0.0);
-    for (uint li = 0u; li < p.lightCount; ++li) {
-        GpuLight l = p.lights[li];
-        if (!lightIsArea(l)) {
-            continue;
-        }
-        float tl;
-        float3 L;
-        float pdfL;
-        if (intersectAreaLight(l, float3(0.0), dir, tMax, tl, L, pdfL)) {
-            Le += L;
-        }
-    }
-    return Le;
-}
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csRestirPtSpatialResample(uint3 tid : SV_DispatchThreadID) {
@@ -1161,8 +1132,7 @@ void csRestirPtSpatialResample(uint3 tid : SV_DispatchThreadID) {
     if (!ptValidVertex(pv)) {
         p.history[pixelIdx] = ptEmptyReservoir(0.0);
         p.sampleHashes[pixelIdx] = 0u;
-        float3 skyAndLights = surf.emissionAndMeta.rgb + ptCameraLightRadiance(p, p.camera[0], tid.xy, pv);
-        outHdr[tid.xy] = float4(toImageRadiance(skyAndLights), 1.0);
+        outHdr[tid.xy] = float4(toImageRadiance(surf.emissionAndMeta.rgb), 1.0);
         return;
     }
 
@@ -1262,12 +1232,11 @@ void csRestirPtSpatialResample(uint3 tid : SV_DispatchThreadID) {
     p.history[pixelIdx] = outR;
     p.sampleHashes[pixelIdx] = ptHasPath(outR) ? max(outR.ids.x, 1u) : 0u;
 
-    // Real-time firefly guard on the path-traced estimate only (directly visible emission and
-    // lights keep their full radiance)
+    // Real-time firefly guard on the path-traced estimate only: the emission of the pixel, with the
+    // area lights the camera sees (WavefrontPrimary.slang), keeps its full radiance
     if (!ptFinite(colour)) {
         colour = float3(0.0);
     }
-    float3 total = surf.emissionAndMeta.rgb + ptCameraLightRadiance(p, p.camera[0], tid.xy, pv) +
-                   min(max(colour, float3(0.0)), float3(p.fireflyClamp));
+    float3 total = surf.emissionAndMeta.rgb + min(max(colour, float3(0.0)), float3(p.fireflyClamp));
     outHdr[tid.xy] = float4(toImageRadiance(total), 1.0);
 }
