@@ -139,9 +139,10 @@ struct RenderSettings {
     bool enableVolumetricClouds = false;
     f32 cloudCoverage = 0.55f;
 
-    // Optional single-pixel GPU VisibilityBuffer picking request (results read via Renderer::lastPickResult())
+    // Optional single-pixel GPU VisibilityBuffer picking request (results read via Renderer::lastPickResult()).
+    // renderFrame() then waits for the GPU, whatever framesInFlight: the answer is that of the frame.
     bool enablePick = false;
-    u32 pickPixelX = 0u;
+    u32 pickPixelX = 0u; // pixel of the rendered image: scale it too when renderScale < 1
     u32 pickPixelY = 0u;
 
     // Runtime Async Compute overlap across Graphics & dedicated AsyncCompute queues (v0.4)

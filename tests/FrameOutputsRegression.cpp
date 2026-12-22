@@ -146,6 +146,45 @@ void debugViewScaled(test::RenderFixture& fx) {
     upscaler.shutdown();
 }
 
+// Rendu B15: a frame with enablePick waits for the GPU before renderFrame() returns, whatever
+// framesInFlight: the answer is that of the frame, from its camera
+void pickInFlight(test::RenderFixture& fx) {
+    scene::GpuScene scene(fx.device());
+    const auto box = scene.uploadAsset(test::cookBox(100.0f, 100.0f, 100.0f), "Box");
+    const u32 grey = scene.addMaterial(scene::MaterialBuilder{}.build());
+    constexpr u32 kBoxes = 4u;
+    for (u32 i = 0u; i < kBoxes; ++i) {
+        (void)scene.addInstance(
+            {box.value(), {0.0, 2000.0 * i, 0.0}, {}, {1.0f, 1.0f, 1.0f}, grey});
+    }
+    for (const u32 inFlight : {1u, 2u, 3u}) {
+        renderer::RenderSettings rs = test::plainSettings(renderer::RenderMode::RasterPure);
+        rs.framesInFlight = inFlight;
+        rs.pickPixelX = kW / 2u;
+        rs.pickPixelY = kH / 2u;
+        fx.renderer().resetTemporalHistory();
+        u32 wrong = 0u;
+        for (u32 f = 0u; f < 24u; ++f) {
+            const u32 seen = f % kBoxes;
+            const f64 y = 2000.0 * seen;
+            scene::Camera camera = cameraAt({-600.0, y, 0.0}, {0.0, y, 0.0});
+            rs.enablePick = f % 3u != 0u; // among frames that do not wait
+            fx.check(fx.renderer().renderFrame(scene, camera, fx.target, rs).isOk(), "renderFrame");
+            if (!rs.enablePick) {
+                continue;
+            }
+            const renderer::PickResult& r = fx.renderer().lastPickResult();
+            wrong += (r.hit && r.instanceIndex == seen && std::abs(r.worldPos.x + 100.0) < 1.0 &&
+                      std::abs(r.worldPos.y - y) < 2.0)
+                         ? 0u
+                         : 1u;
+        }
+        std::printf("[FrameOutputs] pick with %u frames in flight: %u wrong answers\n", inFlight,
+                    wrong);
+        fx.check(wrong == 0u, "a pick gives the object or the place of another frame");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -157,5 +196,6 @@ int main() {
     windMotion(fx);
     rectLightHeadOn(fx);
     debugViewScaled(fx);
+    pickInFlight(fx);
     return fx.finish();
 }
