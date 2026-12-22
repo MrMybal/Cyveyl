@@ -31,6 +31,8 @@ class TextureManager;
 
 namespace cyveyl::renderer {
 
+class LightHistory;
+
 struct RendererDesc {
     std::filesystem::path shaderSourceRoot;
     std::filesystem::path precompiledSpvDir;
@@ -156,7 +158,7 @@ struct StereoRenderTargetDesc {
 
 class Renderer {
 public:
-    Renderer() = default;
+    Renderer();
     // Calls shutdown(). Registered raw-pointer extensions receive onUnregister() there, so they
     // MUST outlive the Renderer or be unregistered first; extensions registered through the
     // std::shared_ptr overload are kept alive by the Renderer itself.
@@ -555,6 +557,7 @@ private:
 
     VisibilityBufferPipeline visPipeline_{};
     std::unique_ptr<scene::RtScene> rtScene_;
+    std::unique_ptr<LightHistory> lightHistory_; // lights of the ReSTIR reservoirs (private header)
     DenoiserHook* denoiserHook_ = nullptr;
     // DenoiserHook that ran in the last committed frame (nullptr: none): its history is only
     // continuous when the same hook runs again on the very next frame.

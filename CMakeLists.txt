@@ -217,6 +217,7 @@ add_library(CyveylCore STATIC
     src/scene/OrderedUpload.cpp
     src/scene/VirtualTextures.cpp
     src/renderer/BuiltInHooks.cpp
+    src/renderer/LightHistory.cpp
     src/renderer/VisibilityBufferPipeline.cpp
     src/renderer/Renderer.cpp
     src/renderer/FlatBufferPasses.cpp
@@ -581,15 +582,17 @@ if(CYVEYL_HAS_SLANGC)
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/WavefrontPrimary.slang" ENTRY csWavefrontPrimary STAGE compute OUTPUT "${_spv_wf_primary_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/WavefrontPrimary.slang" ENTRY csWavefrontBucketPrefix STAGE compute OUTPUT "${_spv_wf_prefix_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/WavefrontPrimary.slang" ENTRY csWavefrontBucketScatter STAGE compute OUTPUT "${_spv_wf_scatter_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
-    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirDi.slang" ENTRY csRestirDiInitial STAGE compute OUTPUT "${_spv_restir_di_init_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
-    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirDi.slang" ENTRY csRestirSelectNeighbours STAGE compute OUTPUT "${_spv_restir_select_nb_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
-    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirDi.slang" ENTRY csRestirDiSpatioTemporal STAGE compute OUTPUT "${_spv_restir_di_reuse_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    set(_restir_shader_deps ${_common_shader_deps}
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/LightHistory.slang")
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirDi.slang" ENTRY csRestirDiInitial STAGE compute OUTPUT "${_spv_restir_di_init_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_restir_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirDi.slang" ENTRY csRestirSelectNeighbours STAGE compute OUTPUT "${_spv_restir_select_nb_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_restir_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirDi.slang" ENTRY csRestirDiSpatioTemporal STAGE compute OUTPUT "${_spv_restir_di_reuse_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_restir_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/WavefrontTrace.slang" ENTRY csWavefrontTrace STAGE compute OUTPUT "${_spv_wf_trace_cs}" INCLUDE_DIRS ${_cyveyl_path_hook_includes} DEPENDS ${_common_shader_deps} DEFINES ${_cyveyl_path_hook_defines})
-    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirGi.slang" ENTRY csRestirGiReuse STAGE compute OUTPUT "${_spv_restir_gi_reuse_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
-    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirGi.slang" ENTRY csRestirGiDuplication STAGE compute OUTPUT "${_spv_restir_gi_dup_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
-    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirPt.slang" ENTRY csRestirPtInitialTemporal STAGE compute OUTPUT "${_spv_restir_pt_init_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
-    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirPt.slang" ENTRY csRestirPtSpatialShift STAGE compute OUTPUT "${_spv_restir_pt_shift_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
-    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirPt.slang" ENTRY csRestirPtSpatialResample STAGE compute OUTPUT "${_spv_restir_pt_resample_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirGi.slang" ENTRY csRestirGiReuse STAGE compute OUTPUT "${_spv_restir_gi_reuse_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_restir_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirGi.slang" ENTRY csRestirGiDuplication STAGE compute OUTPUT "${_spv_restir_gi_dup_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_restir_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirPt.slang" ENTRY csRestirPtInitialTemporal STAGE compute OUTPUT "${_spv_restir_pt_init_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_restir_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirPt.slang" ENTRY csRestirPtSpatialShift STAGE compute OUTPUT "${_spv_restir_pt_shift_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_restir_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/pathtracing/RestirPt.slang" ENTRY csRestirPtSpatialResample STAGE compute OUTPUT "${_spv_restir_pt_resample_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_restir_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/denoise/Svfg.slang" ENTRY csSvgfTemporal STAGE compute OUTPUT "${_spv_svgf_temporal_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/denoise/Svfg.slang" ENTRY csSvgfAtrous STAGE compute OUTPUT "${_spv_svgf_atrous_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/DagCutGpu.slang" ENTRY csDagCutSelect STAGE compute OUTPUT "${_spv_dag_cut_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
@@ -989,6 +992,7 @@ if(CYVEYL_BUILD_TESTS)
     cyveyl_add_test(cyveyl_path_encoding_regression tests/PathEncodingRegression.cpp Cyprisme::Cook)
     # Mip level of the material textures in every raster pass, generated mips
     cyveyl_add_test(cyveyl_shadow_regression tests/ShadowRegression.cpp Cyprisme::Cook)
+    cyveyl_add_test(cyveyl_light_history_regression tests/LightHistoryRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_texture_filtering_regression tests/TextureFilteringRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_virtual_texture_regression tests/VirtualTextureRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_forward_plus_regression tests/ForwardPlusRegression.cpp Cyprisme::Cook)

@@ -52,6 +52,7 @@ import cyveyl.material.MaterialSampling;
 import cyveyl.atmosphere.SkyAndMultiScale;
 import cyveyl.pathtracing.RayQueryCommon;
 import cyveyl.pathtracing.WavefrontCommon;
+import cyveyl.pathtracing.LightHistory;
 
 // ReSTIR PT reservoir (64 bytes, Section 6.2.1 layout).
 struct GpuPtReservoir {
@@ -85,6 +86,7 @@ struct RestirPtParams {
     uint* pairing;             // texels of the 3 pairing textures (int8 dx, int8 dy)
     uint* sampleHashes;        // per pixel: identity of the stored path (0 = none)
     float* duplicationScores;  // per pixel: duplication score of the previous frame's paths
+    GpuLightHistory* lightHistory; // null: no light changed since the frame of `history`
     uint lightCount;
     uint tlasIndex;
     uint width;
@@ -886,12 +888,38 @@ GpuPtReservoir ptShiftedReservoir(GpuPtReservoir r, PtShift s, float W, float co
     return o;
 }
 
+// A path whose reconnection vertex is a sampled light, given to the light of another list that
+// `link` names. No such light: the path carries nothing there (an estimate of zero). The density
+// kept in rc.z is per area of the light, whose area may have changed.
+GpuPtReservoir ptFollowLight(GpuPtReservoir r, LightLink link, GpuLight* from, GpuLight* to) {
+    if (!link.exists) {
+        return ptEmptyReservoir(ptConfidence(r));
+    }
+    if (link.changed) {
+        float stretch;
+        r.rcRadiance.xyz = moveLightSample(from[r.ids.z], to[link.index], r.rcRadiance.xyz, stretch);
+        r.rc.z = asuint(asfloat(r.rc.z) / stretch);
+    }
+    r.ids.z = link.index;
+    return r;
+}
+
 // History reservoirs are stored in the previous frame's camera-relative space: only a sampled
 // light position needs converting (surface vertices are rebuilt from the current geometry).
 GpuPtReservoir ptToCurrentFrame(RestirPtParams p, GpuPtReservoir r, float3 cameraDelta) {
     uint info = r.ids.y;
-    if ((info & kPtInfoRcLeaf) != 0u && (info & kPtInfoLeafNee) != 0u && r.ids.z < p.lightCount &&
-        lightType(p.lights[r.ids.z]) != kLightDirectional) {
+    if ((info & kPtInfoRcLeaf) == 0u || (info & kPtInfoLeafNee) == 0u) {
+        return r;
+    }
+    if (p.lightHistory != nullptr) {
+        GpuLightHistory h = p.lightHistory[0];
+        if (r.ids.z < h.previousCount &&
+            lightType(h.previousLights[r.ids.z]) != kLightDirectional) {
+            r.rcRadiance.xyz += cameraDelta;
+        }
+        return ptFollowLight(r, currentLight(h, r.ids.z), h.previousLights, p.lights);
+    }
+    if (r.ids.z < p.lightCount && lightType(p.lights[r.ids.z]) != kLightDirectional) {
         r.rcRadiance.xyz += cameraDelta;
     }
     return r;
@@ -1004,12 +1032,27 @@ void csRestirPtInitialTemporal(uint3 tid : SV_DispatchThreadID) {
                 float cap = lerp(kPtTemporalMCap, kPtMinTemporalMCap,
                                  pow(saturate(dup), kPtDuplicationBeta));
                 cPrev = min(cPrev, cap);
+                // The path of this frame as the previous one would have seen it, with ITS lights
+                RestirPtParams pPrev = p;
+                GpuPtReservoir canonicalThen = canonical;
+                if (p.lightHistory != nullptr) {
+                    GpuLightHistory h = p.lightHistory[0];
+                    LightChange change = measureLightChange(h, p.lights, p.lightCount, v1.P);
+                    cPrev = min(cPrev, change.bounceCap());
+                    if ((canonical.ids.y & kPtInfoRcLeaf) != 0u &&
+                        (canonical.ids.y & kPtInfoLeafNee) != 0u) {
+                        canonicalThen = ptFollowLight(canonical, previousLight(h, canonical.ids.z),
+                                                      p.lights, h.previousLights);
+                    }
+                    pPrev.lights = h.previousLights;
+                    pPrev.lightCount = h.previousCount;
+                }
                 float cCur = 1.0;
                 float prevThr;
                 PtVertex vPrev =
                     ptPrimaryVertex(p.prevVertices[prevIdx], delta, p.materials, prevThr);
                 PtShift toCur = ptShift(p, sky, prevR, v1, thr);
-                PtShift toPrev = ptShift(p, sky, canonical, vPrev, prevThr);
+                PtShift toPrev = ptShift(pPrev, sky, canonicalThen, vPrev, prevThr);
                 // Pairwise MIS between the canonical path and the temporal one (GRIS)
                 float pCan = luminanceRec709(canonical.fAndW.rgb);
                 float pp = ptHasPath(prevR) ? luminanceRec709(prevR.fAndW.rgb) : 0.0;

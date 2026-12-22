@@ -2,10 +2,12 @@ import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Sampling;
 import cyveyl.common.Units;
+import cyveyl.common.Lights;
 import cyveyl.material.SlabInterface;
 import cyveyl.material.OpenPbrBsdf;
 import cyveyl.pathtracing.RayQueryCommon;
 import cyveyl.pathtracing.WavefrontCommon;
+import cyveyl.pathtracing.LightHistory;
 
 struct RestirGiParams {
     GpuCameraData* camera;
@@ -20,6 +22,9 @@ struct RestirGiParams {
     float* duplicationScores;  // per pixel: duplication score of the stored sample (previous
                                // frame when read by csRestirGiReuse)
     uint4* spatialNeighbours;  // per pixel: up to 4 neighbour pixel indices (kNoNeighbour = none)
+    GpuLightHistory* lightHistory; // null: no light changed since the frame of prevGiReservoirs
+    GpuLight* lights;
+    uint lightCount;
     uint tlasIndex;
     uint directSampledIndex;
     uint motionSampledIndex;
@@ -33,6 +38,7 @@ struct RestirGiParams {
     uint directDiffuseSampledIndex;   // diffuse share of the direct radiance (RestirDi)
     uint outDiffuseStorageIndex;      // direct + indirect diffuse radiance (modulated)
     uint outSpecularStorageIndex;     // direct + indirect specular radiance, w = hit distance (cm)
+    uint pad0;
 };
 
 struct RestirGiPush {
@@ -326,6 +332,13 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
                                                    pow(min(dup, 1.0), kDuplicationBeta))
                                             : kTemporalMCap;
                             prevM = min(prevGi.samplePosAndM.w, cap * curM);
+                        }
+                        // The colour kept by the history is the light of before
+                        if (p.lightHistory != nullptr && prevM > 0.0) {
+                            LightChange change =
+                                measureLightChange(p.lightHistory[0], p.lights, p.lightCount,
+                                                   surf.posAndDepth.xyz);
+                            prevM = min(prevM, change.bounceCap() * curM);
                         }
                         // Narrow lobe: pairwise MIS between this pixel's initial sample and the history
                         bool pairwise = narrow && prevM > 0.0;

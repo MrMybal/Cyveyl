@@ -341,8 +341,20 @@ public:
     // removed index later (setInstanceMaterial) draws whatever material takes the index.
     bool removeMaterial(u32 materialIndex);
     [[nodiscard]] bool isMaterialAlive(u32 materialIndex) const noexcept;
+    // Lights. addLight() returns the id of the light, the one updateLight() and removeLight() take:
+    // it is the light's until removeLight() or clearLights(), then a later addLight() may take it.
+    // lights() has no hole: removeLight() closes the gap and keeps the order of the others, so a
+    // position in the list is not an id once a light was removed (lightIndex() gives it).
+    // What a light left in the ReSTIR history of the path tracer follows it when it moves, and
+    // goes when it goes. A host that calls clearLights() and adds everything again gets the same:
+    // ids start again from 0, and the light that takes an id is the one that had it.
     u32 addLight(const LightDesc& light);
+    bool updateLight(u32 lightId, const LightDesc& light); // false: no such light
+    bool removeLight(u32 lightId);                         // false: no such light
     void clearLights();
+    [[nodiscard]] bool isLightAlive(u32 lightId) const noexcept;
+    // Position in lights() (and in the GPU list) of a light, 0xFFFFFFFF: no such light
+    [[nodiscard]] u32 lightIndex(u32 lightId) const noexcept;
     u32 addDecal(const DecalDesc& decal);
     void clearDecals();
     void setSkyParams(const GpuSkyParams& sky) noexcept {
@@ -376,6 +388,14 @@ public:
     }
     [[nodiscard]] const std::vector<LightDesc>& lights() const noexcept {
         return lights_;
+    }
+    // Identity of each light of lights(): two lists that give the same key speak of the same light
+    [[nodiscard]] std::span<const u64> lightKeys() const noexcept {
+        return lightKeys_;
+    }
+    // Other value after each change of the lights, unique among all the scenes
+    [[nodiscard]] u64 lightsVersion() const noexcept {
+        return lightsVersion_;
     }
     [[nodiscard]] const std::vector<DecalDesc>& decals() const noexcept {
         return decals_;
@@ -615,6 +635,15 @@ private:
 
     std::vector<GpuMaterial> materials_;
     std::vector<LightDesc> lights_;
+    std::vector<u64> lightKeys_; // of each light: generation << 32 | id
+    struct LightSlot {
+        u32 index = 0xFFFFFFFFu; // position in lights_, 0xFFFFFFFF: free
+        u32 generation = 0u;     // changes with removeLight(), not with clearLights()
+    };
+    std::vector<LightSlot> lightSlots_; // by id
+    std::vector<u32> freeLightSlots_;   // ids given back by removeLight()
+    u64 lightsVersion_ = 0ull;
+    void touchLights() noexcept;
     std::vector<DecalDesc> decals_;
     GpuSkyParams skyParams_{};
     PlanetaryBodyDesc planetaryBody_{};

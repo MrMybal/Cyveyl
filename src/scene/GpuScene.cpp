@@ -203,7 +203,7 @@ void GpuScene::clear() {
     materials_.clear();
     materialSequence_.clear();
     freeMaterialSlots_.clear();
-    lights_.clear();
+    clearLights();
     decals_.clear();
     clusterTasksCpu_.clear();
     instanceUploadScratch_ = {};
@@ -1001,16 +1001,110 @@ void GpuScene::updateMaterial(u32 materialIndex, const GpuMaterial& mat) {
     }
 }
 
-u32 GpuScene::addLight(const LightDesc& light) {
-    const u32 idx = static_cast<u32>(lights_.size());
-    lights_.push_back(light);
+GpuLight packLight(const LightDesc& l, const cyskalyr::DVec3& cameraWorldPos,
+                   u32 shadowSlot) noexcept {
+    GpuLight gl{};
+    if (l.type == LightType::Directional) {
+        const cyskalyr::Vec3 d =
+            cyskalyr::normalizeOr(l.direction, cyskalyr::Vec3::up(), kMinNormalizeLength);
+        gl.posOrDirAndType = {d.x, d.y, d.z, 0.0f};
+    } else {
+        const cyskalyr::Vec3 rel = cyskalyr::toCameraRelative(l.worldPos, cameraWorldPos);
+        gl.posOrDirAndType = {rel.x, rel.y, rel.z, static_cast<f32>(l.type)};
+    }
+    gl.colorAndIntensity = {l.color.x, l.color.y, l.color.z, l.intensity};
+    if (l.type == LightType::AreaRect) {
+        // Lengths in centimetres: at least 5 cm half sizes and a 50 cm range.
+        gl.radiusAndRange = {std::max(5.0f, l.rectHalfWidth), std::max(50.0f, l.range),
+                             std::max(5.0f, l.rectHalfHeight), l.rectRollRad};
+    } else {
+        // Clamp the inner cone first so the outer clamp bounds are always ordered
+        // (std::clamp with lo > hi is UB): inner <= 1.55 -> inner + 0.01 <= 1.56.
+        const f32 innerRad = std::clamp(l.spotInnerConeRad, 0.01f, 1.55f);
+        const f32 outerRad = std::clamp(l.spotOuterConeRad, innerRad + 0.01f, 1.56f);
+        // A directional light's x is the tangent of its angular radius, not a length.
+        const f32 radius = (l.type == LightType::Directional) ? l.angularRadius : l.radius;
+        gl.radiusAndRange = {radius, l.range, cyskalyr::cos(innerRad), cyskalyr::cos(outerRad)};
+    }
+    gl.flags = l.castShadows ? 1u : 0u;
+    gl.shadowSlot = shadowSlot;
+    const cyskalyr::Vec3 sd =
+        cyskalyr::normalizeOr(l.direction, -cyskalyr::Vec3::up(), kMinNormalizeLength);
+    gl.spotDirXY = cyskalyr::packHalf2x16(sd.x, sd.y);
+    gl.spotDirZ = cyskalyr::packHalf2x16(sd.z, 0.0f);
+    return gl;
+}
+
+void GpuScene::touchLights() noexcept {
+    static std::atomic<u64> next{0ull};
+    lightsVersion_ = ++next;
     ++contentVersion_;
-    return idx;
+}
+
+u32 GpuScene::addLight(const LightDesc& light) {
+    u32 id = 0u;
+    if (!freeLightSlots_.empty()) {
+        id = freeLightSlots_.back();
+        freeLightSlots_.pop_back();
+    } else {
+        // Without removal the id is the position. After clearLights() the slots are there already,
+        // with their generation.
+        id = static_cast<u32>(lights_.size());
+        if (id >= lightSlots_.size()) {
+            lightSlots_.resize(id + 1u);
+        }
+    }
+    LightSlot& slot = lightSlots_[id];
+    slot.index = static_cast<u32>(lights_.size());
+    lights_.push_back(light);
+    lightKeys_.push_back((static_cast<u64>(slot.generation) << 32u) | id);
+    touchLights();
+    return id;
+}
+
+bool GpuScene::isLightAlive(u32 lightId) const noexcept {
+    return lightIndex(lightId) != 0xFFFFFFFFu;
+}
+
+u32 GpuScene::lightIndex(u32 lightId) const noexcept {
+    return lightId < lightSlots_.size() ? lightSlots_[lightId].index : 0xFFFFFFFFu;
+}
+
+bool GpuScene::updateLight(u32 lightId, const LightDesc& light) {
+    const u32 index = lightIndex(lightId);
+    if (index == 0xFFFFFFFFu) {
+        return false;
+    }
+    lights_[index] = light;
+    touchLights();
+    return true;
+}
+
+bool GpuScene::removeLight(u32 lightId) {
+    const u32 index = lightIndex(lightId);
+    if (index == 0xFFFFFFFFu) {
+        return false;
+    }
+    lights_.erase(lights_.begin() + index);
+    lightKeys_.erase(lightKeys_.begin() + index);
+    for (usize i = index; i < lightKeys_.size(); ++i) {
+        lightSlots_[static_cast<u32>(lightKeys_[i])].index = static_cast<u32>(i);
+    }
+    lightSlots_[lightId].index = 0xFFFFFFFFu;
+    ++lightSlots_[lightId].generation; // the light that takes this id is another one
+    freeLightSlots_.push_back(lightId);
+    touchLights();
+    return true;
 }
 
 void GpuScene::clearLights() {
+    for (LightSlot& slot : lightSlots_) {
+        slot.index = 0xFFFFFFFFu;
+    }
+    freeLightSlots_.clear();
     lights_.clear();
-    ++contentVersion_;
+    lightKeys_.clear();
+    touchLights();
 }
 
 u32 GpuScene::addDecal(const DecalDesc& decal) {
@@ -1321,36 +1415,8 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
     gpuLights.reserve(std::max<usize>(1u, lights_.size()));
     const ShadowMapLights shadowMaps = selectShadowMapLights(lights_);
     for (const auto& l : lights_) {
-        GpuLight gl{};
-        if (l.type == LightType::Directional) {
-            const cyskalyr::Vec3 d =
-                cyskalyr::normalizeOr(l.direction, cyskalyr::Vec3::up(), kMinNormalizeLength);
-            gl.posOrDirAndType = {d.x, d.y, d.z, 0.0f};
-        } else {
-            const cyskalyr::Vec3 rel = cyskalyr::toCameraRelative(l.worldPos, camera.worldPosition());
-            gl.posOrDirAndType = {rel.x, rel.y, rel.z, static_cast<f32>(l.type)};
-        }
-        gl.colorAndIntensity = {l.color.x, l.color.y, l.color.z, l.intensity};
-        if (l.type == LightType::AreaRect) {
-            // Lengths in centimetres: at least 5 cm half sizes and a 50 cm range.
-            gl.radiusAndRange = {std::max(5.0f, l.rectHalfWidth), std::max(50.0f, l.range),
-                                 std::max(5.0f, l.rectHalfHeight), l.rectRollRad};
-        } else {
-            // Clamp the inner cone first so the outer clamp bounds are always ordered
-            // (std::clamp with lo > hi is UB): inner <= 1.55 -> inner + 0.01 <= 1.56.
-            const f32 innerRad = std::clamp(l.spotInnerConeRad, 0.01f, 1.55f);
-            const f32 outerRad = std::clamp(l.spotOuterConeRad, innerRad + 0.01f, 1.56f);
-            // A directional light's x is the tangent of its angular radius, not a length.
-            const f32 radius = (l.type == LightType::Directional) ? l.angularRadius : l.radius;
-            gl.radiusAndRange = {radius, l.range, cyskalyr::cos(innerRad), cyskalyr::cos(outerRad)};
-        }
-        gl.flags = l.castShadows ? 1u : 0u;
-        gl.shadowSlot = shadowMaps.slotOf(static_cast<u32>(gpuLights.size()));
-        const cyskalyr::Vec3 sd =
-            cyskalyr::normalizeOr(l.direction, -cyskalyr::Vec3::up(), kMinNormalizeLength);
-        gl.spotDirXY = cyskalyr::packHalf2x16(sd.x, sd.y);
-        gl.spotDirZ = cyskalyr::packHalf2x16(sd.z, 0.0f);
-        gpuLights.push_back(gl);
+        gpuLights.push_back(packLight(l, camera.worldPosition(),
+                                      shadowMaps.slotOf(static_cast<u32>(gpuLights.size()))));
     }
     if (gpuLights.empty()) {
         gpuLights.push_back(GpuLight{});

@@ -7,6 +7,7 @@ import cyveyl.material.SlabInterface;
 import cyveyl.material.OpenPbrBsdf;
 import cyveyl.pathtracing.RayQueryCommon;
 import cyveyl.pathtracing.WavefrontCommon;
+import cyveyl.pathtracing.LightHistory;
 
 struct RestirDiParams {
     GpuCameraData* camera;
@@ -19,6 +20,7 @@ struct RestirDiParams {
     GpuReservoirDi* curReservoirs;
     GpuReservoirDi* outReservoirs;
     uint4* spatialNeighbours; // per pixel: up to 4 neighbour pixel indices (kNoNeighbour = none)
+    GpuLightHistory* lightHistory; // null: no light changed since the frame of prevReservoirs
     uint lightCount;
     uint tlasIndex;
     uint motionSampledIndex;
@@ -167,6 +169,147 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
     p.curReservoirs[pixelIdx] = res;
 }
 
+// Pixel of the previous frame that shows the same surface, -1: none.
+int historyPixel(RestirDiParams p, GpuPrimarySurface surf, GpuCameraData cam, uint2 px) {
+    Texture2D<float4> mvTex = gSampledTextures[NonUniformResourceIndex(p.motionSampledIndex)];
+    Texture2D<float4> prevNormDepthTex =
+        gSampledTextures[NonUniformResourceIndex(p.prevNormalDepthSampledIndex)];
+
+    float2 mv = mvTex.Load(int3(int(px.x), int(px.y), 0)).xy;
+    float2 curUv = (float2(px) + 0.5) * cam.viewportAndInv.zw;
+    float2 prevUv = curUv + mv;
+    // floor: int2() truncates toward zero and would map a slightly negative uv to pixel 0
+    int2 prevPx = int2(floor(prevUv * cam.viewportAndInv.xy));
+    if (prevPx.x < 0 || prevPx.x >= int(p.width) || prevPx.y < 0 || prevPx.y >= int(p.height)) {
+        return -1;
+    }
+    float4 prevND = prevNormDepthTex.Load(int3(prevPx, 0));
+    float depthRelErr =
+        abs(prevND.w - surf.posAndDepth.w) / max(surf.posAndDepth.w, 0.1 * kUnitsPerMetre);
+    float normDot = dot(prevND.xyz, surf.normalAndMatId.xyz);
+    return (prevND.w > 0.0 && depthRelErr < 0.12 && normDot > 0.85)
+               ? prevPx.y * int(p.width) + prevPx.x
+               : -1;
+}
+
+// ---- Temporal and spatial reuse on a frame where lights changed ----------------------------
+// The 1 / M weights of csRestirDiSpatioTemporal hold when every reservoir could have produced
+// every sample. The history could not produce the sample of a lamp that was not there, or that a
+// wall hid from this point: with 1 / M, the light of a lamp that comes in fades in over the 20
+// frames of the history. The sample y is then shared in proportion to the target each side gives
+// it (balance heuristic): share = target of the history at y / target of this frame at y. It is 1
+// for a light that did not change, which gives back 1 / M.
+
+// `y`: a sample of light `index` of this frame, of target pHat.
+float historyShare(RestirDiParams p, GpuLightHistory h, GpuPrimarySurface surf, GpuMaterial mat,
+                   uint index, float3 y, float pHat) {
+    LightLink before = previousLight(h, index);
+    if (!before.exists) {
+        return 0.0;
+    }
+    if (!before.changed) {
+        return 1.0;
+    }
+    float stretch;
+    GpuLight old = h.previousLights[before.index];
+    float3 x = moveLightSample(p.lights[index], old, y, stretch);
+    float3 L;
+    float maxDist;
+    float target = luminanceRec709(evalLightContribution(surf, mat, old, x, L, maxDist));
+    if (!(target > 0.0) ||
+        traceShadowRay(p.tlasIndex, shadowOrigin(surf, L), L, 1e-4 * kUnitsPerMetre, maxDist,
+                       p.rtMeshes, p.rtInstances, p.materials)) {
+        return 0.0;
+    }
+    return target * stretch / pHat;
+}
+
+struct ChangedLightReuse {
+    GpuReservoirDi reservoir; // M = the total the weights are scaled by
+    uint confidence;          // M to keep once shaded
+};
+
+ChangedLightReuse reuseWithChangedLights(RestirDiParams p, GpuPrimarySurface surf, GpuMaterial mat,
+                                         float3 cameraDelta, uint pixelIdx, uint prevIdx,
+                                         inout RngState rng) {
+    GpuLightHistory h = p.lightHistory[0];
+    uint4 nbSel = p.spatialNeighbours[pixelIdx];
+    GpuReservoirDi cur = p.curReservoirs[pixelIdx];
+    GpuReservoirDi prevR = p.prevReservoirs[prevIdx];
+
+    // Confidence of each side. The history spent part of its samples on lights that are gone.
+    float mCur = float(cur.M);
+    for (uint n = 0u; n < kMaxSpatialNeighbours; ++n) {
+        mCur += (nbSel[n] != kNoNeighbour) ? float(p.curReservoirs[nbSel[n]].M) : 0.0;
+    }
+    LightChange change = measureLightChange(h, p.lights, p.lightCount, surf.posAndDepth.xyz);
+    float mPrev = floor(float(min(prevR.M, kDiHistoryMCap * max(cur.M, 1u))) * change.keptShare() + 0.5);
+    float total = mCur + mPrev;
+
+    ChangedLightReuse o;
+    o.reservoir = emptyReservoirDi();
+    float selectedShare = 1.0;
+
+    // This frame's reservoirs: the pixel's own, then its neighbours'
+    for (uint n = 0u; n <= kMaxSpatialNeighbours; ++n) {
+        if (n > 0u && nbSel[n - 1u] == kNoNeighbour) {
+            continue;
+        }
+        GpuReservoirDi r = cur;
+        if (n > 0u) {
+            r = p.curReservoirs[nbSel[n - 1u]];
+        }
+        if (r.lightIndex >= p.lightCount || !(r.W > 0.0) || r.M == 0u) {
+            continue; // estimate of zero: its M is in the total
+        }
+        float3 L;
+        float maxDist;
+        float pHat = luminanceRec709(evalLightContribution(surf, mat, p.lights[r.lightIndex],
+                                                           r.samplePosAndPdf.xyz, L, maxDist));
+        if (!(pHat > 0.0)) {
+            continue;
+        }
+        float share = (mPrev > 0.0) ? historyShare(p, h, surf, mat, r.lightIndex,
+                                                   r.samplePosAndPdf.xyz, pHat)
+                                    : 0.0;
+        float w = pHat * r.W * float(r.M) * total / (mCur + mPrev * share);
+        if (updateReservoirDi(o.reservoir, r.lightIndex, r.samplePosAndPdf.xyz, pHat, w,
+                              rng.nextFloat())) {
+            selectedShare = share;
+        }
+    }
+
+    // The history: its sample moves with its light
+    LightLink now = currentLight(h, prevR.lightIndex);
+    if (now.exists && prevR.W > 0.0 && mPrev > 0.0) {
+        GpuLight light = p.lights[now.index];
+        float3 y = prevR.samplePosAndPdf.xyz;
+        if (lightType(light) != kLightDirectional) {
+            y += cameraDelta;
+        }
+        float3 L;
+        float maxDist;
+        float stretch = 1.0;
+        float target = 0.0;
+        if (now.changed) {
+            GpuLight old = h.previousLights[prevR.lightIndex];
+            target = luminanceRec709(evalLightContribution(surf, mat, old, y, L, maxDist));
+            y = moveLightSample(old, light, y, stretch);
+        }
+        float pHat = luminanceRec709(evalLightContribution(surf, mat, light, y, L, maxDist));
+        if (pHat > 0.0) {
+            float share = now.changed ? target / (stretch * pHat) : 1.0;
+            float w = pHat * prevR.W * stretch * mPrev * share * total / (mCur + mPrev * share);
+            if (updateReservoirDi(o.reservoir, now.index, y, pHat, w, rng.nextFloat())) {
+                selectedShare = share;
+            }
+        }
+    }
+    o.reservoir.M = uint(total + 0.5);
+    o.confidence = uint(mCur + mPrev * saturate(selectedShare) + 0.5);
+    return o;
+}
+
 // Pass 2: Spatio-Temporal Reservoir Reuse + Final Direct Radiance Shading
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -213,51 +356,41 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
         combined.samplePosAndPdf = cur.samplePosAndPdf;
     }
 
-    if (p.enableRestir != 0u) {
+    // Lights changed since the history was written (rare): other weights, see above
+    uint confidence = 0u; // 0 = combined.M
+    int prevPixel = -1;
+    if (p.enableRestir != 0u && p.historyValid != 0u) {
+        prevPixel = historyPixel(p, surf, cam, tid.xy);
+    }
+    if (prevPixel >= 0 && p.lightHistory != nullptr) {
+        ChangedLightReuse reuse = reuseWithChangedLights(p, surf, mat, cam.cameraDeltaAndNear.xyz,
+                                                         pixelIdx, uint(prevPixel), rng);
+        combined = reuse.reservoir;
+        confidence = reuse.confidence;
+    } else if (p.enableRestir != 0u) {
         // 1. Temporal Reuse via Motion Vectors
-        if (p.historyValid != 0u) {
-            Texture2D<float4> mvTex =
-                gSampledTextures[NonUniformResourceIndex(p.motionSampledIndex)];
-            Texture2D<float4> prevNormDepthTex =
-                gSampledTextures[NonUniformResourceIndex(p.prevNormalDepthSampledIndex)];
-
-            float2 mv = mvTex.Load(int3(int(tid.x), int(tid.y), 0)).xy;
-            float2 curUv = (float2(tid.xy) + 0.5) * cam.viewportAndInv.zw;
-            float2 prevUv = curUv + mv;
-            // floor: int2() truncates toward zero and would map a slightly negative uv to pixel 0
-            int2 prevPx = int2(floor(prevUv * cam.viewportAndInv.xy));
-            if (prevPx.x >= 0 && prevPx.x < int(p.width) && prevPx.y >= 0 &&
-                prevPx.y < int(p.height)) {
-                float4 prevND = prevNormDepthTex.Load(int3(prevPx, 0));
-                float depthRelErr = abs(prevND.w - surf.posAndDepth.w) / max(surf.posAndDepth.w, 0.1 * kUnitsPerMetre);
-                float normDot = dot(prevND.xyz, surf.normalAndMatId.xyz);
-                if (prevND.w > 0.0 && depthRelErr < 0.12 && normDot > 0.85) {
-                    uint prevIdx = uint(prevPx.y) * p.width + uint(prevPx.x);
-                    GpuReservoirDi prevR = p.prevReservoirs[prevIdx];
-                    uint clampedM = min(prevR.M, kDiHistoryMCap * max(cur.M, 1u));
-                    // A sample of a light that no longer exists says nothing: skip that history
-                    bool prevStale = prevR.lightIndex != 0xFFFFFFFFu && prevR.lightIndex >= p.lightCount;
-                    if (prevStale || prevR.M == 0u) {
-                        // nothing to reuse
-                    } else if (prevR.lightIndex == 0xFFFFFFFFu || !(prevR.W > 0.0)) {
-                        combined.M += clampedM; // zero estimate: counts with a zero weight
-                    } else {
-                        float3 L;
-                        float maxDist;
-                        // Previous-frame camera-relative light points -> current camera space
-                        GpuLight prevL = p.lights[prevR.lightIndex];
-                        float3 prevSamplePos = (lightType(prevL) == kLightDirectional)
-                                                   ? prevR.samplePosAndPdf.xyz
-                                                   : prevR.samplePosAndPdf.xyz + cam.cameraDeltaAndNear.xyz;
-                        prevR.samplePosAndPdf.xyz = prevSamplePos;
-                        float pHat = luminanceRec709(
-                            evalLightContribution(surf, mat, prevL, prevSamplePos, L, maxDist));
-                        float w = pHat * prevR.W * float(clampedM);
-                        combined.M += clampedM - 1u; // updateReservoirDi adds +1
-                        updateReservoirDi(combined, prevR.lightIndex, prevR.samplePosAndPdf.xyz,
-                                          pHat, w, rng.nextFloat());
-                    }
-                }
+        if (prevPixel >= 0) {
+            GpuReservoirDi prevR = p.prevReservoirs[uint(prevPixel)];
+            uint clampedM = min(prevR.M, kDiHistoryMCap * max(cur.M, 1u));
+            if (prevR.M == 0u) {
+                // nothing to reuse
+            } else if (prevR.lightIndex >= p.lightCount || !(prevR.W > 0.0)) {
+                combined.M += clampedM; // zero estimate: counts with a zero weight
+            } else {
+                float3 L;
+                float maxDist;
+                // Previous-frame camera-relative light points -> current camera space
+                GpuLight prevL = p.lights[prevR.lightIndex];
+                float3 prevSamplePos = (lightType(prevL) == kLightDirectional)
+                                           ? prevR.samplePosAndPdf.xyz
+                                           : prevR.samplePosAndPdf.xyz + cam.cameraDeltaAndNear.xyz;
+                prevR.samplePosAndPdf.xyz = prevSamplePos;
+                float pHat = luminanceRec709(
+                    evalLightContribution(surf, mat, prevL, prevSamplePos, L, maxDist));
+                float w = pHat * prevR.W * float(clampedM);
+                combined.M += clampedM - 1u; // updateReservoirDi adds +1
+                updateReservoirDi(combined, prevR.lightIndex, prevR.samplePosAndPdf.xyz, pHat, w,
+                                  rng.nextFloat());
             }
         }
 
@@ -312,7 +445,7 @@ void csRestirDiSpatioTemporal(uint3 tid : SV_DispatchThreadID) {
         combined.W = 0.0;
     }
     // Bounded history: the same cap the temporal reuse of the next frame applies
-    combined.M = min(combined.M, kDiHistoryMCap);
+    combined.M = min((confidence > 0u) ? confidence : combined.M, kDiHistoryMCap);
 
     p.outReservoirs[pixelIdx] = combined;
     if (any(isnan(directRad)) || any(isinf(directRad))) {

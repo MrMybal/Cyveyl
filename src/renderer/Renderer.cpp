@@ -1,3 +1,4 @@
+#include "LightHistory.h"
 #include "debug/Trace.h"
 namespace {
 CYVEYL_TRACE_VALUE_DEFINE(kTraceFrameMode, "Cyveyl.Frame.requestedMode", "mode", UInt64);
@@ -552,6 +553,7 @@ struct RestirDiParamsGpu {
     u64 curReservoirsAddr = 0ull;
     u64 outReservoirsAddr = 0ull;
     u64 spatialNeighboursAddr = 0ull; // uint4 per pixel (csRestirSelectNeighbours)
+    u64 lightHistoryAddr = 0ull;      // LightHistoryGpu, 0: no light changed
     u32 lightCount = 0u;
     u32 tlasIndex = kInvalidBindlessIndex;
     u32 motionSampledIndex = 0u;
@@ -603,6 +605,7 @@ struct RestirPtParamsGpu {
     u64 pairingAddr = 0ull;
     u64 sampleHashesAddr = 0ull;
     u64 duplicationScoresAddr = 0ull;
+    u64 lightHistoryAddr = 0ull; // LightHistoryGpu, 0: no light changed
     u32 lightCount = 0u;
     u32 tlasIndex = kInvalidBindlessIndex;
     u32 width = 0u;
@@ -629,6 +632,9 @@ struct RestirGiParamsGpu {
     u64 sampleHashesAddr = 0ull;      // u32 per pixel: identity of the stored GI sample (0 = none)
     u64 duplicationScoresAddr = 0ull; // f32 per pixel: duplication score of the previous frame
     u64 spatialNeighboursAddr = 0ull; // uint4 per pixel (csRestirSelectNeighbours)
+    u64 lightHistoryAddr = 0ull;      // LightHistoryGpu, 0: no light changed
+    u64 lightsAddr = 0ull;
+    u32 lightCount = 0u;
     u32 tlasIndex = kInvalidBindlessIndex;
     u32 directSampledIndex = 0u;
     u32 motionSampledIndex = 0u;
@@ -642,6 +648,7 @@ struct RestirGiParamsGpu {
     u32 directDiffuseSampledIndex = kInvalidBindlessIndex;
     u32 outDiffuseStorageIndex = kInvalidBindlessIndex;
     u32 outSpecularStorageIndex = kInvalidBindlessIndex;
+    u32 pad0 = 0u;
 };
 
 struct SvgfTemporalPushGpu {
@@ -822,11 +829,11 @@ CYVEYL_ASSERT_GPU_LAYOUT(ResolvePushConstants, paramsAddr, 8);
 CYVEYL_ASSERT_GPU_LAYOUT(HybridParamsGpu, cloudCoverage, 180);
 CYVEYL_ASSERT_GPU_LAYOUT(PathTraceParamsGpu, pathHookData, 96);
 CYVEYL_ASSERT_GPU_LAYOUT(WavefrontPrimaryParamsGpu, outPtVerticesAddr, 128);
-CYVEYL_ASSERT_GPU_LAYOUT(RestirPtParamsGpu, fireflyClamp, 212);
+CYVEYL_ASSERT_GPU_LAYOUT(RestirPtParamsGpu, fireflyClamp, 220);
 CYVEYL_ASSERT_GPU_LAYOUT(WavefrontSortParamsGpu, pad1, 52);
-CYVEYL_ASSERT_GPU_LAYOUT(RestirDiParamsGpu, pad1, 124);
+CYVEYL_ASSERT_GPU_LAYOUT(RestirDiParamsGpu, pad1, 132);
 CYVEYL_ASSERT_GPU_LAYOUT(WavefrontTraceParamsGpu, pathHookData, 104);
-CYVEYL_ASSERT_GPU_LAYOUT(RestirGiParamsGpu, outSpecularStorageIndex, 136);
+CYVEYL_ASSERT_GPU_LAYOUT(RestirGiParamsGpu, pad0, 160);
 CYVEYL_ASSERT_GPU_LAYOUT(SvgfTemporalPushGpu, historyValid, 64);
 CYVEYL_ASSERT_GPU_LAYOUT(SvgfAtrousPushGpu, pad0, 48);
 CYVEYL_ASSERT_GPU_LAYOUT(TaaPushConstants, historyValid, 32);
@@ -839,6 +846,8 @@ CYVEYL_ASSERT_GPU_LAYOUT(ToneMapPushConstants, lutStrength, 52);
 
 
 } // namespace
+
+Renderer::Renderer() = default;
 
 Renderer::~Renderer() {
     shutdown();
@@ -1546,6 +1555,7 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
     // their pipelines when a frame first asks for them (ensureTechniques) or prepareTechniques().
     if (device_->capabilities().hasRayQuery) {
         rtScene_ = std::make_unique<scene::RtScene>(*device_);
+        lightHistory_ = std::make_unique<LightHistory>();
     }
 
     // v0.6 — Paged Virtual Shadow Maps (VSM: 4 clipmaps x 8x8 virtual pages -> 2048x2048 physical pool)
@@ -3059,6 +3069,8 @@ void Renderer::shutdown() {
     if (rtScene_) {
         rtScene_->clear();
         rtScene_.reset();
+        lightHistory_->destroy(*device_);
+        lightHistory_.reset();
     }
     for (rhi::PipelineHandle* p :
          {&shadowPipeline_, &gtaoPipeline_, &resolvePipeline_, &ssRefractionPipeline_,
@@ -4878,7 +4890,11 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
     // previous frame's graphics + compute timelines before its first batch on both queues.
     const u32 curSlot = rtPtPingPong_;
     const u32 prevSlot = rtPtPingPong_ ^ 1u;
-    const bool rtHistValid = rtPtHistoryValid_;
+    // Lights that moved, came or left since the reservoirs were written
+    auto lightHistory = lightHistory_->prepare(*device_, *fc.scene, *fc.camera, fc.frameSlot);
+    // (no memory to describe them: this frame starts without history)
+    const bool rtHistValid = rtPtHistoryValid_ && lightHistory.isOk();
+    const u64 lightHistoryAddr = rtHistValid ? lightHistory.value() : 0ull;
     // A ReconstructionHook denoises itself: neither SVGF nor the DenoiserHook runs then
     const bool denoise = cfg->enableSvgf && reconstructionHook_ == nullptr;
     const bool useHookDenoiser = denoiserHook_ != nullptr && denoise;
@@ -5135,8 +5151,8 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
                 b.writeBuffer(rgDiCur, rhi::PipelineStage::ComputeShader,
                               rhi::AccessFlags::ShaderWrite);
             },
-            [this, cfg, sceneBufs, vp, curSlot, prevSlot, rtHistValid, frameSlot, rgMotion,
-             rgDirect, rgDirectDiffuse](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            [this, cfg, sceneBufs, vp, curSlot, prevSlot, rtHistValid, lightHistoryAddr, frameSlot,
+             rgMotion, rgDirect, rgDirectDiffuse](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
                 RestirDiParamsGpu dp{};
                 dp.cameraAddr = sceneBufs.cameraAddr;
                 dp.surfacesAddr = device_->getBufferDeviceAddress(wfSurfacesBuf_);
@@ -5148,6 +5164,7 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
                 dp.curReservoirsAddr = device_->getBufferDeviceAddress(restirDiCurBuf_);
                 dp.outReservoirsAddr = device_->getBufferDeviceAddress(restirDiHistoryBuf_[curSlot]);
                 dp.spatialNeighboursAddr = device_->getBufferDeviceAddress(restirSpatialNeighboursBuf_);
+                dp.lightHistoryAddr = lightHistoryAddr;
                 dp.lightCount = sceneBufs.lightCount;
                 dp.tlasIndex = rtScene_->tlasBindlessIndex();
                 dp.motionSampledIndex =
@@ -5286,8 +5303,8 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
                     b.writeStorageTexture(rgSpecRad);
                 }
             },
-            [this, cfg, sceneBufs, vp, curSlot, prevSlot, rtHistValid, frameSlot, rgDirect, rgMotion,
-             rgHdrRaw, rgDirectDiffuse, rgDiffRad,
+            [this, cfg, sceneBufs, vp, curSlot, prevSlot, rtHistValid, lightHistoryAddr, frameSlot,
+             rgDirect, rgMotion, rgHdrRaw, rgDirectDiffuse, rgDiffRad,
              rgSpecRad](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
                 RestirGiParamsGpu gp{};
                 gp.cameraAddr = sceneBufs.cameraAddr;
@@ -5302,6 +5319,9 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
                 gp.sampleHashesAddr = device_->getBufferDeviceAddress(restirGiSampleHashBuf_);
                 gp.duplicationScoresAddr = device_->getBufferDeviceAddress(restirGiDuplicationBuf_);
                 gp.spatialNeighboursAddr = device_->getBufferDeviceAddress(restirSpatialNeighboursBuf_);
+                gp.lightHistoryAddr = lightHistoryAddr;
+                gp.lightsAddr = sceneBufs.lightsAddr;
+                gp.lightCount = sceneBufs.lightCount;
                 gp.tlasIndex = rtScene_->tlasBindlessIndex();
                 gp.directSampledIndex =
                     device_->textureInfo(ctx.texture(rgDirect)).value().bindlessSampledIndex;
@@ -5377,6 +5397,7 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
         pp.pairingAddr = device_->getBufferDeviceAddress(ptPairingBuf_);
         pp.sampleHashesAddr = device_->getBufferDeviceAddress(restirGiSampleHashBuf_);
         pp.duplicationScoresAddr = device_->getBufferDeviceAddress(restirGiDuplicationBuf_);
+        pp.lightHistoryAddr = lightHistoryAddr;
         pp.lightCount = sceneBufs.lightCount;
         pp.tlasIndex = rtScene_->tlasBindlessIndex();
         pp.width = vp.width;
@@ -7919,6 +7940,7 @@ void Renderer::commitFrame(FrameContext& fc) {
     }
     if (fc.rtPtWritten) {
         rtPtHistoryValid_ = true;
+        lightHistory_->commit();
         svgfHistoryValid_ = fc.svgfWritten;
         rtPtPingPong_ ^= 1u;
     } else {

@@ -58,6 +58,14 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   skins it. It read the freed buffers of the old one. New `RtScene::canRefitMesh(mesh, version)`.
   Until the next `syncFromScene()` and evaluation, ray tracing sees the new mesh in its rest pose.
   *(RHI B3)*
+- **A light that moves, comes or goes leaves no trail in `PathTraceRealtime`** (ReSTIR DI, GI and PT):
+  the history named lights by their position in the list and kept the light of before for about 20
+  frames (69 % of a lamp remained the frame after it left, and light k became light k + 1 when one
+  was removed). The history now follows each light. New in `GpuScene`: `updateLight(id, desc)`,
+  `removeLight(id)`, `isLightAlive(id)`, `lightIndex(id)`, `lightKeys()`, `lightsVersion()`;
+  `addLight` returns the light's id, `lights()` has no hole. A host that calls `clearLights()` and
+  adds everything again gets the same result as long as each light keeps its rank. A scene whose
+  lights do not change gives the same image, bit for bit. *(Rendu B3)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

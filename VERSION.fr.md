@@ -61,6 +61,15 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   géométrie et l'anime. Il lisait les tampons libérés de l'ancienne. Nouveau
   `RtScene::canRefitMesh(mesh, version)`. Jusqu'au `syncFromScene()` puis à l'évaluation suivants,
   le ray tracing voit le nouveau maillage dans sa pose de repos. *(RHI B3)*
+- **Une lumière qui bouge, arrive ou s'en va ne laisse plus de traînée en `PathTraceRealtime`**
+  (ReSTIR DI, GI et PT) : l'historique désignait les lumières par leur position dans la liste et
+  gardait l'ancien éclairage une vingtaine d'images (69 % d'une lampe restait à l'image suivant son
+  départ, et la lumière k devenait la k + 1 quand on en retirait une). L'historique suit maintenant
+  chaque lumière. Nouveau dans `GpuScene` : `updateLight(id, desc)`, `removeLight(id)`,
+  `isLightAlive(id)`, `lightIndex(id)`, `lightKeys()`, `lightsVersion()` ; `addLight` renvoie l'id de
+  la lumière, `lights()` n'a pas de trou. Un hôte qui appelle `clearLights()` puis rajoute tout a le
+  même résultat tant que chaque lumière garde son rang. Une scène dont les lumières ne changent pas
+  donne la même image, au bit près. *(Rendu B3)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

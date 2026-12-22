@@ -143,4 +143,8 @@ struct alignas(16) GpuSkyParams {
 
 static_assert(sizeof(GpuSkyParams) == 112, "GpuSkyParams must be 112 bytes");
 
+// GPU record of a light, relative to the camera. `shadowSlot`: ShadowMapLights::slotOf().
+[[nodiscard]] GpuLight packLight(const LightDesc& light, const cyskalyr::DVec3& cameraWorldPos,
+                                 u32 shadowSlot) noexcept;
+
 } // namespace cyveyl::scene
