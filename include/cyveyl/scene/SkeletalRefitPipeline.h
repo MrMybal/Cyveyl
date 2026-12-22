@@ -53,6 +53,17 @@ public:
 
     // Allocates GPU skinning & deformed vertex/bounds buffers for a skinned Cyprisme mesh.
     [[nodiscard]] Status registerSkinnedMesh(const GpuScene& scene, MeshHandle mesh);
+    // The mesh is no longer skinned (its character left): its buffers are freed once the frames in
+    // flight have read them, and the scene, if it still holds the mesh, draws its rest pose. An
+    // RtScene keeps the BLAS of the last pose until the mesh is rebuilt or removed. Returns false
+    // for a mesh that is not registered.
+    bool unregisterSkinnedMesh(GpuScene& scene, MeshHandle mesh);
+    // The same for a mesh its scene no longer draws (removeMesh(), or right before it): a scene
+    // that went on drawing it would read the freed buffers.
+    bool unregisterSkinnedMesh(MeshHandle mesh);
+    [[nodiscard]] bool isRegistered(MeshHandle mesh) const noexcept {
+        return findEntry(mesh) != nullptr;
+    }
 
     // Executes GPU skinning + meshlet bounds refit in RenderGraph (Graphics queue, ordered before
     // the next rendered frame), binds the deformed positions / refitted meshlets into `scene`, and
@@ -111,7 +122,7 @@ private:
     rhi::PipelineHandle refitBoundsPipeline_{};
     std::vector<SkinnedEntry> entries_;
     std::unordered_map<u32, usize> entryByMesh_; // MeshHandle::index -> entries_ index
-    // Of the last evaluation of any mesh.
+    // Of the last evaluation of any mesh, unregistered ones included.
     u64 lastGraphicsTimeline_ = 0ull;
     u64 lastComputeTimeline_ = 0ull;
 };

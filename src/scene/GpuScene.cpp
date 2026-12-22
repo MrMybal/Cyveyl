@@ -748,6 +748,16 @@ void GpuScene::bindDeformedPositions(MeshHandle handle,
     ++contentVersion_; // new skin deformation
 }
 
+void GpuScene::unbindDeformedPositions(MeshHandle handle) {
+    if (!isMeshAlive(handle)) {
+        return;
+    }
+    UploadedMesh& mesh = meshes_[handle.index];
+    mesh.header = mesh.bindPoseHeader;
+    ++meshesVersion_;
+    ++contentVersion_;
+}
+
 Result<InstanceHandle> GpuScene::addInstance(const InstanceDesc& desc) {
     if (!isMeshAlive(desc.mesh)) {
         return Result<InstanceHandle>::error(StatusCode::InvalidArgument, "Invalid MeshHandle");

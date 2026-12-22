@@ -49,6 +49,9 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   changement a lieu. *(RHI B18)*
 - **`shutdown()` de `SkeletalRefitPipeline` et de `StreamingManager` attend leur dernier travail GPU**
   avant de détruire leurs pipelines.
+- **Nouveau : `SkeletalRefitPipeline::unregisterSkinnedMesh(scene, mesh)`** (et `(mesh)` pour un
+  maillage déjà retiré de sa scène), `isRegistered(mesh)`, `GpuScene::unbindDeformedPositions(mesh)` :
+  la mémoire d'un personnage animé est rendue quand il part. *(RHI B19)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

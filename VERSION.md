@@ -46,6 +46,9 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   three more copies of the bindless descriptor set are made, only when such a change happens. *(RHI B18)*
 - **`shutdown()` of `SkeletalRefitPipeline` and `StreamingManager` waits for their last GPU work**
   before destroying their pipelines.
+- **New: `SkeletalRefitPipeline::unregisterSkinnedMesh(scene, mesh)`** (and `(mesh)` for a mesh already
+  removed from its scene), `isRegistered(mesh)`, `GpuScene::unbindDeformedPositions(mesh)`: the memory
+  of an animated character comes back when it leaves. *(RHI B19)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

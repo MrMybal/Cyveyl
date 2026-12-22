@@ -138,6 +138,29 @@ const SkeletalRefitPipeline::SkinnedEntry* SkeletalRefitPipeline::findEntry(
     return &entries_[it->second];
 }
 
+bool SkeletalRefitPipeline::unregisterSkinnedMesh(MeshHandle mesh) {
+    if (device_ == nullptr || findEntry(mesh) == nullptr) {
+        return false;
+    }
+    const usize index = entryByMesh_[mesh.index];
+    retireEntryBuffers(entries_[index]);
+    entryByMesh_.erase(mesh.index);
+    if (index + 1u != entries_.size()) {
+        entries_[index] = std::move(entries_.back());
+        entryByMesh_[entries_[index].mesh.index] = index;
+    }
+    entries_.pop_back();
+    return true;
+}
+
+bool SkeletalRefitPipeline::unregisterSkinnedMesh(GpuScene& scene, MeshHandle mesh) {
+    if (!unregisterSkinnedMesh(mesh)) {
+        return false;
+    }
+    scene.unbindDeformedPositions(mesh);
+    return true;
+}
+
 Status SkeletalRefitPipeline::waitSlotWrites(const DeformSlot& slot) const {
     if (slot.writeGraphicsTimeline > 0ull) {
         Status st = device_->waitTimeline(rhi::QueueType::Graphics, slot.writeGraphicsTimeline);

@@ -4,6 +4,7 @@
 //  * RHI B17: what the skinning passes write is made visible to the frames submitted next, in
 //    every stage, and to the host.
 //  * shutdown() while the GPU still skins destroys nothing it uses (nor does the streaming's).
+//  * RHI B19: a mesh is no longer skinned: its memory comes back, the others go on.
 #include <volk.h>
 
 #include "RenderFixture.h"
@@ -116,6 +117,83 @@ void shutdownWhileSkinning(test::RenderFixture& fx, scene::SkeletalRefitPipeline
     skin.shutdown();
 }
 
+// RHI B19
+void unregister(test::RenderFixture& fx, scene::SkeletalRefitPipeline& skin) {
+    rhi::Device& device = fx.device();
+    scene::GpuScene scene(device);
+    const auto allocations = [&] {
+        fx.check(device.waitIdle().isOk(), "waitIdle");
+        device.collectGarbage();
+        return device.memoryStats().allocationCount;
+    };
+    const auto deformedX = [&](scene::MeshHandle mesh) {
+        const auto positions = skin.readbackDeformedPositions(mesh);
+        f32 most = -1.0e9f;
+        for (const cyskalyr::Vec4& p : positions ? positions.value()
+                                                 : std::vector<cyskalyr::Vec4>{}) {
+            most = std::max(most, p.x);
+        }
+        return most;
+    };
+    scene::MeshHandle meshes[3];
+    for (u32 i = 0u; i < 3u; ++i) {
+        meshes[i] = scene.uploadAsset(cookSkinnedBox(10.0f * static_cast<f32>(i + 1u)), "Skinned")
+                        .takeValue();
+    }
+    const auto instance =
+        scene.addInstance({meshes[0], {200.0, 0.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, 0u}).takeValue();
+    scene::Camera camera;
+    camera.setPerspective(1.0f, 64u, 64u, 10.0f);
+    camera.lookAt({0.0, 0.0, 0.0}, {200.0, 0.0, 0.0});
+    const auto settings = test::plainSettings(renderer::RenderMode::RasterPure);
+    for (u32 i = 0u; i < 4u; ++i) { // the renderer and the scene have all their buffers
+        fx.check(fx.renderer().renderFrame(scene, camera, fx.target, settings).isOk(),
+                 "renderFrame");
+    }
+    const u64 none = allocations();
+    for (const auto mesh : meshes) {
+        fx.check(skin.registerSkinnedMesh(scene, mesh).isOk(), "registerSkinnedMesh");
+        fx.check(skin.evaluateAndRefit(scene, nullptr, mesh, pose(5.0f)).isOk(), "evaluateAndRefit");
+    }
+    const u64 three = allocations();
+    fx.check(three > none, "the skinning allocated nothing");
+
+    // The first leaves while a frame that draws it is in flight; the last takes its place inside.
+    fx.check(fx.renderer().renderFrame(scene, camera, fx.target, settings).isOk(), "renderFrame");
+    fx.check(skin.unregisterSkinnedMesh(scene, meshes[0]), "unregisterSkinnedMesh");
+    fx.check(!skin.unregisterSkinnedMesh(scene, meshes[0]), "unregistered twice");
+    fx.check(!skin.isRegistered(meshes[0]) && skin.isRegistered(meshes[2]), "isRegistered");
+    fx.check(skin.evaluateAndRefit(scene, nullptr, meshes[0], pose(0.0f)).code ==
+                 StatusCode::NotFound,
+             "a mesh no longer registered was skinned");
+    // Still in the scene: drawn in its rest pose, not through the buffers that were freed
+    const u64 two = allocations();
+    fx.check(three - two == (three - none) / 3u, "the memory of the mesh did not come back");
+    const auto* header = scene.meshHeader(meshes[0]);
+    fx.check(header != nullptr && header->deformedNormalsAddr == 0ull &&
+                 header->prevPositionsAddr == 0ull,
+             "the mesh still names the skinned buffers");
+    fx.check(fx.renderer().renderFrame(scene, camera, fx.target, settings).isOk(), "renderFrame");
+
+    for (const u32 i : {1u, 2u}) {
+        fx.check(skin.evaluateAndRefit(scene, nullptr, meshes[i], pose(7.0f)).isOk(),
+                 "the others are no longer skinned");
+        fx.check(std::abs(deformedX(meshes[i]) - (10.0f * static_cast<f32>(i + 1u) + 7.0f)) < 0.1f,
+                 "another mesh was skinned");
+    }
+    // It may come back, and leave with its mesh already gone from the scene
+    fx.check(skin.registerSkinnedMesh(scene, meshes[0]).isOk(), "registered again");
+    fx.check(skin.evaluateAndRefit(scene, nullptr, meshes[0], pose(3.0f)).isOk(), "skinned again");
+    fx.check(std::abs(deformedX(meshes[0]) - 13.0f) < 0.1f, "skinned again: wrong positions");
+    fx.check(scene.removeInstance(instance), "removeInstance");
+    for (const auto mesh : meshes) {
+        fx.check(scene.removeMesh(mesh), "removeMesh");
+        fx.check(skin.unregisterSkinnedMesh(scene, mesh), "unregistered after removeMesh");
+    }
+    fx.check(allocations() < none, "memory left after every mesh is gone");
+    fx.check(fx.device().waitIdle().isOk(), "waitIdle");
+}
+
 } // namespace
 
 int main() {
@@ -131,7 +209,7 @@ int main() {
     {
         scene::SkeletalRefitPipeline skin;
         const std::filesystem::path shaders = std::filesystem::path(CYVEYL_SOURCE_DIR) / "shaders";
-        for (const auto& part : {visibleToTheFrames, shutdownWhileSkinning}) {
+        for (const auto& part : {visibleToTheFrames, shutdownWhileSkinning, unregister}) {
             fx.check(skin.initialize(fx.device(), fx.shaders(), shaders,
                                      std::filesystem::path(CYVEYL_SHADER_BINARY_DIR))
                          .isOk(),

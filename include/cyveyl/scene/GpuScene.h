@@ -283,6 +283,8 @@ public:
                                rhi::BufferHandle deformedNormalsFloat4Buf = {},
                                rhi::BufferHandle deformedTangentsBuf = {},
                                rhi::BufferHandle prevPositionsFloat4Buf = {});
+    // Back to the mesh's own positions, meshlets and normals (its rest pose).
+    void unbindDeformedPositions(MeshHandle handle);
 
     [[nodiscard]] Result<InstanceHandle> addInstance(const InstanceDesc& desc);
     // Cyngine: removes an instance. Its slot (the index the GPU and the picking results use)
