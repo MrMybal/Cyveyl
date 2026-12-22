@@ -184,6 +184,8 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
 - Un pixel vu exactement selon la normale garde la lumière des lumières rectangulaires. *(Rendu B13)*
 - Les vues de debug (`MeshletId`, `DagLodLevel`, `NormalCone`, `DepthLinear`) remplissent la cible avec
   `renderScale` < 1. *(Rendu B14)*
+- Une texture qui ne sert qu'aux copies (`TransferSrc`, `TransferDst`) n'enfreint plus une règle de
+  Vulkan à sa création.
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

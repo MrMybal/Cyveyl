@@ -441,6 +441,15 @@ int main() {
 
     testStagingRingBatch(*device);
 
+    // A texture used by copies alone: Vulkan allows no view of it (validation layer)
+    rhi::TextureDesc copies{};
+    copies.extent = {16u, 16u, 1u};
+    copies.format = rhi::Format::RGBA8_UNORM;
+    copies.usage = rhi::TextureUsage::TransferSrc | rhi::TextureUsage::TransferDst;
+    const auto forCopies = device->createTexture(copies);
+    CYVEYL_CHECK(forCopies.hasValue());
+    device->destroyTexture(forCopies.value());
+
     {
         scene::TextureManager texMgr(*device);
         CYVEYL_CHECK(texMgr.initialize().isOk());

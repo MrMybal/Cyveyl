@@ -2150,8 +2150,14 @@ Result<TextureHandle> VulkanDevice::finalizeTextureCreation(VkImage image,
     viewInfo.subresourceRange.baseArrayLayer = 0u;
     viewInfo.subresourceRange.layerCount = std::max(1u, desc.arrayLayers);
 
+    // A texture made for copies alone has no view: Vulkan allows none
     VkImageView view = VK_NULL_HANDLE;
-    const VkResult res = vkCreateImageView(device_, &viewInfo, allocationCallbacks(), &view);
+    const bool viewed = hasAnyFlag(desc.usage, TextureUsage::Sampled | TextureUsage::Storage |
+                                                   TextureUsage::ColorAttachment |
+                                                   TextureUsage::DepthStencilAttachment);
+    const VkResult res = viewed
+                             ? vkCreateImageView(device_, &viewInfo, allocationCallbacks(), &view)
+                             : VK_SUCCESS;
     if (res != VK_SUCCESS) {
         if (aliased) {
             vkDestroyImage(device_, image, allocationCallbacks());
@@ -2162,7 +2168,7 @@ Result<TextureHandle> VulkanDevice::finalizeTextureCreation(VkImage image,
     }
 
     setVkObjectName(device_, VK_OBJECT_TYPE_IMAGE, reinterpret_cast<u64>(image), desc.debugName);
-    if (!desc.debugName.empty()) {
+    if (!desc.debugName.empty() && viewed) {
         setVkObjectName(device_, VK_OBJECT_TYPE_IMAGE_VIEW, reinterpret_cast<u64>(view),
                         desc.debugName + ".View");
     }

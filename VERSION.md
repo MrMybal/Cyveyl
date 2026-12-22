@@ -172,6 +172,8 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
 - A pixel seen exactly along the normal keeps the light of the rectangular lights. *(Rendu B13)*
 - The debug views (`MeshletId`, `DagLodLevel`, `NormalCone`, `DepthLinear`) fill the target with
   `renderScale` < 1. *(Rendu B14)*
+- A texture whose usage is only `TransferSrc` or `TransferDst` no longer breaks a rule of Vulkan at its
+  creation.
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 
