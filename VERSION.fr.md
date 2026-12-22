@@ -47,6 +47,8 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   l'ancienne texture, les suivantes lisent la nouvelle. L'index ne change pas et rien n'attend ;
   jusqu'à trois copies de plus du jeu de descripteurs bindless sont créées, seulement quand un tel
   changement a lieu. *(RHI B18)*
+- **`shutdown()` de `SkeletalRefitPipeline` et de `StreamingManager` attend leur dernier travail GPU**
+  avant de détruire leurs pipelines.
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

@@ -3,6 +3,7 @@
 // pointers, the ones Cyveyl calls.
 //  * RHI B17: what the skinning passes write is made visible to the frames submitted next, in
 //    every stage, and to the host.
+//  * shutdown() while the GPU still skins destroys nothing it uses (nor does the streaming's).
 #include <volk.h>
 
 #include "RenderFixture.h"
@@ -102,6 +103,19 @@ void visibleToTheFrames(test::RenderFixture& fx, scene::SkeletalRefitPipeline& s
     fx.check(lists > 0u, "no skinning pass was recorded");
 }
 
+// shutdown() right after an evaluation: the validation layer reports a pipeline destroyed while a
+// command list uses it.
+void shutdownWhileSkinning(test::RenderFixture& fx, scene::SkeletalRefitPipeline& skin) {
+    scene::GpuScene scene(fx.device());
+    const auto mesh = scene.uploadAsset(cookSkinnedBox(20.0f), "Skinned").takeValue();
+    fx.check(skin.registerSkinnedMesh(scene, mesh).isOk(), "registerSkinnedMesh");
+    for (u32 i = 0u; i < 3u; ++i) {
+        fx.check(skin.evaluateAndRefit(scene, nullptr, mesh, pose(5.0f)).isOk(),
+                 "evaluateAndRefit");
+    }
+    skin.shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -117,12 +131,13 @@ int main() {
     {
         scene::SkeletalRefitPipeline skin;
         const std::filesystem::path shaders = std::filesystem::path(CYVEYL_SOURCE_DIR) / "shaders";
-        fx.check(skin.initialize(fx.device(), fx.shaders(), shaders,
-                                 std::filesystem::path(CYVEYL_SHADER_BINARY_DIR))
-                     .isOk(),
-                 "SkeletalRefitPipeline::initialize");
-        visibleToTheFrames(fx, skin);
-        fx.check(fx.device().waitIdle().isOk(), "waitIdle");
+        for (const auto& part : {visibleToTheFrames, shutdownWhileSkinning}) {
+            fx.check(skin.initialize(fx.device(), fx.shaders(), shaders,
+                                     std::filesystem::path(CYVEYL_SHADER_BINARY_DIR))
+                         .isOk(),
+                     "SkeletalRefitPipeline::initialize");
+            part(fx, skin);
+        }
     }
     return fx.finish();
 }

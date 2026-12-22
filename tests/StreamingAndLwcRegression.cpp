@@ -293,6 +293,23 @@ int main() {
         CYVEYL_CHECK(st.selectedClusters > 0u);
         CYVEYL_CHECK(st.gpuSelectedGroups > 0u);
 
+        // Shut down while the GPU cut of a last update has yet to run, behind long copies
+        CYVEYL_CHECK(device->waitIdle().isOk());
+        rhi::BufferDesc big{};
+        big.size = 64ull << 20u;
+        big.usage = rhi::BufferUsage::TransferSrc | rhi::BufferUsage::TransferDst;
+        big.registerBindless = false;
+        const rhi::BufferHandle from = device->createBuffer(big).takeValue();
+        const rhi::BufferHandle to = device->createBuffer(big).takeValue();
+        auto busy = device->beginCommandList(rhi::QueueType::Graphics).takeValue();
+        for (u32 i = 0u; i < 64u; ++i) {
+            busy->copyBuffer(from, to, big.size);
+        }
+        CYVEYL_CHECK(device->submit(std::move(busy)).hasValue());
+        CYVEYL_CHECK(
+            streamer.updateMeshStreaming(streamScene, meshH, meshPos, cam, 100u, 1.0f).isOk());
+        device->retireBuffer(from);
+        device->retireBuffer(to);
         streamer.shutdown();
         streamScene.clear();
     }

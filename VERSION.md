@@ -44,6 +44,8 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   (`Device::writeSampledTextureSlot`, host-loaded mips, texture streaming): they keep the previous
   texture, the next ones read the new one. The slot index does not change and nothing waits; up to
   three more copies of the bindless descriptor set are made, only when such a change happens. *(RHI B18)*
+- **`shutdown()` of `SkeletalRefitPipeline` and `StreamingManager` waits for their last GPU work**
+  before destroying their pipelines.
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

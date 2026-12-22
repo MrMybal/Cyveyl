@@ -48,6 +48,7 @@ public:
     [[nodiscard]] Status initialize(rhi::Device& device, shader::ShaderSystem& shaderSys,
                                     const std::filesystem::path& shaderSourceRoot,
                                     const std::filesystem::path& precompiledSpvDir);
+    // Waits for the skinning still running on the GPU.
     void shutdown();
 
     // Allocates GPU skinning & deformed vertex/bounds buffers for a skinned Cyprisme mesh.
@@ -110,6 +111,9 @@ private:
     rhi::PipelineHandle refitBoundsPipeline_{};
     std::vector<SkinnedEntry> entries_;
     std::unordered_map<u32, usize> entryByMesh_; // MeshHandle::index -> entries_ index
+    // Of the last evaluation of any mesh.
+    u64 lastGraphicsTimeline_ = 0ull;
+    u64 lastComputeTimeline_ = 0ull;
 };
 
 } // namespace cyveyl::scene

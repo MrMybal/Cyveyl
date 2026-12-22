@@ -109,6 +109,11 @@ void SkeletalRefitPipeline::shutdown() {
     }
     entries_.clear();
     entryByMesh_.clear();
+    // Pipelines are destroyed at once.
+    (void)device_->waitTimeline(rhi::QueueType::Graphics, lastGraphicsTimeline_);
+    (void)device_->waitTimeline(rhi::QueueType::AsyncCompute, lastComputeTimeline_);
+    lastGraphicsTimeline_ = 0ull;
+    lastComputeTimeline_ = 0ull;
     device_->destroyPipeline(skinPipeline_);
     device_->destroyPipeline(refitBoundsPipeline_);
     skinPipeline_ = {};
@@ -413,6 +418,8 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
     auto& receipt = execRes.value();
     slot.writeGraphicsTimeline = receipt.graphicsTimelineValue;
     slot.writeComputeTimeline = receipt.computeTimelineValue;
+    lastGraphicsTimeline_ = std::max(lastGraphicsTimeline_, receipt.graphicsTimelineValue);
+    lastComputeTimeline_ = std::max(lastComputeTimeline_, receipt.computeTimelineValue);
     const bool hasTransients = !receipt.transients.textures.empty() ||
                                !receipt.transients.buffers.empty() ||
                                !receipt.transients.memoryBlocks.empty();
