@@ -7,6 +7,8 @@
 //  * RHI B4: the mips createTextureRgba8() makes of an sRGB image are averages of light, not of
 //    sRGB bytes: a black and white checkerboard is half as bright as white from far away. Alpha
 //    and UNORM images are averaged as they are.
+//  * RHI B7: every texel of an image of odd size counts the same in its mips, the last column and
+//    the last row too.
 #include "RenderFixture.h"
 
 using namespace cyveyl;
@@ -249,9 +251,10 @@ void testGeneratedMips(test::RenderFixture& fx) {
     scene::TextureManager textures(fx.device());
     fx.check(textures.initialize().isOk(), "TextureManager::initialize");
     const cyprisme::CyprismeAsset plate = test::cookBox(0.5f, 50.0f, 50.0f);
-    const auto farPixel = [&](const scene::GpuMaterial& mat, bool wboit) {
+    const auto farPixel = [&](const scene::GpuMaterial& mat, bool wboit,
+                              const cyprisme::CyprismeAsset* asset = nullptr) {
         scene::GpuScene scene(fx.device());
-        const auto mesh = scene.uploadAsset(plate, "Plate").takeValue();
+        const auto mesh = scene.uploadAsset(asset != nullptr ? *asset : plate, "Plate").takeValue();
         const u32 m = scene.addMaterial(mat);
         fx.check(scene.addInstance({mesh, {400.5, 0.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, m}).hasValue(),
                  "addInstance");
@@ -300,6 +303,29 @@ void testGeneratedMips(test::RenderFixture& fx) {
     const std::array<u8, 4> grey{128u, 128u, 128u, 255u};
     expect(farPixel(emissive(checkerboard(grey, grey, true)).build(), false).g, 0.2159f,
            "flat sRGB colour");
+    // RHI B7: only the last column, or the last row, is white. The plate repeats the image 64 times:
+    // from far away it shows the 1x1 mip.
+    cyprisme::RawMesh repeated = test::makeBox(0.5f, 50.0f, 50.0f);
+    for (cyskalyr::Vec2& uv : repeated.uv0) {
+        uv.x *= 64.0f;
+        uv.y *= 64.0f;
+    }
+    const cyprisme::CyprismeAsset tiles =
+        cyprisme::cookMesh(repeated, cyprisme::CookSettings{}).takeValue().asset;
+    for (const u32 size : {3u, 5u, 7u}) {
+        for (const bool column : {true, false}) {
+            std::vector<u8> texels;
+            for (u32 i = 0u; i < size * size; ++i) {
+                const bool lit = (column ? i % size : i / size) == size - 1u;
+                texels.insert(texels.end(), {u8{0}, static_cast<u8>(lit ? 255u : 0u), u8{0}, u8{255}});
+            }
+            const u32 slot = textures.bindlessIndex(
+                textures.createTextureRgba8(size, size, texels, false, true, false, "Odd").takeValue());
+            expect(farPixel(emissive(slot).build(), false, &tiles).g, 1.0f / static_cast<f32>(size),
+                   std::string(column ? "last column" : "last row") + " of a texture of " +
+                       std::to_string(size));
+        }
+    }
     // Alpha is not a colour: half covered is an opacity of one half
     const auto holes = checkerboard({255u, 255u, 255u, 0u}, white, true);
     const HdrPixel half = farPixel(scene::MaterialBuilder{}

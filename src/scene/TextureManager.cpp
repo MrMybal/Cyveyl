@@ -124,34 +124,61 @@ const SrgbTables& srgbTables() {
     return tables;
 }
 
+// The source texels under one texel of the next mip, along one axis, and their weights. An odd size
+// 2n + 1 has n texels in the next mip, each 2 + 1/n wide: three source texels, or the last one
+// would count nowhere and the image would move at every level.
+struct MipTaps {
+    std::array<u32, 3> texel{};
+    std::array<u64, 3> weight{};
+    u64 total = 0ull;
+};
+MipTaps mipTaps(u32 x, u32 srcSize, u32 dstSize) {
+    if (srcSize == 1u) {
+        return {{0u, 0u, 0u}, {1ull, 0ull, 0ull}, 1ull};
+    }
+    const u32 first = x * 2u;
+    if ((srcSize & 1u) == 0u) {
+        return {{first, first + 1u, first}, {1ull, 1ull, 0ull}, 2ull};
+    }
+    return {{first, first + 1u, first + 2u},
+            {static_cast<u64>(dstSize) - x, dstSize, static_cast<u64>(x) + 1ull},
+            srcSize};
+}
+
 // Half-size average. `srgb`: the colour is averaged as light, not as sRGB bytes; alpha never is.
 std::vector<u8> downsampleRgba8Box(const std::vector<u8>& src, u32 sw, u32 sh, u32 dw, u32 dh,
                                    bool srgb) {
     const SrgbTables* tables = srgb ? &srgbTables() : nullptr;
     std::vector<u8> dst(static_cast<usize>(dw) * dh * 4u, 0u);
+    std::vector<MipTaps> columns(dw);
+    for (u32 x = 0u; x < dw; ++x) {
+        columns[x] = mipTaps(x, sw, dw);
+    }
     for (u32 y = 0u; y < dh; ++y) {
-        const u32 sy0 = std::min(y * 2u, sh - 1u);
-        const u32 sy1 = std::min(y * 2u + 1u, sh - 1u);
+        const MipTaps row = mipTaps(y, sh, dh);
         for (u32 x = 0u; x < dw; ++x) {
-            const u32 sx0 = std::min(x * 2u, sw - 1u);
-            const u32 sx1 = std::min(x * 2u + 1u, sw - 1u);
-            const usize i00 = (static_cast<usize>(sy0) * sw + sx0) * 4u;
-            const usize i10 = (static_cast<usize>(sy0) * sw + sx1) * 4u;
-            const usize i01 = (static_cast<usize>(sy1) * sw + sx0) * 4u;
-            const usize i11 = (static_cast<usize>(sy1) * sw + sx1) * 4u;
-            const usize o = (static_cast<usize>(y) * dw + x) * 4u;
-            for (int c = 0; c < 4; ++c) {
-                if (tables != nullptr && c < 3) {
-                    const u32 light = static_cast<u32>(tables->toLinear[src[i00 + c]]) +
-                                      tables->toLinear[src[i10 + c]] +
-                                      tables->toLinear[src[i01 + c]] +
-                                      tables->toLinear[src[i11 + c]];
-                    dst[o + c] = tables->toSrgb[(light + 2u) >> 2u];
-                    continue;
+            const MipTaps& column = columns[x];
+            std::array<u64, 4> sum{};
+            for (usize j = 0u; j < 3u; ++j) {
+                for (usize i = 0u; i < 3u; ++i) {
+                    const u64 weight = row.weight[j] * column.weight[i];
+                    if (weight == 0ull) {
+                        continue;
+                    }
+                    const u8* const texel =
+                        &src[(static_cast<usize>(row.texel[j]) * sw + column.texel[i]) * 4u];
+                    for (usize c = 0u; c < 4u; ++c) {
+                        const bool light = tables != nullptr && c < 3u;
+                        sum[c] += weight * (light ? tables->toLinear[texel[c]] : texel[c]);
+                    }
                 }
-                const u32 sum = static_cast<u32>(src[i00 + c]) + static_cast<u32>(src[i10 + c]) +
-                                static_cast<u32>(src[i01 + c]) + static_cast<u32>(src[i11 + c]);
-                dst[o + c] = static_cast<u8>((sum + 2u) >> 2u);
+            }
+            const u64 total = row.total * column.total;
+            u8* const out = &dst[(static_cast<usize>(y) * dw + x) * 4u];
+            for (usize c = 0u; c < 4u; ++c) {
+                const u64 mean = (sum[c] + total / 2ull) / total;
+                out[c] = (tables != nullptr && c < 3u) ? tables->toSrgb[static_cast<usize>(mean)]
+                                                       : static_cast<u8>(mean);
             }
         }
     }
