@@ -669,6 +669,37 @@ int main() {
         gpu.clear();
     }
 
+    // =========================================================================================
+    // RHI B8: the handle of an instance that left never names a later one, whatever made it leave.
+    // =========================================================================================
+    {
+        scene::GpuScene gpu(*device);
+        const scene::MeshHandle mesh = gpu.uploadAsset(assetA, "Lifecycle.Handles").takeValue();
+        const scene::InstanceHandle first = place(gpu, mesh, kLeft, 0u);
+        const auto empty = gpu.checkpoint();
+        const scene::InstanceHandle rolledBack = place(gpu, mesh, kRight, 0u);
+        gpu.rollbackTo(empty);
+        CYVEYL_CHECK(gpu.isInstanceAlive(first) && !gpu.isInstanceAlive(rolledBack));
+        const scene::InstanceHandle after = place(gpu, mesh, kRight, 0u);
+        CYVEYL_CHECK(after.index == rolledBack.index); // the same slot
+        CYVEYL_CHECK(!gpu.isInstanceAlive(rolledBack));
+        CYVEYL_CHECK(!gpu.removeInstance(rolledBack));
+        CYVEYL_CHECK(gpu.isInstanceAlive(after));
+
+        CYVEYL_CHECK(device->waitIdle().isOk());
+        gpu.clear();
+        CYVEYL_CHECK(!gpu.isInstanceAlive(first) && !gpu.isInstanceAlive(after));
+        const scene::MeshHandle next = gpu.uploadAsset(assetB, "Lifecycle.Handles2").takeValue();
+        const scene::InstanceHandle newFirst = place(gpu, next, kLeft, 0u);
+        const scene::InstanceHandle newSecond = place(gpu, next, kRight, 0u);
+        CYVEYL_CHECK(newFirst.index == first.index && newSecond.index == after.index);
+        CYVEYL_CHECK(!gpu.removeInstance(first) && !gpu.removeInstance(after));
+        CYVEYL_CHECK(gpu.isInstanceAlive(newFirst) && gpu.isInstanceAlive(newSecond));
+        CYVEYL_CHECK(gpu.liveInstanceCount() == 2u);
+        CYVEYL_CHECK(device->waitIdle().isOk());
+        gpu.clear();
+    }
+
     device->destroyTexture(target);
     renderer.shutdown();
     shaderSys.clear();

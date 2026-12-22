@@ -629,12 +629,13 @@ private:
         cyskalyr::Vec3 prevScale{1.0f, 1.0f, 1.0f};
         bool hasPrev = false;
         bool alive = true;
-        u32 generation = 1u;
         u64 createdSequence = 0ull; // rollbackTo()
         u32 firstClusterTask = 0u;
         u32 clusterTaskCount = 0u;
     };
     [[nodiscard]] SceneInstance* liveInstance(InstanceHandle handle) noexcept;
+    // The instance leaves its slot, and its handles are refused from now on.
+    void endInstance(u32 slot) noexcept;
 
     struct MassiveBatch {
         MassiveInstanceBatchDesc desc{};
@@ -660,6 +661,9 @@ private:
     std::vector<u32> meshGenerations_;
     std::vector<SceneInstance> instances_;
     std::vector<u32> freeInstanceSlots_; // removed slots, reused last-freed first
+    // Of each instance slot ever used, as meshGenerations_: kept when clear() or rollbackTo()
+    // shortens instances_, so that no old handle names a later instance.
+    std::vector<u32> instanceGenerations_;
     std::vector<u32> freeMeshSlots_;     // same for meshes
     std::vector<u32> freeMaterialSlots_; // same for materials
     // Creation sequence of each material index (0 = free), parallel to materials_.

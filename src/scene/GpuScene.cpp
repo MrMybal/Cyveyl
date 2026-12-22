@@ -177,6 +177,11 @@ void GpuScene::clear() {
     retireMeshSlots(0u);
     meshes_.clear();
     freeMeshSlots_.clear();
+    for (u32 slot = 0u; slot < static_cast<u32>(instances_.size()); ++slot) {
+        if (instances_[slot].alive) {
+            endInstance(slot);
+        }
+    }
     instances_.clear();
     freeInstanceSlots_.clear();
     clearMassiveInstanceBatches();
@@ -776,22 +781,32 @@ Result<InstanceHandle> GpuScene::addInstance(const InstanceDesc& desc) {
     inst.createdSequence = nextSequence_++;
     u32 idx = 0u;
     if (!freeInstanceSlots_.empty()) {
-        // A removed slot: same index, next generation. No previous transform: the newcomer has
-        // no motion on its first frame.
+        // A removed slot: its generation was moved on when the instance left. No previous
+        // transform: the newcomer has no motion on its first frame.
         idx = freeInstanceSlots_.back();
         freeInstanceSlots_.pop_back();
-        inst.generation = instances_[idx].generation + 1u;
-        if (inst.generation == 0u) {
-            inst.generation = 1u; // 0 marks an invalid handle
-        }
         instances_[idx] = inst;
     } else {
         idx = static_cast<u32>(instances_.size());
         instances_.push_back(inst);
     }
+    if (idx >= instanceGenerations_.size()) {
+        instanceGenerations_.resize(idx + 1u, 1u);
+    }
     clusterTasksDirty_ = true;
     ++contentVersion_;
-    return InstanceHandle{idx, inst.generation};
+    return InstanceHandle{idx, instanceGenerations_[idx]};
+}
+
+void GpuScene::endInstance(u32 slot) noexcept {
+    SceneInstance& inst = instances_[slot];
+    inst.alive = false;
+    inst.hasPrev = false;
+    inst.firstClusterTask = 0u;
+    inst.clusterTaskCount = 0u;
+    if (++instanceGenerations_[slot] == 0u) {
+        instanceGenerations_[slot] = 1u; // 0 marks an invalid handle
+    }
 }
 
 GpuScene::SceneInstance* GpuScene::liveInstance(InstanceHandle handle) noexcept {
@@ -799,18 +814,15 @@ GpuScene::SceneInstance* GpuScene::liveInstance(InstanceHandle handle) noexcept 
         return nullptr;
     }
     SceneInstance& inst = instances_[handle.index];
-    return (inst.alive && inst.generation == handle.generation) ? &inst : nullptr;
+    return (inst.alive && instanceGenerations_[handle.index] == handle.generation) ? &inst
+                                                                                 : nullptr;
 }
 
 bool GpuScene::removeInstance(InstanceHandle handle) {
-    SceneInstance* const inst = liveInstance(handle);
-    if (inst == nullptr) {
+    if (liveInstance(handle) == nullptr) {
         return false;
     }
-    inst->alive = false;
-    inst->hasPrev = false;
-    inst->firstClusterTask = 0u;
-    inst->clusterTaskCount = 0u;
+    endInstance(handle.index);
     freeInstanceSlots_.push_back(handle.index);
     clusterTasksDirty_ = true;
     ++contentVersion_;
@@ -1604,17 +1616,14 @@ void GpuScene::rollbackTo(const GpuSceneCheckpoint& cp) {
     }
     // Instances created after the checkpoint, and those of a mesh about to be dropped, go.
     for (u32 i = 0u; i < static_cast<u32>(instances_.size()); ++i) {
-        SceneInstance& inst = instances_[i];
+        const SceneInstance& inst = instances_[i];
         if (!inst.alive) {
             continue;
         }
         const bool meshDropped =
             inst.desc.mesh.index < dropMesh.size() && dropMesh[inst.desc.mesh.index];
         if (i >= cp.instanceCount || createdAfter(inst.createdSequence) || meshDropped) {
-            inst.alive = false;
-            inst.hasPrev = false;
-            inst.firstClusterTask = 0u;
-            inst.clusterTaskCount = 0u;
+            endInstance(i);
             freeInstanceSlots_.push_back(i);
             clusterTasksDirty_ = true;
         }

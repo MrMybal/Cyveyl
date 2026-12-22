@@ -144,6 +144,8 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   possibly report more. *(RHI A2)*
 - The render graph orders a layout transition after the semaphore of the other queue. *(RHI B6)*
 - **Mips made by `createTextureRgba8()` change for odd sizes**: every texel counts the same. *(RHI B7)*
+- An `InstanceHandle` kept after `GpuScene::clear()` or `rollbackTo()` is refused; it could name a
+  later instance. *(RHI B8)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

@@ -155,6 +155,8 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
 - Le graphe de rendu ordonne un changement de layout après le sémaphore de l'autre file. *(RHI B6)*
 - **Les mips faits par `createTextureRgba8()` changent pour les tailles impaires** : chaque texel compte
   autant. *(RHI B7)*
+- Un `InstanceHandle` gardé après `GpuScene::clear()` ou `rollbackTo()` est refusé ; il pouvait
+  désigner une instance créée ensuite. *(RHI B8)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 
