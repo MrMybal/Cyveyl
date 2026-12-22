@@ -394,6 +394,50 @@ void largeScene(test::RenderFixture& fx) {
     }
 }
 
+// Rendu B11: more draws in the virtual shadow map than its first capacity (65536)
+void manyCasters(test::RenderFixture& fx) {
+    scene::GpuScene scene(fx.device());
+    const auto box = scene.uploadAsset(test::cookBox(50.0f, 50.0f, 5.0f), "Box");
+    const u32 grey = scene.addMaterial(
+        scene::MaterialBuilder{}.baseColor(0.6f, 0.6f, 0.6f).roughness(1.0f).build());
+    const auto add = [&](f64 z, cyskalyr::Vec3 scale) {
+        (void)scene.addInstance({box.value(), {0.0, 0.0, z}, {}, scale, grey});
+    };
+    add(-5.0, {800.0f, 800.0f, 1.0f});
+    // Under the floor: seen by no one, but drawn in every page of the map
+    for (u32 i = 0u; i < 4000u; ++i) {
+        add(-1000.0 - 20.0 * i, {800.0f, 800.0f, 1.0f});
+    }
+    add(100.0, {2.0f, 2.0f, 0.2f});
+    scene.addLight(sunAbove());
+    scene::Camera camera;
+    camera.setPerspective(1.0f, kW, kH, 10.0f);
+    camera.lookAt({-600.0, 0.0, 350.0}, {0.0, 0.0, 0.0});
+    renderer::RenderSettings rs = test::plainSettings(renderer::RenderMode::RasterPure);
+    rs.enableVirtualShadowMaps = true;
+    fx.renderer().resetTemporalHistory();
+    f32 under = 0.0f;
+    f32 open = 0.0f;
+    renderer::VsmStats stats{};
+    for (u32 frame = 0u; frame < 4u; ++frame) {
+        const test::HdrImage img = fx.shoot(scene, camera, rs);
+        const auto at = [&](f64 y) {
+            const auto px = test::pixelOf(camera, {0.0, y, 0.0}, kW, kH);
+            return luma(img.at(px[0], px[1]));
+        };
+        under = at(0.0);
+        open = at(220.0);
+        stats = fx.renderer().readVsmStats();
+        std::printf("[Shadow] many casters, frame %u: %u pages, %u draws, %u dropped; under the "
+                    "plate %.3f, beside %.3f\n",
+                    frame, stats.allocatedPhysicalPages, stats.emittedDraws, stats.droppedDraws,
+                    under, open);
+    }
+    fx.check(stats.emittedDraws > 65536u && stats.droppedDraws == 0u,
+             "the virtual shadow map never gets room for its draws");
+    fx.check(open > 1.0f && under < 0.2f * open, "no shadow of the plate");
+}
+
 } // namespace
 
 int main() {
@@ -413,5 +457,6 @@ int main() {
     vkCmdDraw = watchDraw;
     largeScene(fx);
     vkCmdDraw = gDraws.draw;
+    manyCasters(fx);
     return fx.finish();
 }

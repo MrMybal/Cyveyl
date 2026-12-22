@@ -165,6 +165,8 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   altitude of the camera, written by `GpuScene`. *(Rendu B9)*
 - The barrier before a shader write in the render graph also covers the reads of that shader: images
   blended with their history (DDGI), counters. *(Rendu B10)*
+- The virtual shadow map grows with the scene, from 65,536 to 1,048,576 draws: the frame after an
+  overflow has its shadows. New: `DeviceCapabilities::maxDrawIndirectCount`. *(Rendu B11)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

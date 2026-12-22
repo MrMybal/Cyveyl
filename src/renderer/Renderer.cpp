@@ -859,6 +859,10 @@ struct ToneMapPushConstants {
 // The former normalizeSafe() fell back below a squared length of 1e-20.
 constexpr f32 kMinNormalizeLength = 1e-10f;
 
+// Draws of the virtual shadow map: room at first, and at most (32 bytes each)
+constexpr u32 kVsmFirstDraws = 65536u;
+constexpr u32 kVsmMostDraws = 1u << 20u;
+
 // DDGI probe grid: 8 (X forward) x 8 (Y right) x 4 (Z up) probes.
 constexpr u32 kDdgiGridX = 8u;
 constexpr u32 kDdgiGridY = 8u;
@@ -1749,7 +1753,6 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
                         s = r.status();
                     }
                 };
-                constexpr u64 kVsmMaxDraws = 65536ull;
                 const auto gpuRw = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
                                    rhi::BufferUsage::TransferDst;
                 makeVsmBuf(256ull * 4ull, gpuRw, rhi::MemoryUsage::GpuOnly, "Cyveyl.VsmPageReqs",
@@ -1758,10 +1761,10 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
                            vsmPageTableBuf_);
                 makeVsmBuf(64ull * 80ull, gpuRw, rhi::MemoryUsage::GpuOnly, "Cyveyl.VsmActivePages",
                            vsmActivePagesBuf_);
-                makeVsmBuf(kVsmMaxDraws * 16ull, gpuRw, rhi::MemoryUsage::GpuOnly,
-                           "Cyveyl.VsmDrawItems", vsmDrawItemsBuf_);
-                makeVsmBuf(kVsmMaxDraws * 16ull, gpuRw | rhi::BufferUsage::Indirect,
-                           rhi::MemoryUsage::GpuOnly, "Cyveyl.VsmDrawArgs", vsmDrawArgsBuf_);
+                if (s.isOk()) {
+                    s = createVsmDrawBuffers(
+                        std::min(kVsmFirstDraws, device_->capabilities().maxDrawIndirectCount));
+                }
                 makeVsmBuf(64ull, gpuRw | rhi::BufferUsage::Indirect, rhi::MemoryUsage::GpuOnly,
                            "Cyveyl.VsmDrawCount", vsmDrawCountBuf_);
                 // GPU-local atomics target, copied to per-slot readback buffers each frame
@@ -3684,6 +3687,60 @@ Status Renderer::ensureTaskDrawArgs(u32 taskCount) {
     taskDrawArgsBuf_ = res.value();
     taskDrawArgsCapacity_ = capacity;
     return Status::ok();
+}
+
+// The list of the draws of the virtual shadow map and their arguments, 16 bytes each
+Status Renderer::createVsmDrawBuffers(u32 maxDraws) {
+    rhi::BufferDesc bd{};
+    bd.size = static_cast<u64>(maxDraws) * 16ull;
+    bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress;
+    bd.memory = rhi::MemoryUsage::GpuOnly;
+    bd.debugName = "Cyveyl.VsmDrawItems";
+    auto items = device_->createBuffer(bd);
+    if (!items) {
+        return items.status();
+    }
+    bd.usage = bd.usage | rhi::BufferUsage::Indirect;
+    bd.debugName = "Cyveyl.VsmDrawArgs";
+    auto args = device_->createBuffer(bd);
+    if (!args) {
+        device_->destroyBuffer(items.value());
+        return args.status();
+    }
+    // Frames in flight may still draw from the previous ones
+    device_->retireBuffer(vsmDrawItemsBuf_);
+    device_->retireBuffer(vsmDrawArgsBuf_);
+    vsmDrawItemsBuf_ = items.value();
+    vsmDrawArgsBuf_ = args.value();
+    vsmMaxDraws_ = maxDraws;
+    return Status::ok();
+}
+
+// Room for every draw the last known frame asked for
+void Renderer::growVsmDrawBuffers() {
+    const VsmStats last = readVsmStats();
+    const u64 wanted = static_cast<u64>(last.emittedDraws) + last.droppedDraws;
+    if (last.droppedDraws == 0u || wanted <= vsmMaxDraws_) {
+        return;
+    }
+    const u32 most = std::min(kVsmMostDraws, device_->capabilities().maxDrawIndirectCount);
+    const u32 capacity =
+        static_cast<u32>(std::min<u64>(std::bit_ceil(wanted + wanted / 8ull), most));
+    if (capacity > vsmMaxDraws_) {
+        const Status st = createVsmDrawBuffers(capacity);
+        if (st.isOk()) {
+            cyveyl::detail::log(LogLevel::Info,
+                                "Virtual shadow map: room for %u draws, a frame asked for %llu",
+                                capacity, static_cast<unsigned long long>(wanted));
+        }
+    }
+    if (wanted > vsmMaxDraws_ && !vsmOverflowLogged_) {
+        vsmOverflowLogged_ = true;
+        cyveyl::detail::log(LogLevel::Warning,
+                            "Virtual shadow map: %llu draws asked for, room for %u: shadows are "
+                            "missing; reported once",
+                            static_cast<unsigned long long>(wanted), vsmMaxDraws_);
+    }
 }
 
 Status Renderer::ensureVsmPool() {
@@ -6295,8 +6352,9 @@ void Renderer::recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle&
     const auto csmSplits = fc.csmSplits;
     const auto depthH = fc.visOut.depthBuffer;
     constexpr u32 kVsmPoolRes = 2048u;
-    constexpr u32 kVsmMaxDraws = 65536u;
     constexpr u32 kVsmMaxPhysicalPages = 64u;
+    growVsmDrawBuffers();
+    const u32 maxDraws = vsmMaxDraws_;
 
     // Persistent physical page pool (no per-frame allocation). Pages are re-allocated and
     // re-rendered every frame: there is no cross-frame page cache yet, so the pool is cleared.
@@ -6355,7 +6413,7 @@ void Renderer::recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle&
             b.writeBuffer(rgVsmReqs, rhi::PipelineStage::ComputeShader,
                           rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
         },
-        [this, sceneBufs, csmViewProj, csmSplits, vp, frameSlot, depthH, buildGroupsX,
+        [this, sceneBufs, csmViewProj, csmSplits, vp, frameSlot, depthH, buildGroupsX, maxDraws,
          massiveClipmaps = fc.massiveCascades, rgMassiveInstances = fc.rgMassiveShadowInstances,
          rgMassiveTasks = fc.rgMassiveShadowTasks,
          rgMassiveCounts = fc.rgMassiveShadowCounts](
@@ -6390,7 +6448,7 @@ void Renderer::recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle&
             vpm.width = vp.width;
             vpm.height = vp.height;
             vpm.taskCount = sceneBufs.totalClusterTasks;
-            vpm.maxDraws = kVsmMaxDraws;
+            vpm.maxDraws = maxDraws;
             vpm.taskStride = buildGroupsX * 64u;
 
             (void)device_->uploadBuffer(vsmParamsBuf_[frameSlot], &vpm, sizeof(vpm));
@@ -6476,7 +6534,8 @@ void Renderer::recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle&
                          rhi::AccessFlags::IndirectCommandRead);
             b.writeDepthAttachment(rgVsmPool);
         },
-        [this, frameSlot, rgVsmPool](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+        [this, frameSlot, maxDraws, rgVsmPool](const graph::RenderGraphContext& ctx,
+                                               rhi::CommandList& cmd) {
             rhi::RenderingAttachment depthAtt{};
             depthAtt.texture = ctx.texture(rgVsmPool);
             depthAtt.layout = rhi::TextureLayout::DepthStencilAttachment;
@@ -6496,7 +6555,7 @@ void Renderer::recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle&
             cmd.bindGraphicsPipeline(vsmShadowGfxPipeline_);
             ResolvePushConstants push{device_->getBufferDeviceAddress(vsmParamsBuf_[frameSlot])};
             cmd.pushConstants(push);
-            cmd.drawIndirectCount(vsmDrawArgsBuf_, 0ull, vsmDrawCountBuf_, 0ull, kVsmMaxDraws, 16u);
+            cmd.drawIndirectCount(vsmDrawArgsBuf_, 0ull, vsmDrawCountBuf_, 0ull, maxDraws, 16u);
             cmd.endRendering();
         });
 

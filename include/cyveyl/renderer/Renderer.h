@@ -120,7 +120,9 @@ struct VsmStats {
     u32 requestedPages = 0u;
     u32 allocatedPhysicalPages = 0u;
     u32 emittedDraws = 0u;
-    u32 droppedDraws = 0u; // beyond the 65536 draws of the maps: their shadow is missing
+    // Beyond the room for draws, 65536 at first: their shadow is missing. The renderer makes room
+    // for them in the frame that reads this, up to a million draws.
+    u32 droppedDraws = 0u;
 };
 
 struct IblEnvironmentSet {
@@ -420,6 +422,8 @@ private:
     [[nodiscard]] Status ensureRestirPtPairing();
     [[nodiscard]] Status ensureTaskDrawArgs(u32 taskCount);
     [[nodiscard]] Status ensureVsmPool();
+    [[nodiscard]] Status createVsmDrawBuffers(u32 maxDraws);
+    void growVsmDrawBuffers();
     void releaseRealtimePtResources(bool immediate) noexcept;
     void computeCsmCascades(const scene::GpuScene& scene, const scene::Camera& camera,
                             u32 tileResolution, std::array<cyskalyr::Mat4, 4>& outViewProj,
@@ -700,6 +704,8 @@ private:
     rhi::BufferHandle vsmActivePagesBuf_{};
     rhi::BufferHandle vsmDrawItemsBuf_{};
     rhi::BufferHandle vsmDrawArgsBuf_{};
+    u32 vsmMaxDraws_ = 0u; // of the two buffers above
+    bool vsmOverflowLogged_ = false;
     rhi::BufferHandle vsmDrawCountBuf_{};
     rhi::TextureHandle vsmPhysicalPoolTex_{}; // persistent 2048^2 physical page pool
     rhi::BufferHandle ddgiRayBuf_{};

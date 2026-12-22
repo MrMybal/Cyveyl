@@ -833,6 +833,7 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     capabilities_.maxBindlessStorageBuffers =
         props12.maxDescriptorSetUpdateAfterBindStorageBuffers;
     capabilities_.maxBindlessSamplers = props12.maxDescriptorSetUpdateAfterBindSamplers;
+    capabilities_.maxDrawIndirectCount = props2.properties.limits.maxDrawIndirectCount;
     capabilities_.maxComputeWorkGroupCount = {
         props2.properties.limits.maxComputeWorkGroupCount[0],
         props2.properties.limits.maxComputeWorkGroupCount[1],

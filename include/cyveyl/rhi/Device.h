@@ -136,6 +136,7 @@ struct DeviceCapabilities {
     u32 maxBindlessStorageBuffers = 0u;
     u32 maxBindlessSamplers = 0u;
     std::array<u32, 3> maxComputeWorkGroupCount{0u, 0u, 0u};
+    u32 maxDrawIndirectCount = 1u; // draws of one drawIndirect() or drawIndirectCount()
     u32 maxComputeWorkGroupInvocations = 0u;
     u64 minStorageBufferOffsetAlignment = 16ull;
     // Highest MSAA sample count usable for color AND depth attachments (1, 2, 4 or 8)

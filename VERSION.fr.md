@@ -177,6 +177,8 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   de la caméra, écrite par `GpuScene`. *(Rendu B9)*
 - La barrière avant une écriture par un shader, dans le graphe de rendu, couvre aussi les lectures de ce
   shader : images mélangées à leur historique (DDGI), compteurs. *(Rendu B10)*
+- La carte d'ombre virtuelle grandit avec la scène, de 65 536 à 1 048 576 dessins : l'image qui suit un
+  dépassement a ses ombres. Nouveau : `DeviceCapabilities::maxDrawIndirectCount`. *(Rendu B11)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 
