@@ -22,6 +22,12 @@
 
 namespace cyveyl::scene {
 
+// The pose of one skinned mesh for the next frame.
+struct SkinnedPose {
+    MeshHandle mesh{};
+    std::span<const cyskalyr::Mat4> boneSkinMatrices; // read during the call only
+};
+
 // GPU Compute Linear-Blend Skinning -> GPU Meshlet Bounds Refit -> Fast Dynamic BLAS Refit.
 // Consumes cyprisme::gpu::GpuSkinWeights directly with zero format duplication.
 //
@@ -30,9 +36,8 @@ namespace cyveyl::scene {
 // cycling through kDeformSlots sets, so frames still in flight keep reading the outputs bound when
 // they were recorded. The slot of the previous evaluation stays bound as the "previous positions"
 // of the mesh (motion vectors of the skeletal deformation) until the next evaluation, so a slot is
-// read by frames recorded while it is either the current or the previous deformation. No CPU wait is performed in the common case (only when the caller runs more than
-// kDeformSlots evaluations ahead of the GPU, or when an RT BLAS refit is requested since
-// Device::refitBlas consumes the deformed positions from a separate synchronous submission).
+// read by frames recorded while it is either the current or the previous deformation. The CPU only
+// waits when the caller runs more than kDeformSlots evaluations ahead of the GPU.
 class SkeletalRefitPipeline {
 public:
     // GpuScene::kMaxFrameSlots frames in flight + the one being recorded + the previous
@@ -65,10 +70,17 @@ public:
         return findEntry(mesh) != nullptr;
     }
 
-    // Executes GPU skinning + meshlet bounds refit in RenderGraph (Graphics queue, ordered before
-    // the next rendered frame), binds the deformed positions / refitted meshlets into `scene`, and
-    // optionally executes a fast BLAS refit on `rtScene` (when non-null and the mesh BLAS was built
-    // with allowUpdate).
+    // Skins every mesh of `poses` on the GPU and refits the bounds of its meshlets (Graphics queue,
+    // before the next rendered frame), binds the result into `scene`, and refits its BLAS in
+    // `rtScene` when there is one and it was built with allowUpdate. Whatever the number of meshes:
+    // one submission for the skinning, one for the BLAS, no wait. Give it all the characters of the
+    // frame at once.
+    // Each mesh at most once: InvalidArgument otherwise, NotFound when one is not registered, and
+    // then nothing is evaluated. A mesh that fails later keeps its pose; the others get theirs, and
+    // the first error is returned.
+    [[nodiscard]] Status evaluateAndRefit(GpuScene& scene, RtScene* rtScene,
+                                          std::span<const SkinnedPose> poses);
+    // The same for one mesh.
     [[nodiscard]] Status evaluateAndRefit(GpuScene& scene, RtScene* rtScene, MeshHandle mesh,
                                           std::span<const cyskalyr::Mat4> boneSkinMatrices);
 
@@ -89,9 +101,8 @@ private:
         rhi::BufferHandle refittedBoundsBuf{};
         rhi::BufferHandle skinParamsBuf{};
         rhi::BufferHandle refitParamsBuf{};
-        // Timeline values of the GPU work that wrote this slot.
-        u64 writeGraphicsTimeline = 0ull;
-        u64 writeComputeTimeline = 0ull;
+        // Graphics timeline value of the work that wrote this slot.
+        u64 writeTimeline = 0ull;
         // Last submitted timeline values when this slot stopped being bound (neither the current
         // nor the previous deformation): every frame that read it was submitted at or before
         // these values.
@@ -113,12 +124,17 @@ private:
         u32 nextSlot = 0u;
         u32 latestSlot = kInvalidIndex;
         u32 prevSlot = kInvalidIndex; // bound as previous positions of latestSlot
+        u64 lastCall = 0ull;          // callIndex_ of the last evaluation asked
     };
 
     SkinnedEntry* findEntry(MeshHandle mesh) noexcept;
     const SkinnedEntry* findEntry(MeshHandle mesh) const noexcept;
     [[nodiscard]] Status buildEntry(const GpuScene& scene, MeshHandle mesh, SkinnedEntry& out);
     void retireEntryBuffers(SkinnedEntry& e);
+    // Makes the next slot of `entry` ready to be written: its buffers are free, its parameters and
+    // its bones are there.
+    [[nodiscard]] Status prepareSlot(const GpuScene& scene, SkinnedEntry& entry,
+                                     std::span<const cyskalyr::Mat4> boneSkinMatrices);
     [[nodiscard]] Status waitSlotWrites(const DeformSlot& slot) const;
 
     rhi::Device* device_ = nullptr;
@@ -127,8 +143,9 @@ private:
     std::vector<SkinnedEntry> entries_;
     std::unordered_map<u32, usize> entryByMesh_; // MeshHandle::index -> entries_ index
     // Of the last evaluation of any mesh, unregistered ones included.
-    u64 lastGraphicsTimeline_ = 0ull;
-    u64 lastComputeTimeline_ = 0ull;
+    u64 lastTimeline_ = 0ull;
+    std::vector<usize> evaluated_; // entries_ indices of the call in progress
+    u64 callIndex_ = 0ull;
 };
 
 } // namespace cyveyl::scene

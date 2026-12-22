@@ -8,10 +8,13 @@
 //  * RHI B3: the scene replaces the geometry of a skinned mesh (streaming, reload): the new one is
 //    skinned, nothing reads the buffers of the old one. Evaluations that fail do not bring the
 //    ring of buffers back to the one on screen.
+//  * RHI O2: all the characters of a frame in one call: one submission to skin them, one to refit
+//    their BLAS, no wait; one that fails does not stop the others.
 #include <volk.h>
 
 #include "RenderFixture.h"
 
+#include <chrono>
 #include <map>
 #include <vector>
 
@@ -43,6 +46,21 @@ VKAPI_ATTR void VKAPI_CALL watchBarrier(VkCommandBuffer cmd, const VkDependencyI
             {false, b.srcStageMask, b.dstStageMask, b.srcAccessMask, b.dstAccessMask});
     }
     gBarrier(cmd, info);
+}
+
+u32 gWaits = 0u;
+u32 gSubmits = 0u;
+PFN_vkWaitSemaphores gWait = nullptr;
+PFN_vkQueueSubmit2 gSubmit = nullptr;
+VKAPI_ATTR VkResult VKAPI_CALL watchWait(VkDevice device, const VkSemaphoreWaitInfo* info,
+                                         uint64_t timeout) {
+    ++gWaits;
+    return gWait(device, info, timeout);
+}
+VKAPI_ATTR VkResult VKAPI_CALL watchSubmit(VkQueue queue, uint32_t count,
+                                           const VkSubmitInfo2* submits, VkFence fence) {
+    ++gSubmits;
+    return gSubmit(queue, count, submits, fence);
 }
 
 PFN_vkBeginCommandBuffer gBegin = nullptr;
@@ -310,6 +328,89 @@ void geometryReplaced(test::RenderFixture& fx, scene::SkeletalRefitPipeline& ski
     fx.check(skin.unregisterSkinnedMesh(scene, mesh), "unregisterSkinnedMesh");
 }
 
+// RHI O2
+void manyAtOnce(test::RenderFixture& fx, scene::SkeletalRefitPipeline& skin) {
+    rhi::Device& device = fx.device();
+    constexpr u32 kMeshes = 24u;
+    scene::GpuScene scene(device);
+    std::optional<scene::RtScene> rt;
+    if (device.capabilities().hasRayQuery) {
+        rt.emplace(device);
+    }
+    scene::RtScene* const rays = rt ? &*rt : nullptr;
+    std::vector<scene::MeshHandle> meshes;
+    for (u32 i = 0u; i < kMeshes; ++i) {
+        meshes.push_back(
+            scene.uploadAsset(cookSkinnedBox(5.0f + static_cast<f32>(i)), "Skinned").takeValue());
+        (void)scene.addInstance(
+            {meshes[i], {400.0, 60.0 * i, 0.0}, {}, {1.0f, 1.0f, 1.0f}, 0u});
+        fx.check(skin.registerSkinnedMesh(scene, meshes[i]).isOk(), "registerSkinnedMesh");
+    }
+    scene::Camera camera;
+    camera.setPerspective(1.0f, 64u, 64u, 10.0f);
+    camera.lookAt({0.0, 0.0, 0.0}, {400.0, 0.0, 0.0});
+    fx.check(rays == nullptr || rays->syncFromScene(scene, camera).isOk(), "syncFromScene");
+    const auto hi = [&](u32 i) {
+        const auto positions = skin.readbackDeformedPositions(meshes[i]);
+        f32 most = -1.0e9f;
+        for (const cyskalyr::Vec4& p : positions ? positions.value()
+                                                 : std::vector<cyskalyr::Vec4>{}) {
+            most = std::max(most, p.x);
+        }
+        return most;
+    };
+
+    std::vector<std::vector<cyskalyr::Mat4>> bones(kMeshes);
+    std::vector<scene::SkinnedPose> poses(kMeshes);
+    const auto at = [&](f32 base) {
+        for (u32 i = 0u; i < kMeshes; ++i) {
+            bones[i] = pose(base + 2.0f * static_cast<f32>(i));
+            poses[i] = {meshes[i], bones[i]};
+        }
+    };
+    const auto settings = test::plainSettings(renderer::RenderMode::RasterPure);
+    // More evaluations than the ring has slots, each one drawn
+    for (u32 frame = 0u; frame < 8u; ++frame) {
+        at(static_cast<f32>(frame));
+        const u32 waits = gWaits;
+        const u32 submits = gSubmits;
+        const auto start = std::chrono::steady_clock::now();
+        const Status st = skin.evaluateAndRefit(scene, rays, poses);
+        const std::chrono::duration<f64, std::milli> ms = std::chrono::steady_clock::now() - start;
+        fx.check(st.isOk(), "evaluateAndRefit of all the meshes: " + st.message);
+        std::printf("[Skinning] %u meshes: %u submissions, %u waits, %.2f ms\n", kMeshes,
+                    gSubmits - submits, gWaits - waits, ms.count());
+        fx.check(gSubmits - submits == (rays != nullptr ? 2u : 1u), "submissions of one frame");
+        fx.check(gWaits == waits, "the skinning waited for the GPU");
+        fx.check(fx.renderer().renderFrame(scene, camera, fx.target, settings).isOk(),
+                 "renderFrame");
+    }
+    for (u32 i = 0u; i < kMeshes; ++i) {
+        const f32 expected = 5.0f + static_cast<f32>(i) + 7.0f + 2.0f * static_cast<f32>(i);
+        fx.check(std::abs(hi(i) - expected) < 0.1f,
+                 "mesh " + std::to_string(i) + ": x " + std::to_string(hi(i)) + ", expected " +
+                     std::to_string(expected));
+    }
+
+    // Asked twice, or not registered: refused before anything is evaluated
+    at(100.0f);
+    const u64 bound = scene.meshHeader(meshes[1])->deformedNormalsAddr;
+    poses[3].mesh = meshes[1];
+    fx.check(skin.evaluateAndRefit(scene, nullptr, poses).code == StatusCode::InvalidArgument,
+             "a mesh given twice");
+    poses[3].mesh = scene::MeshHandle{};
+    fx.check(skin.evaluateAndRefit(scene, nullptr, poses).code == StatusCode::NotFound,
+             "a mesh that is not registered");
+    fx.check(scene.meshHeader(meshes[1])->deformedNormalsAddr == bound,
+             "a refused call changed a mesh");
+    fx.check(skin.evaluateAndRefit(scene, nullptr, std::span<const scene::SkinnedPose>{}).isOk(),
+             "no mesh");
+    fx.check(device.waitIdle().isOk(), "waitIdle");
+    for (const auto mesh : meshes) {
+        fx.check(skin.unregisterSkinnedMesh(scene, mesh), "unregisterSkinnedMesh");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -324,11 +425,15 @@ int main() {
     vkCmdPipelineBarrier2 = watchBarrier;
     gBegin = vkBeginCommandBuffer;
     vkBeginCommandBuffer = failingBegin;
+    gWait = vkWaitSemaphores;
+    vkWaitSemaphores = watchWait;
+    gSubmit = vkQueueSubmit2;
+    vkQueueSubmit2 = watchSubmit;
     {
         scene::SkeletalRefitPipeline skin;
         const std::filesystem::path shaders = std::filesystem::path(CYVEYL_SOURCE_DIR) / "shaders";
         for (const auto& part : {visibleToTheFrames, shutdownWhileSkinning, unregister,
-                                 geometryReplaced}) {
+                                 geometryReplaced, manyAtOnce}) {
             fx.check(skin.initialize(fx.device(), fx.shaders(), shaders,
                                      std::filesystem::path(CYVEYL_SHADER_BINARY_DIR))
                          .isOk(),

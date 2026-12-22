@@ -1,8 +1,6 @@
 #include "debug/Trace.h"
 #include "cyveyl/scene/SkeletalRefitPipeline.h"
 
-#include "cyveyl/graph/RenderGraph.h"
-
 #include <algorithm>
 #include <cstring>
 
@@ -110,10 +108,8 @@ void SkeletalRefitPipeline::shutdown() {
     entries_.clear();
     entryByMesh_.clear();
     // Pipelines are destroyed at once.
-    (void)device_->waitTimeline(rhi::QueueType::Graphics, lastGraphicsTimeline_);
-    (void)device_->waitTimeline(rhi::QueueType::AsyncCompute, lastComputeTimeline_);
-    lastGraphicsTimeline_ = 0ull;
-    lastComputeTimeline_ = 0ull;
+    (void)device_->waitTimeline(rhi::QueueType::Graphics, lastTimeline_);
+    lastTimeline_ = 0ull;
     device_->destroyPipeline(skinPipeline_);
     device_->destroyPipeline(refitBoundsPipeline_);
     skinPipeline_ = {};
@@ -162,15 +158,7 @@ bool SkeletalRefitPipeline::unregisterSkinnedMesh(GpuScene& scene, MeshHandle me
 }
 
 Status SkeletalRefitPipeline::waitSlotWrites(const DeformSlot& slot) const {
-    if (slot.writeGraphicsTimeline > 0ull) {
-        Status st = device_->waitTimeline(rhi::QueueType::Graphics, slot.writeGraphicsTimeline);
-        if (!st.isOk()) return st;
-    }
-    if (slot.writeComputeTimeline > 0ull) {
-        Status st = device_->waitTimeline(rhi::QueueType::AsyncCompute, slot.writeComputeTimeline);
-        if (!st.isOk()) return st;
-    }
-    return Status::ok();
+    return device_->waitTimeline(rhi::QueueType::Graphics, slot.writeTimeline);
 }
 
 Status SkeletalRefitPipeline::registerSkinnedMesh(const GpuScene& scene, MeshHandle mesh) {
@@ -307,41 +295,41 @@ Status SkeletalRefitPipeline::buildEntry(const GpuScene& scene, MeshHandle mesh,
                                        static_cast<u64>(e.meshletCount) *
                                            sizeof(cyprisme::gpu::GpuMeshlet));
         }
-        st = device_->submitAndWait(cmdRes.takeValue());
-        if (!st.isOk()) return fail(st);
+        rhi::BarrierBatch toSkinning{};
+        toSkinning.memoryBarriers.push_back(rhi::MemoryBarrierDesc{
+            rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite,
+            rhi::PipelineStage::AllCommands,
+            rhi::AccessFlags::MemoryRead | rhi::AccessFlags::MemoryWrite});
+        cmdRes.value()->pipelineBarrier(toSkinning);
+        auto submitted = device_->submit(cmdRes.takeValue());
+        if (!submitted) return fail(submitted.status());
     }
 
     out = e;
     return Status::ok();
 }
 
-Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene, MeshHandle mesh,
-                                               std::span<const cyskalyr::Mat4> boneSkinMatrices) {
-    CYVEYL_TRACE_SCOPE("Cyveyl.SkeletalRefitPipeline.evaluateAndRefit");
-    auto* entry = findEntry(mesh);
-    if (entry == nullptr || device_ == nullptr) {
-        return Status::error(StatusCode::NotFound, "Skinned mesh not registered");
-    }
-
+Status SkeletalRefitPipeline::prepareSlot(const GpuScene& scene, SkinnedEntry& entry,
+                                          std::span<const cyskalyr::Mat4> boneSkinMatrices) {
     // The mesh was streamed or reloaded since: its vertices, its meshlets and their number are
     // others, and the buffers the entry points to are being freed. Nothing of the old deformation
     // can serve (no previous positions either: one frame without deformation motion).
-    if (entry->geometryVersion != scene.meshGeometryVersion(mesh)) {
+    if (entry.geometryVersion != scene.meshGeometryVersion(entry.mesh)) {
         SkinnedEntry rebuilt{};
-        const Status rebuiltStatus = buildEntry(scene, mesh, rebuilt);
+        const Status rebuiltStatus = buildEntry(scene, entry.mesh, rebuilt);
         if (!rebuiltStatus.isOk()) {
             return rebuiltStatus;
         }
-        retireEntryBuffers(*entry);
-        *entry = rebuilt;
+        retireEntryBuffers(entry);
+        entry = rebuilt;
     }
 
     // After this evaluation the latest slot becomes the previous deformation (still read by the
     // frames recorded next, as previous positions) and the slot that was the previous one is no
     // longer bound: every frame that read it was submitted at or before the current timeline
     // values.
-    if (entry->prevSlot != kInvalidIndex && entry->prevSlot != entry->latestSlot) {
-        auto& released = entry->slots[entry->prevSlot];
+    if (entry.prevSlot != kInvalidIndex && entry.prevSlot != entry.latestSlot) {
+        auto& released = entry.slots[entry.prevSlot];
         released.lastUseGraphicsTimeline = device_->queueTimelineValue(rhi::QueueType::Graphics);
         released.lastUseComputeTimeline =
             device_->queueTimelineValue(rhi::QueueType::AsyncCompute);
@@ -349,19 +337,17 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
 
     // The ring advances once the work is submitted: a call that fails before leaves the slot free,
     // and a few failures in a row do not bring the ring back to the slots on screen.
-    const u32 slotIdx = entry->nextSlot;
-    DeformSlot& slot = entry->slots[slotIdx];
+    DeformSlot& slot = entry.slots[entry.nextSlot];
 
     // Host-written parameter buffers of this slot may only be rewritten once the frames that last
     // used the slot completed. The ring never hands out the current or the previous slot (distinct
-    // neighbours of slotIdx), and with kDeformSlots = frames-in-flight + 2 the released slot is
+    // neighbours of nextSlot), and with kDeformSlots = frames-in-flight + 2 the released slot is
     // already complete in the steady state (non-blocking check); it only waits when the caller
     // runs further ahead.
-    const std::array<std::pair<rhi::QueueType, u64>, 4> prevUses = {{
+    const std::array<std::pair<rhi::QueueType, u64>, 3> prevUses = {{
         {rhi::QueueType::Graphics, slot.lastUseGraphicsTimeline},
         {rhi::QueueType::AsyncCompute, slot.lastUseComputeTimeline},
-        {rhi::QueueType::Graphics, slot.writeGraphicsTimeline},
-        {rhi::QueueType::AsyncCompute, slot.writeComputeTimeline},
+        {rhi::QueueType::Graphics, slot.writeTimeline},
     }};
     for (const auto& [queue, value] : prevUses) {
         if (value > 0ull && !device_->isTimelineComplete(queue, value)) {
@@ -371,7 +357,7 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
     }
 
     const u32 boneCount =
-        static_cast<u32>(std::min<usize>(boneSkinMatrices.size(), entry->maxBones));
+        static_cast<u32>(std::min<usize>(boneSkinMatrices.size(), entry.maxBones));
     if (boneCount > 0u) {
         Status up = device_->uploadBuffer(slot.boneMatricesBuf, boneSkinMatrices.data(),
                                           static_cast<u64>(boneCount) * sizeof(cyskalyr::Mat4));
@@ -379,136 +365,147 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
     }
 
     SkinningParamsGpu sp{};
-    sp.meshHeaderAddr = device_->getBufferDeviceAddress(entry->bindMeshHeaderBuf);
-    sp.skinWeightsAddr = device_->getBufferDeviceAddress(entry->skinWeightsBuf);
+    sp.meshHeaderAddr = device_->getBufferDeviceAddress(entry.bindMeshHeaderBuf);
+    sp.skinWeightsAddr = device_->getBufferDeviceAddress(entry.skinWeightsBuf);
     sp.boneMatricesAddr = device_->getBufferDeviceAddress(slot.boneMatricesBuf);
     sp.outDeformedPositionsAddr = device_->getBufferDeviceAddress(slot.deformedPositionsBuf);
     sp.outDeformedNormalsAddr = device_->getBufferDeviceAddress(slot.deformedNormalsBuf);
     sp.outDeformedTangentsAddr = device_->getBufferDeviceAddress(slot.deformedTangentsBuf);
-    sp.vertexCount = entry->vertexCount;
+    sp.vertexCount = entry.vertexCount;
     sp.boneCount = boneCount;
     Status pst = device_->uploadBuffer(slot.skinParamsBuf, &sp, sizeof(sp));
     if (!pst.isOk()) return pst;
 
     RefitBoundsParamsGpu rp{};
     rp.meshletsAddr = device_->getBufferDeviceAddress(slot.meshletsBuf);
-    rp.meshletVerticesAddr = device_->getBufferDeviceAddress(scene.meshletVerticesBuffer(mesh));
+    rp.meshletVerticesAddr = device_->getBufferDeviceAddress(scene.meshletVerticesBuffer(entry.mesh));
     rp.deformedPositionsAddr = device_->getBufferDeviceAddress(slot.deformedPositionsBuf);
     rp.outBoundsAddr = device_->getBufferDeviceAddress(slot.refittedBoundsBuf);
-    rp.meshletCount = entry->meshletCount;
+    rp.meshletCount = entry.meshletCount;
     pst = device_->uploadBuffer(slot.refitParamsBuf, &rp, sizeof(rp));
     if (!pst.isOk()) return pst;
+    return Status::ok();
+}
 
-    graph::RenderGraph rg;
-    rhi::BufferDesc dummy{};
-    const auto rgDefPos = rg.importBuffer("DeformedPos", slot.deformedPositionsBuf, dummy);
-    const auto rgDefNorm = rg.importBuffer("DeformedNorm", slot.deformedNormalsBuf, dummy);
-    const auto rgDefTan = rg.importBuffer("DeformedTan", slot.deformedTangentsBuf, dummy);
-    const auto rgMeshlets = rg.importBuffer("SkinnedMeshlets", slot.meshletsBuf, dummy);
-    const auto rgBounds = rg.importBuffer("RefittedBounds", slot.refittedBoundsBuf, dummy);
+Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene, MeshHandle mesh,
+                                               std::span<const cyskalyr::Mat4> boneSkinMatrices) {
+    const SkinnedPose pose{mesh, boneSkinMatrices};
+    return evaluateAndRefit(scene, rtScene, std::span(&pose, 1u));
+}
+
+Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene,
+                                               std::span<const SkinnedPose> poses) {
+    CYVEYL_TRACE_SCOPE("Cyveyl.SkeletalRefitPipeline.evaluateAndRefit");
+    std::vector<usize>& order = evaluated_;
+    order.clear();
+    ++callIndex_;
+    for (const SkinnedPose& pose : poses) {
+        SkinnedEntry* const entry = findEntry(pose.mesh);
+        if (entry == nullptr || device_ == nullptr) {
+            return Status::error(StatusCode::NotFound, "Skinned mesh not registered");
+        }
+        if (entry->lastCall == callIndex_) {
+            // It would write the parameters of one slot twice before the GPU reads them.
+            return Status::error(StatusCode::InvalidArgument,
+                                 "evaluateAndRefit: a mesh is given two poses");
+        }
+        entry->lastCall = callIndex_;
+        order.push_back(static_cast<usize>(entry - entries_.data()));
+    }
+
+    Status result = Status::ok();
+    const auto keepFirst = [&result](const Status& st) {
+        if (result.isOk() && !st.isOk()) {
+            result = st;
+        }
+        return st.isOk();
+    };
+    usize ready = 0u;
+    for (usize i = 0u; i < poses.size(); ++i) {
+        if (keepFirst(prepareSlot(scene, entries_[order[i]], poses[i].boneSkinMatrices))) {
+            order[ready++] = order[i];
+        }
+    }
+    order.resize(ready);
+    if (order.empty()) {
+        return result;
+    }
 
     // Graphics queue: the next rendered frame (same queue, later submission) consumes the
     // deformed streams without any cross-queue semaphore the renderer would have to know about.
-    const rhi::QueueType skinQueue = rhi::QueueType::Graphics;
-    const u32 vertexCount = entry->vertexCount;
-    const u32 meshletCount = entry->meshletCount;
-    const u64 skinParamsAddr = device_->getBufferDeviceAddress(slot.skinParamsBuf);
-    const u64 refitParamsAddr = device_->getBufferDeviceAddress(slot.refitParamsBuf);
-
-    rg.addPass(
-        "ComputeSkinning_LBS", skinQueue,
-        [&](graph::PassBuilder& b) {
-            b.writeBuffer(rgDefPos, rhi::PipelineStage::ComputeShader,
-                          rhi::AccessFlags::ShaderWrite);
-            b.writeBuffer(rgDefNorm, rhi::PipelineStage::ComputeShader,
-                          rhi::AccessFlags::ShaderWrite);
-            b.writeBuffer(rgDefTan, rhi::PipelineStage::ComputeShader,
-                          rhi::AccessFlags::ShaderWrite);
-        },
-        [this, vertexCount, skinParamsAddr](const graph::RenderGraphContext&,
-                                            rhi::CommandList& cmd) {
-            PtrPushGpu push{skinParamsAddr};
-            cmd.bindComputePipeline(skinPipeline_);
-            cmd.pushConstants(push);
-            cmd.dispatch((vertexCount + 63u) / 64u, 1u, 1u);
-        });
-
-    rg.addPass(
-        "RefitMeshletBounds_GPU", skinQueue,
-        [&](graph::PassBuilder& b) {
-            b.readBuffer(rgDefPos, rhi::PipelineStage::ComputeShader, rhi::AccessFlags::ShaderRead);
-            b.writeBuffer(rgMeshlets, rhi::PipelineStage::ComputeShader,
-                          rhi::AccessFlags::ShaderRead | rhi::AccessFlags::ShaderWrite);
-            b.writeBuffer(rgBounds, rhi::PipelineStage::ComputeShader,
-                          rhi::AccessFlags::ShaderWrite);
-        },
-        [this, meshletCount, refitParamsAddr](const graph::RenderGraphContext&,
-                                              rhi::CommandList& cmd) {
-            PtrPushGpu push{refitParamsAddr};
-            cmd.bindComputePipeline(refitBoundsPipeline_);
-            cmd.pushConstants(push);
-            cmd.dispatch((meshletCount + 63u) / 64u, 1u, 1u);
-            // The frames submitted next read what both passes wrote through its device address, in
-            // stages this graph knows nothing of (task, mesh, vertex, compute, acceleration
-            // structure builds), and a graph ends without a barrier after the last write of an
-            // imported buffer. The refitted bounds are read by the host.
-            rhi::BarrierBatch toReaders{};
-            toReaders.memoryBarriers.push_back(rhi::MemoryBarrierDesc{
-                rhi::PipelineStage::ComputeShader, rhi::AccessFlags::ShaderWrite,
-                rhi::PipelineStage::AllCommands | rhi::PipelineStage::Host,
-                rhi::AccessFlags::MemoryRead | rhi::AccessFlags::MemoryWrite |
-                    rhi::AccessFlags::HostRead});
-            cmd.pipelineBarrier(toReaders);
-        });
-
-    Status st = rg.compile(device_);
-    if (!st.isOk()) return st;
-    auto execRes = rg.executeMultiQueue(*device_);
-    if (!execRes) return execRes.status();
-    entry->nextSlot = (slotIdx + 1u) % kDeformSlots;
-    auto& receipt = execRes.value();
-    slot.writeGraphicsTimeline = receipt.graphicsTimelineValue;
-    slot.writeComputeTimeline = receipt.computeTimelineValue;
-    lastGraphicsTimeline_ = std::max(lastGraphicsTimeline_, receipt.graphicsTimelineValue);
-    lastComputeTimeline_ = std::max(lastComputeTimeline_, receipt.computeTimelineValue);
-    const bool hasTransients = !receipt.transients.textures.empty() ||
-                               !receipt.transients.buffers.empty() ||
-                               !receipt.transients.memoryBlocks.empty();
-    if (hasTransients) {
-        // Not expected (every resource is imported); keep transient lifetimes correct anyway.
-        st = receipt.waitAll(*device_);
-        receipt.transients.release(*device_);
-        if (!st.isOk()) return st;
+    auto cmdRes = device_->beginCommandList(rhi::QueueType::Graphics);
+    if (!cmdRes) {
+        return cmdRes.status();
     }
-    // The previous evaluation's positions feed the motion vectors of the skeletal deformation
-    // (none on the first evaluation: zero deformation motion).
-    const u32 prevSlotIdx = entry->latestSlot;
-    entry->prevSlot = prevSlotIdx;
-    entry->latestSlot = slotIdx;
-    const rhi::BufferHandle prevPositions = (prevSlotIdx != kInvalidIndex)
-                                                ? entry->slots[prevSlotIdx].deformedPositionsBuf
-                                                : rhi::BufferHandle{};
+    auto cmd = cmdRes.takeValue();
+    cmd->bindComputePipeline(skinPipeline_);
+    for (const usize e : order) {
+        const SkinnedEntry& entry = entries_[e];
+        cmd->pushConstants(PtrPushGpu{
+            device_->getBufferDeviceAddress(entry.slots[entry.nextSlot].skinParamsBuf)});
+        cmd->dispatch((entry.vertexCount + 63u) / 64u, 1u, 1u);
+    }
+    rhi::BarrierBatch toBounds{};
+    toBounds.memoryBarriers.push_back(rhi::MemoryBarrierDesc{
+        rhi::PipelineStage::ComputeShader, rhi::AccessFlags::ShaderWrite,
+        rhi::PipelineStage::ComputeShader, rhi::AccessFlags::ShaderRead});
+    cmd->pipelineBarrier(toBounds);
+    cmd->bindComputePipeline(refitBoundsPipeline_);
+    for (const usize e : order) {
+        const SkinnedEntry& entry = entries_[e];
+        cmd->pushConstants(PtrPushGpu{
+            device_->getBufferDeviceAddress(entry.slots[entry.nextSlot].refitParamsBuf)});
+        cmd->dispatch((entry.meshletCount + 63u) / 64u, 1u, 1u);
+    }
+    // The frames submitted next read what both passes wrote through its device address, in stages
+    // of theirs (task, mesh, vertex, compute, acceleration structure builds). The refitted bounds
+    // are read by the host.
+    rhi::BarrierBatch toReaders{};
+    toReaders.memoryBarriers.push_back(rhi::MemoryBarrierDesc{
+        rhi::PipelineStage::ComputeShader, rhi::AccessFlags::ShaderWrite,
+        rhi::PipelineStage::AllCommands | rhi::PipelineStage::Host,
+        rhi::AccessFlags::MemoryRead | rhi::AccessFlags::MemoryWrite |
+            rhi::AccessFlags::HostRead});
+    cmd->pipelineBarrier(toReaders);
+    auto submitted = device_->submit(std::move(cmd));
+    if (!submitted) {
+        return submitted.status();
+    }
+    lastTimeline_ = submitted.value();
 
-    // Redirect GpuScene mesh to this slot's deformed float4 positions / normals / tangents +
-    // refitted meshlets. Mesh headers are per frame slot in GpuScene, so in-flight frames keep
-    // their own binding.
-    scene.bindDeformedPositions(mesh, slot.deformedPositionsBuf, slot.meshletsBuf,
-                                slot.deformedNormalsBuf, slot.deformedTangentsBuf, prevPositions);
+    const bool refitBlas = rtScene != nullptr && device_->capabilities().hasRayQuery;
+    rhi::UploadBatch batch(*device_); // the BLAS of every mesh in one submission
+    for (const usize e : order) {
+        SkinnedEntry& entry = entries_[e];
+        const u32 slotIdx = entry.nextSlot;
+        DeformSlot& slot = entry.slots[slotIdx];
+        slot.writeTimeline = lastTimeline_;
+        // The previous evaluation's positions feed the motion vectors of the skeletal deformation
+        // (none on the first evaluation: zero deformation motion).
+        const rhi::BufferHandle prevPositions =
+            entry.latestSlot != kInvalidIndex ? entry.slots[entry.latestSlot].deformedPositionsBuf
+                                              : rhi::BufferHandle{};
+        entry.prevSlot = entry.latestSlot;
+        entry.latestSlot = slotIdx;
+        entry.nextSlot = (slotIdx + 1u) % kDeformSlots;
 
-    // Fast dynamic BLAS refit (VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR) on BLASes built
-    // with allowUpdate. Device::refitBlas() is a separate synchronous submission without wait
-    // semaphores, so the skinning results must be complete before it is issued.
-    if (rtScene != nullptr && device_->capabilities().hasRayQuery &&
-        rtScene->canRefitMesh(mesh.index, entry->geometryVersion)) {
-        st = waitSlotWrites(slot);
-        if (!st.isOk()) return st;
-        st = rtScene->refitMeshBlas(mesh.index, slot.deformedPositionsBuf, entry->vertexCount,
-                                    sizeof(cyskalyr::Vec4), slot.deformedNormalsBuf);
-        if (!st.isOk()) {
-            return st;
+        // Redirect GpuScene mesh to this slot's deformed float4 positions / normals / tangents +
+        // refitted meshlets. Mesh headers are per frame slot in GpuScene, so in-flight frames keep
+        // their own binding.
+        scene.bindDeformedPositions(entry.mesh, slot.deformedPositionsBuf, slot.meshletsBuf,
+                                    slot.deformedNormalsBuf, slot.deformedTangentsBuf,
+                                    prevPositions);
+
+        // Fast dynamic BLAS refit (VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR) on BLASes built
+        // with allowUpdate: submitted after the skinning on the same queue, behind its barrier.
+        if (refitBlas && rtScene->canRefitMesh(entry.mesh.index, entry.geometryVersion)) {
+            (void)keepFirst(rtScene->refitMeshBlas(entry.mesh.index, slot.deformedPositionsBuf,
+                                                   entry.vertexCount, sizeof(cyskalyr::Vec4),
+                                                   slot.deformedNormalsBuf));
         }
     }
-    return Status::ok();
+    (void)keepFirst(batch.submit());
+    return result;
 }
 
 Result<std::vector<cyskalyr::Vec4>> SkeletalRefitPipeline::readbackDeformedPositions(

@@ -136,6 +136,10 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
 - **Nouveau `rhi::UploadBatch`** (`Device::beginUploadBatch` / `endUploadBatch`) : les envois et
   constructions d'un fil d'exécution en une seule soumission. 200 envois de 64 Kio : 19,7 → 1,1 ms.
   *(RHI O1)*
+- **Nouveau `SkeletalRefitPipeline::evaluateAndRefit(scene, rtScene, std::span<const SkinnedPose>)`** :
+  tous les personnages d'une image en deux soumissions, sans attente. 24 personnages avec ray
+  tracing : environ 25 → 0,6 ms de processeur. La version pour un maillage reste, et n'attend plus
+  non plus ; préférer la nouvelle dès deux personnages. *(RHI O2)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

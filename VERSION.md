@@ -126,6 +126,10 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   uploaded. *(RHI O1)*
 - **New `rhi::UploadBatch`** (`Device::beginUploadBatch` / `endUploadBatch`): the uploads and builds
   of a thread in one submission. 200 uploads of 64 KiB: 19.7 → 1.1 ms. *(RHI O1)*
+- **New `SkeletalRefitPipeline::evaluateAndRefit(scene, rtScene, std::span<const SkinnedPose>)`**:
+  all the characters of a frame in two submissions, without waiting. 24 characters with ray tracing:
+  about 25 → 0.6 ms of CPU. The version for one mesh stays, and no longer waits either; prefer the
+  new one as soon as there are two characters. *(RHI O2)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 
