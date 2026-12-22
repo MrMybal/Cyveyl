@@ -36,7 +36,8 @@ public struct GpuLight {
     public float4 colorAndIntensity; // rgb = color, w = intensity (see units above)
     public float4 radiusAndRange;    // x = radius | rect halfW, y = range, z = cosInner | rect halfH, w = cosOuter | rect roll
     public uint flags;               // bit0 = castShadows
-    public uint shadowSlot;          // 0..3 into the local shadow atlas, or 0xFFFFFFFF
+    public uint shadowSlot;          // 0..3 into the local shadow atlas; kSunShadowSlot for the
+                                     // directional light of the cascades; 0xFFFFFFFF: no map
     public uint spotDirXY;           // f16x2 (dx, dy): spot beam direction / rect emitting normal
     public uint spotDirZ;            // f16x2 (dz, 0)
 };
@@ -46,6 +47,8 @@ public static const uint kLightPoint = 1u;
 public static const uint kLightAreaSphere = 2u;
 public static const uint kLightSpot = 3u;
 public static const uint kLightAreaRect = 4u;
+
+public static const uint kSunShadowSlot = 0u; // scene::ShadowMapLights::slotOf
 
 public static const float kLightInfiniteDistance = 1e5 * kUnitsPerMetre; // 100 km
 // Exact power/distance-proportional light selection up to this many lights (two O(n) passes);

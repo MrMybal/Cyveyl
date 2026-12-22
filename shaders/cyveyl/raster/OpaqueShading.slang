@@ -214,8 +214,8 @@ float sampleVsmPcf3x3(float3 posCamRel, float3 N, float linearDepth, ResolveScen
     return 1.0;
 }
 
-void evaluateDirectLight(GpuLight l, uint li, float3 posCamRel, float3 V, float3 N, float3 T,
-                         float3 B, float linearDepth, OpenPbrSlab bsdf, ResolveScenePointers p,
+void evaluateDirectLight(GpuLight l, float3 posCamRel, float3 V, float3 N, float3 T, float3 B,
+                         float linearDepth, OpenPbrSlab bsdf, ResolveScenePointers p,
                          inout float3 radiance) {
     uint lType = lightType(l);
     if (lType == kLightAreaRect) {
@@ -245,7 +245,8 @@ void evaluateDirectLight(GpuLight l, uint li, float3 posCamRel, float3 V, float3
     float3 L = inc.wi;
     float atten = 1.0;
     if (lType == kLightDirectional) {
-        if ((p.flags & 1u) != 0u && li == 0u) {
+        // One directional light has the cascades, whatever its place in the list
+        if ((p.flags & 1u) != 0u && l.shadowSlot == kSunShadowSlot) {
             if ((p.flags & 16u) != 0u) {
                 atten *= sampleVsmPcf3x3(posCamRel, N, linearDepth, p);
             } else {

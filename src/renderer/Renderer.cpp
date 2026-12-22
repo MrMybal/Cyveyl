@@ -766,6 +766,14 @@ cyskalyr::Vec3 normalizedOr(const cyskalyr::Vec3& v, const cyskalyr::Vec3& fallb
     return cyskalyr::normalizeOr(v, fallback, kMinNormalizeLength);
 }
 
+// Direction towards the sun, the light that has the cascades (scene::ShadowMapLights)
+cyskalyr::Vec3 sunDirection(const scene::GpuScene& scene) noexcept {
+    constexpr cyskalyr::Vec3 kDefault{-0.35f, 0.4f, 0.85f};
+    const u32 sun = scene::selectShadowMapLights(scene.lights()).sun;
+    return sun == scene::kNoShadowMap ? kDefault
+                                      : normalizedOr(scene.lights()[sun].direction, kDefault);
+}
+
 // Light views: Cyngine view space (+X forward, +Z up); clip space is Vulkan's native one.
 cyskalyr::Mat4 lightView(const cyskalyr::Vec3& eye, const cyskalyr::Vec3& target) noexcept {
     return cyskalyr::lookAt(eye, target, cyskalyr::Vec3::up());
@@ -3546,13 +3554,7 @@ void Renderer::computeCsmCascades(const scene::GpuScene& scene, const scene::Cam
                                   u32 tileResolution,
                                   std::array<cyskalyr::Mat4, 4>& outViewProj,
                                   cyskalyr::Vec4& outSplits) const noexcept {
-    cyskalyr::Vec3 sunDir = {-0.35f, 0.4f, 0.85f};
-    for (const auto& l : scene.lights()) {
-        if (l.type == scene::LightType::Directional) {
-            sunDir = normalizedOr(l.direction, sunDir);
-            break;
-        }
-    }
+    const cyskalyr::Vec3 sunDir = sunDirection(scene);
     // Camera-centred boxes: lateral half extents and depth covered away from the sun (cm)
     static constexpr f32 kHalfExtents[4] = {900.0f, 2400.0f, 6500.0f, 18000.0f};
     static constexpr f32 kReceiverDepths[4] = {3300.0f, 6600.0f, 13200.0f, 26400.0f};
@@ -7081,13 +7083,7 @@ void Renderer::recordScreenSpaceEffects(FrameContext& fc) {
     // Optional Volumetric Screen-Space Light Shafts / God Rays
     fc.useLightShafts = cfg->enableLightShafts && lightShaftsPipeline_.valid();
     if (fc.useLightShafts) {
-        cyskalyr::Vec3 sunDir{-0.35f, 0.4f, 0.85f};
-        for (const auto& l : fc.scene->lights()) {
-            if (l.type == scene::LightType::Directional) {
-                sunDir = normalizedOr(l.direction, sunDir);
-                break;
-            }
-        }
+        const cyskalyr::Vec3 sunDir = sunDirection(*fc.scene);
         const cyskalyr::Vec4 sunFar = {sunDir.x * 1000.0f, sunDir.y * 1000.0f, sunDir.z * 1000.0f,
                                        1.0f};
         const cyskalyr::Vec4 sunClip = fc.camGpu.viewProj * sunFar;

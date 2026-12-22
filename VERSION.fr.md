@@ -52,6 +52,9 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
 - **Nouveau : `SkeletalRefitPipeline::unregisterSkinnedMesh(scene, mesh)`** (et `(mesh)` pour un
   maillage déjà retiré de sa scène), `isRegistered(mesh)`, `GpuScene::unbindDeformedPositions(mesh)` :
   la mémoire d'un personnage animé est rendue quand il part. *(RHI B19)*
+- **Le soleil garde son ombre en raster quelle que soit sa place dans la liste des lumières.** Les
+  cascades et la VSM n'étaient lues que pour `lights[0]`. `GpuLight::shadowSlot` vaut maintenant 0
+  pour la lumière directionnelle des cascades. *(Rendu B1)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

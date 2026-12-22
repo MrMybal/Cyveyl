@@ -10,6 +10,8 @@
 #include <cyskalyr/lwc/Sectors.h>
 #include <cyskalyr/lwc/WorldCoords.h>
 
+#include <array>
+#include <span>
 #include <vector>
 
 namespace cyveyl::scene {
@@ -29,7 +31,9 @@ struct alignas(16) GpuLight {
     cyskalyr::Vec4 colorAndIntensity{1.0f, 0.96f, 0.90f, 3.0f};
     cyskalyr::Vec4 radiusAndRange{5.0f, 10000.0f, 0.9f, 0.7f};  // x = radius (cm), or tan(angular radius) for directional, y = range (cm), z = spotCosInner, w = spotCosOuter
     u32 flags = 0u;             // bit0 = castShadows
-    u32 shadowSlot = 0xFFFFFFFFu; // 0..3 into 2x2 LocalShadowAtlas, or 0xFFFFFFFF
+    // ShadowMapLights::slotOf: 0..3 into the 2x2 LocalShadowAtlas, 0 for the sun (the directional
+    // light that has the cascades), 0xFFFFFFFF for a light without shadow map
+    u32 shadowSlot = 0xFFFFFFFFu;
     u32 spotDirXY = 0u;         // packed f16x2 (dx, dy)
     u32 spotDirZ = 0u;          // packed f16x2 (dz, 0)
 };
@@ -54,8 +58,51 @@ struct LightDesc {
     f32 rectHalfWidth = 100.0f;  // AreaRect half-width (centimetres)
     f32 rectHalfHeight = 100.0f; // AreaRect half-height (centimetres)
     f32 rectRollRad = 0.0f;    // AreaRect orientation roll around emitting normal
-    bool castShadows = false;
+    bool castShadows = false; // tile of the local shadow atlas (point, sphere and spot lights)
 };
+
+// Raster shadow maps of a list of lights. The one place that decides which light has which map:
+// GpuScene writes it in GpuLight::shadowSlot, the Renderer renders the maps from it.
+inline constexpr u32 kMaxLocalShadowMaps = 4u;
+inline constexpr u32 kNoShadowMap = 0xFFFFFFFFu;
+
+struct ShadowMapLights {
+    // The sun: first directional light of the list, wherever it sits. It has the cascades (or the
+    // virtual shadow map), with or without `castShadows`. kNoShadowMap: no directional light.
+    u32 sun = kNoShadowMap;
+    // Lights of the local atlas, by tile: the first ones that ask for a shadow and can have one
+    // (not the directional lights, not the rectangles: LTC, no shadow in raster)
+    std::array<u32, kMaxLocalShadowMaps> local{};
+    u32 localCount = 0u;
+
+    // GpuLight::shadowSlot of the light at `index`
+    [[nodiscard]] constexpr u32 slotOf(u32 index) const noexcept {
+        if (index == sun) {
+            return 0u;
+        }
+        for (u32 tile = 0u; tile < localCount; ++tile) {
+            if (local[tile] == index) {
+                return tile;
+            }
+        }
+        return kNoShadowMap;
+    }
+};
+
+[[nodiscard]] constexpr ShadowMapLights selectShadowMapLights(
+    std::span<const LightDesc> lights) noexcept {
+    ShadowMapLights out{};
+    for (u32 i = 0u; i < static_cast<u32>(lights.size()); ++i) {
+        const LightDesc& l = lights[i];
+        if (l.type == LightType::Directional) {
+            out.sun = (out.sun == kNoShadowMap) ? i : out.sun;
+        } else if (l.castShadows && l.type != LightType::AreaRect &&
+                   out.localCount < kMaxLocalShadowMaps) {
+            out.local[out.localCount++] = i;
+        }
+    }
+    return out;
+}
 
 // Projected OBB Deferred/Visibility Decal (96 bytes, 16-byte aligned)
 struct alignas(16) GpuDecal {

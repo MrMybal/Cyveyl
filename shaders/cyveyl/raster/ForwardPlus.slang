@@ -446,7 +446,7 @@ ForwardShadeState forwardBeginShade(ForwardVsOut input, ForwardPlusParams fp, fl
 
     for (uint k = 0u; k < fp.directionalCount; ++k) {
         uint li = forwardSortedLight(fp, k);
-        evaluateDirectLight(st.p.lights[li], li, st.posCamRel, st.V, st.N, st.T, st.B,
+        evaluateDirectLight(st.p.lights[li], st.posCamRel, st.V, st.N, st.T, st.B,
                             st.linearDepth, st.bsdf, st.p, st.radiance);
     }
     return st;
@@ -466,7 +466,7 @@ uint forwardRangeMask(uint w, uint first, uint last) {
 
 void forwardShadeLight(inout ForwardShadeState st, ForwardPlusParams fp, uint k) {
     uint li = forwardSortedLight(fp, fp.directionalCount + k);
-    evaluateDirectLight(st.p.lights[li], li, st.posCamRel, st.V, st.N, st.T, st.B,
+    evaluateDirectLight(st.p.lights[li], st.posCamRel, st.V, st.N, st.T, st.B,
                         st.linearDepth, st.bsdf, st.p, st.radiance);
 }
 

@@ -81,6 +81,20 @@ struct HdrImage {
     return n;
 }
 
+// Pixel of a point of the world in an image of `width` x `height`
+[[nodiscard]] inline std::array<u32, 2> pixelOf(const scene::Camera& camera,
+                                                const cyskalyr::DVec3& world, u32 width,
+                                                u32 height) {
+    const cyskalyr::Vec3 rel = cyskalyr::toCameraRelative(world, camera.worldPosition());
+    const cyskalyr::Vec4 clip =
+        camera.viewProjectionMatrix(false) * cyskalyr::Vec4{rel.x, rel.y, rel.z, 1.0f};
+    const auto pixel = [](f32 ndc, u32 size) {
+        const f32 at = (ndc * 0.5f + 0.5f) * static_cast<f32>(size);
+        return static_cast<u32>(std::clamp(at, 0.0f, static_cast<f32>(size - 1u)));
+    };
+    return {pixel(clip.x / clip.w, width), pixel(clip.y / clip.w, height)};
+}
+
 // Axis-aligned box centred on the origin, half sizes in centimetres, UVs 0..1 on each face
 [[nodiscard]] inline cyprisme::RawMesh makeBox(f32 hx, f32 hy, f32 hz) {
     cyprisme::RawMesh m;

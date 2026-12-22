@@ -1319,7 +1319,7 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
     // 5. Camera-relative Lights buffer (including Spot cone & Local Shadow Atlas slot assignment)
     std::vector<GpuLight> gpuLights;
     gpuLights.reserve(std::max<usize>(1u, lights_.size()));
-    u32 nextLocalShadowSlot = 0u;
+    const ShadowMapLights shadowMaps = selectShadowMapLights(lights_);
     for (const auto& l : lights_) {
         GpuLight gl{};
         if (l.type == LightType::Directional) {
@@ -1345,12 +1345,7 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
             gl.radiusAndRange = {radius, l.range, cyskalyr::cos(innerRad), cyskalyr::cos(outerRad)};
         }
         gl.flags = l.castShadows ? 1u : 0u;
-        if (l.castShadows && l.type != LightType::Directional && l.type != LightType::AreaRect &&
-            nextLocalShadowSlot < 4u) {
-            gl.shadowSlot = nextLocalShadowSlot++;
-        } else {
-            gl.shadowSlot = 0xFFFFFFFFu;
-        }
+        gl.shadowSlot = shadowMaps.slotOf(static_cast<u32>(gpuLights.size()));
         const cyskalyr::Vec3 sd =
             cyskalyr::normalizeOr(l.direction, -cyskalyr::Vec3::up(), kMinNormalizeLength);
         gl.spotDirXY = cyskalyr::packHalf2x16(sd.x, sd.y);

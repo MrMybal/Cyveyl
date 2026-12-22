@@ -96,13 +96,13 @@ void csVisibilityResolve(uint3 tid : SV_DispatchThreadID) {
         for (uint ci = 0u; ci < hdr.count; ++ci) {
             uint li = p.clusterLightIndices[hdr.offset + ci];
             if (li < p.lightCount) {
-                evaluateDirectLight(p.lights[li], li, hit.posCamRel, V, N, hit.tangent,
+                evaluateDirectLight(p.lights[li], hit.posCamRel, V, N, hit.tangent,
                                     hit.bitangent, linearDepth, bsdf, p, radiance);
             }
         }
     } else {
         for (uint li = 0u; li < p.lightCount; ++li) {
-            evaluateDirectLight(p.lights[li], li, hit.posCamRel, V, N, hit.tangent, hit.bitangent,
+            evaluateDirectLight(p.lights[li], hit.posCamRel, V, N, hit.tangent, hit.bitangent,
                                 linearDepth, bsdf, p, radiance);
         }
     }
