@@ -142,6 +142,7 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   a missing barrier. All the GPU tests of Cyveyl use it. **`enableGpuAssistedValidation` now does
   something**: it was silently ignored; a host that sets it will see the layer start slower and
   possibly report more. *(RHI A2)*
+- The render graph orders a layout transition after the semaphore of the other queue. *(RHI B6)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

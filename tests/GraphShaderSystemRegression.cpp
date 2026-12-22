@@ -233,6 +233,48 @@ void testCulledReaderKeepsCrossQueueOrder() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// RHI B6: a layout transition right after the other queue used the texture is ordered by the wait of
+// the semaphore: its barrier starts from the stages of that wait, not from no stage at all.
+// ---------------------------------------------------------------------------------------------
+void testTransitionAfterOtherQueue() {
+    for (const bool asyncFirst : {true, false}) {
+        RenderGraph rg;
+        const auto t = rg.createTexture("T", smallTexture());
+        rg.addPass(
+            "Write", asyncFirst ? QT::AsyncCompute : QT::Graphics,
+            [&](PassBuilder& b) { b.writeStorageTexture(t, PS::ComputeShader); }, nullptr);
+        const u32 pRead = rg.addPass(
+            "Sample", asyncFirst ? QT::Graphics : QT::AsyncCompute,
+            [&](PassBuilder& b) {
+                b.readSampledTexture(t, PS::ComputeShader);
+                b.setSideEffect();
+            },
+            nullptr);
+        CYVEYL_CHECK(rg.compile(nullptr).isOk());
+        const auto& rep = rg.report();
+        const u32 waitingBatch = batchOfPass(rep, pRead);
+        CYVEYL_CHECK(waitingBatch != kInvalidIndex && rep.crossQueueSyncs.size() == 1u);
+        u32 transitions = 0u;
+        for (const auto& batch : rep.submissionBatches) {
+            for (const auto& pass : batch.passBarriers) {
+                for (const auto& b : pass.textureBarriers) {
+                    if (b.oldLayout != TL::General || b.newLayout != TL::ShaderReadOnly) {
+                        continue;
+                    }
+                    ++transitions;
+                    // On the queue that wrote, from the write; on the other one, from its wait
+                    const bool linked = batch.batchIndex == waitingBatch
+                                            ? b.srcStage == PS::AllCommands
+                                            : b.srcStage == PS::ComputeShader;
+                    CYVEYL_CHECK(linked);
+                }
+            }
+        }
+        CYVEYL_CHECK(transitions == 1u);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Imported buffer with an explicit initial state, first used on AsyncCompute
 // ---------------------------------------------------------------------------------------------
 void addAsyncImportPass(RenderGraph& rg, rhi::BufferHandle buffer) {
@@ -877,6 +919,7 @@ int main() {
     testCullingIgnoresOrderingEdges();
     testCulledTransitionReader();
     testCulledReaderKeepsCrossQueueOrder();
+    testTransitionAfterOtherQueue();
     testImportedBufferOnAsyncCompute();
     testAsyncOverlapIsTransitive();
     testSlangcArgumentsAndTempFiles(work);

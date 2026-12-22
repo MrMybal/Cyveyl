@@ -1859,6 +1859,7 @@ Status RenderGraph::compile(const rhi::Device* device) {
         auto& batch = report_.submissionBatches[bIdx];
         batch.passBarriers.resize(batch.execIndices.size());
         const usize qi = queueIndex(batch.queue);
+        const usize otherQ = (qi == gfxQ) ? asyncQ : gfxQ;
 
         for (usize localIdx = 0; localIdx < batch.execIndices.size(); ++localIdx) {
             const u32 ei = batch.execIndices[localIdx];
@@ -1889,8 +1890,15 @@ Status RenderGraph::compile(const rhi::Device* device) {
                         recordAccess(t.sync[qi], ta.stage, ta.access, ta.isWrite, false);
                     emitTextureAccess(dstBatch, passMem, tid, ta, d, ta.layout, false);
                 } else {
-                    const SyncDep d =
+                    SyncDep d =
                         recordAccess(t.sync[qi], ta.stage, ta.access, ta.isWrite, layoutChanged);
+                    if (layoutChanged && d.srcStage == rhi::PipelineStage::None &&
+                        t.lastBatch[otherQ] != kInvalidIndex) {
+                        // The other queue used it last: only the semaphore orders this transition.
+                        // The barrier starts from the stages of its wait; from no stage at all
+                        // (TopOfPipe), it would not be linked to it.
+                        d.srcStage = rhi::PipelineStage::AllCommands;
+                    }
                     emitTextureAccess(dstBatch, passMem, tid, ta, d, t.layout, layoutChanged);
                     t.layout = ta.layout;
                 }
