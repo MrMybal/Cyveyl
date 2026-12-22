@@ -238,7 +238,7 @@ Cyveyl/
 ### 5.6 Points d'Extension Externes (`IRenderExtension` & `FrameBlackboard`)
 Afin de conserver le cœur de **Cyveyl** strictement agnostique (aucun code VFX, Terrain, HUD, Debug Draw ou décompression spécifique dans `Cyveyl::Core`), Cyveyl expose un contrat d'extension RenderGraph dédié dans `include/cyveyl/renderer/RenderExtension.h` et `include/cyveyl/renderer/FrameBlackboard.h` :
 * **Un seul `Device` Vulkan partagé** : les modules externes (`VFX / Particules / Fluides`, `Terrain procédural`, `HUD In-Game`, `Debug Draw Cyphys / CyPhonyr`, `décompression GPU CyFold`, `CyUI / ImGui`) s'enregistrent via `Renderer::registerExtension(...)` / `unregisterExtension(...)` avec priorité d'exécution par étape (`ExtensionStagePriorities`).
-* **7 `RenderStage` ordonnés dans le RenderGraph** :
+* **`RenderStage` ordonnés dans le RenderGraph** (s'y ajoutent `PostReconstruction` depuis 2.3 et `OpaqueLighting` depuis 2.6, voir `RenderExtension.h`) :
   1. `FrameUpload` : décompression GPU Compute (ex. `CyFold` → VRAM) et uploads asynchrones avant rendu.
   2. `PreCullCompute` : simulation particules/fluides GPU, génération Compute de meshlets terrain (avec accès au `hiZPyramid` N-1).
   3. `GeometryOpaque` : injection d'instances/meshlets opaques dans le Visibility Buffer et le depth buffer Reversed-Z.

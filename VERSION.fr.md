@@ -4,7 +4,7 @@
 
 ## Distribution actuelle
 
-La version **2.5.0** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **44 suites de tests CTest automatisées** (46 avec la bibliothèque neuronale gelée). Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
+La version **2.6.0** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **45 suites de tests CTest automatisées** (47 avec la bibliothèque neuronale gelée). Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
 
 ### Périmètre & notes
 
@@ -13,6 +13,38 @@ La version **2.5.0** est distribuée sous forme de sources avec export CMake com
 - Les toolchains externes `Cyprisme` et `Slang` doivent être installées avant une compilation hors ligne (zéro téléchargement pendant le configure CMake).
 
 Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pour les signalements.
+
+## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
+
+- **Recompiler tous les consommateurs** : `RenderSettings`, `Renderer` et `RenderStage::Count`
+  changent.
+- **Une extension peut éclairer les surfaces opaques** (demande de CyNDL) : avec
+  `RenderSettings::enableOpaqueLighting = false`, les modes raster et Hybrid écrivent le ciel, les
+  vecteurs de mouvement et des surfaces noires, et n'enregistrent plus leur éclairage opaque ni les
+  passes qui ne servent qu'à lui (GTAO, listes de lumières, ombres locales, et cartes d'ombres du
+  soleil sauf si le brouillard volumétrique les lit). La nouvelle étape
+  `RenderStage::OpaqueLighting` donne l'image opaque à l'extension, avant la transparence, les SSR
+  et le brouillard ; elle est appelée quelle que soit la valeur du réglage.
+  `RenderSettings::enableRayScene` prépare le TLAS pour les extensions dans les modes raster, sans
+  DDGI. Les valeurs par défaut ne changent rien : les images raster, Hybrid, hors ligne et stéréo
+  sont celles de 2.5.0, au bit près.
+  Image GPU en 1920x1080 sur une RTX 3090 (pièce fermée, 6 parois et 4 sphères, une lumière,
+  réglages par défaut), sans le coût propre de l'extension : `RasterPure` 1,94 ms à 0,44 ms,
+  `RasterForward` 1,46 ms à 0,44 ms, Hybrid 7,92 ms à 0,44 ms. Avec CyNDL comme éclairage, dans la
+  pièce de sa démo : 16,5 ms à 11,3 ms, à qualité égale.
+- **ReSTIR GI n'assombrit plus les surfaces lisses** (`RealtimePathTracer::RestirDiGi`) : sur les
+  métaux lisses, les vernis et le brillant, la réutilisation des voisins et de l'historique prend
+  des poids MIS par paires, et l'historique suit le retard du reflet quand la caméra bouge. Une
+  sphère d'acier de rugosité 0,08 dans une pièce fermée avait 21 % de la lumière du traceur de
+  chemins hors ligne, elle en a 102 % ; le noir brillant passe de 48 % à 99 %. Les surfaces
+  rugueuses gardent les anciens poids. La passe `RestirGi_SpatioTemporal` passe de 4,3 ms à 5,2 ms
+  en 1920x1080 dans cette pièce avec quatre sphères lisses, de 4,0 ms à 11,4 ms quand une sphère
+  lisse remplit l'écran, et de 4,65 ms à 4,85 ms avec des surfaces rugueuses seulement.
+- **Hôtes avec leur propre liste de shaders** : ajouter `VisibilitySkyMotion.cs.spv`
+  (`csVisibilitySkyMotion` dans `raster/VisibilityResolve.slang`) ; sans lui,
+  `enableOpaqueLighting = false` est ignoré.
+- **Tests** : `cyveyl_opaque_lighting_regression` ; vue C (sphères lisses, caméra fixe et mobile)
+  dans `cyveyl_restir_di_gi_regression`.
 
 ## 2.5.0 — Envoi Cyngine du 13/12/2026 : durée de vie des textures et des maillages, mips à la demande, textures virtuelles
 

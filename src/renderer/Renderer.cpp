@@ -2054,6 +2054,15 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
                 copyTexturePipeline_ = pCp.value();
             }
         }
+        // Sky + motion pass of enableOpaqueLighting = false: optional, that setting is then ignored
+        if (auto csSm = loadStage("Cyveyl.VisSkyMotionCS", "cyveyl/raster/VisibilityResolve.slang",
+                                  "csVisibilitySkyMotion", rhi::ShaderStage::Compute,
+                                  "VisibilitySkyMotion.cs.spv")) {
+            if (auto pSm = device_->createComputePipeline(
+                    {csSm.value(), "Cyveyl.Pipeline.VisibilitySkyMotion"})) {
+                skyMotionPipeline_ = pSm.value();
+            }
+        }
     }
 
     // (Re-)register extensions registered before initialize() or across a re-initialization
@@ -3058,7 +3067,8 @@ void Renderer::shutdown() {
           &restirSelectNeighboursPipeline_, &restirDiReusePipeline_, &wfTracePipeline_, &restirGiReusePipeline_,
           &restirGiDuplicationPipeline_, &restirPtInitialPipeline_, &restirPtShiftPipeline_,
           &restirPtResamplePipeline_, &svgfTemporalPipeline_, &svgfAtrousPipeline_,
-          &taaPipeline_, &frameGuidesPipeline_, &copyTexturePipeline_, &autoExposurePipeline_,
+          &taaPipeline_, &frameGuidesPipeline_, &copyTexturePipeline_, &skyMotionPipeline_,
+          &autoExposurePipeline_,
           &bloomPipeline_, &toneMapPipeline_, &forwardSortPipeline_, &forwardBinsPipeline_,
           &forwardTilesPipeline_, &visMotionPipeline_, &forwardOpaquePipelines_[0],
           &forwardOpaquePipelines_[1], &forwardOpaquePipelines_[2], &forwardOpaquePipelines_[3],
@@ -3657,6 +3667,8 @@ struct Renderer::FrameContext {
     rhi::TextureDesc postHdrDesc{};
 
     // Feature decisions taken once while recording (also used for telemetry)
+    bool lightOpaque = true; // RenderSettings::enableOpaqueLighting, raster modes and Hybrid
+    bool sunShadows = true;  // something reads the sun's shadow maps (with enableShadows)
     bool useDdgi = false;
     bool activeDdgi = false;
     bool useWboit = false;
@@ -4052,9 +4064,12 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
         return st;
     }
 
-    // RtScene is only synchronized for the ray-traced modes and DDGI. Without it the TLAS of an
-    // earlier frame may still exist but is stale: it is not exposed to the extensions.
-    const bool rtSynced = (isRayTracedMode(candidate) || fc.useDdgi) && rtScene_ != nullptr;
+    // RtScene is only synchronized for the ray-traced modes, DDGI and enableRayScene. Without it
+    // the TLAS of an earlier frame may still exist but is stale: it is not exposed to the
+    // extensions.
+    const bool rtSynced = (isRayTracedMode(candidate) || fc.useDdgi ||
+                           (settings.enableRayScene && rtCapable)) &&
+                          rtScene_ != nullptr;
     tlasSyncedLastFrame_ = false;
     if (rtSynced) {
         st = rtScene_->syncFromScene(scene, camera);
@@ -4461,10 +4476,19 @@ Status Renderer::recordVisibility(FrameContext& fc) {
         if (!st.isOk()) {
             return st;
         }
-    } else if (fc.effectiveMode == RenderMode::Hybrid) {
-        recordHybridLighting(fc);
     } else {
-        recordRasterLighting(fc);
+        fc.lightOpaque = s.enableOpaqueLighting || !skyMotionPipeline_.valid();
+        if (fc.lightOpaque && !s.enableOpaqueLighting && !warnedNoSkyMotion_) {
+            warnedNoSkyMotion_ = true;
+            cyveyl::detail::log(LogLevel::Warning,
+                                "enableOpaqueLighting = false ignored: VisibilitySkyMotion.cs.spv "
+                                "is missing");
+        }
+        st = fc.effectiveMode == RenderMode::Hybrid ? recordHybridLighting(fc)
+                                                    : recordRasterLighting(fc);
+        if (!st.isOk()) {
+            return st;
+        }
     }
     recordFrameGuides(fc);
 
@@ -5647,8 +5671,71 @@ Status Renderer::recordPathTraceRealtime(FrameContext& fc) {
 // ---------------------------------------------------------------------------------------------
 // MODE 2 — Hybrid: VisibilityBuffer primary + RayQuery soft shadows & reflections/GI (+DDGI/WBOIT)
 // ---------------------------------------------------------------------------------------------
-void Renderer::recordHybridLighting(FrameContext& fc) {
+Status Renderer::recordHybridLighting(FrameContext& fc) {
     CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.recordHybridLighting");
+    const auto rgOpaqueHdr =
+        fc.useWboit ? fc.rg.createTexture("HdrOpaqueBeforeWboit", fc.hdrDesc) : fc.rgHdrRaw;
+    if (fc.lightOpaque) {
+        addHybridLightingPass(fc, rgOpaqueHdr);
+    } else {
+        addSkyMotionPass(fc, rgOpaqueHdr);
+    }
+    Status st = dispatchOpaqueLighting(fc, rgOpaqueHdr);
+    if (st.isOk() && fc.useWboit) {
+        addWboitPasses(fc, rgOpaqueHdr, fc.rgHdrRaw, "WboitAccum_Hybrid", "WboitRevealage_Hybrid");
+    }
+    return st;
+}
+
+void Renderer::addSkyMotionPass(FrameContext& fc, graph::RgTextureHandle opaqueHdr) {
+    fc.rg.addPass(
+        "VisibilitySkyMotion", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.readSampledTexture(fc.visOut.visBuffer, rhi::PipelineStage::ComputeShader);
+            b.readBuffer(fc.visOut.visibleClusters, rhi::PipelineStage::ComputeShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.writeStorageTexture(opaqueHdr);
+            b.writeStorageTexture(fc.rgMotion);
+        },
+        [this, cfg = &fc.settings, sceneBufs = fc.sceneBufs, vp = fc.vp, frameSlot = fc.frameSlot,
+         visH = fc.visOut.visBuffer, opaqueHdr,
+         rgMotion = fc.rgMotion](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            ResolveScenePointers rp{};
+            rp.cameraAddr = sceneBufs.cameraAddr;
+            rp.meshesAddr = sceneBufs.meshesAddr;
+            rp.instancesAddr = sceneBufs.instancesAddr;
+            rp.visibleClustersAddr =
+                device_->getBufferDeviceAddress(visPipeline_.visibleClustersBuffer());
+            rp.skyAddr = sceneBufs.skyAddr;
+            rp.visBufferSampledIndex =
+                device_->textureInfo(ctx.texture(visH)).value().bindlessSampledIndex;
+            rp.outHdrStorageIndex =
+                device_->textureInfo(ctx.texture(opaqueHdr)).value().bindlessStorageIndex;
+            rp.outMotionStorageIndex =
+                device_->textureInfo(ctx.texture(rgMotion)).value().bindlessStorageIndex;
+            rp.width = vp.width;
+            rp.height = vp.height;
+            rp.flags = (cfg->enableMultiScaleAtmosphere ? 4u : 0u) |
+                       (cfg->enableVolumetricClouds ? 8u : 0u);
+            rp.cloudCoverage = cfg->cloudCoverage;
+            (void)device_->uploadBuffer(resolveParamsBuf_[frameSlot], &rp, sizeof(rp));
+            const u64 paramsAddr = device_->getBufferDeviceAddress(resolveParamsBuf_[frameSlot]);
+            ResolvePushConstants push{paramsAddr};
+            cmd.bindComputePipeline(skyMotionPipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
+        });
+}
+
+Status Renderer::dispatchOpaqueLighting(FrameContext& fc, graph::RgTextureHandle opaqueHdr) {
+    fc.blackboard.hdrColorTarget = opaqueHdr;
+    Status st = dispatchExtensions(RenderStage::OpaqueLighting, fc.rg, fc.blackboard,
+                                   fc.extensionInvocations);
+    fc.blackboard.hdrColorTarget = fc.rgHdrRaw;
+    return st;
+}
+
+void Renderer::addHybridLightingPass(FrameContext& fc, graph::RgTextureHandle rgHybridHdrOut) {
     graph::RenderGraph& rg = fc.rg;
     const RenderSettings* cfg = &fc.settings;
     const Extent2D vp = fc.vp;
@@ -5659,8 +5746,6 @@ void Renderer::recordHybridLighting(FrameContext& fc) {
     const auto rgDdgiIrr = fc.rgDdgiIrr;
     const auto rgDdgiVis = fc.rgDdgiVis;
     const auto rgMotion = fc.rgMotion;
-    const auto rgHybridHdrOut =
-        fc.useWboit ? rg.createTexture("HdrOpaqueBeforeWboit", fc.hdrDesc) : fc.rgHdrRaw;
 
     rg.addPass(
         "HybridLighting_RayQuery_OpenPBR", rhi::QueueType::Graphics,
@@ -5710,11 +5795,6 @@ void Renderer::recordHybridLighting(FrameContext& fc) {
             cmd.pushConstants(push);
             cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
         });
-
-    if (fc.useWboit) {
-        addWboitPasses(fc, rgHybridHdrOut, fc.rgHdrRaw, "WboitAccum_Hybrid",
-                       "WboitRevealage_Hybrid");
-    }
 }
 
 // McGuire & Bavoil (2013) WBOIT: accumulation over every visible cluster (translucent
@@ -6057,7 +6137,7 @@ void Renderer::recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& out
 
     // One INSTANCED draw per cascade / local light (instance = cluster task, see Shadows.slang);
     // orthographic cascades additionally reject clusters outside the light frustum in the VS.
-    if (fc.settings.enableShadows && !fc.useVsm) {
+    if (fc.settings.enableShadows && fc.sunShadows && !fc.useVsm) {
         rhi::TextureDesc smDesc{};
         smDesc.extent = {csmAtlasRes, csmAtlasRes, 1u};
         smDesc.format = rhi::Format::D32_FLOAT;
@@ -6283,8 +6363,14 @@ u32 Renderer::forwardMsaaSamples(const RenderSettings& settings,
     return samples;
 }
 
-void Renderer::recordRasterLighting(FrameContext& fc) {
+Status Renderer::recordRasterLighting(FrameContext& fc) {
     CYVEYL_TRACE_SCOPE("Cyveyl.Renderer.recordRasterLighting");
+    if (!fc.lightOpaque) {
+        // Only the opaque lighting reads the ambient occlusion, the light lists and the local
+        // shadows. The volumetric fog reads the sun's shadows too.
+        fc.sunShadows = usesVolumetricFog(fc.settings);
+        fc.localShadowCount = 0u;
+    }
     graph::RenderGraph& rg = fc.rg;
     const RenderSettings* cfg = &fc.settings;
     const Extent2D vp = fc.vp;
@@ -6293,8 +6379,9 @@ void Renderer::recordRasterLighting(FrameContext& fc) {
     const VisibilityPassOutputs& visOut = fc.visOut;
     constexpr u32 kLocalAtlasRes = 1024u;
 
-    fc.useVsm = cfg->enableShadows && cfg->enableVirtualShadowMaps && vsmMarkPipeline_.valid() &&
-                vsmShadowGfxPipeline_.valid() && vsmPhysicalPoolTex_.valid();
+    fc.useVsm = cfg->enableShadows && fc.sunShadows && cfg->enableVirtualShadowMaps &&
+                vsmMarkPipeline_.valid() && vsmShadowGfxPipeline_.valid() &&
+                vsmPhysicalPoolTex_.valid();
 
     graph::RgTextureHandle rgShadowMap{};
     graph::RgTextureHandle rgVsmPool{};
@@ -6309,7 +6396,7 @@ void Renderer::recordRasterLighting(FrameContext& fc) {
     const u32 csmAtlasRes = shadowMapResolution_ * 2u;
 
     graph::RgTextureHandle rgGtao{};
-    if (cfg->enableGtao) {
+    if (cfg->enableGtao && fc.lightOpaque) {
         rhi::TextureDesc aoDesc{};
         aoDesc.extent = {vp.width, vp.height, 1u};
         aoDesc.format = rhi::Format::R16_FLOAT;
@@ -6341,7 +6428,7 @@ void Renderer::recordRasterLighting(FrameContext& fc) {
     }
 
     // Clustered 3D Frustum Light Culling (16x9x24 grid on AsyncCompute, per-slot buffers)
-    fc.useClusteredLights = fc.effectiveMode != RenderMode::RasterForward &&
+    fc.useClusteredLights = fc.lightOpaque && fc.effectiveMode != RenderMode::RasterForward &&
                             cfg->enableClusteredLights && clusterLightCullPipeline_.valid() &&
                             sceneBufs.lightCount > 0u;
     const bool useClusteredLights = fc.useClusteredLights;
@@ -6490,7 +6577,9 @@ void Renderer::recordRasterLighting(FrameContext& fc) {
         }
     };
 
-    if (fc.effectiveMode == RenderMode::RasterForward) {
+    if (!fc.lightOpaque) {
+        addSkyMotionPass(fc, rgOpaqueHdr);
+    } else if (fc.effectiveMode == RenderMode::RasterForward) {
         // -----------------------------------------------------------------------------------
         // Forward+: light sort -> depth bins + tile bitmasks (async compute) -> forward opaque
         // pass (+ sky) -> motion vectors from the prepass visibility buffer
@@ -6700,6 +6789,10 @@ void Renderer::recordRasterLighting(FrameContext& fc) {
             });
     }
 
+    if (Status st = dispatchOpaqueLighting(fc, rgOpaqueHdr); !st.isOk()) {
+        return st;
+    }
+
     if (fc.useWboit) {
         addWboitPasses(fc, rgOpaqueHdr, fc.rgHdrRaw, "WboitAccum", "WboitRevealage");
     } else if (fc.useRasterRefraction) {
@@ -6746,6 +6839,12 @@ void Renderer::recordRasterLighting(FrameContext& fc) {
                 cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);
             });
     }
+    return Status::ok();
+}
+
+bool Renderer::usesVolumetricFog(const RenderSettings& settings) const noexcept {
+    return settings.enableVolumetricFog && volumetricInjectPipeline_.valid() &&
+           volumetricAccumPipeline_.valid() && volumetricCompositePipeline_.valid();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -6783,9 +6882,9 @@ void Renderer::recordScreenSpaceEffects(FrameContext& fc) {
                              rhi::AccessFlags::ShaderRead);
                 b.writeStorageTexture(rgHdrSsr);
             },
-            [this, cfg, sceneBufs, vp, frameSlot, visH = visOut.visBuffer,
-             depthH = visOut.depthBuffer, hizH = visOut.hizPyramid, rgHdrIn,
-             rgHdrSsr](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            [this, cfg, sceneBufs, vp, frameSlot, lightOpaque = fc.lightOpaque,
+             visH = visOut.visBuffer, depthH = visOut.depthBuffer, hizH = visOut.hizPyramid,
+             rgHdrIn, rgHdrSsr](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
                 auto sampled = [&](graph::RgTextureHandle h) {
                     return device_->textureInfo(ctx.texture(h)).value().bindlessSampledIndex;
                 };
@@ -6810,8 +6909,11 @@ void Renderer::recordScreenSpaceEffects(FrameContext& fc) {
                 sp.maxRoughness = cfg->ssrMaxRoughness;
                 sp.maxDistance = cfg->ssrMaxDistance;
                 sp.thickness = cfg->ssrThickness;
-                // Uploaded by the visibility resolve / Forward+ pass recorded before this one
-                sp.resolveAddr = device_->getBufferDeviceAddress(resolveParamsBuf_[frameSlot]);
+                // Uploaded by the visibility resolve / Forward+ pass recorded before this one.
+                // Without the opaque lighting there is no IBL reflection to replace: SSR only adds.
+                sp.resolveAddr =
+                    lightOpaque ? device_->getBufferDeviceAddress(resolveParamsBuf_[frameSlot])
+                                : 0ull;
                 (void)device_->uploadBuffer(ssrParamsBuf_[frameSlot], &sp, sizeof(sp));
                 ResolvePushConstants push{device_->getBufferDeviceAddress(ssrParamsBuf_[frameSlot])};
                 cmd.bindComputePipeline(hizSsrPipeline_);
@@ -6823,8 +6925,7 @@ void Renderer::recordScreenSpaceEffects(FrameContext& fc) {
 
     // Optional Froxel Volumetric Fog (3-pass: Inject -> Accumulate -> Composite)
     // Shadowing: RT (TLAS) in Hybrid/PT, VSM page table + physical pool or CSM atlas in raster.
-    if (cfg->enableVolumetricFog && volumetricInjectPipeline_.valid() &&
-        volumetricAccumPipeline_.valid() && volumetricCompositePipeline_.valid()) {
+    if (usesVolumetricFog(*cfg)) {
         constexpr u32 kFroxelW = 64u;
         constexpr u32 kFroxelH = 36u;
         constexpr u32 kFroxelSlices = 32u;
@@ -8411,7 +8512,8 @@ Status Renderer::renderStereoFrame(scene::GpuScene& scene, scene::Camera& leftEy
 
     bb.hdrColorTarget = rgStereoHdr;
     bb.depthBuffer = rgStereoDepth;
-    for (RenderStage stage : {RenderStage::GeometryOpaque, RenderStage::TransparentAndVolumetric,
+    for (RenderStage stage : {RenderStage::GeometryOpaque, RenderStage::OpaqueLighting,
+                              RenderStage::TransparentAndVolumetric,
                               RenderStage::PostReconstruction, RenderStage::DebugOverlay}) {
         st = dispatchExtensions(stage, rg, bb, fc.extensionInvocations);
         if (!st.isOk()) {

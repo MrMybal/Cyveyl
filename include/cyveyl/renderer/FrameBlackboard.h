@@ -77,7 +77,8 @@ struct FrameBlackboard {
     bool isStereo = false;
     u32 viewCount = 1u;
 
-    // Hardware Ray Tracing TLAS (valid when RT is active on GPU, allows VK_KHR_ray_query in external shaders)
+    // Hardware Ray Tracing TLAS (allows VK_KHR_ray_query in external shaders): valid in Hybrid, in
+    // the path-traced modes, and in the raster modes with DDGI or RenderSettings::enableRayScene
     rhi::AccelerationStructureHandle tlasHandle{};
     u32 tlasBindlessIndex = kInvalidBindlessIndex;
 

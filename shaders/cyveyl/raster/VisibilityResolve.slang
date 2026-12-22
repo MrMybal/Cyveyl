@@ -114,6 +114,39 @@ void csVisibilityResolve(uint3 tid : SV_DispatchThreadID) {
     outMotion[tid.xy] = float4(mv, 0.0, 0.0);
 }
 
+// Sky and motion vectors, surfaces left black (RenderSettings::enableOpaqueLighting = false): the
+// opaque image an extension lights at RenderStage::OpaqueLighting. Same sky and same motion
+// vectors as csVisibilityResolve; every pixel is written.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csVisibilitySkyMotion(uint3 tid : SV_DispatchThreadID) {
+    ResolveScenePointers p = pc.params[0];
+    if (tid.x >= p.width || tid.y >= p.height) {
+        return;
+    }
+    Texture2D<uint> visTex = gSampledTexturesUint[NonUniformResourceIndex(p.visBufferSampledIndex)];
+    RWTexture2D<float4> outHdr = gStorageTextures[NonUniformResourceIndex(p.outHdrStorageIndex)];
+    RWTexture2D<float4> outMotion =
+        gStorageTextures[NonUniformResourceIndex(p.outMotionStorageIndex)];
+    uint rawVis = visTex.Load(int3(int(tid.x), int(tid.y), 0));
+    GpuCameraData cam = p.camera[0];
+    float2 uv = (float2(tid.xy) + 0.5) * cam.viewportAndInv.zw;
+    if (rawVis == 0u) {
+        float cloudCov = ((p.flags & 8u) != 0u) ? p.cloudCoverage : 0.0;
+        float3 farPt = reconstructCameraRelativePos(uv, 0.0001, cam);
+        float3 skyRad = evaluatePhysicalSkyWithClouds(normalize(farPt), p.sky[0],
+                                                      (p.flags & 4u) != 0u, cloudCov);
+        outHdr[tid.xy] = float4(skyRad, 1.0);
+        outMotion[tid.xy] = float4(skyMotionVector(farPt, cam), 0.0, 0.0);
+        return;
+    }
+    SurfaceHit hit = decodeVisibilitySurface(rawVis, uv, cam, p.meshes, p.instances,
+                                             p.visibleClusters);
+    float2 mv = computeMotionVector(hit.posCamRel, hit.prevPosCamRel, cam);
+    outHdr[tid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+    outMotion[tid.xy] = float4(mv, 0.0, 0.0);
+}
+
 // Motion vectors only (RasterForward: the forward pass shades, this pass writes the same motion
 // vectors as csVisibilityResolve from the prepass visibility buffer)
 [shader("compute")]

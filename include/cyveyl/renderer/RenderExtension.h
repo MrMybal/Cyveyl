@@ -19,19 +19,22 @@ namespace cyveyl::renderer {
 // core or creating a second Vulkan device.
 //
 // Exact dispatch order inside Renderer::renderFrame() (all modes; stages that do not apply to the
-// active mode still run, with the blackboard handles of that stage left invalid). One exception:
-// with a direct visibility debug view (DebugViewMode::MeshletId, DagLodLevel, NormalCone or
-// DepthLinear) the frame has no HDR image, and TransparentAndVolumetric and PostReconstruction
-// are NOT dispatched (the other stages are).
+// active mode still run, with the blackboard handles of that stage left invalid). Two exceptions:
+//  * with a direct visibility debug view (DebugViewMode::MeshletId, DagLodLevel, NormalCone or
+//    DepthLinear) the frame has no HDR image, and OpaqueLighting, TransparentAndVolumetric and
+//    PostReconstruction are NOT dispatched (the other stages are);
+//  * OpaqueLighting is NOT dispatched in the path-traced modes, which have no opaque image.
 //   1. FrameUpload      - first passes of the frame graph.
 //   2. PreRayTrace      - dispatched BEFORE RtScene::syncFromScene(): CPU-side scene/BLAS/TLAS
 //                         mutations made here (GpuScene instances, RtScene::refitMeshBlas) are part
 //                         of this frame's TLAS. `tlasHandle` is the PREVIOUS frame's TLAS (invalid
 //                         on the first frame, and whenever the previous frame did not synchronize
-//                         RtScene: raster mode without DDGI, stereo frame); GPU passes recorded
+//                         RtScene: raster mode without DDGI or RenderSettings::enableRayScene,
+//                         stereo frame); GPU passes recorded
 //                         here execute early in the graph, before every ray-traced pass. From the
 //                         next stage on, `tlasHandle` is this frame's TLAS, valid only in the
-//                         ray-traced modes or with DDGI (never a stale TLAS of an earlier frame).
+//                         ray-traced modes, with DDGI or with enableRayScene (never a stale TLAS of
+//                         an earlier frame).
 //   3. PreCullCompute   - before cluster culling; `hiZPyramid` = previous frame's pyramid.
 //   4. GeometryOpaque   - after the main VisibilityBuffer rasterization and BEFORE the Hi-Z build:
 //                         extensions may rasterize opaque geometry into `visibilityBuffer` +
@@ -47,11 +50,23 @@ namespace cyveyl::renderer {
 //                         drawIndirectCount(indirectDrawArgs, visibleCount) and would otherwise
 //                         replay the stale arguments an earlier frame left in that slot.
 //                         `hiZPyramid` is NOT yet rebuilt for the current frame here.
-//   5. TransparentAndVolumetric (render resolution HDR; the frame data guides are available),
-//   6. PostReconstruction (display resolution HDR after TAA / upscaler / reconstruction hook),
-//   7. DebugOverlay (pre tone-map HDR), 8. UiOverlay (LDR output).
+//   5. OpaqueLighting   - raster modes and Hybrid: right after the opaque lighting and before the
+//                         transparency (WBOIT, refraction), SSR and fog, so these cover what the
+//                         extension writes. `hdrColorTarget` = the opaque image (render resolution;
+//                         storage, colour attachment and sampled), sky included. Called whatever
+//                         RenderSettings::enableOpaqueLighting says: false leaves the surfaces
+//                         black (0, 0, 0, 1) for an extension that replaces the lighting, true
+//                         gives the lit image to one that adds to it. `visibilityBuffer`,
+//                         `visibleClusters`, `depthBuffer`, `hiZPyramid`, `motionVectors` and the
+//                         TLAS are ready. The `frameData` images (normal, albedo... guides) are NOT
+//                         written yet: they are recorded after this stage.
+//   6. TransparentAndVolumetric (render resolution HDR; the frame data guides are available),
+//   7. PostReconstruction (display resolution HDR after TAA / upscaler / reconstruction hook),
+//   8. DebugOverlay (pre tone-map HDR), 9. UiOverlay (LDR output).
 // renderStereoFrame() dispatches the same stages; the blackboard then exposes 2-layer array
-// targets (`isStereo`/`viewCount`), no VisibilityBuffer, no Hi-Z and no TLAS.
+// targets (`isStereo`/`viewCount`), no VisibilityBuffer, no Hi-Z and no TLAS. Stereo surfaces are
+// always lit (enableOpaqueLighting is ignored). OpaqueLighting comes right after them: the sky is
+// not drawn yet, except in RasterForward.
 enum class RenderStage : u32 {
     FrameUpload = 0u,              // GPU compute decompression (e.g. CyFold -> VRAM) & async uploads before rendering
     PreCullCompute = 1u,           // GPU particle/fluid simulation, procedural terrain meshlet generation
@@ -65,7 +80,10 @@ enum class RenderStage : u32 {
     // (hdrColorTarget; FrameBlackboard::renderExtent is the display extent here, depthBuffer and
     // the frame data stay at render resolution). PathTraceOffline: after accumulation.
     PostReconstruction = 7u,
-    Count = 8u,
+    // After the opaque lighting, before the transparency (raster modes and Hybrid): an extension
+    // lights the opaque surfaces itself, see RenderSettings::enableOpaqueLighting
+    OpaqueLighting = 8u,
+    Count = 9u,
 };
 
 enum class RenderStageMask : u32 {
@@ -78,7 +96,8 @@ enum class RenderStageMask : u32 {
     DebugOverlay = 1u << 5,
     UiOverlay = 1u << 6,
     PostReconstruction = 1u << 7,
-    All = (1u << 8) - 1u,
+    OpaqueLighting = 1u << 8,
+    All = (1u << 9) - 1u,
 };
 
 [[nodiscard]] constexpr RenderStageMask operator|(RenderStageMask a, RenderStageMask b) noexcept {

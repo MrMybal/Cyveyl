@@ -71,6 +71,8 @@ Un moteur qui embarque Cyveyl peut garder la main sur ce que la bibliothèque po
 | Des entités qui disparaissent | `GpuScene::removeInstance` (identifiants à génération) |
 | Une image en mémoire | `Renderer::captureLdrTexture` |
 
+Une extension peut aussi éclairer elle-même les surfaces opaques : avec `RenderSettings::enableOpaqueLighting = false`, les modes raster et Hybrid écrivent le ciel, les vecteurs de mouvement et des surfaces noires, sautent les passes qui ne servent qu'à leur propre éclairage, et appellent l'extension à `RenderStage::OpaqueLighting`, avant la transparence et le brouillard. `enableRayScene` lui donne la scène de lancer de rayons dans les modes raster.
+
 Le rendu neuronal passe lui aussi par l'hôte : Cyveyl n'exécute aucun réseau et lui fournit des extensions de périphérique (`hostDeviceRequest`), ses objets Vulkan (`cyveyl/interop/VulkanInterop.h`), des passes en Vulkan brut dans le graphe de rendu (`addNativePass`), des conversions entre textures et tampons plats FP32 (`FlatBufferPasses`), des données d'image, un crochet de reconstruction, l'image finale sans interface et le rythme de présentation (`Swapchain::presentWithId`, `waitForPresent`), des crochets dans les shaders du traceur de chemins compilés depuis le module Slang de l'hôte, ses propres textures et fournisseurs de mips. Rien de tout cela ne coûte quoi que ce soit s'il n'est pas utilisé. Le fichier `docs/NeuralHostIntegration.md` du dépôt des sources décrit chaque point d'entrée.
 
 ## Utiliser les exemples {#examples}

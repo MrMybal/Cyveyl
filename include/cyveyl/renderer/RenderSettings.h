@@ -65,6 +65,21 @@ struct RenderSettings {
     bool enableHizOcclusionCull = true;
     bool preferMeshShaders = true;
 
+    // Raster modes and Hybrid. false: the opaque surfaces are left black for an extension to light
+    // (RenderStage::OpaqueLighting). The sky, the motion vectors and the depth are still written,
+    // transparency, fog and post-processing still run. The passes only the opaque lighting needs
+    // are not recorded: resolve / Forward+ / Hybrid lighting, GTAO, light lists, local shadows,
+    // and the sun's shadow maps unless the volumetric fog reads them. enableDdgi keeps its cost.
+    // enableSsr then adds its reflections on top of the extension's image: leave it off when the
+    // extension computes its own. The WorldNormal, Albedo and RoughnessMetallic debug views come
+    // from the opaque lighting. Ignored by the path-traced modes, by stereo frames, and when
+    // VisibilitySkyMotion.cs.spv is missing.
+    bool enableOpaqueLighting = true;
+    // Synchronizes the ray tracing scene in the raster modes too (ray query required), for the
+    // extensions: FrameBlackboard::tlasHandle and rtScene. Hybrid, the path-traced modes and
+    // enableDdgi do it already.
+    bool enableRayScene = false;
+
     // Pure Raster / Post-Process options
     bool enableShadows = true;
     bool enableGtao = true;

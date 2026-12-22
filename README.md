@@ -9,7 +9,7 @@
     <td width="400" align="center" valign="middle"><strong>Cyveyl</strong></td>
     <td width="300" align="right" valign="top">
       <p><sub>Library license</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.md"><strong>2.5.0</strong></a><br><strong>Source distribution</strong></p>
+      <p><sub>Version</sub><br><a href="VERSION.md"><strong>2.6.0</strong></a><br><strong>Source distribution</strong></p>
       <p><sub>C++20 · Vulkan 1.3+</sub></p>
     </td>
   </tr>
@@ -19,7 +19,7 @@
 
 A modular C++20 rendering engine for developers who need a Vulkan viewport, offscreen rendering or an engine rendering layer. Cyveyl combines a declarative render graph, Cyprisme virtualized geometry and a shared OpenPBR material model across five rendering modes.
 
-> **2.5.0 · Source distribution**
+> **2.6.0 · Source distribution**
 >
 > Build the libraries and optional sandbox from source. Read the [version notes and current limitations](VERSION.md), and report problems in the [issue tracker](https://github.com/MrMybal/Cyveyl/issues).
 
@@ -40,7 +40,7 @@ Open [Documentation/Documentation.html](Documentation/Documentation.html#/en/ove
 - **Five scalable modes & AAA lighting:** `RasterPure`, `RasterForward` (Forward+ with depth bins, tile bitmasks and MSAA, mono and stereo), `Hybrid`, `PathTraceRealtime` (Wavefront + ReSTIR DI/GI + SVGF, or ReSTIR PT Enhanced) and `PathTraceOffline` (`VK_KHR_ray_tracing_pipeline` + optional Hardware SER `VK_NV_ray_tracing_invocation_reorder` with a portable non-SER variant + CLAS + OMM); Paged Virtual Shadow Maps (VSM) & 4-cascade CSM, 3D Clustered Lights + 2×2 Spot Shadows, Analytical Heitz LTC `AreaRect` Lights, DDGI ray-traced probes, Hi-Z SSR, OBB Decals, Froxel Volumetric Fog & Clouds.
 - **Cinematic post-process & capture:** 256-bin trimmed histogram Auto-Exposure, Volumetric Light Shafts, DoF, Motion Blur, Bloom, TAA / `SpatialTemporalUpscalerHook`, FXAA 3.11 + Chromatic Aberration + Vignette + Film Grain, 3D `.cube` LUT + AgX/ACES, and built-in `.bmp`/`.ppm`/`.hdr` frame capture.
 - **Large worlds & Stereo VR:** `double`-precision LWC coordinates, camera-relative GPU transforms, infinite Reversed-Z, planetary atmosphere multi-scale composition, and single-pass stereo VR `renderStereoFrame(...)`.
-- **External extension architecture:** `IRenderExtension` (8 ordered `RenderStage` injection points) + `FrameBlackboard` + exported `Cyveyl_SHADERS_DIR` / `Cyveyl_SLANG_INCLUDE_DIRS` so external VFX, Terrain, HUD, Debug Draw, and `CyFold` modules share Cyveyl's single Vulkan device and Bindless heap (demonstrated in `examples/ExternalExtensionPlugin`).
+- **External extension architecture:** `IRenderExtension` (9 ordered `RenderStage` injection points) + `FrameBlackboard` + exported `Cyveyl_SHADERS_DIR` / `Cyveyl_SLANG_INCLUDE_DIRS` so external VFX, Terrain, HUD, Debug Draw, and `CyFold` modules share Cyveyl's single Vulkan device and Bindless heap (demonstrated in `examples/ExternalExtensionPlugin`).
 - **Host engine integration & neural rendering through the host:** the host owns the window, the threads (recording and page-decoding executors), the log and the CPU allocations; it can add device extensions, raw Vulkan passes, flat-buffer conversions, frame data (guides, demodulated radiance, final image without UI), a reconstruction hook, path tracer shader hooks, host textures and mip providers, and pace presentation itself ([`docs/NeuralHostIntegration.md`](docs/NeuralHostIntegration.md)).
 
 ---

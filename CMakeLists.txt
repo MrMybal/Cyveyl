@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Cyveyl VERSION 2.5.0 LANGUAGES C CXX)
+project(Cyveyl VERSION 2.6.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -494,11 +494,14 @@ if(CYVEYL_HAS_SLANGC)
     set(_spv_ext_sim_cs "${_cyveyl_shader_out_dir}/ExtHookSim.cs.spv")
     set(_spv_ext_quad_vs "${_cyveyl_shader_out_dir}/ExtHookQuad.vs.spv")
     set(_spv_ext_quad_fs "${_cyveyl_shader_out_dir}/ExtHookQuad.fs.spv")
+    set(_spv_ol_capture_cs "${_cyveyl_shader_out_dir}/OpaqueLightingCapture.cs.spv")
+    set(_spv_ol_paint_cs "${_cyveyl_shader_out_dir}/OpaqueLightingPaint.cs.spv")
     set(_spv_motion_probe_cs "${_cyveyl_shader_out_dir}/MotionProbe.cs.spv")
     set(_spv_stereo_vs "${_cyveyl_shader_out_dir}/StereoMultiview.vs.spv")
     set(_spv_stereo_fs "${_cyveyl_shader_out_dir}/StereoMultiview.fs.spv")
     set(_spv_stereo_tm_cs "${_cyveyl_shader_out_dir}/StereoToneMap.cs.spv")
     set(_spv_vis_motion_cs "${_cyveyl_shader_out_dir}/VisibilityMotion.cs.spv")
+    set(_spv_vis_sky_motion_cs "${_cyveyl_shader_out_dir}/VisibilitySkyMotion.cs.spv")
     set(_spv_fwd_sort_cs "${_cyveyl_shader_out_dir}/ForwardLightSort.cs.spv")
     set(_spv_fwd_bins_cs "${_cyveyl_shader_out_dir}/ForwardDepthBins.cs.spv")
     set(_spv_fwd_tiles_cs "${_cyveyl_shader_out_dir}/ForwardTileCull.cs.spv")
@@ -630,10 +633,13 @@ if(CYVEYL_HAS_SLANGC)
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/cyveyl/tests/ExtensionHookTest.slang" ENTRY vsExtParticleQuad STAGE vertex OUTPUT "${_spv_ext_quad_vs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/cyveyl/tests/ExtensionHookTest.slang" ENTRY fsExtParticleQuad STAGE fragment OUTPUT "${_spv_ext_quad_fs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/cyveyl/tests/MotionProbe.slang" ENTRY csMotionProbe STAGE compute OUTPUT "${_spv_motion_probe_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/Bindless.slang")
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/cyveyl/tests/OpaqueLightingTest.slang" ENTRY csCaptureFrame STAGE compute OUTPUT "${_spv_ol_capture_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/Bindless.slang")
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/cyveyl/tests/OpaqueLightingTest.slang" ENTRY csPaintSurfaces STAGE compute OUTPUT "${_spv_ol_paint_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/common/Bindless.slang")
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/StereoMultiview.slang" ENTRY vsStereoMultiview STAGE vertex OUTPUT "${_spv_stereo_vs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/StereoMultiview.slang" ENTRY fsStereoMultiview STAGE fragment OUTPUT "${_spv_stereo_fs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/StereoMultiview.slang" ENTRY csStereoToneMap STAGE compute OUTPUT "${_spv_stereo_tm_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VisibilityResolve.slang" ENTRY csVisibilityMotion STAGE compute OUTPUT "${_spv_vis_motion_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VisibilityResolve.slang" ENTRY csVisibilitySkyMotion STAGE compute OUTPUT "${_spv_vis_sky_motion_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/ForwardPlus.slang" ENTRY csForwardLightSort STAGE compute OUTPUT "${_spv_fwd_sort_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/ForwardPlus.slang" ENTRY csForwardDepthBins STAGE compute OUTPUT "${_spv_fwd_bins_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/ForwardPlus.slang" ENTRY csForwardTileCull STAGE compute OUTPUT "${_spv_fwd_tiles_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
@@ -726,6 +732,7 @@ if(CYVEYL_HAS_SLANGC)
         "${_spv_compute}" "${_spv_vs}" "${_spv_fs}"
         "${_spv_ext_sim_cs}" "${_spv_ext_quad_vs}" "${_spv_ext_quad_fs}"
         "${_spv_motion_probe_cs}"
+        "${_spv_ol_capture_cs}" "${_spv_ol_paint_cs}"
     )
     list(APPEND _cyveyl_spv_outputs
         "${_spv_cull}" "${_spv_hiz}"
@@ -758,7 +765,7 @@ if(CYVEYL_HAS_SLANGC)
         "${_spv_jb_temp_cs}" "${_spv_jb_spat_cs}"
         "${_spv_wboit_vs}" "${_spv_wboit_fs}" "${_spv_wboit_comp_cs}"
         "${_spv_stereo_vs}" "${_spv_stereo_fs}" "${_spv_stereo_tm_cs}"
-        "${_spv_vis_motion_cs}" "${_spv_fwd_sort_cs}" "${_spv_fwd_bins_cs}" "${_spv_fwd_tiles_cs}"
+        "${_spv_vis_motion_cs}" "${_spv_vis_sky_motion_cs}" "${_spv_fwd_sort_cs}" "${_spv_fwd_bins_cs}" "${_spv_fwd_tiles_cs}"
         "${_spv_fwd_vs}" "${_spv_fwd_fs}" "${_spv_fwd_wave_fs}" "${_spv_fwd_sky_vs}" "${_spv_fwd_sky_fs}"
         "${_spv_fwd_st_tiles_cs}" "${_spv_fwd_st_vs}" "${_spv_fwd_st_fs}" "${_spv_fwd_st_wave_fs}" "${_spv_fwd_st_sky_fs}"
         "${_spv_cull_p1_cs}" "${_spv_cull_p2_cs}"
@@ -953,6 +960,8 @@ if(CYVEYL_BUILD_TESTS)
     cyveyl_add_test(cyveyl_nextgen_v06_regression tests/MassiveInstancingAndNextGenRtRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_wboit_regression tests/WboitRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_extension_hook_regression tests/ExtensionHookRegression.cpp Cyprisme::Cook)
+    # enableOpaqueLighting = false + RenderStage::OpaqueLighting + enableRayScene
+    cyveyl_add_test(cyveyl_opaque_lighting_regression tests/OpaqueLightingRegression.cpp Cyprisme::Cook)
     # Frame logic: zero extent, hook histories, folded wavefront dispatch, upscaler depth convention
     cyveyl_add_test(cyveyl_frame_logic_regression tests/FrameLogicRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_aaa_features_v07_regression tests/AaaFeaturesV07Regression.cpp Cyprisme::Cook)

@@ -440,8 +440,15 @@ private:
     [[nodiscard]] bool ensureVirtualTextureFeedback();
     void recordDdgi(FrameContext& fc);
     [[nodiscard]] Status recordPathTraceRealtime(FrameContext& fc);
-    void recordHybridLighting(FrameContext& fc);
-    void recordRasterLighting(FrameContext& fc);
+    [[nodiscard]] Status recordHybridLighting(FrameContext& fc);
+    void addHybridLightingPass(FrameContext& fc, graph::RgTextureHandle outHdr);
+    [[nodiscard]] Status recordRasterLighting(FrameContext& fc);
+    [[nodiscard]] bool usesVolumetricFog(const RenderSettings& settings) const noexcept;
+    // Sky, motion vectors and black surfaces: replaces the opaque lighting that
+    // RenderSettings::enableOpaqueLighting turns off
+    void addSkyMotionPass(FrameContext& fc, graph::RgTextureHandle opaqueHdr);
+    // RenderStage::OpaqueLighting, with `opaqueHdr` as FrameBlackboard::hdrColorTarget
+    [[nodiscard]] Status dispatchOpaqueLighting(FrameContext& fc, graph::RgTextureHandle opaqueHdr);
     [[nodiscard]] u32 forwardMsaaSamples(const RenderSettings& settings) const noexcept;
     [[nodiscard]] u32 forwardMsaaSamples(const RenderSettings& settings,
                                          const std::array<rhi::PipelineHandle, 4>& pipelines)
@@ -586,6 +593,8 @@ private:
     rhi::PipelineHandle forwardBinsPipeline_{};
     rhi::PipelineHandle forwardTilesPipeline_{};
     rhi::PipelineHandle visMotionPipeline_{};
+    rhi::PipelineHandle skyMotionPipeline_{}; // optional: missing, opaque lighting always runs
+    bool warnedNoSkyMotion_ = false;
     std::array<rhi::PipelineHandle, 4> forwardOpaquePipelines_{};
     std::array<rhi::PipelineHandle, 4> forwardSkyPipelines_{};
     // Stereo Forward+ (renderStereoFrame with RasterForward, VK_KHR_multiview): per-eye tile

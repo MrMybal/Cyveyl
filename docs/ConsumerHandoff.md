@@ -2,6 +2,11 @@
 
 > **Known issue — Meta Quest 3 (Adreno 740).** Measured with 2.0.1 and not re-run since: 13 of the 19 tests crash in the shader compiler of the Adreno driver (`libllvm-qgl.so`) when their pipelines are created, as in 1.0.0, and `cyveyl_neural_op_parity_regression` exceeds its tolerance on two F16 convolutions. The 16 compute shaders that crash the compiler with both the 1.0.0 and the 2.0.x SPIR-V: `ClusterCull`, `ClusterCullPass1`, `ClusterCullPass2`, `ClusteredLights`, `DagCutGpu`, `DdgiTraceProbes`, `DdgiUpdateIrradiance`, `DdgiUpdateVisibility`, `DebugVisualize`, `DepthOfField`, `ExtHookSim`, `Gtao`, `HizSsr`, `HybridLighting`, `MassiveInstanceCull`, `MipFeedback`. Cyveyl's GPU passes therefore do not run on this headset. Details, probe and results: [`tools/quest3-adreno/`](../tools/quest3-adreno/README.md).
 >
+> **2.6.0 changes the layout of `RenderSettings` and `renderer::Renderer`, and
+> `RenderStage::Count`** (`enableOpaqueLighting`, `enableRayScene`, `RenderStage::OpaqueLighting`):
+> every consumer must recompile against the 2.6.0 headers. A host that builds Cyveyl's shaders from
+> its own list adds `VisibilitySkyMotion.cs.spv` (section 4, "Lighting the Opaque Surfaces").
+>
 > **2.5.0 changes the layout of `RenderSettings`, `renderer::Renderer`, `scene::GpuScene` and
 > `scene::TextureManager`** (lifetime of textures, meshes and materials, mips loaded by the host,
 > virtual textures): every consumer must recompile against the 2.5.0 headers.
@@ -71,6 +76,7 @@ External engine modules (**VFX / Particles / Fluids**, **Procedural Terrain**, *
 | `PreCullCompute` | GPU particle/fluid simulation, procedural terrain meshlet generation | `hiZPyramid` (previous frame), `cameraUniforms` (`deltaTime`, `frameIndex`, `gpuCameraBufferAddr`) |
 | `GeometryOpaque` | Inject opaque instances/meshlets into Visibility Buffer / depth | `visibilityBuffer`, `depthBuffer`, `hiZPyramid`, `scene` |
 | `PreRayTrace` | Register/refit dynamic BLAS/TLAS geometry before RT passes | `rtScene`, `tlasHandle`, `tlasBindlessIndex` |
+| `OpaqueLighting` | Light the opaque surfaces, or add to their lighting, under the transparency, SSR and fog (raster modes, Hybrid, stereo; see below) | `hdrColorTarget` (the opaque image, sky included), `visibilityBuffer`, `visibleClusters`, `depthBuffer`, `hiZPyramid`, `motionVectors`, `tlasHandle`; the `frameData` images are not written yet |
 | `TransparentAndVolumetric` | Sprites, ribbons, smoke/fire rendered into HDR before post-process | `hdrColorTarget` (`ColorAttachment \| Storage \| Sampled`), `depthBuffer`, `hiZPyramid`, `motionVectors`, `gbufferNormals`, `tlasHandle` |
 | `DebugOverlay` | 3D debug lines/primitives (`Cyphys`/`CyPhonyr`, depth-tested or overlay) before ToneMap AgX | `hdrColorTarget`, `depthBuffer` |
 | `UiOverlay` | In-game HUD & `CyUI`/ImGui viewport after ToneMap AgX | `ldrOutputTarget` |
@@ -137,6 +143,32 @@ import cyveyl.common.Bindless;    // or: import Bindless;
 import cyveyl.common.Camera;      // or: import Camera;
 import cyveyl.material.OpenPbrBsdf; // or: import OpenPbrBsdf;
 ```
+
+### Lighting the Opaque Surfaces (`RenderStage::OpaqueLighting`)
+An extension that computes the lighting itself (radiance cache, neural lighting) sets, in the raster
+modes or Hybrid:
+
+- `RenderSettings::enableOpaqueLighting = false`: the pass `VisibilitySkyMotion` writes the sky, the
+  motion vectors and black surfaces (0, 0, 0, 1). Not recorded any more: `VisibilityResolve_OpenPBR`,
+  `ForwardPlus_*`, `HybridLighting_RayQuery_OpenPBR`, `GTAO`, `ClusteredLightCull_3D`,
+  `LocalLightShadowAtlas`, and the sun's shadow maps unless the volumetric fog reads them.
+- `RenderSettings::enableRayScene = true` when it traces rays in a raster mode: `tlasHandle`,
+  `tlasBindlessIndex` and `rtScene` are then valid, without the cost of DDGI.
+- `RenderStageMask::OpaqueLighting` in `getSupportedStages()`, and writes `bb.hdrColorTarget` there.
+  It is the opaque image of the frame, only valid for that stage; WBOIT, refraction, SSR, fog, TAA and
+  post-processing then run on what the extension wrote.
+
+The stage is called whatever `enableOpaqueLighting` says, so an extension can also add to Cyveyl's own
+lighting. It is not called by the path-traced modes nor by the direct visibility debug views; stereo
+frames call it with their two-layer targets and always light the surfaces. The `frameData` images are
+written after it. Settings to choose with it: `enableDdgi` keeps tracing its probes (turn it off when
+nothing reads them), and `enableSsr` adds its reflections to the extension's image instead of
+replacing an environment reflection (turn it off when the extension computes reflections).
+
+A host that compiles Cyveyl's shaders from its own list (Cyngine: `Render.cymodule`) adds the entry
+`csVisibilitySkyMotion` of `shaders/cyveyl/raster/VisibilityResolve.slang`, compute, output
+`VisibilitySkyMotion.cs.spv`. Without that file everything else works, `enableOpaqueLighting = false`
+is ignored and the log says so once.
 
 ## 5. Guaranteed Invariants
 - Zero network downloads at configure or runtime.

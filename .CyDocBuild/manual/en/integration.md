@@ -71,6 +71,8 @@ An engine that embeds Cyveyl can keep control of what the library would otherwis
 | Entities that die | `GpuScene::removeInstance` (generational handles) |
 | A frame in memory | `Renderer::captureLdrTexture` |
 
+An extension can also light the opaque surfaces itself: with `RenderSettings::enableOpaqueLighting = false`, the raster modes and Hybrid write the sky, the motion vectors and black surfaces, skip the passes only their own lighting needs, and call the extension at `RenderStage::OpaqueLighting`, before transparency and fog. `enableRayScene` gives it the ray tracing scene in the raster modes.
+
 Neural rendering also goes through the host: Cyveyl runs no network, and gives the host device extensions (`hostDeviceRequest`), its Vulkan objects (`cyveyl/interop/VulkanInterop.h`), raw Vulkan passes in the render graph (`addNativePass`), conversions between textures and flat FP32 buffers (`FlatBufferPasses`), frame data, a reconstruction hook, the final image without UI and presentation pacing (`Swapchain::presentWithId`, `waitForPresent`), path tracer shader hooks built from the host's Slang module, and host textures and mip providers. None of it costs anything when unused. The source repository's `docs/NeuralHostIntegration.md` describes each entry point.
 
 ## Use the examples {#examples}

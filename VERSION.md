@@ -4,7 +4,7 @@
 
 ## Current distribution
 
-Version **2.5.0** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 44 automated CTest suites (46 with the frozen neural library). The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
+Version **2.6.0** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 45 automated CTest suites (47 with the frozen neural library). The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
 
 ### Current scope & notes
 
@@ -13,6 +13,35 @@ Version **2.5.0** is distributed as source with CMake package export (`find_pack
 - External `Cyprisme` and `Slang` toolchains must be installed before building offline (zero network downloads at configure time).
 
 Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
+
+## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
+
+- **Recompile every consumer**: `RenderSettings`, `Renderer` and `RenderStage::Count` change.
+- **An extension can light the opaque surfaces** (requested by CyNDL): with
+  `RenderSettings::enableOpaqueLighting = false`, the raster modes and Hybrid write the sky, the
+  motion vectors and black surfaces, and no longer record their opaque lighting nor the passes only
+  it needs (GTAO, light lists, local shadows, and the sun's shadow maps unless the volumetric fog
+  reads them). The new stage `RenderStage::OpaqueLighting` gives the opaque image to the extension,
+  before transparency, SSR and fog; it is called with both values of the setting.
+  `RenderSettings::enableRayScene` prepares the TLAS for the extensions in the raster modes, without
+  DDGI. The defaults change nothing: the raster, Hybrid, offline and stereo images are those of
+  2.5.0, bit for bit.
+  GPU frame at 1920x1080 on an RTX 3090 (closed room, 6 walls and 4 spheres, one light, default
+  settings), without the extension's own cost: `RasterPure` 1.94 ms to 0.44 ms, `RasterForward`
+  1.46 ms to 0.44 ms, Hybrid 7.92 ms to 0.44 ms. With CyNDL as the lighting, in its demo room:
+  16.5 ms to 11.3 ms, at the same quality.
+- **ReSTIR GI no longer darkens smooth surfaces** (`RealtimePathTracer::RestirDiGi`): on smooth
+  metals, clear coats and gloss, the reuse of neighbours and history now takes pairwise MIS weights,
+  and the history follows the lag of the reflection under a moving camera. A steel sphere at
+  roughness 0.08 in a closed room had 21 % of the light of the offline path tracer, it has 102 %;
+  black gloss goes from 48 % to 99 %. Rough surfaces keep the former weights. The pass
+  `RestirGi_SpatioTemporal` goes from 4.3 ms to 5.2 ms at 1920x1080 in that room with four smooth
+  spheres, from 4.0 ms to 11.4 ms when one smooth sphere fills the screen, and from 4.65 ms to
+  4.85 ms with rough surfaces only.
+- **Hosts with their own shader list** add `VisibilitySkyMotion.cs.spv` (`csVisibilitySkyMotion` in
+  `raster/VisibilityResolve.slang`); without it `enableOpaqueLighting = false` is ignored.
+- **Tests**: `cyveyl_opaque_lighting_regression`; view C (smooth spheres, still and moving camera) in
+  `cyveyl_restir_di_gi_regression`.
 
 ## 2.5.0 — Cyngine Handoff of 2026-12-13: Texture and Mesh Lifetime, Mips on Demand, Virtual Textures
 
