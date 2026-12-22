@@ -141,6 +141,9 @@ public:
     }
     [[nodiscard]] Status onRegister(renderer::ExtensionContext&) override {
         ++registerCount;
+        if (failRegister) {
+            return Status::error(StatusCode::AllocationFailed, "ReentrantExtension: asked to fail");
+        }
         if (owner != nullptr && registerInOnRegister != nullptr) {
             return owner->registerExtension(registerInOnRegister, 0);
         }
@@ -157,6 +160,7 @@ public:
         return Status::ok();
     }
 
+    bool failRegister = false;
     renderer::Renderer* owner = nullptr;
     renderer::IRenderExtension* registerInOnRegister = nullptr;
     renderer::IRenderExtension* unregisterInOnUnregister = nullptr;
@@ -711,6 +715,34 @@ int main() {
         }
         (void)fresh.unregisterExtension(&initParent);
         (void)fresh.unregisterExtension(&initChild);
+    }
+
+    // 10. An onRegister() that fails may have made resources: onUnregister() releases them, once,
+    // whether the extension comes before or after initialize().
+    {
+        ReentrantExtension late("FailsAfterInit");
+        ReentrantExtension early("FailsInInit");
+        late.failRegister = true;
+        early.failRegister = true;
+        renderer::Renderer fresh;
+        const bool initOk = fresh.initialize(*device, shaderSys, rDesc).isOk();
+        const bool lateRefused = !fresh.registerExtension(&late, 0).isOk();
+        const u32 lateCount = late.unregisterCount;
+        const bool lateGone = fresh.extensionCount() == 0u;
+        fresh.shutdown();
+        const bool earlyKept = fresh.registerExtension(&early, 0).isOk();
+        const bool initRefused = !fresh.initialize(*device, shaderSys, rDesc).isOk();
+        const u32 earlyCount = early.unregisterCount;
+        (void)fresh.unregisterExtension(&early);
+        if (!initOk || !lateRefused || !lateGone || !earlyKept || !initRefused ||
+            lateCount != 1u || late.unregisterCount != 1u || earlyCount != 1u ||
+            early.unregisterCount != 1u) {
+            std::fprintf(stderr,
+                         "[ExtHook] FAIL: onRegister() that fails (onUnregister after init=%u, in "
+                         "init=%u, in the end %u and %u)\n",
+                         lateCount, earlyCount, late.unregisterCount, early.unregisterCount);
+            ok = false;
+        }
     }
 
     scene.clear();

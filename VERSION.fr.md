@@ -189,6 +189,8 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
 - `Renderer::captureLdrTexture()` et `captureLdrTextureToFile()` rendent `InvalidArgument` pour un autre
   format que RGBA8 ou BGRA8, ou une taille plus grande que la texture ; le GPU pouvait être perdu.
   *(Rendu B16)*
+- **`IRenderExtension::onUnregister()` est aussi appelé après un `onRegister()` qui a échoué**, pour que
+  l'extension libère ce qu'elle avait déjà créé. Elle peut n'en avoir créé qu'une partie.
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

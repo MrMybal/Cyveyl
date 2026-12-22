@@ -2243,11 +2243,8 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
             ExtensionContext ctxCopy = extCtx;
             Status extSt = ext->onRegister(ctxCopy);
             if (!extSt.isOk()) {
-                for (auto& e : extensions_) {
-                    if (e.extension == ext) {
-                        e.registeredWithContext = false; // no onUnregister() for a failed one
-                    }
-                }
+                // Still marked as registered: the shutdown() of fail() calls its onUnregister(),
+                // which releases what it made before it failed
                 return fail(extSt);
             }
         }
@@ -2341,6 +2338,7 @@ Status Renderer::addExtensionLocked(RegisteredExtension entry) {
         ExtensionContext extCtx = makeExtensionContext();
         Status st = entry.extension->onRegister(extCtx);
         if (!st.isOk()) {
+            entry.extension->onUnregister(); // releases what it made before it failed
             return st;
         }
         entry.registeredWithContext = true;

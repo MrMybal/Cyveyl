@@ -142,6 +142,8 @@ public:
         (void)ctx;
         return Status::ok();
     }
+    // Releases what onRegister() made. Also called after an onRegister() that failed, which may
+    // have made only a part of it.
     virtual void onUnregister() {}
 
     // Invoked once per supported RenderStage during Renderer::renderFrame() in deterministic
