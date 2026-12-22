@@ -76,7 +76,7 @@ public:
     [[nodiscard]] virtual u32 recreationCount() const noexcept = 0;
     // True once the window's surface is gone (VK_ERROR_SURFACE_LOST_KHR, e.g. an Android
     // onPause/onResume): acquire, present and resize() then fail with SwapchainOutOfDate, and
-    // only a new swapchain on the new surface presents again.
+    // only a new swapchain on the new surface presents again. resize() may be the one to find it.
     [[nodiscard]] virtual bool surfaceLost() const noexcept {
         return false;
     }

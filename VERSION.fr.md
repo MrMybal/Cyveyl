@@ -34,6 +34,10 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   lumière : les octets sRGB étaient moyennés sans être décodés (un damier gardait 43 % de sa
   lumière). L'alpha, les images UNORM et les textures fournies avec leurs mips ne changent pas.
   *(RHI B4)*
+- **`Swapchain::surfaceLost()` est aussi posé par `resize()`** (pause puis reprise sur Android) :
+  `resize()` rendait `DeviceCreationFailed`, il rend maintenant `SwapchainOutOfDate`, comme
+  l'acquisition et la présentation. Après un autre échec de création, `needsResize()` est vrai et le
+  `resize()` suivant repart de zéro. *(RHI B15)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

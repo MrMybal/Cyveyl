@@ -32,6 +32,10 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
 - **The mips made by `createTextureRgba8` for sRGB images are brighter**, those of the light: the
   sRGB bytes were averaged without decoding them (a checkerboard kept 43 % of its light). Alpha,
   UNORM images and textures that come with their mips do not change. *(RHI B4)*
+- **`Swapchain::surfaceLost()` is also set by `resize()`** (Android pause and resume): `resize()`
+  gave `DeviceCreationFailed` where it now gives `SwapchainOutOfDate`, like acquire and present. After
+  another failure of the creation, `needsResize()` is true and the next `resize()` starts afresh.
+  *(RHI B15)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

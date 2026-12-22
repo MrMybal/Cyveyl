@@ -170,8 +170,7 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
     VkResult res = vkGetPhysicalDeviceSurfaceSupportKHR(
         pd, device_.queueFamilyIndex(QueueType::Graphics), surface_, &supported);
     if (res != VK_SUCCESS) {
-        return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
-                             "vkGetPhysicalDeviceSurfaceSupportKHR");
+        return surfaceErrorStatus(res, "vkGetPhysicalDeviceSurfaceSupportKHR");
     }
     if (supported != VK_TRUE) {
         return Status::error(StatusCode::UnsupportedFeature,
@@ -181,22 +180,19 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
     VkSurfaceCapabilitiesKHR caps{};
     res = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surface_, &caps);
     if (res != VK_SUCCESS) {
-        return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
-                             "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+        return surfaceErrorStatus(res, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
     }
 
     u32 formatCount = 0u;
     res = vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surface_, &formatCount, nullptr);
     if (res != VK_SUCCESS) {
-        return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
-                             "vkGetPhysicalDeviceSurfaceFormatsKHR(count)");
+        return surfaceErrorStatus(res, "vkGetPhysicalDeviceSurfaceFormatsKHR(count)");
     }
     std::vector<VkSurfaceFormatKHR> formats(formatCount);
     if (formatCount > 0u) {
         res = vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surface_, &formatCount, formats.data());
         if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
-            return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
-                                 "vkGetPhysicalDeviceSurfaceFormatsKHR");
+            return surfaceErrorStatus(res, "vkGetPhysicalDeviceSurfaceFormatsKHR");
         }
         formats.resize(formatCount);
     }
@@ -250,16 +246,14 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
     u32 presentModeCount = 0u;
     res = vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surface_, &presentModeCount, nullptr);
     if (res != VK_SUCCESS) {
-        return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
-                             "vkGetPhysicalDeviceSurfacePresentModesKHR(count)");
+        return surfaceErrorStatus(res, "vkGetPhysicalDeviceSurfacePresentModesKHR(count)");
     }
     std::vector<VkPresentModeKHR> presentModes(presentModeCount);
     if (presentModeCount > 0u) {
         res = vkGetPhysicalDeviceSurfacePresentModesKHR(pd, surface_, &presentModeCount,
                                                         presentModes.data());
         if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
-            return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
-                                 "vkGetPhysicalDeviceSurfacePresentModesKHR");
+            return surfaceErrorStatus(res, "vkGetPhysicalDeviceSurfacePresentModesKHR");
         }
         presentModes.resize(presentModeCount);
     }
@@ -370,7 +364,12 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
         if (res == VK_ERROR_DEVICE_LOST) {
             device_.notifyDeviceLost("vkCreateSwapchainKHR");
         }
-        return vkErrorStatus(StatusCode::DeviceCreationFailed, res, "vkCreateSwapchainKHR");
+        // The old swapchain is retired even when the creation fails: it gives no image any more and
+        // cannot be the old swapchain of another one. The device is idle here: it goes, and the
+        // next resize() starts from the surface alone.
+        destroySwapchainResources();
+        needsResize_ = true;
+        return surfaceErrorStatus(res, "vkCreateSwapchainKHR");
     }
 
     destroySwapchainResources();
@@ -392,13 +391,13 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
     res = vkGetSwapchainImagesKHR(device_.vkDevice(), swapchain_, &actualImageCount, nullptr);
     if (res != VK_SUCCESS) {
         destroySwapchainResources();
-        return vkErrorStatus(StatusCode::DeviceCreationFailed, res, "vkGetSwapchainImagesKHR");
+        return surfaceErrorStatus(res, "vkGetSwapchainImagesKHR");
     }
     std::vector<VkImage> images(actualImageCount);
     res = vkGetSwapchainImagesKHR(device_.vkDevice(), swapchain_, &actualImageCount, images.data());
     if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
         destroySwapchainResources();
-        return vkErrorStatus(StatusCode::DeviceCreationFailed, res, "vkGetSwapchainImagesKHR");
+        return surfaceErrorStatus(res, "vkGetSwapchainImagesKHR");
     }
     images.resize(actualImageCount);
 
@@ -426,8 +425,7 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
         res = vkCreateImageView(device_.vkDevice(), &viewInfo, device_.allocationCallbacks(), &view);
         if (res != VK_SUCCESS) {
             destroySwapchainResources();
-            return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
-                                 "vkCreateImageView(Swapchain)");
+            return surfaceErrorStatus(res, "vkCreateImageView(Swapchain)");
         }
         imageTextures_.push_back(device_.registerExternalTexture(
             images[i], view, format_, extent_,
@@ -468,6 +466,15 @@ Status VulkanSwapchain::surfaceLostStatus(const char* context) {
                          std::string(context) +
                              ": VK_ERROR_SURFACE_LOST_KHR (Swapchain::surfaceLost(): create a "
                              "new swapchain for the new surface)");
+}
+
+// A surface lost between two frames is found by a query or by the creation of the new swapchain:
+// resize() says so like acquire and present do.
+Status VulkanSwapchain::surfaceErrorStatus(VkResult res, const char* context) {
+    if (res == VK_ERROR_SURFACE_LOST_KHR) {
+        return surfaceLostStatus(context);
+    }
+    return vkErrorStatus(StatusCode::DeviceCreationFailed, res, context);
 }
 
 Result<AcquiredImage> VulkanSwapchain::acquireNextImage(u64 timeoutNs) {
@@ -589,6 +596,9 @@ Status VulkanSwapchain::waitForPresent(u64 presentId, u64 timeoutNs) {
     if (res == VK_ERROR_DEVICE_LOST) {
         device_.notifyDeviceLost("vkWaitForPresentKHR");
         return vkErrorStatus(StatusCode::DeviceLost, res, "vkWaitForPresentKHR");
+    }
+    if (res == VK_ERROR_SURFACE_LOST_KHR) {
+        return surfaceLostStatus("vkWaitForPresentKHR");
     }
     return vkErrorStatus(StatusCode::InternalError, res, "vkWaitForPresentKHR");
 }

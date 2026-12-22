@@ -55,6 +55,7 @@ private:
     void destroySyncObjects();
     [[nodiscard]] bool suboptimalNeedsRecreation();
     [[nodiscard]] Status surfaceLostStatus(const char* context);
+    [[nodiscard]] Status surfaceErrorStatus(VkResult res, const char* context);
 
     VulkanDevice& device_;
     SwapchainDesc desc_{};
