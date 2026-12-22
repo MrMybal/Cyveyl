@@ -389,6 +389,9 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
     if (wasRecreated) {
         ++recreationCount_;
     }
+    // Present ids belong to the swapchain they were presented to: the new one would wait for them
+    // for ever. The device was idle: what those images show is over.
+    lastCompletedPresentId_ = lastPresentId_;
 
     u32 actualImageCount = 0u;
     res = vkGetSwapchainImagesKHR(device_.vkDevice(), swapchain_, &actualImageCount, nullptr);

@@ -148,6 +148,7 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   later instance. *(RHI B8)*
 - The device going away no longer destroys the view of a texture imported by `importHostTexture()`.
   *(RHI B9)*
+- `Swapchain::waitForPresent()` of an id presented before a resize returns at once. *(RHI B10)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

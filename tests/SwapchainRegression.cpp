@@ -6,6 +6,8 @@
 //    again: neither to present nor as the old swapchain of the next one.
 //  * RHI B16: a driver that answers VK_SUBOPTIMAL_KHR for ever gets one new swapchain, not one per
 //    frame; a surface that changes later still gets one.
+//  * RHI B10: after resize(), waitForPresent() does not ask the new swapchain for an image presented
+//    to the old one.
 #include <volk.h>
 
 #include "TestSupport.h"
@@ -227,6 +229,58 @@ void suboptimalForEver(rhi::Device& device) {
     gFake = {};
 }
 
+// RHI B10
+void presentWaitAfterResize() {
+    VkPhysicalDevicePresentWaitFeaturesKHR waitFeat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
+    waitFeat.presentWait = VK_TRUE;
+    VkPhysicalDevicePresentIdFeaturesKHR idFeat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
+    idFeat.presentId = VK_TRUE;
+    idFeat.pNext = &waitFeat;
+    rhi::DeviceDesc dd{};
+    dd.applicationName = "CyveylSwapchainRegression.PresentWait";
+    dd.headless = false;
+    dd.instanceExtensions = test::TestWindow::extensions();
+    test::applyValidationPolicy(dd);
+    dd.hostDeviceRequest = [&](const rhi::HostDeviceQuery&) {
+        rhi::HostDeviceRequest req{};
+        req.extensions = {VK_KHR_PRESENT_ID_EXTENSION_NAME, VK_KHR_PRESENT_WAIT_EXTENSION_NAME};
+        req.featureChain = &idFeat;
+        return req;
+    };
+    auto res = rhi::createVulkanDevice(dd);
+    if (!res || !res.value()->capabilities().hasPresentWait) {
+        std::printf("[INFO] no VK_KHR_present_wait: waitForPresent() is not tested\n");
+        return;
+    }
+    const auto device = res.takeValue();
+    {
+        Presenter p(*device);
+        CYVEYL_CHECK(p.open());
+        if (p.swapchain == nullptr) {
+            return;
+        }
+        for (u32 f = 0u; f < 3u; ++f) {
+            CYVEYL_CHECK(p.frame().isOk());
+        }
+        const u64 last = p.swapchain->presentState().lastPresentId;
+        CYVEYL_CHECK(last == 3u && p.swapchain->presentState().presentsInFlight() > 0u);
+        CYVEYL_CHECK(p.swapchain->resize({kW, kH}).isOk());
+        const Status waited = p.swapchain->waitForPresent(last, 300'000'000ull);
+        std::printf("[INFO] waitForPresent(an id of the old swapchain): %s\n",
+                    statusCodeName(waited.code));
+        CYVEYL_CHECK(waited.isOk());
+        CYVEYL_CHECK(p.swapchain->presentState().presentsInFlight() == 0u);
+        // The next ones are waited for
+        CYVEYL_CHECK(p.frame().isOk());
+        CYVEYL_CHECK(p.swapchain->presentState().presentsInFlight() == 1u);
+        CYVEYL_CHECK(p.swapchain->waitForPresent(last + 1u, 2'000'000'000ull).isOk());
+        CYVEYL_CHECK(p.swapchain->presentState().presentsInFlight() == 0u);
+    }
+    CYVEYL_CHECK(device->validationErrorCount() == 0u && device->validationWarningCount() == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -252,6 +306,7 @@ int main() {
             return test::kSkipExitCode;
         }
     }
+    presentWaitAfterResize();
     installFakeDriver();
     surfaceLostInResize(*device);
     suboptimalForEver(*device);

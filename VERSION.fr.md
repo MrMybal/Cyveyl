@@ -159,6 +159,8 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   désigner une instance créée ensuite. *(RHI B8)*
 - La fermeture du device ne détruit plus la vue d'une texture importée par `importHostTexture()`.
   *(RHI B9)*
+- `Swapchain::waitForPresent()` d'un identifiant présenté avant un redimensionnement répond tout de
+  suite. *(RHI B10)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 
