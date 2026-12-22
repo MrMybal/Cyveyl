@@ -174,6 +174,7 @@ is ignored and the log says so once.
 - Zero network downloads at configure or runtime.
 - Zero Vulkan headers in `include/cyveyl/` apart from `cyveyl/interop/VulkanInterop.h` (every other header is safe to include in backend-agnostic engine modules).
 - Dynamic capability fallback: requesting `Hybrid`, `PathTraceRealtime`, or `PathTraceOffline` on a GPU without `VK_KHR_ray_query` automatically degrades to `RasterPure`.
+- File names in any letters. A path is a `std::filesystem::path`, or text in **UTF-8** (`DeviceDesc::pipelineCachePath`, `Device::savePipelineCache`, `ShaderCompileRequest::defines`, the messages of a `Status`, debug names), as in CySokl and Cyprisme. Convert with `pathToUtf8()` / `pathFromUtf8()` of `cyveyl/core/Path.h`, never with `path.string()`, which on Windows depends on the code page of the system and throws for a letter it does not have. Meshes and `.gltf` files with separate buffers are opened by Cyprisme, by a UTF-8 name since its version 0.8.1.
 - `GpuProfiler::exportChromeTraceJson()` exports standard Chrome Trace JSON directly loadable in `CyInsights` / `CyGPUInspector` / Perfetto.
 
 ## 6. Host Engine Integration and Neural Rendering

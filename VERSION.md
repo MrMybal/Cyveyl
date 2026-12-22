@@ -133,6 +133,11 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
 - **A streamed mesh has one upload in flight at a time**: the pages that arrive meanwhile go
   together in the next one (15 pages one by one: 1.1 → 0.4 MiB sent). New
   `GpuScene::hasPendingUpload(mesh)`. *(RHI O3)*
+- **Every path given or returned as text is UTF-8**, messages included, and any letter is accepted in
+  the name of a texture, an environment, a glTF file, a capture or a shader: a Japanese name on a
+  French Windows ended in an exception. A `.gltf` with separate buffers in such a folder needs
+  Cyprisme 0.8.1. A host that reads the messages of a `Status` in the code page of Windows now shows
+  UTF-8. *(RHI A1, RHI B5)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

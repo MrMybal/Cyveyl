@@ -143,6 +143,11 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
 - **Un maillage en streaming n'a qu'un envoi en vol à la fois** : les pages reçues entre-temps partent
   ensemble dans le suivant (15 pages une par une : 1,1 → 0,4 Mio envoyés). Nouveau
   `GpuScene::hasPendingUpload(mesh)`. *(RHI O3)*
+- **Tout chemin donné ou rendu en texte est en UTF-8**, messages compris, et toute lettre est admise
+  dans le nom d'une texture, d'un ciel, d'un fichier glTF, d'une capture ou d'un shader : un nom
+  japonais sur un Windows français finissait en exception. Un `.gltf` à tampons séparés dans un tel
+  dossier demande Cyprisme 0.8.1. Un hôte qui lit les messages d'un `Status` dans la page de code de
+  Windows reçoit maintenant de l'UTF-8. *(RHI A1, RHI B5)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

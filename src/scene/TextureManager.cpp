@@ -1,5 +1,6 @@
 #include "debug/Trace.h"
 #include "cyveyl/scene/TextureManager.h"
+#include "cyveyl/core/Path.h"
 
 #include "cyveyl/core/Log.h"
 #include "OrderedUpload.h"
@@ -1041,17 +1042,17 @@ Result<TextureAssetHandle> TextureManager::loadKtx2FromFile(const std::filesyste
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) {
         return Result<TextureAssetHandle>::error(StatusCode::IoError,
-                                                 "Failed to open KTX2 file: " + path.string());
+                                                 "Failed to open KTX2 file: " + pathToUtf8(path));
     }
     const auto sz = ifs.tellg();
     if (sz <= 0) {
         return Result<TextureAssetHandle>::error(StatusCode::IoError,
-                                                 "Empty KTX2 file: " + path.string());
+                                                 "Empty KTX2 file: " + pathToUtf8(path));
     }
     std::vector<u8> bytes(static_cast<usize>(sz));
     ifs.seekg(0, std::ios::beg);
     ifs.read(reinterpret_cast<char*>(bytes.data()), sz);
-    return loadKtx2FromMemory(bytes, streamable, path.filename().string());
+    return loadKtx2FromMemory(bytes, streamable, pathToUtf8(path.filename()));
 }
 
 void TextureManager::requestTargetTopMip(TextureAssetHandle handle, u32 targetTopMip,
@@ -1669,21 +1670,21 @@ Result<TextureAssetHandle> TextureManager::loadHdrEnvironmentFromFile(
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs.is_open()) {
         return Result<TextureAssetHandle>::error(StatusCode::IoError,
-                                                 "Failed to open HDR file: " + path.string());
+                                                 "Failed to open HDR file: " + pathToUtf8(path));
     }
     const auto end = ifs.tellg();
     if (end < 0) { // -1 on failure: not a size to allocate
         return Result<TextureAssetHandle>::error(StatusCode::IoError,
-                                                 "Failed to size HDR file: " + path.string());
+                                                 "Failed to size HDR file: " + pathToUtf8(path));
     }
     const auto sz = static_cast<usize>(end);
     ifs.seekg(0, std::ios::beg);
     std::vector<u8> bytes(sz);
     if (sz > 0u && !ifs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(sz))) {
         return Result<TextureAssetHandle>::error(StatusCode::IoError,
-                                                 "Failed to read HDR file: " + path.string());
+                                                 "Failed to read HDR file: " + pathToUtf8(path));
     }
-    return loadHdrEnvironmentFromMemory(bytes, path.filename().string());
+    return loadHdrEnvironmentFromMemory(bytes, pathToUtf8(path.filename()));
 }
 
 Result<TextureAssetHandle> TextureManager::createProceduralHdrEnvironment(

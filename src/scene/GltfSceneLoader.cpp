@@ -1,5 +1,6 @@
 #include "debug/Trace.h"
 #include "cyveyl/scene/GltfSceneLoader.h"
+#include "cyveyl/core/Path.h"
 
 #include <cyprisme/cook/Cooker.h>
 #include <cyprisme/io/GltfImporter.h>
@@ -534,6 +535,11 @@ Result<LoadedGltfScene> cookAndUploadGltf(const cyprisme::GltfImportResult& impo
     return out;
 }
 
+[[maybe_unused]] bool isAscii(const std::string& text) noexcept {
+    return std::all_of(text.begin(), text.end(),
+                       [](char c) { return static_cast<unsigned char>(c) < 128u; });
+}
+
 } // namespace
 
 Result<LoadedGltfScene> GltfSceneLoader::loadFromFile(const std::filesystem::path& path,
@@ -544,13 +550,8 @@ Result<LoadedGltfScene> GltfSceneLoader::loadFromFile(const std::filesystem::pat
     importOpts.mergeMeshes = options.mergeMeshes;
     importOpts.applyNodeTransforms = options.mergeMeshes;
 
-    auto imp = cyprisme::importGltfFromFile(path.string(), importOpts);
-    if (!imp) {
-        return Result<LoadedGltfScene>::error(StatusCode::IoError,
-                                              "Cyprisme::Gltf failed to import file: " +
-                                                  path.string());
-    }
-    // Raw bytes are only needed for the glTF JSON material factors (best effort).
+    // The bytes: the material factors of the glTF JSON, and the scene itself when Cyprisme cannot open
+    // the file by its name.
     std::vector<u8> bytes;
     {
         std::ifstream ifs(path, std::ios::binary | std::ios::ate);
@@ -564,6 +565,28 @@ Result<LoadedGltfScene> GltfSceneLoader::loadFromFile(const std::filesystem::pat
                 }
             }
         }
+    }
+    const std::string utf8 = pathToUtf8(path);
+    auto imp = cyprisme::importGltfFromFile(utf8, importOpts);
+#if defined(_WIN32)
+    // Cyprisme takes UTF-8 since 0.8.1. 0.8.0 reads the name in the code page of the system; without
+    // a name there, a file that holds everything is imported from its bytes.
+    if (!imp && !bytes.empty() && !isAscii(utf8)) {
+        try {
+            if (auto again = cyprisme::importGltfFromFile(path.string(), importOpts)) {
+                imp = std::move(again);
+            }
+        } catch (const std::exception&) {
+            if (auto again = cyprisme::importGltfFromMemory({bytes.data(), bytes.size()}, importOpts)) {
+                imp = std::move(again);
+            }
+        }
+    }
+#endif
+    if (!imp) {
+        return Result<LoadedGltfScene>::error(StatusCode::IoError,
+                                              "Cyprisme::Gltf failed to import file: " + utf8 + ": " +
+                                                  imp.status().message);
     }
     return cookAndUploadGltf(imp.value(), bytes, scene, options);
 }

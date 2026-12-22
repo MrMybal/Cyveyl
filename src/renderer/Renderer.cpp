@@ -6,6 +6,7 @@ CYVEYL_TRACE_VALUE_DEFINE(kTraceFrameWidth, "Cyveyl.Frame.width", "pixels", UInt
 CYVEYL_TRACE_VALUE_DEFINE(kTraceFrameHeight, "Cyveyl.Frame.height", "pixels", UInt64);
 }
 #include "cyveyl/renderer/Renderer.h"
+#include "cyveyl/core/Path.h"
 
 #include "cyveyl/core/Log.h"
 #include "cyveyl/scene/TextureManager.h"
@@ -2835,10 +2836,10 @@ Status Renderer::captureLdrTextureToFile(rhi::TextureHandle texture, Extent2D ex
     std::ofstream ofs(outputPath, std::ios::binary);
     if (!ofs) {
         return Status::error(StatusCode::IoError,
-                             "Failed to open output capture file: " + outputPath.string());
+                             "Failed to open output capture file: " + pathToUtf8(outputPath));
     }
 
-    std::string ext = outputPath.extension().string();
+    std::string ext = pathToUtf8(outputPath.extension());
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
@@ -2900,7 +2901,7 @@ Status Renderer::captureLdrTextureToFile(rhi::TextureHandle texture, Extent2D ex
 
     return ofs.good()
                ? Status::ok()
-               : Status::error(StatusCode::IoError, "Write failed for " + outputPath.string());
+               : Status::error(StatusCode::IoError, "Write failed for " + pathToUtf8(outputPath));
 }
 
 Status Renderer::capturePathTraceHdrToFile(const std::filesystem::path& outputPath) {
@@ -2998,13 +2999,13 @@ Status Renderer::capturePathTraceHdrToFile(const std::filesystem::path& outputPa
     std::ofstream ofs(outputPath, std::ios::binary);
     if (!ofs) {
         return Status::error(StatusCode::IoError,
-                             "Failed to open HDR capture file: " + outputPath.string());
+                             "Failed to open HDR capture file: " + pathToUtf8(outputPath));
     }
     ofs.write(reinterpret_cast<const char*>(hdrBytes.value().data()),
               static_cast<std::streamsize>(hdrBytes.value().size()));
     return ofs.good()
                ? Status::ok()
-               : Status::error(StatusCode::IoError, "Write failed for " + outputPath.string());
+               : Status::error(StatusCode::IoError, "Write failed for " + pathToUtf8(outputPath));
 }
 
 Result<IblEnvironmentSet> Renderer::buildAndBindIblEnvironment(scene::GpuScene& scene,

@@ -1,5 +1,6 @@
 #include "debug/Trace.h"
 #include "cyveyl/shader/ShaderSystem.h"
+#include "cyveyl/core/Path.h"
 
 #include <algorithm>
 #include <atomic>
@@ -102,14 +103,19 @@ using NativeString = std::filesystem::path::string_type;
 
 [[maybe_unused]] NativeString toNativeArg(const std::string& arg) {
 #if defined(_WIN32)
+    // UTF-8, as every text the library takes; else the code page of the system (Path.h)
     const int len = static_cast<int>(arg.size());
-    const int count =
-        (len > 0) ? MultiByteToWideChar(CP_ACP, 0u, arg.data(), len, nullptr, 0) : 0;
-    std::wstring wide(static_cast<usize>(count > 0 ? count : 0), L'\0');
-    if (count > 0) {
-        MultiByteToWideChar(CP_ACP, 0u, arg.data(), len, wide.data(), count);
+    for (const auto& [codePage, flags] :
+         {std::pair<UINT, DWORD>{CP_UTF8, MB_ERR_INVALID_CHARS}, std::pair<UINT, DWORD>{CP_ACP, 0u}}) {
+        const int count = (len > 0) ? MultiByteToWideChar(codePage, flags, arg.data(), len, nullptr, 0)
+                                    : 0;
+        if (count > 0) {
+            std::wstring wide(static_cast<usize>(count), L'\0');
+            MultiByteToWideChar(codePage, flags, arg.data(), len, wide.data(), count);
+            return wide;
+        }
     }
-    return wide;
+    return {};
 #else
     return arg;
 #endif
@@ -244,16 +250,16 @@ using NativeString = std::filesystem::path::string_type;
 #endif
 }
 
-[[maybe_unused]] std::string readEnvVar(const char* name) {
-#if defined(_MSC_VER)
-    char* buf = nullptr;
-    std::size_t len = 0;
-    if (_dupenv_s(&buf, &len, name) == 0 && buf != nullptr) {
-        std::string val(buf);
-        std::free(buf);
-        return val;
-    }
-    return {};
+// A variable that holds paths: wide on Windows, where the narrow form loses the letters the code page
+// of the system does not have.
+[[maybe_unused]] NativeString readEnvVar(const char* name) {
+#if defined(_WIN32)
+    const std::wstring wideName = toNativeArg(name);
+    const DWORD size = GetEnvironmentVariableW(wideName.c_str(), nullptr, 0u); // with the final zero
+    std::wstring val(size, L'\0');
+    const DWORD length = size > 0u ? GetEnvironmentVariableW(wideName.c_str(), val.data(), size) : 0u;
+    val.resize(length < size ? length : 0u);
+    return val;
 #else
     const char* v = std::getenv(name);
     return v != nullptr ? std::string(v) : std::string{};
@@ -344,7 +350,7 @@ std::vector<std::filesystem::path> parseDepfile(const std::filesystem::path& dep
             // line continuation
         } else if (std::isspace(static_cast<unsigned char>(c))) {
             if (!cur.empty()) {
-                out.emplace_back(cur);
+                out.push_back(pathFromUtf8(cur));
                 cur.clear();
             }
         } else {
@@ -352,7 +358,7 @@ std::vector<std::filesystem::path> parseDepfile(const std::filesystem::path& dep
         }
     }
     if (!cur.empty()) {
-        out.emplace_back(cur);
+        out.push_back(pathFromUtf8(cur));
     }
     return out;
 }
@@ -454,7 +460,7 @@ void ShaderSystem::discoverDefaultCompiler() {
         std::error_code ec;
         return !p.empty() && fs::is_regular_file(p, ec);
     };
-    auto fromRoot = [&](const std::string& rootStr) -> fs::path {
+    auto fromRoot = [&](const NativeString& rootStr) -> fs::path {
         if (rootStr.empty()) {
             return {};
         }
@@ -467,8 +473,8 @@ void ShaderSystem::discoverDefaultCompiler() {
         return {};
     };
 
-    if (const std::string direct = readEnvVar("CYVEYL_SLANGC"); exists(fs::path(direct))) {
-        slangcPath_ = fs::path(direct);
+    if (const fs::path direct(readEnvVar("CYVEYL_SLANGC")); exists(direct)) {
+        slangcPath_ = direct;
         return;
     }
     if (auto p = fromRoot(readEnvVar("CYVEYL_SLANG_DIR")); !p.empty()) {
@@ -477,7 +483,7 @@ void ShaderSystem::discoverDefaultCompiler() {
     }
 #if defined(CYVEYL_DEFAULT_SLANGC_PATH)
     {
-        const fs::path configured(CYVEYL_DEFAULT_SLANGC_PATH);
+        const fs::path configured = pathFromUtf8(CYVEYL_DEFAULT_SLANGC_PATH);
         if (exists(configured)) {
             slangcPath_ = configured;
             return;
@@ -490,18 +496,20 @@ void ShaderSystem::discoverDefaultCompiler() {
             return;
         }
     }
-    const std::string pathVar = readEnvVar("PATH");
+    const NativeString pathVar = readEnvVar("PATH");
 #if defined(_WIN32)
-    constexpr char kSep = ';';
+    constexpr fs::path::value_type kSep = L';';
+    constexpr fs::path::value_type kQuote = L'"';
 #else
-    constexpr char kSep = ':';
+    constexpr fs::path::value_type kSep = ':';
+    constexpr fs::path::value_type kQuote = '"';
 #endif
     usize start = 0u;
     while (start <= pathVar.size()) {
         const usize end = pathVar.find(kSep, start);
-        std::string dir = pathVar.substr(start, end == std::string::npos ? std::string::npos
-                                                                         : end - start);
-        if (dir.size() >= 2u && dir.front() == '"' && dir.back() == '"') {
+        NativeString dir = pathVar.substr(start, end == std::string::npos ? std::string::npos
+                                                                          : end - start);
+        if (dir.size() >= 2u && dir.front() == kQuote && dir.back() == kQuote) {
             dir = dir.substr(1u, dir.size() - 2u);
         }
         if (!dir.empty() && exists(fs::path(dir) / exeName)) {
@@ -598,13 +606,13 @@ Result<CompiledShader> ShaderSystem::loadSpirvFile(const std::filesystem::path& 
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) {
         return Result<CompiledShader>::error(StatusCode::IoError,
-                                             "Failed to open SPIR-V file: " + path.string());
+                                             "Failed to open SPIR-V file: " + pathToUtf8(path));
     }
     const auto fileSize = ifs.tellg();
     if (fileSize <= 0 || (static_cast<u64>(fileSize) % 4ull) != 0ull) {
         return Result<CompiledShader>::error(StatusCode::InvalidSpirv,
                                              "SPIR-V file size invalid or not 4-byte aligned: " +
-                                                 path.string());
+                                                 pathToUtf8(path));
     }
 
     CompiledShader out{};
@@ -612,7 +620,7 @@ Result<CompiledShader> ShaderSystem::loadSpirvFile(const std::filesystem::path& 
     ifs.seekg(0, std::ios::beg);
     if (!ifs.read(reinterpret_cast<char*>(out.spirv.data()), fileSize)) {
         return Result<CompiledShader>::error(StatusCode::IoError,
-                                             "Failed to read SPIR-V file: " + path.string());
+                                             "Failed to read SPIR-V file: " + pathToUtf8(path));
     }
 
     auto refl = inspectSpirv(out.spirv);
@@ -627,7 +635,7 @@ Result<CompiledShader> ShaderSystem::compileViaSlangc(const ShaderCompileRequest
 #if !CYVEYL_RUNTIME_SLANGC
     return Result<CompiledShader>::error(StatusCode::UnsupportedFeature,
                                          "This build loads precompiled SPIR-V only; no SPIR-V "
-                                         "found for " + request.sourcePath.string());
+                                         "found for " + pathToUtf8(request.sourcePath));
 #else
     if (!hasSlangCompiler()) {
         return Result<CompiledShader>::error(StatusCode::UnsupportedFeature,
@@ -636,7 +644,7 @@ Result<CompiledShader> ShaderSystem::compileViaSlangc(const ShaderCompileRequest
     if (!std::filesystem::exists(request.sourcePath)) {
         return Result<CompiledShader>::error(StatusCode::NotFound,
                                              "Slang shader source not found: " +
-                                                 request.sourcePath.string());
+                                                 pathToUtf8(request.sourcePath));
     }
 
     const auto tmpDir = std::filesystem::temp_directory_path();
@@ -691,14 +699,14 @@ Result<CompiledShader> ShaderSystem::compileViaSlangc(const ShaderCompileRequest
         std::filesystem::remove(outSpv, ec);
         return Result<CompiledShader>::error(StatusCode::ShaderCompileFailed,
                                              "slangc could not be run for " +
-                                                 request.sourcePath.string() + ": " + startError);
+                                                 pathToUtf8(request.sourcePath) + ": " + startError);
     }
     if (rc != 0) {
         CYVEYL_TRACE_LOG(Error, "Cyveyl.Shader.Compile", diag.c_str());
         std::filesystem::remove(outSpv, ec);
         return Result<CompiledShader>::error(StatusCode::ShaderCompileFailed,
                                              "slangc failed (" + std::to_string(rc) + ") for " +
-                                                 request.sourcePath.string() + ": " + diag);
+                                                 pathToUtf8(request.sourcePath) + ": " + diag);
     }
 
     auto loaded = loadSpirvFile(outSpv);
@@ -744,12 +752,12 @@ Result<CompiledShader> ShaderSystem::compileSlangFile(const ShaderCompileRequest
         // Same order as the slangc command line: the request's directories first.
         std::vector<std::string> searchPathStrings;
         for (const auto& inc : request.includeDirs) {
-            searchPathStrings.push_back(inc.string());
+            searchPathStrings.push_back(pathToUtf8(inc));
         }
         for (const auto& inc : defaultIncludeDirs_) {
-            searchPathStrings.push_back(inc.string());
+            searchPathStrings.push_back(pathToUtf8(inc));
         }
-        searchPathStrings.push_back(request.sourcePath.parent_path().string());
+        searchPathStrings.push_back(pathToUtf8(request.sourcePath.parent_path()));
 
         std::vector<const char*> searchPathPtrs;
         searchPathPtrs.reserve(searchPathStrings.size());
@@ -843,7 +851,7 @@ Result<CompiledShader> ShaderSystem::compileSlangFile(const ShaderCompileRequest
             const auto failedAt = [&](const char* step) {
                 collectDiagnostics();
                 std::string message = std::string("libslang ") + step + " failed for " +
-                                      request.sourcePath.string();
+                                      pathToUtf8(request.sourcePath);
                 if (!diagnostics.empty()) {
                     message += ": " + diagnostics;
                 }
@@ -852,7 +860,7 @@ Result<CompiledShader> ShaderSystem::compileSlangFile(const ShaderCompileRequest
                                                      std::move(message));
             };
 
-            const std::string modulePath = request.sourcePath.string();
+            const std::string modulePath = pathToUtf8(request.sourcePath);
             slang::IModule* mod = session->loadModule(modulePath.c_str(), diagBlob.writeRef());
             if (mod == nullptr) {
                 return failedAt("loadModule");
@@ -918,7 +926,7 @@ ShaderSystem::collectSourceDependencies(const ShaderCompileRequest& request) con
     std::vector<fs::path> searchDirs = request.includeDirs;
     searchDirs.insert(searchDirs.end(), defaultIncludeDirs_.begin(), defaultIncludeDirs_.end());
 
-    std::unordered_set<std::string> visited;
+    std::unordered_set<NativeString> visited;
     std::vector<fs::path> stack{request.sourcePath};
     constexpr usize kMaxFiles = 512u;
     auto tryResolve = [&](const fs::path& rel, const fs::path& fromDir, fs::path& out) {
@@ -947,7 +955,7 @@ ShaderSystem::collectSourceDependencies(const ShaderCompileRequest& request) con
         stack.pop_back();
         std::error_code ec;
         const fs::path canon = fs::weakly_canonical(file, ec);
-        const std::string key = (ec ? file : canon).generic_string();
+        const NativeString key = (ec ? file : canon).lexically_normal().native();
         if (!visited.insert(key).second) {
             continue;
         }
@@ -966,7 +974,7 @@ ShaderSystem::collectSourceDependencies(const ShaderCompileRequest& request) con
         const fs::path fromDir = file.parent_path();
         for (const auto& f : files) {
             fs::path resolved;
-            if (tryResolve(fs::path(f), fromDir, resolved)) {
+            if (tryResolve(pathFromUtf8(f), fromDir, resolved)) {
                 stack.push_back(resolved);
             }
         }
@@ -975,13 +983,13 @@ ShaderSystem::collectSourceDependencies(const ShaderCompileRequest& request) con
             std::string relStr = m;
             std::replace(relStr.begin(), relStr.end(), '.', '/');
             fs::path resolved;
-            if (tryResolve(fs::path(relStr + ".slang"), fromDir, resolved)) {
+            if (tryResolve(pathFromUtf8(relStr + ".slang"), fromDir, resolved)) {
                 stack.push_back(resolved);
                 continue;
             }
             std::string dashed = relStr;
             std::replace(dashed.begin(), dashed.end(), '_', '-');
-            if (dashed != relStr && tryResolve(fs::path(dashed + ".slang"), fromDir, resolved)) {
+            if (dashed != relStr && tryResolve(pathFromUtf8(dashed + ".slang"), fromDir, resolved)) {
                 stack.push_back(resolved);
             }
         }
@@ -996,7 +1004,7 @@ ShaderSystem::collectSourceDependencies(const ShaderCompileRequest& request) con
             for (auto& d : parseDepfile(dep)) {
                 std::error_code ec2;
                 const fs::path canon = fs::weakly_canonical(d, ec2);
-                if (visited.insert((ec2 ? d : canon).generic_string()).second) {
+                if (visited.insert((ec2 ? d : canon).lexically_normal().native()).second) {
                     result.push_back(d);
                 }
             }

@@ -375,7 +375,7 @@ int main(int argc, char** argv) {
         auto gltfRes = scene::GltfSceneLoader::loadFromFile(gltfPath, scene, gltfOpts);
         if (!gltfRes) {
             std::fprintf(stderr, "[CyveylSandbox] Failed to load glTF '%s': %s\n",
-                         gltfPath.string().c_str(), gltfRes.status().message.c_str());
+                         pathToUtf8(gltfPath).c_str(), gltfRes.status().message.c_str());
             return 1;
         }
         const auto& loaded = gltfRes.value();
@@ -384,7 +384,7 @@ int main(int argc, char** argv) {
         loadedCustomGltf = true;
         std::printf("[CyveylSandbox] Loaded glTF '%s': %zu meshes, %zu instances, %u tris, "
                     "%u meshlets (radius=%.1f cm)\n",
-                    gltfPath.string().c_str(), loaded.meshes.size(), loaded.instances.size(),
+                    pathToUtf8(gltfPath).c_str(), loaded.meshes.size(), loaded.instances.size(),
                     loaded.totalTriangles, loaded.totalMeshlets, loaded.boundsRadius);
     }
 #endif
@@ -664,7 +664,7 @@ int main(int argc, char** argv) {
                                              rhi::TextureLayout::PresentSrc)
                     .isOk()) {
                 std::printf("[CyveylSandbox] Captured LDR screenshot -> %s\n",
-                            bmpPath.string().c_str());
+                            pathToUtf8(bmpPath).c_str());
             }
             if (state.settings.mode == renderer::RenderMode::PathTraceOffline) {
                 const auto hdrPath =
@@ -672,7 +672,7 @@ int main(int argc, char** argv) {
                     ("cyveyl_capture_" + std::to_string(frame) + ".hdr");
                 if (renderer.capturePathTraceHdrToFile(hdrPath).isOk()) {
                     std::printf("[CyveylSandbox] Captured linear HDR -> %s\n",
-                                hdrPath.string().c_str());
+                                pathToUtf8(hdrPath).c_str());
                 }
             }
         }
