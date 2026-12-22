@@ -162,6 +162,8 @@ public:
 
     void readTexture(RgTextureHandle texture, rhi::PipelineStage stage, rhi::AccessFlags access,
                      rhi::TextureLayout layout);
+    // A pass that writes from a shader (AccessFlags::ShaderWrite) may also read what was there
+    // before, here and in writeStorageTexture() and writeBuffer().
     void writeTexture(RgTextureHandle texture, rhi::PipelineStage stage, rhi::AccessFlags access,
                       rhi::TextureLayout layout);
 

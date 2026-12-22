@@ -175,6 +175,8 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
 - L'atmosphère planétaire (`enableMultiScaleAtmosphere`) montre aussi le sol à moins de 0,8 m
   d'altitude, et sous la surface ; il était noir. `GpuSkyParams::iblParams.w` est maintenant l'altitude
   de la caméra, écrite par `GpuScene`. *(Rendu B9)*
+- La barrière avant une écriture par un shader, dans le graphe de rendu, couvre aussi les lectures de ce
+  shader : images mélangées à leur historique (DDGI), compteurs. *(Rendu B10)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

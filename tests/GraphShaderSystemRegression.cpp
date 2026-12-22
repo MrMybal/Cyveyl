@@ -275,6 +275,53 @@ void testTransitionAfterOtherQueue() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Rendu B10: what a shader writes, it may read as well (an image blended with its history, a
+// counter): the barrier makes the previous content visible to its reads too
+// ---------------------------------------------------------------------------------------------
+void testShaderWriteSeesThePreviousContent() {
+    RenderGraph rg;
+    const auto t = rg.createTexture("History", smallTexture());
+    const auto b = rg.createBuffer("Counter", smallBuffer());
+    rg.addPass(
+        "Clear", QT::Graphics,
+        [&](PassBuilder& p) {
+            p.writeTexture(t, PS::Transfer, AF::TransferWrite, TL::General);
+            p.writeBuffer(b, PS::Transfer, AF::TransferWrite);
+        },
+        nullptr);
+    const u32 blend = rg.addPass(
+        "Blend", QT::Graphics,
+        [&](PassBuilder& p) {
+            p.writeStorageTexture(t, PS::ComputeShader);
+            p.writeBuffer(b, PS::ComputeShader, AF::ShaderWrite);
+            p.setSideEffect();
+        },
+        nullptr);
+    CYVEYL_CHECK(rg.compile(nullptr).isOk());
+    u32 seen = 0u;
+    const auto readable = [&](AF access) {
+        ++seen;
+        CYVEYL_CHECK(rhi::hasAnyFlag(access, AF::ShaderRead));
+        CYVEYL_CHECK(rhi::hasAnyFlag(access, AF::ShaderWrite));
+    };
+    for (const auto& batch : rg.report().submissionBatches) {
+        for (usize i = 0u; i < batch.execIndices.size(); ++i) {
+            if (rg.report().executionOrder[batch.execIndices[i]] != blend) {
+                continue;
+            }
+            const auto& pass = batch.passBarriers[i];
+            for (const auto& x : pass.textureBarriers) {
+                readable(x.dstAccess);
+            }
+            for (const auto& x : pass.bufferBarriers) {
+                readable(x.dstAccess);
+            }
+        }
+    }
+    CYVEYL_CHECK(seen == 2u);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Imported buffer with an explicit initial state, first used on AsyncCompute
 // ---------------------------------------------------------------------------------------------
 void addAsyncImportPass(RenderGraph& rg, rhi::BufferHandle buffer) {
@@ -920,6 +967,7 @@ int main() {
     testCulledTransitionReader();
     testCulledReaderKeepsCrossQueueOrder();
     testTransitionAfterOtherQueue();
+    testShaderWriteSeesThePreviousContent();
     testImportedBufferOnAsyncCompute();
     testAsyncOverlapIsTransitive();
     testSlangcArgumentsAndTempFiles(work);

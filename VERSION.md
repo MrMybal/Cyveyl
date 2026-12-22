@@ -163,6 +163,8 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
 - The planetary atmosphere (`enableMultiScaleAtmosphere`) shows the ground from under 0.8 m of
   altitude too, and from below the surface; it was black. `GpuSkyParams::iblParams.w` is now the
   altitude of the camera, written by `GpuScene`. *(Rendu B9)*
+- The barrier before a shader write in the render graph also covers the reads of that shader: images
+  blended with their history (DDGI), counters. *(Rendu B10)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

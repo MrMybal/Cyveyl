@@ -734,10 +734,19 @@ void PassBuilder::readTexture(RgTextureHandle texture, rhi::PipelineStage stage,
         RenderGraph::TextureAccess{texture, stage, access, layout, false});
 }
 
+// A shader that writes a resource may read it as well: an image blended with its history, a counter
+// it increments. Declared as a write alone, the barrier before it left what it reads unseen. Asking
+// for the reads too costs nothing: same stages, same wait.
+static rhi::AccessFlags withShaderReads(rhi::AccessFlags access) noexcept {
+    return rhi::hasAnyFlag(access, rhi::AccessFlags::ShaderWrite)
+               ? access | rhi::AccessFlags::ShaderRead
+               : access;
+}
+
 void PassBuilder::writeTexture(RgTextureHandle texture, rhi::PipelineStage stage,
                                rhi::AccessFlags access, rhi::TextureLayout layout) {
     graph_.passes_[passIndex_].textureAccesses.push_back(
-        RenderGraph::TextureAccess{texture, stage, access, layout, true});
+        RenderGraph::TextureAccess{texture, stage, withShaderReads(access), layout, true});
 }
 
 void PassBuilder::readSampledTexture(RgTextureHandle texture, rhi::PipelineStage stage) {
@@ -785,7 +794,7 @@ void PassBuilder::readBuffer(RgBufferHandle buffer, rhi::PipelineStage stage,
 void PassBuilder::writeBuffer(RgBufferHandle buffer, rhi::PipelineStage stage,
                               rhi::AccessFlags access) {
     graph_.passes_[passIndex_].bufferAccesses.push_back(
-        RenderGraph::BufferAccess{buffer, stage, access, true});
+        RenderGraph::BufferAccess{buffer, stage, withShaderReads(access), true});
 }
 
 void PassBuilder::dependsOn(u32 producerPassIndex) {
