@@ -620,6 +620,54 @@ int main() {
         }
     }
 
+    // 4. RHI B9: a texture of the host still imported when the device goes: its view is not Cyveyl's.
+    {
+        u32 messages = 0u;
+        auto desc = baseDesc("CyveylHostInterop.ImportedAtShutdown");
+        desc.validationCallback = [&messages](rhi::ValidationSeverity severity,
+                                              std::string_view text) {
+            if (severity != rhi::ValidationSeverity::Info) {
+                ++messages;
+                std::fprintf(stderr, "[INFO] %.*s\n", static_cast<int>(text.size()), text.data());
+            }
+        };
+        auto res = rhi::createVulkanDevice(desc);
+        CYVEYL_CHECK(res.isOk());
+        if (res) {
+            auto device = res.takeValue();
+            rhi::TextureDesc td{};
+            td.extent = {16u, 16u, 1u};
+            td.format = rhi::Format::RGBA8_UNORM;
+            td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst;
+            td.debugName = "HostInterop.HostImage";
+            const auto owner = device->createTexture(td).takeValue();
+            const auto native = interop::vulkanTexture(*device, owner).takeValue();
+            const auto info = interop::vulkanDeviceInfo(*device);
+            const auto createView = reinterpret_cast<PFN_vkCreateImageView>(
+                info.getDeviceProcAddr(info.device, "vkCreateImageView"));
+            const auto destroyView = reinterpret_cast<PFN_vkDestroyImageView>(
+                info.getDeviceProcAddr(info.device, "vkDestroyImageView"));
+            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vi.image = native.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = native.format;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+            VkImageView view = VK_NULL_HANDLE;
+            CYVEYL_CHECK(createView(info.device, &vi, nullptr, &view) == VK_SUCCESS);
+            interop::HostTextureImport import{};
+            import.image = native.image;
+            import.view = view;
+            import.format = native.format;
+            import.extent = native.extent;
+            CYVEYL_CHECK(interop::importHostTexture(*device, import).hasValue());
+            CYVEYL_CHECK(device->waitIdle().isOk());
+            // The device belongs to Cyveyl: the host destroys what it made before it goes
+            destroyView(info.device, view, nullptr);
+            device.reset();
+            CYVEYL_CHECK(messages == 0u);
+        }
+    }
+
     if (gFailures != 0) {
         std::fprintf(stderr, "[FAIL] %d check(s) failed\n", gFailures);
         return 1;

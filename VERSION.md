@@ -146,6 +146,8 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
 - **Mips made by `createTextureRgba8()` change for odd sizes**: every texel counts the same. *(RHI B7)*
 - An `InstanceHandle` kept after `GpuScene::clear()` or `rollbackTo()` is refused; it could name a
   later instance. *(RHI B8)*
+- The device going away no longer destroys the view of a texture imported by `importHostTexture()`.
+  *(RHI B9)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

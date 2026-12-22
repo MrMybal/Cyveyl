@@ -1443,23 +1443,8 @@ void VulkanDevice::shutdown() {
     });
     samplers_.clear();
 
-    textures_.forEachAlive([&](TextureHandle, VulkanTexture& t) {
-        for (VkImageView mv : t.mipViews) {
-            if (mv != VK_NULL_HANDLE) {
-                vkDestroyImageView(device_, mv, allocationCallbacks());
-            }
-        }
-        if (t.view != VK_NULL_HANDLE) {
-            vkDestroyImageView(device_, t.view, allocationCallbacks());
-        }
-        if (t.ownsImage && t.image != VK_NULL_HANDLE) {
-            if (t.aliased) {
-                vkDestroyImage(device_, t.image, allocationCallbacks());
-            } else {
-                vmaDestroyImage(allocator_, t.image, t.allocation);
-            }
-        }
-    });
+    // Keeps the images and the views of the host (importHostTexture)
+    textures_.forEachAlive([&](TextureHandle, VulkanTexture& t) { destroyTextureNative(t); });
     textures_.clear();
 
     buffers_.forEachAlive([&](BufferHandle, VulkanBuffer& b) {

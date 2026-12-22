@@ -157,6 +157,8 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   autant. *(RHI B7)*
 - Un `InstanceHandle` gardé après `GpuScene::clear()` ou `rollbackTo()` est refusé ; il pouvait
   désigner une instance créée ensuite. *(RHI B8)*
+- La fermeture du device ne détruit plus la vue d'une texture importée par `importHostTexture()`.
+  *(RHI B9)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 
