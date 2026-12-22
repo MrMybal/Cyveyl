@@ -9,15 +9,16 @@ import cyveyl.material.VirtualTexture;
 // cyprisme::SurfaceFlags::AlphaMasked (GpuMaterial::surfaceFlags / GpuRtInstanceData::surfaceFlags)
 public static const uint kMaterialFlagAlphaMasked = (1u << 1u);
 
-// One material texture: an ordinary bindless texture sampled at mipLod, or a virtual texture
-// (VirtualTexture.slang) sampled at the level of the UV derivatives when hasGrad, else at mipLod.
+// One material texture, ordinary (bindless) or virtual (VirtualTexture.slang), sampled at the level
+// of the UV derivatives when hasGrad, else at mipLod.
 public float4 sampleMaterialTexture(uint texIndex, SamplerState samp, float2 uv, float mipLod,
                                     float2 uvDx, float2 uvDy, bool hasGrad) {
     if (isVirtualTextureIndex(texIndex)) {
         return hasGrad ? sampleVirtualTextureGrad(texIndex, uv, uvDx, uvDy)
                        : sampleVirtualTexture(texIndex, uv, mipLod);
     }
-    return gSampledTextures[NonUniformResourceIndex(texIndex)].SampleLevel(samp, uv, mipLod);
+    Texture2D<float4> tex = gSampledTextures[NonUniformResourceIndex(texIndex)];
+    return hasGrad ? tex.SampleGrad(samp, uv, uvDx, uvDy) : tex.SampleLevel(samp, uv, mipLod);
 }
 
 public float4 sampleMaterialTexture(uint texIndex, uint samplerIndex, float2 uv, float mipLod) {
@@ -30,6 +31,7 @@ public float4 sampleMaterialTexture(uint texIndex, uint samplerIndex, float2 uv,
 //  * not alpha-masked             -> kept
 //  * alpha-masked, no albedo tex  -> kept (untextured masked surfaces are opaque)
 //  * otherwise                    -> kept when albedo.a >= alphaCutoff (sampled at mip mipLod)
+// Every caller passes mip 0, the ray traversals having no pixel derivatives to choose another one.
 public bool materialAlphaTestPasses(GpuMaterial mat, float2 uv, float mipLod) {
     if ((mat.surfaceFlags & kMaterialFlagAlphaMasked) == 0u) {
         return true;
@@ -114,10 +116,10 @@ ResolvedSurfaceMaterial resolveMaterialTexturesCore(GpuMaterial mat, float2 uv, 
     return res;
 }
 
-// Every render path that reads material textures calls one of these. A virtual texture is
-// sampled at the caller's mipLod (path tracers: the finest resident tile), or at the level of the
-// pixel's UV derivatives for the ...Grad variants (raster and primary visibility passes).
-// Ordinary textures are sampled at mipLod in both.
+// Every render path that reads material textures calls one of these. The textures are sampled at
+// the caller's mipLod (path tracers and bounces: mip 0, or the finest resident tile of a virtual
+// texture), or at the level of the pixel's UV derivatives for the ...Grad variants (raster and
+// primary visibility passes; the derivatives include textureGradientScale(), Camera.slang).
 public ResolvedSurfaceMaterial resolveMaterialTextures(GpuMaterial mat, float2 uv, float3 N,
                                                        float3 T, float3 B, float mipLod) {
     return resolveMaterialTexturesCore(mat, uv, N, T, B, mipLod, float2(0.0, 0.0),

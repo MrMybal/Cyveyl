@@ -32,9 +32,16 @@ public struct GpuCameraData {
     public uint frameIndex;
     public uint hizMipCount;
     public uint flags;
-    public uint pad0;
+    public float textureGradScale;    // see textureGradientScale()
     public Mat4Col viewProjNoJitter;  // appended: unjittered current view-projection (offset 480, size 544)
 };
+
+// Factor of the UV derivatives of a pixel (mip level of the material textures): render resolution /
+// display resolution, so that an upscaled image keeps the texture detail of its display resolution.
+// 0 (a camera filled by hand) reads as 1.
+public float textureGradientScale(GpuCameraData cam) {
+    return cam.textureGradScale > 0.0 ? cam.textureGradScale : 1.0;
+}
 
 // Reversed-Z infinite projection: z_ndc = near / linearDepth -> linearDepth = near / max(z_ndc, eps)
 public float linearizeReversedZ(float ndcDepth, float nearPlane) {

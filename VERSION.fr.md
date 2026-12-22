@@ -14,6 +14,16 @@ La version **2.6.0** est distribuée sous forme de sources avec export CMake com
 
 Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pour les signalements.
 
+## 2.7.0 — Audit des librairies du 22/12/2026
+
+- **Toutes les images avec des textures ordinaires changent** en raster, en Hybrid, en stéréo et pour
+  l'impact primaire de `PathTraceRealtime` (`RestirDiGi`) : les textures sont lues au mip donné par
+  les dérivées d'UV du pixel, avec l'anisotropie du sampler, et non plus toujours au mip 0. Le test
+  alpha, les traceurs de chemins, les rebonds, DDGI et ReSTIR restent au mip 0. Avec un upscaler
+  (`renderScale` sous 1), le mip est celui de la résolution d'affichage
+  (`Camera::setTextureGradientScale`, posé par le renderer ; `GpuCameraData::pad0` devient
+  `textureGradScale`, même disposition). *(Rendu B4)*
+
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 
 - **Recompiler tous les consommateurs** : `RenderSettings`, `Renderer` et `RenderStage::Count`

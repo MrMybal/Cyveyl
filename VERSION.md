@@ -14,6 +14,15 @@ Version **2.6.0** is distributed as source with CMake package export (`find_pack
 
 Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
 
+## 2.7.0 — Library Audit of 2026-12-22
+
+- **Every image with ordinary textures changes** in the raster modes, Hybrid, stereo and the primary
+  hits of `PathTraceRealtime` (`RestirDiGi`): the textures are now sampled at the mip of the pixel's
+  UV derivatives, with the sampler's anisotropy, instead of always mip 0. The alpha test, the path
+  tracers, bounces, DDGI and ReSTIR stay at mip 0. Under an upscaler (`renderScale` below 1) the
+  mip is the one of the display resolution (`Camera::setTextureGradientScale`, set by the renderer;
+  `GpuCameraData::pad0` becomes `textureGradScale`, same layout). *(Rendu B4)*
+
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 
 - **Recompile every consumer**: `RenderSettings`, `Renderer` and `RenderStage::Count` change.

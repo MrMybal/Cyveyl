@@ -386,6 +386,10 @@ ForwardShadeState forwardBeginShade(ForwardVsOut input, ForwardPlusParams fp, fl
     st.tileBase = tileBase;
     GpuInstanceData inst = st.p.instances[input.instanceIndex];
     GpuMaterial rawMat = st.p.materials[inst.materialIndex];
+    // Before any discard: a discarded neighbour would leave the derivatives undefined
+    float gradScale = textureGradientScale(st.p.camera[0]);
+    float2 uvDx = ddx(input.uv) * gradScale;
+    float2 uvDy = ddy(input.uv) * gradScale;
 
     if ((fp.flags & kForwardVisIdTest) != 0u) {
         Texture2D<uint> visTex =
@@ -419,9 +423,8 @@ ForwardShadeState forwardBeginShade(ForwardVsOut input, ForwardPlusParams fp, fl
         flipShadingFrame(st.N, st.T, st.B);
     }
 
-    ResolvedSurfaceMaterial rm =
-        resolveMaterialTexturesForViewGrad(rawMat, input.uv, ddx(input.uv), ddy(input.uv), st.N,
-                                           st.T, st.B, 0.0, st.V);
+    ResolvedSurfaceMaterial rm = resolveMaterialTexturesForViewGrad(
+        rawMat, input.uv, uvDx, uvDy, st.N, st.T, st.B, 0.0, st.V);
     st.mat = rm.mat;
     st.N = rm.normal;
     st.T = rm.tangent;

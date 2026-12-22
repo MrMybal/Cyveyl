@@ -3938,6 +3938,8 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
     camera.setJitterEnabled((settings.enableTaa || upscalerHook_ != nullptr ||
                              reconstructionHook_ != nullptr) &&
                             (isRasterMode(candidate) || candidate == RenderMode::Hybrid));
+    camera.setTextureGradientScale(static_cast<f32>(fc.vp.height) /
+                                   static_cast<f32>(fc.displayVp.height));
     camera.beginFrame(frameCounter_);
     // Snapshot built with the RENDER viewport, exactly what the GPU camera buffer receives.
     // The pyramid itself is (re)created later (prepareHizForGraph): its current mip count would
@@ -8304,6 +8306,8 @@ Status Renderer::renderStereoFrame(scene::GpuScene& scene, scene::Camera& leftEy
     const scene::Camera rightBackup = rightEye;
     leftEye.setJitterEnabled(false);
     rightEye.setJitterEnabled(false);
+    leftEye.setTextureGradientScale(1.0f);
+    rightEye.setTextureGradientScale(1.0f);
     leftEye.beginFrame(frameCounter_);
     rightEye.beginFrame(frameCounter_);
 

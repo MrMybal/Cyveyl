@@ -191,7 +191,7 @@ int main() {
 
     scene::Camera cam;
     cam.setPerspective(1.04719755f, kW, kH, 10.0f);
-    cam.lookAt({-200.0, 0.0, 0.0}, {400.0, 0.0, 0.0});
+    cam.lookAt({44.0, 0.0, 0.0}, {400.0, 0.0, 0.0});
 
     cyprisme::CookSettings cookCfg{};
     cookCfg.buildClusterDag = false;
@@ -245,8 +245,9 @@ int main() {
     const auto reference = textures.createTextureFromMips(whole, false, "OnDemand.Whole").takeValue();
     const u32 material = gpu.addMaterial(textured(textures.bindlessIndex(reference)));
     const u32 farMaterial = gpu.addMaterial(textured(textures.bindlessIndex(reference)));
-    // Near box (the -X face toward the camera, 2.7 m away) and far box (59 m away).
-    CYVEYL_CHECK(gpu.addInstance({box, {150.0, 0.0, 0.0}, {}, {1, 1, 1}, material}).hasValue());
+    // Near box (the -X face toward the camera, 26 cm away: one texel of mip 0 per pixel) and far
+    // box (59 m away).
+    CYVEYL_CHECK(gpu.addInstance({box, {150.0, -90.0, 0.0}, {}, {1, 1, 1}, material}).hasValue());
     CYVEYL_CHECK(gpu.addInstance({box, {6000.0, 2600.0, 0.0}, {}, {1, 1, 1}, farMaterial}).hasValue());
     const auto wholeImage = shoot();
     const auto wholeAgain = shoot();

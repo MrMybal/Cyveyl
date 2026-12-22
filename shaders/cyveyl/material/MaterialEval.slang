@@ -16,8 +16,9 @@ struct SurfaceHit {
     float3 geomNormal; // world geometric (winding) normal, NOT flipped
     bool frontFace;    // camera sees the triangle's front (winding) side
     float2 uv;
-    // UV change to the next pixel to the right / below (virtual texture level), from the same
-    // triangle; only decodeVisibilitySurface fills them.
+    // UV change to the next pixel to the right / below, from the same triangle, times
+    // textureGradientScale(): the mip level of the material textures. Only decodeVisibilitySurface
+    // fills them.
     float2 uvDx;
     float2 uvDy;
     uint materialIndex;
@@ -160,8 +161,9 @@ SurfaceHit decodeVisibilitySurface(uint rawVis, float2 pixelUv, GpuCameraData ca
     float2 pixelNdc = 2.0 * cam.viewportAndInv.zw;
     float3 baryX = computePerspectiveBarycentrics(clip0, clip1, clip2, ndc + float2(pixelNdc.x, 0.0));
     float3 baryY = computePerspectiveBarycentrics(clip0, clip1, clip2, ndc + float2(0.0, pixelNdc.y));
-    hit.uvDx = (uv0 * baryX.x + uv1 * baryX.y + uv2 * baryX.z) - hit.uv;
-    hit.uvDy = (uv0 * baryY.x + uv1 * baryY.y + uv2 * baryY.z) - hit.uv;
+    float gradScale = textureGradientScale(cam);
+    hit.uvDx = ((uv0 * baryX.x + uv1 * baryX.y + uv2 * baryX.z) - hit.uv) * gradScale;
+    hit.uvDy = ((uv0 * baryY.x + uv1 * baryY.y + uv2 * baryY.z) - hit.uv) * gradScale;
     hit.materialIndex = inst.materialIndex;
     hit.instanceIndex = vc.instanceIndex;
     hit.meshletIndex = vc.meshletIndex;

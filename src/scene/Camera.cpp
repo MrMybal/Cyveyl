@@ -141,6 +141,7 @@ GpuCameraData Camera::buildGpuData(u32 hizMipCount) const noexcept {
     data.jitterCurPrev = {curJitter_.x, curJitter_.y, prevJitter_.x, prevJitter_.y};
     data.frameIndex = frameIndex_;
     data.hizMipCount = std::max(1u, hizMipCount);
+    data.textureGradScale = textureGradScale_;
     return data;
 }
 

@@ -33,7 +33,7 @@ struct alignas(16) GpuCameraData {
     u32 frameIndex = 0u;
     u32 hizMipCount = 1u;
     u32 flags = 0u;
-    u32 pad0 = 0u;
+    f32 textureGradScale = 1.0f; // Camera::setTextureGradientScale
     // Appended (keeps every previous offset): current view-projection WITHOUT TAA sub-pixel jitter.
     // prevViewProj is also unjittered, so motion vectors (prev - cur) are computed from two
     // unjittered projections and never contain the jitter delta.
@@ -66,6 +66,12 @@ public:
                         f32 nearPlane = 5.0f) noexcept; // centimetres
     void setJitterEnabled(bool enabled) noexcept {
         jitterEnabled_ = enabled;
+    }
+
+    // Factor of the UV derivatives the material textures take their mip from: render resolution /
+    // display resolution when the image is upscaled afterwards. Renderer::renderFrame sets it.
+    void setTextureGradientScale(f32 scale) noexcept {
+        textureGradScale_ = scale;
     }
 
     // Call once at the start of each frame to latch previous-frame matrices for motion vectors.
@@ -130,6 +136,7 @@ private:
     f32 nearPlane_ = 5.0f; // centimetres
     u32 viewportWidth_ = 1280u;
     u32 viewportHeight_ = 720u;
+    f32 textureGradScale_ = 1.0f;
     u32 frameIndex_ = 0u;
     bool jitterEnabled_ = false;
     bool hasPrevFrame_ = false;
