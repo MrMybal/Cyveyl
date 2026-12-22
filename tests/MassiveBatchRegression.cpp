@@ -1,7 +1,8 @@
 // The massive instance batches draw what ordinary instances draw:
 //  * at every level of detail of a mesh, with the parts that have no coarser version (a root of the
 //    cluster DAG at a fine level), in the image and in the shadow maps; the same for an ordinary
-//    instance whose level is forced, and for a mesh whose fine pages are not loaded.
+//    instance whose level is forced, and for a mesh whose fine pages are not loaded;
+//  * in the frame that uncovers them, with the two-pass Hi-Z culling.
 #include "RenderFixture.h"
 
 using namespace cyveyl;
@@ -165,6 +166,126 @@ void levelsOfDetail(test::RenderFixture& fx) {
     fx.check(fx.device().waitIdle().isOk(), "waitIdle");
 }
 
+// A wall hides a field for some frames, then goes: the pyramid of the frame before says that the
+// field is hidden, the second pass sees that it no longer is.
+void uncovered(test::RenderFixture& fx, bool meshShaders, bool massiveWall) {
+    constexpr u32 kSide = 12u;
+    scene::GpuScene scene(fx.device());
+    const auto box = scene.uploadAsset(test::cookBox(15.0f, 15.0f, 15.0f), "Box").takeValue();
+    const auto wall = scene.uploadAsset(test::cookBox(5.0f, 600.0f, 600.0f), "Wall").takeValue();
+    const u32 grey = scene.addMaterial(scene::MaterialBuilder{}.build());
+    std::vector<scene::CompactInstanceData> field(kSide * kSide);
+    for (u32 i = 0u; i < field.size(); ++i) {
+        field[i].posOffset = {static_cast<f32>(i % 3u) * 40.0f,
+                              (static_cast<f32>(i % kSide) - 5.5f) * 45.0f,
+                              (static_cast<f32>(i / kSide) - 5.5f) * 35.0f};
+    }
+    const auto addField = [&] {
+        scene::MassiveInstanceBatchDesc desc{};
+        desc.mesh = box;
+        desc.materialIndex = grey;
+        fx.check(scene.addMassiveInstanceBatch(desc, field).isOk(), "addMassiveInstanceBatch");
+    };
+    scene::InstanceHandle standing{};
+    // y: 0 the whole view, 600 its right half
+    const auto addWall = [&](f64 y) {
+        if (massiveWall) {
+            scene::MassiveInstanceBatchDesc desc{};
+            desc.mesh = wall;
+            desc.materialIndex = grey;
+            desc.batchOrigin = {-300.0, y, 0.0};
+            const std::vector<scene::CompactInstanceData> one(1u);
+            fx.check(scene.addMassiveInstanceBatch(desc, one).isOk(), "addMassiveInstanceBatch");
+        } else {
+            standing =
+                scene.addInstance({wall, {-300.0, y, 0.0}, {}, {1.0f, 1.0f, 1.0f}, grey}).takeValue();
+        }
+    };
+    const auto removeWall = [&] {
+        if (massiveWall) {
+            scene.clearMassiveInstanceBatches();
+            addField();
+        } else {
+            scene.removeInstance(standing);
+        }
+    };
+    if (!massiveWall) { // something else than the batches, out of sight
+        (void)scene.addInstance({box, {-5000.0, 0.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, grey});
+    }
+    scene::Camera camera;
+    camera.setPerspective(0.8f, kW, kH, 10.0f);
+    camera.lookAt({-900.0, 0.0, 0.0}, {0.0, 0.0, 0.0});
+    const std::string how = std::string(meshShaders ? "mesh shaders" : "indirect draws") +
+                            (massiveWall ? ", batches alone" : "");
+
+    addField();
+    for (const auto mode : {renderer::RenderMode::RasterPure, renderer::RenderMode::RasterForward,
+                            renderer::RenderMode::Hybrid}) {
+        for (const f64 next : {-1.0, 600.0}) { // the wall goes, or steps aside
+            renderer::RenderSettings rs = test::plainSettings(mode);
+            rs.preferMeshShaders = meshShaders;
+            rs.enableHizOcclusionCull = true;
+            rs.enableTwoPassHizCulling = true;
+            fx.renderer().resetTemporalHistory();
+            addWall(0.0);
+            for (u32 f = 0u; f < 3u; ++f) {
+                (void)fx.shoot(scene, camera, rs);
+            }
+            const auto hidden = fx.renderer().readMassiveInstancingStats();
+            removeWall();
+            if (next > 0.0) {
+                addWall(next);
+            }
+            const test::HdrImage first = fx.shoot(scene, camera, rs);
+            const auto stats = fx.renderer().readMassiveInstancingStats();
+            const auto two = fx.renderer().readTwoPassCullStats();
+            rs.enableHizOcclusionCull = false;
+            const test::HdrImage all = fx.shoot(scene, camera, rs);
+            // The rays of Hybrid give another noise every frame: there, the outline alone
+            const bool noisy = mode == renderer::RenderMode::Hybrid;
+            const usize wrong = coverageDifference(first, all) +
+                                (noisy ? 0u : differingPixels(first, all, 1e-3f));
+            std::printf("[MassiveBatch] %s, %s, %s: %zu wrong pixels; behind the wall %u of %u "
+                        "hidden, then %u drawn and %u hidden (%u clusters rescued)\n",
+                        how.c_str(), test::modeName(mode), next > 0.0 ? "wall aside" : "wall gone",
+                        wrong, hidden.hizCulled, hidden.processedInstances, stats.visibleInstances,
+                        stats.hizCulled, two.pass2Rescued);
+            const std::string what = how + ", " + test::modeName(mode);
+            fx.check(hidden.hizCulled == field.size(), what + ": the wall hides nothing");
+            fx.check(wrong == 0u, what + ": instances missing in the frame that uncovers them");
+            fx.check(stats.processedInstances == stats.visibleInstances +
+                                                     stats.frustumOrDistanceCulled +
+                                                     stats.hizCulled + stats.droppedInstances,
+                     what + ": the counters do not add up");
+            fx.check(next > 0.0 ? stats.hizCulled > 0u : stats.hizCulled == 0u,
+                     what + ": count of the hidden instances");
+            if (next > 0.0) {
+                removeWall();
+            }
+        }
+    }
+
+    // The limit of the visible instances holds for the two passes together
+    renderer::RenderSettings rs = test::plainSettings(renderer::RenderMode::RasterPure);
+    rs.preferMeshShaders = meshShaders;
+    rs.enableHizOcclusionCull = true;
+    rs.enableTwoPassHizCulling = true;
+    scene.setMaxVisibleMassiveInstances(50u);
+    addWall(0.0);
+    for (u32 f = 0u; f < 2u; ++f) {
+        (void)fx.shoot(scene, camera, rs);
+    }
+    removeWall();
+    (void)fx.shoot(scene, camera, rs);
+    const auto limited = fx.renderer().readMassiveInstancingStats();
+    std::printf("[MassiveBatch] %s, at most 50: %u drawn, %u dropped\n", how.c_str(),
+                limited.visibleInstances, limited.droppedInstances);
+    fx.check(limited.visibleInstances == 50u && limited.droppedInstances == field.size() - 50u,
+             how + ": the limit of the visible instances");
+    scene.clear();
+    fx.check(fx.device().waitIdle().isOk(), "waitIdle");
+}
+
 } // namespace
 
 int main() {
@@ -174,5 +295,10 @@ int main() {
         return rc;
     }
     levelsOfDetail(fx);
+    for (const bool meshShaders : {false, true}) {
+        for (const bool massiveWall : {false, true}) {
+            uncovered(fx, meshShaders, massiveWall);
+        }
+    }
     return fx.finish();
 }

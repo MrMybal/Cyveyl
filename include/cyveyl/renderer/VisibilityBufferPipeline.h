@@ -35,8 +35,8 @@ struct VisibilityBufferSettings {
     u32 maxMeshTaskGroupsX = 0u;
     u32 passMode = 0u; // 0 = all geometry, 1 = opaque only, 2 = translucent/transmissive only
     bool enableAsyncComputeHiz = false; // Set true when executing via RenderGraph::executeMultiQueue
-    // Exact intra-frame 2-pass Hi-Z re-test of the occluded cluster tasks. Massive-instancing
-    // batches are not re-tested: they keep the one-frame latency of the previous-frame pyramid.
+    // Exact intra-frame 2-pass Hi-Z re-test of the occluded cluster tasks and massive instances:
+    // what the pyramid of the previous frame hides wrongly is drawn in this frame.
     bool enableTwoPassHizCulling = false;
     graph::RgTextureHandle preImportedHiz{}; // Optional pre-imported Hi-Z handle (shared with PreCullCompute extensions)
     // Frame-in-flight slot (0..kMaxFrameSlots-1) selecting the CPU-written per-slot parameter
@@ -65,6 +65,7 @@ struct VisibilityPassOutputs {
     graph::RgBufferHandle pass2DrawArgs{};
     graph::RgBufferHandle pass2Stats{};
     graph::RgBufferHandle instances{}; // written by the massive instance culling (else invalid)
+    graph::RgBufferHandle hiddenMassive{}; // massive instances to test again (else invalid)
     bool usedTwoPass = false;
     bool usedHizThisFrame = false;
     bool rasterRecorded = false;
@@ -97,10 +98,11 @@ struct ClusterCullStats {
     u32 droppedClusters = 0u; // visible clusters that did not fit in the capacity (not drawn)
 };
 
+// Of the cluster tasks: the massive instances are counted by MassiveInstancingStats.
 struct TwoPassCullStats {
     u32 pass1Visible = 0u;
     u32 pass1OccludedCandidates = 0u;
-    u32 pass2Rescued = 0u;
+    u32 pass2Rescued = 0u; // drawn by the second pass, with the clusters of the massive instances
     u32 pass2TrueOccluded = 0u;
 };
 
@@ -261,12 +263,15 @@ public:
 private:
     [[nodiscard]] Status ensureHizTexture(Extent2D viewport);
     [[nodiscard]] Status ensureOccludedCapacity(u32 taskCount);
+    [[nodiscard]] Status ensureHiddenMassiveCapacity(u32 instanceCount);
 
     rhi::Device* device_ = nullptr;
     rhi::PipelineHandle cullPipeline_{};
     rhi::PipelineHandle cullPass1Pipeline_{};
     rhi::PipelineHandle cullPass2Pipeline_{};
     rhi::PipelineHandle massiveCullPipeline_{};
+    // Second pass of the massive instances (optional: without it they stay hidden for one frame)
+    rhi::PipelineHandle massiveRetestPipeline_{};
     rhi::PipelineHandle hizPipeline_{};
     rhi::PipelineHandle indirectVisPipeline_{};
     rhi::PipelineHandle meshVisPipeline_{};
@@ -304,6 +309,8 @@ private:
     rhi::BufferHandle massiveStatsBuf_{};
     rhi::BufferHandle occludedTasksBuf_{};
     rhi::BufferHandle occludedCountBuf_{};
+    rhi::BufferHandle hiddenMassiveBuf_{}; // see MassiveCullPushConstants::hidden
+    u32 hiddenMassiveCapacity_ = 0u;       // instances
     rhi::BufferHandle pass2DrawArgsBuf_{};
     rhi::BufferHandle pass2StatsBuf_{};
     std::array<rhi::BufferHandle, kMaxFrameSlots> twoPassParamsPass1Buf_{};

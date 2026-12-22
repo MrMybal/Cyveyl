@@ -5,9 +5,9 @@
 > **2.7.0 changes the layout of `RenderSettings`, `renderer::Renderer`, `scene::GpuScene`,
 > `scene::Camera`, `DeviceDesc` and `DeviceCapabilities`, and adds functions to `rhi::Device`**:
 > every consumer must recompile against the 2.7.0 headers, and rebuild all the shaders. A host that
-> builds them from its own list adds the nine optional files named at the top of the 2.7.0 notes in
-> [VERSION.md](../VERSION.md); without them everything is drawn, slower, and cutouts and massive
-> batches lose their exact shadows. What else a host may have to change: paths given as text are
+> builds them from its own list adds the ten optional files named at the top of the 2.7.0 notes in
+> [VERSION.md](../VERSION.md); without them everything is drawn, slower, cutouts and massive
+> batches lose their exact shadows, and a massive instance that was hidden may show one frame late. What else a host may have to change: paths given as text are
 > UTF-8; a host that submits to another `VkQueue` itself waits for
 > `queueTimelineValue(QueueType::Graphics)` after an upload; an extension that reads the CPU
 > descriptions of the lights divides them by `GpuScene::luminanceUnit()`.

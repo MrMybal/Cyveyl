@@ -476,6 +476,7 @@ if(CYVEYL_HAS_SLANGC)
     set(_spv_flat_to_texture_cs "${_cyveyl_shader_out_dir}/FlatBufferToTexture.cs.spv")
     set(_spv_dof_cs "${_cyveyl_shader_out_dir}/DepthOfField.cs.spv")
     set(_spv_massive_cull_cs "${_cyveyl_shader_out_dir}/MassiveInstanceCull.cs.spv")
+    set(_spv_massive_retest_cs "${_cyveyl_shader_out_dir}/MassiveInstanceRetest.cs.spv")
     set(_spv_massive_shadow_cs "${_cyveyl_shader_out_dir}/MassiveShadowCull.cs.spv")
     set(_spv_shadow_cull_cs "${_cyveyl_shader_out_dir}/ShadowCull.cs.spv")
     set(_spv_vsm_mark_cs "${_cyveyl_shader_out_dir}/VsmMarkPages.cs.spv")
@@ -623,6 +624,7 @@ if(CYVEYL_HAS_SLANGC)
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/interop/FlatBuffer.slang" ENTRY csFlatBufferToTexture STAGE compute OUTPUT "${_spv_flat_to_texture_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/DepthOfField.slang" ENTRY csDepthOfField STAGE compute OUTPUT "${_spv_dof_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} ${_cyveyl_dof_include} DEPENDS ${_common_shader_deps} ${_cyveyl_dof_dep} ${_cyveyl_dof_opts})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/MassiveInstancing.slang" ENTRY csMassiveInstanceCull STAGE compute OUTPUT "${_spv_massive_cull_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/MassiveInstancing.slang" ENTRY csMassiveInstanceRetest STAGE compute OUTPUT "${_spv_massive_retest_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/MassiveInstancing.slang" ENTRY csMassiveShadowCull STAGE compute OUTPUT "${_spv_massive_shadow_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/ShadowCull.slang" ENTRY csShadowCull STAGE compute OUTPUT "${_spv_shadow_cull_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VirtualShadowMap.slang" ENTRY csVsmMarkPages STAGE compute OUTPUT "${_spv_vsm_mark_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
@@ -779,7 +781,7 @@ if(CYVEYL_HAS_SLANGC)
         "${_spv_ibl_irr_cs}" "${_spv_ibl_spec_cs}"
         "${_spv_cluster_lights_cs}" "${_spv_motion_blur_cs}" "${_spv_dof_cs}"
         "${_spv_flat_to_buffer_cs}" "${_spv_flat_to_texture_cs}"
-        "${_spv_massive_cull_cs}" "${_spv_massive_shadow_cs}" "${_spv_shadow_cull_cs}"
+        "${_spv_massive_cull_cs}" "${_spv_massive_retest_cs}" "${_spv_massive_shadow_cs}" "${_spv_shadow_cull_cs}"
         "${_spv_vsm_mark_cs}" "${_spv_vsm_alloc_cs}" "${_spv_vsm_draws_cs}" "${_spv_vsm_vs}" "${_spv_vsm_fs}"
         "${_spv_ddgi_trace_cs}" "${_spv_ddgi_irr_cs}" "${_spv_ddgi_vis_cs}"
         "${_spv_hwrt_rgen}" "${_spv_hwrt_rgen_ser}" "${_spv_hwrt_rchit}" "${_spv_hwrt_rmiss}" "${_spv_hwrt_sh_rchit}" "${_spv_hwrt_sh_rmiss}"

@@ -20,9 +20,9 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   `DeviceCapabilities` and `rhi::Device` change. A class that implements `rhi::Device` itself adds
   `retirePipeline()` and `retireQueryPool()`.
 - **The shaders and the library go together**: rebuild all the SPIR-V files from the sources of this
-  version. Nine are new, all optional: `VisibilityBufferPlain.{vs,fs,ms}.spv`,
+  version. Ten are new, all optional: `VisibilityBufferPlain.{vs,fs,ms}.spv`,
   `VisibilityBufferPlainMesh.fs.spv`, `VisibilityClassDraws.cs.spv`, `ShadowsTested.{vs,fs}.spv`,
-  `ShadowCull.cs.spv` and `MassiveShadowCull.cs.spv`. No asset has to be cooked again.
+  `ShadowCull.cs.spv`, `MassiveShadowCull.cs.spv` and `MassiveInstanceRetest.cs.spv`. No asset has to be cooked again.
 - **Every image with ordinary textures changes** in the raster modes, Hybrid, stereo and the primary
   hits of `PathTraceRealtime` (`RestirDiGi`): the textures are now sampled at the mip of the pixel's
   UV derivatives, with the sampler's anisotropy, instead of always mip 0. The alpha test, the path
@@ -195,6 +195,10 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   `forcedLodLevel`; a streamed mesh without a cut could be reduced to that part alone.
   `forcedLodLevel` beyond the last level now draws the coarsest surface instead of nothing. The
   fields of `GpuMassiveBatchHeader` change (same size). *(known limit)*
+- **Two-pass Hi-Z culling covers the massive instances** (`enableTwoPassHizCulling`): a batch that
+  comes out from behind something is drawn in that very frame, not in the next one, and a scene of
+  batches alone gets the two passes. `TwoPassCullStats::pass2Rescued` counts their clusters too. It
+  needs `MassiveInstanceRetest.cs.spv`; without it, as before. *(known limit)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

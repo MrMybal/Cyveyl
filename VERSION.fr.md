@@ -20,9 +20,9 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   `Camera`, `DeviceDesc`, `DeviceCapabilities` et `rhi::Device` changent. Une classe qui réalise
   elle-même `rhi::Device` ajoute `retirePipeline()` et `retireQueryPool()`.
 - **Les shaders vont avec la bibliothèque** : refaites tous les fichiers SPIR-V depuis les sources de
-  cette version. Neuf sont nouveaux, tous facultatifs : `VisibilityBufferPlain.{vs,fs,ms}.spv`,
+  cette version. Dix sont nouveaux, tous facultatifs : `VisibilityBufferPlain.{vs,fs,ms}.spv`,
   `VisibilityBufferPlainMesh.fs.spv`, `VisibilityClassDraws.cs.spv`, `ShadowsTested.{vs,fs}.spv`,
-  `ShadowCull.cs.spv` et `MassiveShadowCull.cs.spv`. Aucun asset n'est à recuire.
+  `ShadowCull.cs.spv`, `MassiveShadowCull.cs.spv` et `MassiveInstanceRetest.cs.spv`. Aucun asset n'est à recuire.
 - **Toutes les images avec des textures ordinaires changent** en raster, en Hybrid, en stéréo et pour
   l'impact primaire de `PathTraceRealtime` (`RestirDiGi`) : les textures sont lues au mip donné par
   les dérivées d'UV du pixel, avec l'anisotropie du sampler, et non plus toujours au mip 0. Le test
@@ -207,6 +207,10 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   avec `forcedLodLevel` ; un maillage en flux sans découpe pouvait se réduire à cette seule partie.
   `forcedLodLevel` au-delà du dernier niveau dessine maintenant la surface la plus grossière au lieu de
   rien. Les champs de `GpuMassiveBatchHeader` changent (même taille). *(limite connue)*
+- **L'occlusion Hi-Z en deux passes couvre les instances massives** (`enableTwoPassHizCulling`) : un lot
+  qui sort de derrière un objet est dessiné dans cette image même, et non dans la suivante, et une
+  scène faite de lots seuls a aussi les deux passes. `TwoPassCullStats::pass2Rescued` compte aussi
+  leurs clusters. Il faut `MassiveInstanceRetest.cs.spv` ; sans lui, comme avant. *(limite connue)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

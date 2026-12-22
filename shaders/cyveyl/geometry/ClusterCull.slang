@@ -173,8 +173,7 @@ void csHizDownsample(uint3 tid : SV_DispatchThreadID) {
 // Two-Pass Exact Intra-Frame Hi-Z Occlusion Culling of the cluster tasks
 //   Pass 1: Frustum + Cone + Hi-Z(N-1); emits visible clusters AND records Hi-Z-occluded candidates
 //   Pass 2: Re-tests occluded candidates against freshly built Hi-Z(N) to rescue false negatives!
-// Massive-instancing batches (MassiveInstancing.slang) are NOT re-tested: an instance rejected
-// against Hi-Z(N-1) stays hidden for this frame.
+// The instances of the massive batches go through the same two passes (MassiveInstancing.slang).
 // ---------------------------------------------------------------------------
 struct TwoPassCullParams {
     GpuCameraData* camera;

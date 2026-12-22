@@ -6,6 +6,7 @@
 //  C. the previous frame's Hi-Z is tested in the previous frame's screen space (camera rotation);
 //  D. a negatively scaled massive instance keeps the meshlets facing the camera (cone culling);
 //  E. a massive batch split over several dispatches; overflow of the wave-reserved cluster slots;
+//     the same instances found again by the second pass of the two-pass culling, all at once;
 //  F. limits: maxClusters above the 24-bit cluster index, integer textures in FlatBufferPasses;
 //  G. the GPU DAG cut (DagCutGpu.slang) selects as many clusters as the CPU cut.
 
@@ -668,6 +669,40 @@ int main() {
                 CYVEYL_CHECK(lowMesh.usedMesh);
                 CYVEYL_CHECK(lowMesh.visibleClusters == ref.visibleClusters);
                 CYVEYL_CHECK(coverageDiff(lowMesh, ref) == 0u);
+            }
+
+            // A wall hides them all, then goes: 576 instances to test again, by 256 threads
+            const auto wallMesh = gpuScene.uploadAsset(wallCooked.value().asset, "Wall");
+            CYVEYL_CHECK(wallMesh.hasValue());
+            renderer::VisibilityBufferSettings two = baseSettings(false);
+            two.enableHizOcclusionCull = true;
+            two.enableTwoPassHizCulling = true;
+            for (renderer::VisibilityBufferPipeline* pipe : {&pipeRef, &pipeLow, &pipeSmall}) {
+                pipe->invalidateHizHistory();
+                const auto wall = gpuScene.addInstance(
+                    {wallMesh.value(), {-300.0, 0.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, 0u});
+                CYVEYL_CHECK(wall.hasValue());
+                (void)runFrame(*pipe, gpuScene, cam, two);
+                (void)runFrame(*pipe, gpuScene, cam, two);
+                const FrameResult hidden = runFrame(*pipe, gpuScene, cam, two);
+                CYVEYL_CHECK(gpuScene.removeInstance(wall.value()));
+                const FrameResult seen = runFrame(*pipe, gpuScene, cam, two);
+                std::printf("[INFO] E two passes: behind the wall %u hidden, then %u visible, "
+                            "clusters=%u dropped=%u pixels=%u\n",
+                            hidden.massive.hizCulled, seen.massive.visibleInstances,
+                            seen.visibleClusters, seen.droppedClusters, seen.coveredPixels);
+                CYVEYL_CHECK(seen.usedTwoPass);
+                CYVEYL_CHECK(hidden.massive.hizCulled == kSide * kSide);
+                CYVEYL_CHECK(seen.massive.hizCulled == 0u);
+                CYVEYL_CHECK(seen.massive.visibleInstances == kSide * kSide);
+                CYVEYL_CHECK(seen.twoPass.pass2Rescued == seen.visibleClusters);
+                if (pipe == &pipeSmall) {
+                    CYVEYL_CHECK(seen.visibleClusters == kSmallCapacity);
+                    CYVEYL_CHECK(seen.droppedClusters == ref.visibleClusters - kSmallCapacity);
+                } else {
+                    CYVEYL_CHECK(seen.visibleClusters == ref.visibleClusters);
+                    CYVEYL_CHECK(coverageDiff(seen, ref) == 0u);
+                }
             }
             gpuScene.clear();
         }

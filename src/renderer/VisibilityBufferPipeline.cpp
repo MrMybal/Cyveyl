@@ -48,8 +48,35 @@ struct MassiveCullPushConstants {
     u32 cullFlags = 0u;
     u32 firstInstance = 0u;
     u32 meshGridWidth = 1u;
+    u64 hiddenAddr = 0ull;
+    u32 batchIndex = 0xFFFFFFFFu; // 0xFFFFFFFF: the hidden instances are not listed
+    u32 retestMaxGroups = 0u;
 };
-static_assert(sizeof(MassiveCullPushConstants) == 104, "MassiveCullPushConstants (MassiveInstancing.slang)");
+static_assert(sizeof(MassiveCullPushConstants) == 120, "MassiveCullPushConstants (MassiveInstancing.slang)");
+
+struct MassiveRetestPushConstants {
+    u64 cameraAddr = 0ull;
+    u64 meshesAddr = 0ull;
+    u64 batchesAddr = 0ull;
+    u64 hiddenAddr = 0ull;
+    u64 outInstancesAddr = 0ull;
+    u64 outVisibleClustersAddr = 0ull;
+    u64 outDrawArgsAddr = 0ull;
+    u64 outAllDrawArgsAddr = 0ull;
+    u64 outMeshArgsAddr = 0ull;
+    u64 outVisibleClusterCountAddr = 0ull;
+    u64 outMassiveStatsAddr = 0ull;
+    u64 pass2StatsAddr = 0ull;
+    u32 baseInstanceOffset = 0u;
+    u32 maxMassiveVisibleInstances = 0u;
+    u32 maxVisibleClusters = 0u;
+    u32 hizSampledIndex = kInvalidBindlessIndex;
+    u32 hizSamplerIndex = kInvalidBindlessIndex;
+    u32 cullFlags = 0u;
+    u32 retestMaxGroups = 0u;
+    u32 meshGridWidth = 1u;
+};
+static_assert(sizeof(MassiveRetestPushConstants) == 128, "MassiveRetestPush (MassiveInstancing.slang)");
 
 struct HizDownsamplePushConstants {
     u32 srcSampledIndex = 0u;
@@ -331,6 +358,15 @@ Status VisibilityBufferPipeline::initialize(rhi::Device& device, shader::ShaderS
                 {csMassive.value(), "Cyveyl.Pipeline.MassiveInstanceCull"})) {
             massiveCullPipeline_ = cpMassive.value();
         }
+        if (auto csRetest = loadStage("Cyveyl.MassiveInstanceRetest",
+                                      "cyveyl/geometry/MassiveInstancing.slang",
+                                      "csMassiveInstanceRetest", rhi::ShaderStage::Compute,
+                                      "MassiveInstanceRetest.cs.spv")) {
+            if (auto cpRetest = device_->createComputePipeline(
+                    {csRetest.value(), "Cyveyl.Pipeline.MassiveInstanceRetest"})) {
+                massiveRetestPipeline_ = cpRetest.value();
+            }
+        }
     }
     if (auto csP1 = loadStage("Cyveyl.ClusterCullPass1", "cyveyl/geometry/ClusterCull.slang",
                               "csClusterCullPass1", rhi::ShaderStage::Compute,
@@ -607,6 +643,7 @@ void VisibilityBufferPipeline::shutdown() {
     device_->retirePipeline(cullPass1Pipeline_);
     device_->retirePipeline(cullPass2Pipeline_);
     device_->retirePipeline(massiveCullPipeline_);
+    device_->retirePipeline(massiveRetestPipeline_);
     device_->retirePipeline(hizPipeline_);
     device_->retirePipeline(indirectVisPipeline_);
     device_->retirePipeline(meshVisPipeline_);
@@ -627,6 +664,7 @@ void VisibilityBufferPipeline::shutdown() {
     device_->retireBuffer(massiveStatsBuf_);
     device_->retireBuffer(occludedTasksBuf_);
     device_->retireBuffer(occludedCountBuf_);
+    device_->retireBuffer(hiddenMassiveBuf_);
     device_->retireBuffer(pass2DrawArgsBuf_);
     device_->retireBuffer(pass2StatsBuf_);
     for (u32 slot = 0u; slot < kMaxFrameSlots; ++slot) {
@@ -645,8 +683,11 @@ void VisibilityBufferPipeline::shutdown() {
     cullPass1Pipeline_ = {};
     cullPass2Pipeline_ = {};
     massiveCullPipeline_ = {};
+    massiveRetestPipeline_ = {};
     occludedTasksBuf_ = {};
     occludedCountBuf_ = {};
+    hiddenMassiveBuf_ = {};
+    hiddenMassiveCapacity_ = 0u;
     pass2DrawArgsBuf_ = {};
     pass2StatsBuf_ = {};
     hizPipeline_ = {};
@@ -699,6 +740,30 @@ Status VisibilityBufferPipeline::ensureOccludedCapacity(u32 taskCount) {
     device_->retireBuffer(occludedTasksBuf_); // in-flight frames may still use the old list
     occludedTasksBuf_ = res.value();
     occludedCapacity_ = static_cast<u32>(std::min<u64>(capacity, 0xFFFFFFFFull));
+    return Status::ok();
+}
+
+Status VisibilityBufferPipeline::ensureHiddenMassiveCapacity(u32 instanceCount) {
+    if (hiddenMassiveBuf_.valid() && instanceCount <= hiddenMassiveCapacity_) {
+        return Status::ok();
+    }
+    // Every instance can be hidden by the pyramid of the previous frame
+    const u64 capacity = alignUp(static_cast<u64>(std::max(instanceCount, 1u)), 4096ull);
+    rhi::BufferDesc bd{};
+    bd.size = 16ull + capacity * 8ull;
+    bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect |
+               rhi::BufferUsage::ShaderDeviceAddress | rhi::BufferUsage::TransferDst;
+    bd.memory = rhi::MemoryUsage::GpuOnly;
+    bd.debugName = "Cyveyl.TwoPassHiddenMassive";
+    auto res = device_->createBuffer(bd);
+    if (!res) {
+        return res.status();
+    }
+    if (hiddenMassiveBuf_.valid()) {
+        device_->retireBuffer(hiddenMassiveBuf_); // frames in flight may read it
+    }
+    hiddenMassiveBuf_ = res.value();
+    hiddenMassiveCapacity_ = static_cast<u32>(std::min<u64>(capacity, 0xFFFFFFFFull));
     return Status::ok();
 }
 
@@ -832,9 +897,11 @@ Status VisibilityBufferPipeline::addCullAndRasterPasses(graph::RenderGraph& rg,
 
     const auto sceneBufs = scene.gpuBuffers();
     const bool useHizThisFrame = settings.enableHizOcclusionCull && hizHistoryValid_;
+    bool retestMassive = hasMassiveInstancing && massiveRetestPipeline_.valid();
     const bool useTwoPass = settings.enableTwoPassHizCulling && useHizThisFrame &&
                             cullPass1Pipeline_.valid() && cullPass2Pipeline_.valid() &&
-                            sceneBufs.totalClusterTasks > 0u;
+                            (sceneBufs.totalClusterTasks > 0u || retestMassive);
+    retestMassive = retestMassive && useTwoPass;
     out.usedHizThisFrame = useHizThisFrame;
     out.usedTwoPass = useTwoPass;
     if (useTwoPass) {
@@ -843,6 +910,15 @@ Status VisibilityBufferPipeline::addCullAndRasterPasses(graph::RenderGraph& rg,
             return st;
         }
     }
+    out.hiddenMassive = {};
+    if (retestMassive) {
+        st = ensureHiddenMassiveCapacity(sceneBufs.massiveTotalInstances);
+        if (!st.isOk()) {
+            return st;
+        }
+        out.hiddenMassive = rg.importBuffer("TwoPassHiddenMassive", hiddenMassiveBuf_, dummyDesc);
+    }
+    const auto rgHiddenMassive = out.hiddenMassive;
     out.occludedTasks = rg.importBuffer("TwoPassOccludedTasks", occludedTasksBuf_, dummyDesc);
     out.occludedCount = rg.importBuffer("TwoPassOccludedCount", occludedCountBuf_, dummyDesc);
     out.pass2DrawArgs = rg.importBuffer("TwoPassDrawArgs", pass2DrawArgsBuf_, dummyDesc);
@@ -867,9 +943,13 @@ Status VisibilityBufferPipeline::addCullAndRasterPasses(graph::RenderGraph& rg,
                 b.writeBuffer(rgOccludedCount, rhi::PipelineStage::Transfer,
                               rhi::AccessFlags::TransferWrite);
             }
+            if (rgHiddenMassive.valid()) {
+                b.writeBuffer(rgHiddenMassive, rhi::PipelineStage::Transfer,
+                              rhi::AccessFlags::TransferWrite);
+            }
         },
         [visCnt = out.visibleCount, rgMeshArgs, rgMassiveStats, useTwoPass, rgOccludedCount,
-         rgPass2Stats](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+         rgHiddenMassive, rgPass2Stats](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
             cmd.fillBuffer(ctx.buffer(visCnt), 0ull, 16ull, 0u);
             cmd.fillBuffer(ctx.buffer(rgMeshArgs), 0ull, 16ull, 0u);
             cmd.fillBuffer(ctx.buffer(rgMassiveStats), 0ull, 32ull, 0u);
@@ -878,6 +958,10 @@ Status VisibilityBufferPipeline::addCullAndRasterPasses(graph::RenderGraph& rg,
                 // Candidate count and group count X = 0, group counts Y = Z = 1
                 cmd.fillBuffer(ctx.buffer(rgOccludedCount), 0ull, 8ull, 0u);
                 cmd.fillBuffer(ctx.buffer(rgOccludedCount), 8ull, 8ull, 1u);
+            }
+            if (rgHiddenMassive.valid()) {
+                cmd.fillBuffer(ctx.buffer(rgHiddenMassive), 0ull, 8ull, 0u);
+                cmd.fillBuffer(ctx.buffer(rgHiddenMassive), 8ull, 8ull, 1u);
             }
         });
 
@@ -1018,9 +1102,13 @@ Status VisibilityBufferPipeline::addCullAndRasterPasses(graph::RenderGraph& rg,
                               rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
                 b.writeBuffer(rgMassiveStats, rhi::PipelineStage::ComputeShader,
                               rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+                if (rgHiddenMassive.valid()) {
+                    b.writeBuffer(rgHiddenMassive, rhi::PipelineStage::ComputeShader,
+                                  rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+                }
             },
-            [this, sceneBufs, settings, useHizThisFrame](const graph::RenderGraphContext&,
-                                                         rhi::CommandList& cmd) {
+            [this, sceneBufs, settings, useHizThisFrame,
+             retestMassive](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
                 u32 flags = 0u;
                 if (settings.enableFrustumCull) flags |= 1u;
                 if (settings.enableNormalConeCull) flags |= 2u;
@@ -1054,6 +1142,11 @@ Status VisibilityBufferPipeline::addCullAndRasterPasses(graph::RenderGraph& rg,
                     mpc.hizSamplerIndex = device_->getSamplerBindlessIndex(hizSampler_);
                     mpc.cullFlags = flags;
                     mpc.meshGridWidth = meshGridWidth_;
+                    if (retestMassive) {
+                        mpc.hiddenAddr = device_->getBufferDeviceAddress(hiddenMassiveBuf_);
+                        mpc.batchIndex = bi;
+                        mpc.retestMaxGroups = stridedDispatch(0xFFFFFFFFu, maxCullGroups_).groups;
+                    }
                     // One dispatch per maxComputeWorkGroupCount slice of the batch
                     const u32 maxThreads = stridedDispatch(0xFFFFFFFFu, maxCullGroups_).stride;
                     for (u32 first = 0u; first < instCount;) {
@@ -1305,8 +1398,53 @@ Status VisibilityBufferPipeline::addHizBuildPasses(graph::RenderGraph& rg,
                               rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
                 b.writeBuffer(rgPass2Stats, rhi::PipelineStage::ComputeShader,
                               rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+                if (out.hiddenMassive.valid()) {
+                    b.readBuffer(out.hiddenMassive, rhi::PipelineStage::ComputeShader,
+                                 rhi::AccessFlags::ShaderRead);
+                    b.readBuffer(out.hiddenMassive, rhi::PipelineStage::DrawIndirect,
+                                 rhi::AccessFlags::IndirectCommandRead);
+                    b.writeBuffer(out.instances, rhi::PipelineStage::ComputeShader,
+                                  rhi::AccessFlags::ShaderWrite);
+                    b.writeBuffer(out.massiveStats, rhi::PipelineStage::ComputeShader,
+                                  rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+                }
             },
-            [this, sceneBufs, slot](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
+            [this, sceneBufs, slot, retestMassive = out.hiddenMassive.valid(),
+             coneCull = settings.enableNormalConeCull](const graph::RenderGraphContext&,
+                                                       rhi::CommandList& cmd) {
+                // The two re-tests share counters only through atomics: no barrier between them
+                if (retestMassive) {
+                    MassiveRetestPushConstants mpc{};
+                    mpc.cameraAddr = sceneBufs.cameraAddr;
+                    mpc.meshesAddr = sceneBufs.meshesAddr;
+                    mpc.batchesAddr = sceneBufs.massiveBatchesAddr;
+                    mpc.hiddenAddr = device_->getBufferDeviceAddress(hiddenMassiveBuf_);
+                    mpc.outInstancesAddr = sceneBufs.instancesAddr;
+                    mpc.outVisibleClustersAddr =
+                        device_->getBufferDeviceAddress(visibleClustersBuf_);
+                    mpc.outDrawArgsAddr = device_->getBufferDeviceAddress(pass2DrawArgsBuf_);
+                    mpc.outAllDrawArgsAddr = device_->getBufferDeviceAddress(indirectDrawArgsBuf_);
+                    mpc.outMeshArgsAddr = device_->getBufferDeviceAddress(indirectMeshArgsBuf_);
+                    mpc.outVisibleClusterCountAddr =
+                        device_->getBufferDeviceAddress(visibleCountBuf_);
+                    mpc.outMassiveStatsAddr = device_->getBufferDeviceAddress(massiveStatsBuf_);
+                    mpc.pass2StatsAddr = device_->getBufferDeviceAddress(pass2StatsBuf_);
+                    mpc.baseInstanceOffset = sceneBufs.massiveBaseInstanceOffset;
+                    mpc.maxMassiveVisibleInstances = sceneBufs.maxMassiveVisibleInstances;
+                    mpc.maxVisibleClusters = maxClusters_;
+                    mpc.hizSampledIndex =
+                        device_->textureInfo(hizTex_).value().bindlessSampledIndex;
+                    mpc.hizSamplerIndex = device_->getSamplerBindlessIndex(hizSampler_);
+                    mpc.cullFlags = coneCull ? 2u : 0u;
+                    mpc.retestMaxGroups = stridedDispatch(0xFFFFFFFFu, maxCullGroups_).groups;
+                    mpc.meshGridWidth = meshGridWidth_;
+                    cmd.bindComputePipeline(massiveRetestPipeline_);
+                    cmd.pushConstants(mpc);
+                    cmd.dispatchIndirect(hiddenMassiveBuf_, 4ull);
+                }
+                if (sceneBufs.totalClusterTasks == 0u) {
+                    return;
+                }
                 TwoPassCullParamsGpu tp{};
                 tp.cameraAddr = sceneBufs.cameraAddr;
                 tp.meshesAddr = sceneBufs.meshesAddr;
@@ -1353,6 +1491,10 @@ Status VisibilityBufferPipeline::addHizBuildPasses(graph::RenderGraph& rg,
         rg.addPass(
             "VisibilityBuffer_Pass2_Rescued", rhi::QueueType::Graphics,
             [&](graph::PassBuilder& b) {
+                if (out.hiddenMassive.valid()) {
+                    b.readBuffer(out.instances, rhi::PipelineStage::VertexShader,
+                                 rhi::AccessFlags::ShaderRead);
+                }
                 b.readBuffer(out.visibleClusters, rhi::PipelineStage::VertexShader,
                              rhi::AccessFlags::ShaderRead);
                 b.readBuffer(rgPass2DrawArgs, rhi::PipelineStage::DrawIndirect,
