@@ -252,6 +252,7 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMesh(const cyprisme::Cypri
         return flatSt;
     }
 
+    rhi::UploadBatch batch(device_); // the six buffers in one submission
     auto uploadGpuBuf = [&](const void* src, u64 bytes,
                             std::string suffix) -> Result<rhi::BufferHandle> {
         const u64 allocBytes = std::max<u64>(16ull, bytes);
@@ -334,6 +335,10 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMesh(const cyprisme::Cypri
         return bDag.status();
     }
     um.dagNodesBuf = bDag.value();
+    if (Status st = batch.submit(); !st.isOk()) {
+        cleanup();
+        return st;
+    }
 
     const auto posMode = asset.quantization.positionMode;
     um.header.meshletsAddr = device_.getBufferDeviceAddress(um.meshletsBuf);

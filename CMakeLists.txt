@@ -947,8 +947,11 @@ if(CYVEYL_BUILD_TESTS)
     cyveyl_add_test(cyveyl_skinning_regression tests/SkinningRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_bindless_slot_regression tests/BindlessSlotRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_shadow_regression tests/ShadowRegression.cpp Cyprisme::Cook)
+    # Uploads and acceleration structure builds do not wait for the GPU; upload batches
+    cyveyl_add_test(cyveyl_device_work_regression tests/DeviceWorkRegression.cpp Cyprisme::Cook)
     foreach(_t cyveyl_swapchain_regression cyveyl_skinning_regression
-               cyveyl_bindless_slot_regression cyveyl_shadow_regression)
+               cyveyl_bindless_slot_regression cyveyl_shadow_regression
+               cyveyl_device_work_regression)
         target_include_directories(${_t} SYSTEM PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/volk"
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include")

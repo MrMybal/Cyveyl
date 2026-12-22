@@ -310,6 +310,8 @@ public:
     [[nodiscard]] virtual u64 getBufferDeviceAddress(BufferHandle handle) const noexcept = 0;
     [[nodiscard]] virtual Result<void*> mapBuffer(BufferHandle handle) = 0;
     virtual void unmapBuffer(BufferHandle handle) = 0;
+    // Copies `data` before it returns. In GPU memory, the copy itself is a submission of the
+    // Graphics queue that the call does not wait for: see "Work of the device" below.
     [[nodiscard]] virtual Status uploadBuffer(BufferHandle handle, const void* data, u64 sizeBytes,
                                               u64 dstOffset = 0ull) = 0;
     // Read host-visible memory after the caller has waited for GPU writes to complete.
@@ -381,6 +383,24 @@ public:
                                               u64 timeoutNs = ~0ull) = 0;
     [[nodiscard]] virtual Status waitIdle() = 0;
 
+    // Work of the device: uploadBuffer() into GPU memory, uploadTextureMips(), createBlas(),
+    // createClasBlas(), refitBlas() and createTlas() record and submit commands of their own on the
+    // Graphics queue, and return without waiting for them (*). Nothing changes for the caller:
+    //  - what was submitted before on the Graphics queue is finished when these commands run, and
+    //    what is submitted after sees their result (both barriers are included);
+    //  - what is submitted after on another queue through this Device waits for them;
+    //  - destroy*() waits for the end of these commands before it frees the object.
+    // Only a host that submits to another VkQueue itself has to wait for
+    // queueTimelineValue(QueueType::Graphics).
+    // (*) A build from a CPU-visible vertex or index buffer does wait: the caller may write it again.
+    //
+    // UploadBatch (below) groups the work of a thread in one submission instead of one per call.
+    // Calls nest; the last endUploadBatch() submits. A Device that does not batch ignores both.
+    virtual void beginUploadBatch() {}
+    virtual Status endUploadBatch() {
+        return Status::ok();
+    }
+
     // Async Transfer queue ring-buffer uploads & deferred garbage collection (zero waitIdle())
     [[nodiscard]] virtual Result<u64>
     enqueueAsyncBufferUploads(std::span<const AsyncBufferUpload> uploads) = 0;
@@ -440,6 +460,34 @@ public:
     // Optional Swapchain (not required in headless/offscreen mode)
     [[nodiscard]] virtual Result<std::unique_ptr<Swapchain>>
     createSwapchain(const SwapchainDesc& desc) = 0;
+};
+
+// Uploads and acceleration structure builds made by this thread while the object lives go into one
+// command list, submitted at the end (or before, when the thread submits something else or when the
+// batch holds many megabytes). Loading a mesh, or a whole level, is then one submission.
+//   rhi::UploadBatch batch(device);
+//   ... uploadBuffer / uploadTextureMips / createBlas / createTlas ...
+//   Status st = batch.submit();   // also done by the destructor, which drops the error
+// While it is open, work given to another thread or to another queue does not see these uploads.
+class UploadBatch {
+  public:
+    explicit UploadBatch(Device& device) : device_(&device) {
+        device.beginUploadBatch();
+    }
+    ~UploadBatch() {
+        (void)submit();
+    }
+    UploadBatch(const UploadBatch&) = delete;
+    UploadBatch& operator=(const UploadBatch&) = delete;
+
+    Status submit() {
+        Device* device = device_;
+        device_ = nullptr;
+        return device != nullptr ? device->endUploadBatch() : Status::ok();
+    }
+
+  private:
+    Device* device_;
 };
 
 [[nodiscard]] Result<std::unique_ptr<Device>> createVulkanDevice(const DeviceDesc& desc = {});

@@ -9,9 +9,12 @@
 #include <atomic>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace cyveyl::rhi::vk {
@@ -218,6 +221,8 @@ public:
     [[nodiscard]] Status waitTimeline(QueueType queue, u64 value,
                                       u64 timeoutNs = ~0ull) override;
     [[nodiscard]] Status waitIdle() override;
+    void beginUploadBatch() override;
+    Status endUploadBatch() override;
 
     // Async Transfer ring-buffer uploads & deferred garbage collection
     [[nodiscard]] Result<u64>
@@ -391,9 +396,61 @@ private:
     [[nodiscard]] Status createFallbackResources();
     void destroyFallbackResources();
 
-    // Persistent synchronous upload staging (uploadBuffer / uploadTextureMips) & AS build scratch
-    [[nodiscard]] Status ensureUploadStagingLocked(u64 sizeBytes);
-    [[nodiscard]] Result<u64> ensureAsScratchLocked(u64 sizeBytes);
+    // Work of the device (Device.h): uploads and acceleration structure builds.
+
+    // Memory shared by successive submissions of the device: CPU-visible for the uploads (filled
+    // from the start, reused once the GPU read it), GPU-only for the builds (scratch: each build
+    // writes over the previous one, behind a barrier).
+    struct WorkMemory {
+        BufferHandle buffer{};
+        VmaAllocation allocation = VK_NULL_HANDLE;
+        u8* mapped = nullptr;
+        u64 capacity = 0ull;
+        u64 used = 0ull;
+        u64 lastValue = 0ull; // Graphics timeline of the last submission that uses it
+        u32 recording = 0u;   // lists that use it and are not submitted yet
+        bool kept = true;     // false: retired as soon as no list records with it
+    };
+    // One command list of the device while it is recorded.
+    struct DeviceWork {
+        std::unique_ptr<CommandList> cmd;
+        std::vector<std::shared_ptr<WorkMemory>> memory;
+        std::vector<std::function<void()>> onSubmitted; // retire what only this list uses
+        std::unordered_set<u64> writtenBuffers; // since the last barrier of the list
+        u64 stagingBytes = 0ull;
+        u32 depth = 0u; // beginUploadBatch() calls not ended yet
+    };
+    struct StagingSlice {
+        BufferHandle buffer{};
+        u64 offset = 0ull;
+        u8* data = nullptr;
+        VmaAllocation allocation = VK_NULL_HANDLE;
+    };
+    // The open batch of the calling thread; nullptr without one.
+    [[nodiscard]] DeviceWork* openBatch() const;
+    // Runs `record` on the list of the batch of this thread, or on a list of its own that is
+    // submitted at once. `record` gets the list, begun and behind a barrier.
+    template <typename Record> [[nodiscard]] Status runDeviceWork(Record&& record);
+    [[nodiscard]] Status beginDeviceWork(DeviceWork& work);
+    [[nodiscard]] Status submitDeviceWork(DeviceWork& work);
+    void releaseWorkMemory(DeviceWork& work, u64 submittedValue);
+    // Submits what the batch of this thread holds and keeps it open. Called before the thread
+    // submits anything else.
+    [[nodiscard]] Status flushOpenBatch();
+    // Memory for `sizeBytes` bytes to copy from, kept until the list completed.
+    [[nodiscard]] Result<StagingSlice> reserveStaging(DeviceWork& work, u64 sizeBytes);
+    [[nodiscard]] Result<u64> reserveScratch(DeviceWork& work, u64 sizeBytes);
+    [[nodiscard]] Result<u64> beginBuild(DeviceWork& work, u64 scratchBytes);
+    [[nodiscard]] Result<std::shared_ptr<WorkMemory>> createWorkMemory(u64 sizeBytes, bool scratch);
+    // True when `destroy` was taken over: the open batch of this thread may use the object.
+    [[nodiscard]] bool deferToOpenBatch(std::function<void()> destroy);
+    // Uploads or builds submitted by the device that did not complete yet.
+    [[nodiscard]] bool deviceWorkInFlight() const noexcept;
+    [[nodiscard]] Status waitDeviceWork();
+    [[nodiscard]] bool isHostVisible(BufferHandle handle) const;
+    [[nodiscard]] bool readsHostMemory(const BlasDesc& desc) const;
+    [[nodiscard]] Result<u64> submitList(std::unique_ptr<CommandList> cmd,
+                                         const SubmitInfo& submitInfo);
 
     // Async staging ring helpers (stagingMutex_ held)
     [[nodiscard]] bool tryAllocateStagingLocked(u64 alignedSize, u64& outOffset);
@@ -473,17 +530,14 @@ private:
     // Protects the ring state and deferredDestroyBuffers_; never held across GPU waits.
     mutable std::mutex stagingMutex_;
 
-    // Persistent host-visible staging buffer for synchronous uploads (grown on demand).
-    std::mutex uploadStagingMutex_;
-    BufferHandle uploadStagingBuffer_{};
-    VmaAllocation uploadStagingAllocation_ = VK_NULL_HANDLE;
-    u8* uploadStagingMapped_ = nullptr;
-    u64 uploadStagingCapacity_ = 0ull;
-
-    // Persistent device-local scratch buffer shared by synchronous AS builds/refits (grown on demand).
-    std::mutex asBuildMutex_;
-    BufferHandle asScratchBuffer_{};
-    u64 asScratchCapacity_ = 0ull;
+    // Work of the device. workMutex_ protects the memory lists; it is never held across GPU waits.
+    std::mutex workMutex_;
+    std::vector<std::shared_ptr<WorkMemory>> uploadMemory_;
+    std::shared_ptr<WorkMemory> scratchMemory_;
+    mutable std::mutex batchesMutex_;
+    std::unordered_map<std::thread::id, std::unique_ptr<DeviceWork>> openBatches_;
+    std::atomic<u32> openBatchCount_{0u};
+    std::atomic<u64> lastDeviceWork_{0ull}; // Graphics timeline value of the last one submitted
     u64 asScratchAlignment_ = 256ull;
 
     // GPU-safe retirement

@@ -314,6 +314,7 @@ Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshI
     const usize vCount = geo.positions.size();
     const usize triCount = geo.indices.size() / 3u;
 
+    rhi::UploadBatch batch(device_); // the geometry and the build in one submission
     auto makeRtBuf = [&](const void* data, u64 bytes, rhi::BufferUsage extraUsage,
                          std::string name) -> Result<rhi::BufferHandle> {
         rhi::BufferDesc bd{};
@@ -492,7 +493,7 @@ Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshI
                 clasDesc.debugName = "Cyveyl.CLAS." + std::to_string(meshIndex);
 
                 auto clasRes = device_.createClasBlas(clasDesc);
-                // Build input only: the (synchronous) CLAS build already consumed it.
+                // Build input only.
                 device_.retireBuffer(bIdx8.value());
                 if (clasRes) {
                     entry.blas = clasRes.value();
@@ -600,6 +601,11 @@ Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshI
         entry.gpuData.clusterCount = 0u;
     }
 
+    if (Status st = batch.submit(); !st.isOk()) {
+        cleanup();
+        return st;
+    }
+
     entry.builtFromResidentCut = !cut.isLod0;
     if (meshIndex >= blasEntries_.size()) {
         blasEntries_.resize(meshIndex + 1u);
@@ -617,6 +623,7 @@ Status RtScene::syncFromScene(const GpuScene& scene, const Camera& camera) {
                              "GPU does not support VK_KHR_ray_query");
     }
     activeSlot_ = scene.activeFrameSlot() % kSlots;
+    rhi::UploadBatch batch(device_); // every BLAS built here, then the TLAS that holds them
 
     // 1. Per-mesh invalidation: only meshes whose source geometry changed (streamed swap, new
     //    upload, other scene) get a new BLAS; refit results of untouched meshes are kept.
@@ -795,7 +802,7 @@ Status RtScene::syncFromScene(const GpuScene& scene, const Camera& camera) {
         tlasDirty_ = false;
     }
     lastInstanceCount_ = static_cast<u32>(lastTlasInstances_.size());
-    return Status::ok();
+    return batch.submit();
 }
 
 bool RtScene::canRefitMesh(u32 meshIndex) const noexcept {

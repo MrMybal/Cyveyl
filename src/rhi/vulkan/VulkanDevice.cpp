@@ -12,6 +12,7 @@ CYVEYL_TRACE_VALUE_DEFINE(kTraceUploadBytes, "Cyveyl.RHI.uploadBytes", "bytes", 
 #include "rhi/vulkan/VulkanSwapchain.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -167,7 +168,14 @@ thread_local void* tlsDeviceLostPendingDevice = nullptr;
 thread_local std::string tlsDeviceLostPendingContext;
 
 constexpr u64 kBreadcrumbSlotStrideBytes = 16ull;
+// Staging memory of the uploads: kept for the next ones up to this size...
 constexpr u64 kMaxPersistentUploadStagingBytes = 64ull * 1024ull * 1024ull;
+// ...allocated by at least this much at a time...
+constexpr u64 kMinUploadStagingBytes = 1024ull * 1024ull;
+// ...and never more than this waiting for the GPU: an upload then waits for the oldest one.
+constexpr u64 kMaxUploadBytesInFlight = 256ull * 1024ull * 1024ull;
+// An open batch submits what it holds once it copied this much.
+constexpr u64 kUploadBatchFlushBytes = 64ull * 1024ull * 1024ull;
 
 } // namespace
 
@@ -1288,6 +1296,21 @@ void VulkanDevice::shutdown() {
     if (device_ != VK_NULL_HANDLE) {
         (void)waitIdleAllQueues("vkDeviceWaitIdle(shutdown)");
     }
+    // Idle (or lost): from here on destroy*() frees at once. A batch left open is dropped.
+    lastDeviceWork_.store(0ull, std::memory_order_release);
+    openBatchCount_.store(0u, std::memory_order_release);
+    {
+        std::unordered_map<std::thread::id, std::unique_ptr<DeviceWork>> dropped;
+        {
+            std::lock_guard<std::mutex> lock(batchesMutex_);
+            dropped.swap(openBatches_);
+        }
+        for (const auto& [thread, work] : dropped) {
+            for (const auto& fn : work->onSubmitted) {
+                fn();
+            }
+        }
+    }
 
     // Save pipeline cache to disk if configured and device is healthy
     if (pipelineCache_ != VK_NULL_HANDLE && !pipelineCachePath_.empty() &&
@@ -1336,22 +1359,15 @@ void VulkanDevice::shutdown() {
     breadcrumbAllocation_ = VK_NULL_HANDLE;
     breadcrumbMapped_ = nullptr;
     {
-        std::lock_guard<std::mutex> lock(uploadStagingMutex_);
-        if (uploadStagingBuffer_.valid()) {
-            destroyBuffer(uploadStagingBuffer_);
+        std::lock_guard<std::mutex> lock(workMutex_);
+        for (const auto& m : uploadMemory_) {
+            destroyBuffer(m->buffer);
         }
-        uploadStagingBuffer_ = {};
-        uploadStagingAllocation_ = VK_NULL_HANDLE;
-        uploadStagingMapped_ = nullptr;
-        uploadStagingCapacity_ = 0ull;
-    }
-    {
-        std::lock_guard<std::mutex> lock(asBuildMutex_);
-        if (asScratchBuffer_.valid()) {
-            destroyBuffer(asScratchBuffer_);
+        uploadMemory_.clear();
+        if (scratchMemory_ != nullptr) {
+            destroyBuffer(scratchMemory_->buffer);
         }
-        asScratchBuffer_ = {};
-        asScratchCapacity_ = 0ull;
+        scratchMemory_.reset();
     }
 
     // Destroy all remaining tracked resources cleanly
@@ -1506,6 +1522,7 @@ void VulkanDevice::withQueueLock(QueueType queue, const std::function<void(VkQue
     if (q.submitMutex == nullptr || q.queue == VK_NULL_HANDLE) {
         return;
     }
+    (void)flushOpenBatch(); // before what the host submits
     std::lock_guard<std::mutex> lock(*q.submitMutex);
     fn(q.queue);
 }
@@ -1600,6 +1617,14 @@ Result<BufferHandle> VulkanDevice::createBuffer(const BufferDesc& desc) {
 }
 
 void VulkanDevice::destroyBuffer(BufferHandle handle) {
+    // The caller is done with the buffer; an upload or a build of the device may not be.
+    if (deferToOpenBatch([this, handle]() { retireBuffer(handle); })) {
+        return;
+    }
+    if (deviceWorkInFlight()) {
+        retireBuffer(handle);
+        return;
+    }
     VulkanBuffer removed{};
     {
         ResourceWriteLock lock(resourceMutex_);
@@ -1709,6 +1734,20 @@ Status VulkanDevice::readBuffer(BufferHandle handle, void* data, u64 sizeBytes, 
     return Status::ok();
 }
 
+// Everything recorded or submitted before on the queue, then everything after: the lists of the
+// device only hold copies and builds, so nothing narrower would run earlier.
+static void deviceWorkBarrier(CommandList& cmd) {
+    VkMemoryBarrier2 all{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    all.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    all.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    all.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    all.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.memoryBarrierCount = 1u;
+    dep.pMemoryBarriers = &all;
+    vkCmdPipelineBarrier2(static_cast<VulkanCommandList&>(cmd).vkCommandBuffer(), &dep);
+}
+
 Status VulkanDevice::uploadBuffer(BufferHandle handle, const void* data, u64 sizeBytes,
                                   u64 dstOffset) {
     CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.uploadBuffer");
@@ -1742,112 +1781,345 @@ Status VulkanDevice::uploadBuffer(BufferHandle handle, const void* data, u64 siz
         return Status::ok();
     }
 
-    // Staging path for GPU-only buffers: persistent staging buffer (grown on demand), or a
-    // dedicated temporary one for very large uploads.
+    // GPU-only buffer: a copy on the Graphics queue, from staging memory filled now.
     DeviceLostNotifyScope lostScope(*this);
-    std::unique_lock<std::mutex> stagingLock(uploadStagingMutex_, std::defer_lock);
-    BufferHandle staging{};
-    VmaAllocation stagingAlloc = VK_NULL_HANDLE;
-    u8* stagingPtr = nullptr;
-    bool temporary = false;
-    if (sizeBytes <= kMaxPersistentUploadStagingBytes) {
-        stagingLock.lock();
-        Status ensureSt = ensureUploadStagingLocked(sizeBytes);
-        if (!ensureSt.isOk()) {
-            return ensureSt;
+    return runDeviceWork([&](DeviceWork& work) -> Status {
+        auto slice = reserveStaging(work, sizeBytes);
+        if (!slice) {
+            return slice.status();
         }
-        staging = uploadStagingBuffer_;
-        stagingAlloc = uploadStagingAllocation_;
-        stagingPtr = uploadStagingMapped_;
-    } else {
-        BufferDesc stagingDesc{};
-        stagingDesc.size = sizeBytes;
-        stagingDesc.usage = BufferUsage::TransferSrc;
-        stagingDesc.memory = MemoryUsage::CpuToGpu;
-        stagingDesc.registerBindless = false;
-        stagingDesc.debugName = "Cyveyl.UploadStaging";
-        auto stagingRes = createBuffer(stagingDesc);
-        if (!stagingRes) {
-            return stagingRes.status();
+        const StagingSlice& s = slice.value();
+        std::memcpy(s.data, data, static_cast<usize>(sizeBytes));
+        const VkResult flushRes =
+            vmaFlushAllocation(allocator_, s.allocation, s.offset, sizeBytes);
+        if (flushRes != VK_SUCCESS) {
+            return vkErrorStatus(StatusCode::InternalError, flushRes, "vmaFlushAllocation(Staging)");
         }
-        staging = stagingRes.value();
-        temporary = true;
-        if (const VulkanBuffer* sb = getBuffer(staging)) {
-            stagingAlloc = sb->allocation;
-            stagingPtr = static_cast<u8*>(sb->info.mappedData);
+        if (Status st = beginDeviceWork(work); !st.isOk()) {
+            return st;
         }
-    }
-    // Set when the copy was submitted and its wait failed: it may still read the staging buffer,
-    // which is then retired (destroyed once the queues caught up) instead of destroyed under it.
-    bool copyMayBeRunning = false;
-    ScopeExit releaseTemp([&]() {
-        if (!temporary) {
-            return;
+        // Two uploads to the same buffer land in the order of the calls.
+        const u64 key = (static_cast<u64>(handle.generation) << 32u) | handle.index;
+        if (!work.writtenBuffers.insert(key).second) {
+            deviceWorkBarrier(*work.cmd);
+            work.writtenBuffers.clear();
+            work.writtenBuffers.insert(key);
         }
-        if (copyMayBeRunning) {
-            retireBuffer(staging);
-        } else {
-            destroyBuffer(staging);
-        }
+        work.cmd->copyBuffer(s.buffer, handle, sizeBytes, s.offset, dstOffset);
+        return Status::ok();
     });
-    if (stagingPtr == nullptr) {
-        return Status::error(StatusCode::InternalError, "Upload staging buffer is not host-mapped");
-    }
+}
 
-    std::memcpy(stagingPtr, data, static_cast<usize>(sizeBytes));
-    const VkResult flushRes = vmaFlushAllocation(allocator_, stagingAlloc, 0ull, sizeBytes);
-    if (flushRes != VK_SUCCESS) {
-        return vkErrorStatus(StatusCode::InternalError, flushRes, "vmaFlushAllocation(Staging)");
+VulkanDevice::DeviceWork* VulkanDevice::openBatch() const {
+    if (openBatchCount_.load(std::memory_order_acquire) == 0u) {
+        return nullptr;
     }
+    std::lock_guard<std::mutex> lock(batchesMutex_);
+    const auto it = openBatches_.find(std::this_thread::get_id());
+    return it != openBatches_.end() ? it->second.get() : nullptr;
+}
 
-    auto cmdRes = beginCommandList(QueueType::Graphics);
-    if (!cmdRes) {
-        return cmdRes.status();
+void VulkanDevice::beginUploadBatch() {
+    std::lock_guard<std::mutex> lock(batchesMutex_);
+    std::unique_ptr<DeviceWork>& work = openBatches_[std::this_thread::get_id()];
+    if (work == nullptr) {
+        work = std::make_unique<DeviceWork>();
+        openBatchCount_.fetch_add(1u, std::memory_order_acq_rel);
     }
-    cmdRes.value()->copyBuffer(staging, handle, sizeBytes, 0ull, dstOffset);
-    Status st = submitAndWait(cmdRes.takeValue());
-    copyMayBeRunning = !st.isOk();
+    ++work->depth;
+}
+
+Status VulkanDevice::endUploadBatch() {
+    std::unique_ptr<DeviceWork> work;
+    {
+        std::lock_guard<std::mutex> lock(batchesMutex_);
+        const auto it = openBatches_.find(std::this_thread::get_id());
+        if (it == openBatches_.end() || --it->second->depth > 0u) {
+            return Status::ok();
+        }
+        work = std::move(it->second);
+        openBatches_.erase(it);
+        openBatchCount_.fetch_sub(1u, std::memory_order_acq_rel);
+    }
+    return submitDeviceWork(*work);
+}
+
+Status VulkanDevice::flushOpenBatch() {
+    DeviceWork* work = openBatch();
+    return work != nullptr ? submitDeviceWork(*work) : Status::ok();
+}
+
+bool VulkanDevice::deferToOpenBatch(std::function<void()> destroy) {
+    DeviceWork* work = openBatch();
+    if (work == nullptr || work->cmd == nullptr) {
+        return false;
+    }
+    work->onSubmitted.push_back(std::move(destroy));
+    return true;
+}
+
+bool VulkanDevice::deviceWorkInFlight() const noexcept {
+    const u64 value = lastDeviceWork_.load(std::memory_order_acquire);
+    return value != 0ull && !isTimelineComplete(QueueType::Graphics, value);
+}
+
+template <typename Record> Status VulkanDevice::runDeviceWork(Record&& record) {
+    if (DeviceWork* batch = openBatch()) {
+        Status st = record(*batch);
+        if (st.isOk() && batch->stagingBytes >= kUploadBatchFlushBytes) {
+            st = submitDeviceWork(*batch);
+        }
+        return st;
+    }
+    DeviceWork own;
+    const Status st = record(own);
+    if (!st.isOk()) {
+        own.cmd.reset(); // recycled, never submitted
+        (void)submitDeviceWork(own);
+        return st;
+    }
+    return submitDeviceWork(own);
+}
+
+Status VulkanDevice::beginDeviceWork(DeviceWork& work) {
+    if (work.cmd != nullptr) {
+        return Status::ok();
+    }
+    auto cmd = beginCommandList(QueueType::Graphics);
+    if (!cmd) {
+        return cmd.status();
+    }
+    work.cmd = cmd.takeValue();
+    deviceWorkBarrier(*work.cmd);
+    return Status::ok();
+}
+
+// Also ends a list that was not begun, or that is given up (`cmd` reset): its memory is released.
+Status VulkanDevice::submitDeviceWork(DeviceWork& work) {
+    Status st = Status::ok();
+    u64 value = 0ull;
+    if (work.cmd != nullptr) {
+        deviceWorkBarrier(*work.cmd);
+        // The async compute work submitted so far may still trace a structure this list refits.
+        SubmitInfo info{};
+        const TimelineWait compute{QueueType::AsyncCompute,
+                                   queueTimelineValue(QueueType::AsyncCompute),
+                                   PipelineStage::AllCommands};
+        if (!isTimelineComplete(compute.queue, compute.value)) {
+            info.waits = {compute};
+        }
+        auto submitted = submitList(std::move(work.cmd), info);
+        work.cmd = nullptr;
+        if (submitted) {
+            value = submitted.value();
+            u64 last = lastDeviceWork_.load(std::memory_order_acquire);
+            while (last < value &&
+                   !lastDeviceWork_.compare_exchange_weak(last, value, std::memory_order_acq_rel)) {
+            }
+        } else {
+            st = submitted.status();
+        }
+    }
+    releaseWorkMemory(work, value);
+    // After the submission: what these retire is freed once it completed.
+    std::vector<std::function<void()>> onSubmitted;
+    onSubmitted.swap(work.onSubmitted);
+    for (const auto& fn : onSubmitted) {
+        fn();
+    }
     return st;
 }
 
-Status VulkanDevice::ensureUploadStagingLocked(u64 sizeBytes) {
-    if (uploadStagingBuffer_.valid() && uploadStagingCapacity_ >= sizeBytes) {
-        return Status::ok();
+void VulkanDevice::releaseWorkMemory(DeviceWork& work, u64 submittedValue) {
+    std::vector<BufferHandle> unused;
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        for (const auto& m : work.memory) {
+            m->lastValue = std::max(m->lastValue, submittedValue);
+            if (--m->recording == 0u && !m->kept) {
+                unused.push_back(m->buffer);
+            }
+        }
     }
-    // The previous staging buffer is idle: every synchronous upload waits for its submission
-    // while holding uploadStagingMutex_.
-    if (uploadStagingBuffer_.valid()) {
-        destroyBuffer(uploadStagingBuffer_);
-        uploadStagingBuffer_ = {};
-        uploadStagingAllocation_ = VK_NULL_HANDLE;
-        uploadStagingMapped_ = nullptr;
-        uploadStagingCapacity_ = 0ull;
+    work.memory.clear();
+    work.writtenBuffers.clear();
+    work.stagingBytes = 0ull;
+    for (const BufferHandle b : unused) {
+        retireBuffer(b);
     }
-    u64 capacity = 256ull * 1024ull;
-    while (capacity < sizeBytes) {
-        capacity *= 2ull;
-    }
+}
+
+Result<std::shared_ptr<VulkanDevice::WorkMemory>> VulkanDevice::createWorkMemory(u64 sizeBytes,
+                                                                                bool scratch) {
     BufferDesc desc{};
-    desc.size = capacity;
-    desc.usage = BufferUsage::TransferSrc;
-    desc.memory = MemoryUsage::CpuToGpu;
+    desc.size = sizeBytes;
+    desc.usage = scratch ? BufferUsage::Storage | BufferUsage::ShaderDeviceAddress
+                         : BufferUsage::TransferSrc;
+    desc.memory = scratch ? MemoryUsage::GpuOnly : MemoryUsage::CpuToGpu;
     desc.registerBindless = false;
-    desc.debugName = "Cyveyl.PersistentUploadStaging";
+    desc.debugName = scratch ? "Cyveyl.AsScratch" : "Cyveyl.UploadStaging";
     auto res = createBuffer(desc);
     if (!res) {
         return res.status();
     }
-    const VulkanBuffer* b = getBuffer(res.value());
-    if (b == nullptr || b->info.mappedData == nullptr) {
-        destroyBuffer(res.value());
-        return Status::error(StatusCode::AllocationFailed,
-                             "Persistent upload staging buffer is not host-mapped");
+    auto memory = std::make_shared<WorkMemory>();
+    memory->buffer = res.value();
+    memory->capacity = sizeBytes;
+    if (const VulkanBuffer* b = getBuffer(res.value())) {
+        memory->allocation = b->allocation;
+        memory->mapped = static_cast<u8*>(b->info.mappedData);
     }
-    uploadStagingBuffer_ = res.value();
-    uploadStagingAllocation_ = b->allocation;
-    uploadStagingMapped_ = static_cast<u8*>(b->info.mappedData);
-    uploadStagingCapacity_ = capacity;
-    return Status::ok();
+    if (!scratch && memory->mapped == nullptr) {
+        destroyBuffer(res.value());
+        return Result<std::shared_ptr<WorkMemory>>::error(
+            StatusCode::AllocationFailed, "Upload staging buffer is not host-mapped");
+    }
+    return memory;
+}
+
+Result<VulkanDevice::StagingSlice> VulkanDevice::reserveStaging(DeviceWork& work, u64 sizeBytes) {
+    const u64 bytes = alignUp(sizeBytes, 16ull); // texel blocks and copies of 4 bytes
+    while (true) {
+        std::vector<BufferHandle> unused;
+        std::shared_ptr<WorkMemory> chosen;
+        u64 oldest = 0ull; // to wait for when too much is in flight
+        Status st = Status::ok();
+        {
+            std::lock_guard<std::mutex> lock(workMutex_);
+            const u64 completed = completedTimelineValue(QueueType::Graphics);
+            u64 kept = 0ull;
+            u64 inFlight = 0ull;
+            for (const auto& m : uploadMemory_) {
+                if (m->recording == 0u && m->lastValue <= completed) {
+                    m->used = 0ull;
+                }
+                kept += m->kept ? m->capacity : 0ull;
+                if (m->used != 0ull && m->recording == 0u) {
+                    inFlight += m->used;
+                    oldest = oldest == 0ull ? m->lastValue : std::min(oldest, m->lastValue);
+                }
+            }
+            // Memory beyond what is worth keeping goes away once idle; the large buffers of a single
+            // upload are not kept at all (releaseWorkMemory).
+            std::erase_if(uploadMemory_, [&](const std::shared_ptr<WorkMemory>& m) {
+                const bool gone = m->used == 0ull && m->recording == 0u &&
+                                  (!m->kept || kept > kMaxPersistentUploadStagingBytes);
+                if (gone && m->kept) {
+                    kept -= m->capacity;
+                    unused.push_back(m->buffer);
+                }
+                return gone;
+            });
+            for (const auto& m : uploadMemory_) {
+                if (m->kept && m->capacity - m->used >= bytes) {
+                    chosen = m;
+                    break;
+                }
+            }
+            if (inFlight != 0ull && inFlight + bytes > kMaxUploadBytesInFlight) {
+                chosen.reset();
+            } else if (chosen == nullptr) {
+                const bool keep = bytes <= kMaxPersistentUploadStagingBytes;
+                auto created = createWorkMemory(
+                    keep ? std::max(kMinUploadStagingBytes, std::bit_ceil(bytes)) : bytes, false);
+                if (created) {
+                    chosen = created.takeValue();
+                    chosen->kept = keep;
+                    uploadMemory_.push_back(chosen);
+                } else {
+                    st = created.status();
+                }
+            }
+            if (chosen != nullptr) {
+                if (std::find(work.memory.begin(), work.memory.end(), chosen) == work.memory.end()) {
+                    work.memory.push_back(chosen);
+                    ++chosen->recording;
+                }
+                StagingSlice slice{};
+                slice.buffer = chosen->buffer;
+                slice.offset = chosen->used;
+                slice.data = chosen->mapped + chosen->used;
+                slice.allocation = chosen->allocation;
+                chosen->used += bytes;
+                work.stagingBytes += bytes;
+                for (const BufferHandle b : unused) {
+                    work.onSubmitted.push_back([this, b]() { retireBuffer(b); });
+                }
+                return slice;
+            }
+        }
+        for (const BufferHandle b : unused) {
+            retireBuffer(b);
+        }
+        if (!st.isOk()) {
+            return st;
+        }
+        // Too much waits for the GPU: until the oldest copy is done.
+        if (Status waited = waitTimeline(QueueType::Graphics, oldest); !waited.isOk()) {
+            return waited;
+        }
+    }
+}
+
+// The list to record a build in, after what the batch holds already (uploads of its inputs, builds
+// with the same scratch). Returns the address of the scratch.
+Result<u64> VulkanDevice::beginBuild(DeviceWork& work, u64 scratchBytes) {
+    auto scratch = reserveScratch(work, scratchBytes);
+    if (!scratch) {
+        return scratch.status();
+    }
+    const bool begun = work.cmd != nullptr;
+    if (Status st = beginDeviceWork(work); !st.isOk()) {
+        return st;
+    }
+    if (begun) {
+        deviceWorkBarrier(*work.cmd);
+        work.writtenBuffers.clear();
+    }
+    return scratch;
+}
+
+bool VulkanDevice::readsHostMemory(const BlasDesc& desc) const {
+    return std::any_of(desc.geometries.begin(), desc.geometries.end(),
+                       [this](const BlasGeometryInput& g) {
+                           return isHostVisible(g.vertexBuffer) || isHostVisible(g.indexBuffer);
+                       });
+}
+
+Result<u64> VulkanDevice::reserveScratch(DeviceWork& work, u64 sizeBytes) {
+    const u64 needed = std::max<u64>(256ull, sizeBytes) + asScratchAlignment_;
+    BufferHandle replaced{};
+    std::shared_ptr<WorkMemory> scratch;
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        if (scratchMemory_ == nullptr || scratchMemory_->capacity < needed) {
+            auto created = createWorkMemory(
+                alignUp(std::max<u64>(needed, 1024ull * 1024ull), 64ull * 1024ull), true);
+            if (!created) {
+                return created.status();
+            }
+            if (scratchMemory_ != nullptr) {
+                scratchMemory_->kept = false;
+                if (scratchMemory_->recording == 0u) {
+                    replaced = scratchMemory_->buffer;
+                }
+            }
+            scratchMemory_ = created.takeValue();
+        }
+        scratch = scratchMemory_;
+        if (std::find(work.memory.begin(), work.memory.end(), scratch) == work.memory.end()) {
+            work.memory.push_back(scratch);
+            ++scratch->recording;
+        }
+    }
+    if (replaced.valid()) {
+        retireBuffer(replaced);
+    }
+    const u64 addr = getBufferDeviceAddress(scratch->buffer);
+    if (addr == 0ull) {
+        return Result<u64>::error(StatusCode::InternalError, "AS scratch has no device address");
+    }
+    return alignUp(addr, asScratchAlignment_);
 }
 
 Result<TextureHandle> VulkanDevice::finalizeTextureCreation(VkImage image,
@@ -2196,6 +2468,13 @@ TextureHandle VulkanDevice::registerExternalTexture(VkImage image, VkImageView v
 }
 
 void VulkanDevice::destroyTexture(TextureHandle handle) {
+    if (deferToOpenBatch([this, handle]() { retireTexture(handle); })) {
+        return;
+    }
+    if (deviceWorkInFlight()) {
+        retireTexture(handle);
+        return;
+    }
     VulkanTexture removed{};
     {
         ResourceWriteLock lock(resourceMutex_);
@@ -2297,121 +2576,76 @@ Status VulkanDevice::uploadTextureMips(TextureHandle handle, std::span<const Tex
     }
     totalBytes = alignUp(totalBytes, 16ull);
 
-    // Staging: persistent upload buffer (or a temporary one for very large uploads)
     DeviceLostNotifyScope lostScope(*this);
-    std::unique_lock<std::mutex> stagingLock(uploadStagingMutex_, std::defer_lock);
-    BufferHandle staging{};
-    VmaAllocation stagingAlloc = VK_NULL_HANDLE;
-    u8* dstPtr = nullptr;
-    bool temporary = false;
-    if (totalBytes <= kMaxPersistentUploadStagingBytes) {
-        stagingLock.lock();
-        Status ensureSt = ensureUploadStagingLocked(totalBytes);
-        if (!ensureSt.isOk()) {
-            return ensureSt;
+    return runDeviceWork([&](DeviceWork& work) -> Status {
+        auto slice = reserveStaging(work, totalBytes);
+        if (!slice) {
+            return slice.status();
         }
-        staging = uploadStagingBuffer_;
-        stagingAlloc = uploadStagingAllocation_;
-        dstPtr = uploadStagingMapped_;
-    } else {
-        BufferDesc stgDesc{};
-        stgDesc.size = totalBytes;
-        stgDesc.usage = BufferUsage::TransferSrc;
-        stgDesc.memory = MemoryUsage::CpuToGpu;
-        stgDesc.registerBindless = false;
-        stgDesc.debugName = "Cyveyl.TextureUploadStaging";
-        auto stgRes = createBuffer(stgDesc);
-        if (!stgRes) {
-            return stgRes.status();
+        const StagingSlice& s = slice.value();
+        for (usize i = 0; i < mips.size(); ++i) {
+            std::memcpy(s.data + offsets[i], mips[i].data.data(), mips[i].data.size());
         }
-        staging = stgRes.value();
-        temporary = true;
-        if (const VulkanBuffer* sb = getBuffer(staging)) {
-            stagingAlloc = sb->allocation;
-            dstPtr = static_cast<u8*>(sb->info.mappedData);
+        const VkResult flushRes = vmaFlushAllocation(allocator_, s.allocation, s.offset, totalBytes);
+        if (flushRes != VK_SUCCESS) {
+            return vkErrorStatus(StatusCode::InternalError, flushRes,
+                                 "vmaFlushAllocation(TextureStaging)");
         }
-    }
-    // Set when the copies were submitted and their wait failed: see uploadBuffer().
-    bool copyMayBeRunning = false;
-    ScopeExit releaseTemp([&]() {
-        if (!temporary) {
-            return;
+        if (Status st = beginDeviceWork(work); !st.isOk()) {
+            return st;
         }
-        if (copyMayBeRunning) {
-            retireBuffer(staging);
-        } else {
-            destroyBuffer(staging);
+        CommandList* const cmd = work.cmd.get();
+
+        // Transition entire image Undefined -> TransferDst, after every use of its previous content
+        BarrierBatch toTransfer{};
+        TextureBarrierDesc tb0{};
+        tb0.texture = handle;
+        tb0.srcStage = PipelineStage::AllCommands;
+        tb0.srcAccess = AccessFlags::MemoryWrite;
+        tb0.dstStage = PipelineStage::Transfer;
+        tb0.dstAccess = AccessFlags::TransferWrite;
+        tb0.oldLayout = TextureLayout::Undefined;
+        tb0.newLayout = TextureLayout::TransferDst;
+        tb0.baseMipLevel = 0u;
+        tb0.mipLevelCount = info.mipLevels;
+        tb0.baseArrayLayer = 0u;
+        tb0.arrayLayerCount = info.arrayLayers;
+        toTransfer.textureBarriers.push_back(tb0);
+        cmd->pipelineBarrier(toTransfer);
+
+        for (usize i = 0; i < mips.size(); ++i) {
+            const u32 mip = mips[i].mipLevel;
+            const u32 mw = std::max(1u, info.extent.width >> mip);
+            const u32 mh = std::max(1u, info.extent.height >> mip);
+            const u32 md = std::max(1u, info.extent.depth >> mip);
+            BufferTextureCopyRegion reg{};
+            reg.bufferOffset = s.offset + offsets[i];
+            reg.mipLevel = mip;
+            reg.baseArrayLayer = mips[i].arrayLayer;
+            reg.layerCount = 1u;
+            reg.textureExtent = {mw, mh, md};
+            cmd->copyBufferToTexture(s.buffer, handle, TextureLayout::TransferDst, reg);
         }
+
+        // Transition entire image TransferDst -> finalLayout (default ShaderReadOnly)
+        BarrierBatch toFinal{};
+        TextureBarrierDesc tb1{};
+        tb1.texture = handle;
+        tb1.srcStage = PipelineStage::Transfer;
+        tb1.srcAccess = AccessFlags::TransferWrite;
+        tb1.dstStage = PipelineStage::AllCommands;
+        tb1.dstAccess = AccessFlags::ShaderRead;
+        tb1.oldLayout = TextureLayout::TransferDst;
+        tb1.newLayout = finalLayout;
+        tb1.baseMipLevel = 0u;
+        tb1.mipLevelCount = info.mipLevels;
+        tb1.baseArrayLayer = 0u;
+        tb1.arrayLayerCount = info.arrayLayers;
+        toFinal.textureBarriers.push_back(tb1);
+        cmd->pipelineBarrier(toFinal);
+
+        return Status::ok();
     });
-    if (dstPtr == nullptr) {
-        return Status::error(StatusCode::InternalError, "Staging buffer not host-mapped");
-    }
-    for (usize i = 0; i < mips.size(); ++i) {
-        std::memcpy(dstPtr + offsets[i], mips[i].data.data(), mips[i].data.size());
-    }
-    const VkResult flushRes = vmaFlushAllocation(allocator_, stagingAlloc, 0ull, totalBytes);
-    if (flushRes != VK_SUCCESS) {
-        return vkErrorStatus(StatusCode::InternalError, flushRes,
-                             "vmaFlushAllocation(TextureStaging)");
-    }
-
-    auto cmdRes = beginCommandList(QueueType::Graphics);
-    if (!cmdRes) {
-        return cmdRes.status();
-    }
-    auto cmd = cmdRes.takeValue();
-
-    // Transition entire image Undefined -> TransferDst
-    BarrierBatch toTransfer{};
-    TextureBarrierDesc tb0{};
-    tb0.texture = handle;
-    tb0.srcStage = PipelineStage::TopOfPipe;
-    tb0.srcAccess = AccessFlags::None;
-    tb0.dstStage = PipelineStage::Transfer;
-    tb0.dstAccess = AccessFlags::TransferWrite;
-    tb0.oldLayout = TextureLayout::Undefined;
-    tb0.newLayout = TextureLayout::TransferDst;
-    tb0.baseMipLevel = 0u;
-    tb0.mipLevelCount = info.mipLevels;
-    tb0.baseArrayLayer = 0u;
-    tb0.arrayLayerCount = info.arrayLayers;
-    toTransfer.textureBarriers.push_back(tb0);
-    cmd->pipelineBarrier(toTransfer);
-
-    for (usize i = 0; i < mips.size(); ++i) {
-        const u32 mip = mips[i].mipLevel;
-        const u32 mw = std::max(1u, info.extent.width >> mip);
-        const u32 mh = std::max(1u, info.extent.height >> mip);
-        const u32 md = std::max(1u, info.extent.depth >> mip);
-        BufferTextureCopyRegion reg{};
-        reg.bufferOffset = offsets[i];
-        reg.mipLevel = mip;
-        reg.baseArrayLayer = mips[i].arrayLayer;
-        reg.layerCount = 1u;
-        reg.textureExtent = {mw, mh, md};
-        cmd->copyBufferToTexture(staging, handle, TextureLayout::TransferDst, reg);
-    }
-
-    // Transition entire image TransferDst -> finalLayout (default ShaderReadOnly)
-    BarrierBatch toFinal{};
-    TextureBarrierDesc tb1{};
-    tb1.texture = handle;
-    tb1.srcStage = PipelineStage::Transfer;
-    tb1.srcAccess = AccessFlags::TransferWrite;
-    tb1.dstStage = PipelineStage::AllCommands;
-    tb1.dstAccess = AccessFlags::ShaderRead;
-    tb1.oldLayout = TextureLayout::TransferDst;
-    tb1.newLayout = finalLayout;
-    tb1.baseMipLevel = 0u;
-    tb1.mipLevelCount = info.mipLevels;
-    tb1.baseArrayLayer = 0u;
-    tb1.arrayLayerCount = info.arrayLayers;
-    toFinal.textureBarriers.push_back(tb1);
-    cmd->pipelineBarrier(toFinal);
-
-    Status st = submitAndWait(std::move(cmd));
-    copyMayBeRunning = !st.isOk();
-    return st;
 }
 
 Result<SamplerHandle> VulkanDevice::createSampler(const SamplerDesc& desc) {
@@ -3125,36 +3359,16 @@ Result<std::vector<u64>> VulkanDevice::resolveTimestampQueries(QueryPoolHandle h
     return timestamps;
 }
 
-Result<u64> VulkanDevice::ensureAsScratchLocked(u64 sizeBytes) {
-    const u64 needed = std::max<u64>(256ull, sizeBytes) + asScratchAlignment_;
-    if (!asScratchBuffer_.valid() || asScratchCapacity_ < needed) {
-        // Builds using the scratch buffer are synchronous and serialized by asBuildMutex_, so the
-        // previous buffer is idle here.
-        if (asScratchBuffer_.valid()) {
-            destroyBuffer(asScratchBuffer_);
-            asScratchBuffer_ = {};
-            asScratchCapacity_ = 0ull;
-        }
-        const u64 capacity = alignUp(std::max<u64>(needed, 1024ull * 1024ull), 64ull * 1024ull);
-        BufferDesc desc{};
-        desc.size = capacity;
-        desc.usage = BufferUsage::Storage | BufferUsage::ShaderDeviceAddress;
-        desc.memory = MemoryUsage::GpuOnly;
-        desc.registerBindless = false;
-        desc.debugName = "Cyveyl.PersistentAsScratch";
-        auto res = createBuffer(desc);
-        if (!res) {
-            return res.status();
-        }
-        asScratchBuffer_ = res.value();
-        asScratchCapacity_ = capacity;
+bool VulkanDevice::isHostVisible(BufferHandle handle) const {
+    const VulkanBuffer* b = getBuffer(handle);
+    return b != nullptr && b->info.mappedData != nullptr;
+}
+
+Status VulkanDevice::waitDeviceWork() {
+    if (Status st = flushOpenBatch(); !st.isOk()) {
+        return st;
     }
-    const u64 addr = getBufferDeviceAddress(asScratchBuffer_);
-    if (addr == 0ull) {
-        return Result<u64>::error(StatusCode::InternalError,
-                                  "Persistent AS scratch buffer has no device address");
-    }
-    return alignUp(addr, asScratchAlignment_);
+    return waitTimeline(QueueType::Graphics, lastDeviceWork_.load(std::memory_order_acquire));
 }
 
 Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& desc) {
@@ -3193,52 +3407,35 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
     primCounts.reserve(geomCount);
 
     bool succeeded = false;
-    // The build was submitted and its wait failed: it may still be running, so what it uses is
-    // retired (destroyed once the queues caught up) instead of destroyed under it.
-    bool buildMayBeRunning = false;
-    auto releaseBuffer = [&](BufferHandle b) {
-        if (buildMayBeRunning) {
-            retireBuffer(b);
-        } else {
-            destroyBuffer(b);
-        }
-    };
     // RAII cleanup: persistent objects are only released when the build fails; temporaries always.
     ScopeExit cleanupOnFailure([&]() {
         if (succeeded) {
             return;
         }
+        // Retired, not destroyed: the build may be submitted, or recorded in the open batch.
         if (vkAs != VK_NULL_HANDLE) {
-            if (buildMayBeRunning) {
-                retireNative([this, vkAs]() {
-                    vkDestroyAccelerationStructureKHR(device_, vkAs, allocationCallbacks());
-                });
-            } else {
+            retireNative([this, vkAs]() {
                 vkDestroyAccelerationStructureKHR(device_, vkAs, allocationCallbacks());
-            }
+            });
         }
         if (storageBuf.valid()) {
-            releaseBuffer(storageBuf);
+            retireBuffer(storageBuf);
         }
         if (builtMicromap != VK_NULL_HANDLE && vkDestroyMicromapEXT != nullptr) {
-            if (buildMayBeRunning) {
-                retireNative([this, builtMicromap]() {
-                    vkDestroyMicromapEXT(device_, builtMicromap, allocationCallbacks());
-                });
-            } else {
+            retireNative([this, builtMicromap]() {
                 vkDestroyMicromapEXT(device_, builtMicromap, allocationCallbacks());
-            }
+            });
         }
         if (micromapStorageBuf.valid()) {
-            releaseBuffer(micromapStorageBuf);
+            retireBuffer(micromapStorageBuf);
         }
         for (const BufferHandle b : ommIndexBuffers) {
-            releaseBuffer(b);
+            retireBuffer(b);
         }
     });
     ScopeExit cleanupTemps([&]() {
         for (const BufferHandle b : tempBuffers) {
-            releaseBuffer(b);
+            retireBuffer(b);
         }
     });
 
@@ -3509,20 +3706,14 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
     setVkObjectName(device_, VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR,
                     reinterpret_cast<u64>(vkAs), desc.debugName);
 
-    {
-        std::lock_guard<std::mutex> scratchLock(asBuildMutex_);
-        auto scratchRes = ensureAsScratchLocked(sizeInfo.buildScratchSize);
-        if (!scratchRes) {
-            return scratchRes.status();
-        }
-        buildInfo.dstAccelerationStructure = vkAs;
-        buildInfo.scratchData.deviceAddress = scratchRes.value();
-
-        auto cmdRes = beginCommandList(QueueType::Graphics);
+    Status built = runDeviceWork([&](DeviceWork& work) -> Status {
+        auto cmdRes = beginBuild(work, sizeInfo.buildScratchSize);
         if (!cmdRes) {
             return cmdRes.status();
         }
-        auto* vkCmd = static_cast<VulkanCommandList*>(cmdRes.value().get());
+        buildInfo.dstAccelerationStructure = vkAs;
+        buildInfo.scratchData.deviceAddress = cmdRes.value();
+        auto* vkCmd = static_cast<VulkanCommandList*>(work.cmd.get());
         if (!micromapBuilds.empty()) {
             vkCmdBuildMicromapsEXT(vkCmd->vkCommandBuffer(),
                                    static_cast<u32>(micromapBuilds.size()), micromapBuilds.data());
@@ -3538,12 +3729,13 @@ Result<AccelerationStructureHandle> VulkanDevice::createBlas(const BlasDesc& des
         }
         const VkAccelerationStructureBuildRangeInfoKHR* pRange = ranges.data();
         vkCmdBuildAccelerationStructuresKHR(vkCmd->vkCommandBuffer(), 1u, &buildInfo, &pRange);
-
-        Status st = submitAndWait(cmdRes.takeValue());
-        if (!st.isOk()) {
-            buildMayBeRunning = true;
-            return st;
-        }
+        return Status::ok();
+    });
+    if (built.isOk() && readsHostMemory(desc)) {
+        built = waitDeviceWork();
+    }
+    if (!built.isOk()) {
+        return built;
     }
 
     VkAccelerationStructureDeviceAddressInfoKHR addrInfo{
@@ -3653,8 +3845,9 @@ Result<AccelerationStructureHandle> VulkanDevice::createClasBlas(const ClasBlasD
     blasInputInfo.flags = buildFlags;
     blasInputInfo.opType =
         VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV;
+    // At an address given by the host: an implicit one would have to be read back after the build.
     blasInputInfo.opMode =
-        VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_IMPLICIT_DESTINATIONS_NV;
+        VK_CLUSTER_ACCELERATION_STRUCTURE_OP_MODE_EXPLICIT_DESTINATIONS_NV;
     blasInputInfo.opInput.pClustersBottomLevel = &blasClusterInput;
 
     VkAccelerationStructureBuildSizesInfoKHR blasSizeInfo{
@@ -3706,23 +3899,14 @@ Result<AccelerationStructureHandle> VulkanDevice::createClasBlas(const ClasBlasD
         }
         return r;
     };
-    // The build was submitted and its wait failed: see createBlas().
-    bool buildMayBeRunning = false;
-    auto releaseBuffer = [&](BufferHandle b) {
-        if (buildMayBeRunning) {
-            retireBuffer(b);
-        } else {
-            destroyBuffer(b);
-        }
-    };
     auto cleanupAll = [&](bool destroyPersistent) {
         for (const auto b : temps) {
-            releaseBuffer(b);
+            retireBuffer(b);
         }
         temps.clear();
         if (destroyPersistent) {
-            releaseBuffer(clusterStoreRes.value());
-            releaseBuffer(blasStoreRes.value());
+            retireBuffer(clusterStoreRes.value());
+            retireBuffer(blasStoreRes.value());
         }
     };
 
@@ -3751,13 +3935,14 @@ Result<AccelerationStructureHandle> VulkanDevice::createClasBlas(const ClasBlasD
         makeTemp(sizeof(VkClusterAccelerationStructureBuildClustersBottomLevelInfoNV),
                  BufferUsage::AccelerationStructureBuildInput | BufferUsage::TransferDst,
                  MemoryUsage::CpuToGpu, "Cyveyl.ClasBlasInfo");
-    auto blasAddrOutBuf = makeTemp(64ull, BufferUsage::Storage | BufferUsage::TransferSrc,
-                                   MemoryUsage::GpuToCpu, "Cyveyl.ClasBlasAddrOut");
+    auto blasAddrBuf = makeTemp(64ull,
+                                BufferUsage::AccelerationStructureBuildInput | BufferUsage::Storage,
+                                MemoryUsage::CpuToGpu, "Cyveyl.ClasBlasAddr");
     auto blasSizeOutBuf = makeTemp(64ull, BufferUsage::Storage, MemoryUsage::GpuOnly,
                                    "Cyveyl.ClasBlasSizeOut");
 
     if (!scratchBuf || !clusterAddrsBuf || !clusterSizesBuf || !clusterInfosBuf || !countsBuf ||
-        !blasInfoBuf || !blasAddrOutBuf || !blasSizeOutBuf) {
+        !blasInfoBuf || !blasAddrBuf || !blasSizeOutBuf) {
         cleanupAll(true);
         return Status::error(StatusCode::AllocationFailed, "Failed to allocate CLAS build buffers");
     }
@@ -3807,6 +3992,11 @@ Result<AccelerationStructureHandle> VulkanDevice::createClasBlas(const ClasBlasD
     if (inputSt.isOk()) {
         inputSt = uploadBuffer(blasInfoBuf.value(), &blasInfo, sizeof(blasInfo));
     }
+    const u64 blasStoreAddr =
+        alignUp(getBufferDeviceAddress(blasStoreRes.value()), clasBottomLevelByteAlignment_);
+    if (inputSt.isOk()) {
+        inputSt = uploadBuffer(blasAddrBuf.value(), &blasStoreAddr, sizeof(blasStoreAddr));
+    }
     if (!inputSt.isOk()) {
         cleanupAll(true);
         return inputSt;
@@ -3816,8 +4006,6 @@ Result<AccelerationStructureHandle> VulkanDevice::createClasBlas(const ClasBlasD
         alignUp(getBufferDeviceAddress(scratchBuf.value()), clasScratchByteAlignment_);
     const u64 clusterStoreAddr =
         alignUp(getBufferDeviceAddress(clusterStoreRes.value()), clasClusterByteAlignment_);
-    const u64 blasStoreAddr =
-        alignUp(getBufferDeviceAddress(blasStoreRes.value()), clasBottomLevelByteAlignment_);
     const u64 countsBaseAddr = getBufferDeviceAddress(countsBuf.value());
 
     VkClusterAccelerationStructureCommandsInfoNV cmdCluster{
@@ -3841,9 +4029,8 @@ Result<AccelerationStructureHandle> VulkanDevice::createClasBlas(const ClasBlasD
     VkClusterAccelerationStructureCommandsInfoNV cmdBlas{
         VK_STRUCTURE_TYPE_CLUSTER_ACCELERATION_STRUCTURE_COMMANDS_INFO_NV};
     cmdBlas.input = blasInputInfo;
-    cmdBlas.dstImplicitData = blasStoreAddr;
     cmdBlas.scratchData = scratchAddr;
-    cmdBlas.dstAddressesArray = {getBufferDeviceAddress(blasAddrOutBuf.value()), sizeof(u64),
+    cmdBlas.dstAddressesArray = {getBufferDeviceAddress(blasAddrBuf.value()), sizeof(u64),
                                  sizeof(u64)};
     cmdBlas.dstSizesArray = {getBufferDeviceAddress(blasSizeOutBuf.value()), sizeof(u32),
                              sizeof(u32)};
@@ -3853,49 +4040,43 @@ Result<AccelerationStructureHandle> VulkanDevice::createClasBlas(const ClasBlasD
     cmdBlas.srcInfosCount = countsBaseAddr + sizeof(u32);
     cmdBlas.addressResolutionFlags = VK_CLUSTER_ACCELERATION_STRUCTURE_ADDRESS_RESOLUTION_NONE_NV;
 
-    auto cmdRes = beginCommandList(QueueType::Graphics);
-    if (!cmdRes) {
-        cleanupAll(true);
-        return cmdRes.status();
+    Status built = runDeviceWork([&](DeviceWork& work) -> Status {
+        if (Status st = beginDeviceWork(work); !st.isOk()) {
+            return st;
+        }
+        deviceWorkBarrier(*work.cmd); // the uploads of this batch
+        work.writtenBuffers.clear();
+        auto* vkCmd = static_cast<VulkanCommandList*>(work.cmd.get());
+        vkCmdBuildClusterAccelerationStructureIndirectNV(vkCmd->vkCommandBuffer(), &cmdCluster);
+
+        VkMemoryBarrier2 clasBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        clasBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+        clasBarrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        clasBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+        clasBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                                    VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.memoryBarrierCount = 1u;
+        dep.pMemoryBarriers = &clasBarrier;
+        vkCmdPipelineBarrier2(vkCmd->vkCommandBuffer(), &dep);
+
+        vkCmdBuildClusterAccelerationStructureIndirectNV(vkCmd->vkCommandBuffer(), &cmdBlas);
+
+        return Status::ok();
+    });
+    if (built.isOk() && (isHostVisible(desc.vertexBuffer) || isHostVisible(desc.indexBuffer))) {
+        built = waitDeviceWork();
     }
-    auto* vkCmd = static_cast<VulkanCommandList*>(cmdRes.value().get());
-    vkCmdBuildClusterAccelerationStructureIndirectNV(vkCmd->vkCommandBuffer(), &cmdCluster);
-
-    VkMemoryBarrier2 clasBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-    clasBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-    clasBarrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-    clasBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-    clasBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
-                                VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    dep.memoryBarrierCount = 1u;
-    dep.pMemoryBarriers = &clasBarrier;
-    vkCmdPipelineBarrier2(vkCmd->vkCommandBuffer(), &dep);
-
-    vkCmdBuildClusterAccelerationStructureIndirectNV(vkCmd->vkCommandBuffer(), &cmdBlas);
-
-    Status st = submitAndWait(cmdRes.takeValue());
-    if (!st.isOk()) {
-        buildMayBeRunning = true;
-        cleanupAll(true);
-        return st;
-    }
-
-    u64 clasBlasAddr = 0ull;
-    st = readBuffer(blasAddrOutBuf.value(), &clasBlasAddr, sizeof(clasBlasAddr));
-    cleanupAll(false);
-    if (!st.isOk() || clasBlasAddr == 0ull) {
-        destroyBuffer(clusterStoreRes.value());
-        destroyBuffer(blasStoreRes.value());
-        return Status::error(StatusCode::InternalError,
-                             "Hardware CLAS build produced null BLAS device address");
+    cleanupAll(!built.isOk());
+    if (!built.isOk()) {
+        return built;
     }
 
     VulkanAccelerationStructure out{};
     out.handle = VK_NULL_HANDLE;
     out.storageBuffer = blasStoreRes.value();
     out.clasClustersStorageBuffer = clusterStoreRes.value();
-    out.deviceAddress = clasBlasAddr;
+    out.deviceAddress = blasStoreAddr;
     out.isTlas = false;
     out.isClas = true;
     out.allowUpdate = false;
@@ -4005,21 +4186,22 @@ Status VulkanDevice::refitBlas(AccelerationStructureHandle blas, const BlasDesc&
                                             &buildInfo, primCounts.data(), &sizeInfo);
 
     DeviceLostNotifyScope lostScope(*this);
-    std::lock_guard<std::mutex> scratchLock(asBuildMutex_);
-    auto scratchRes = ensureAsScratchLocked(sizeInfo.updateScratchSize);
-    if (!scratchRes) {
-        return scratchRes.status();
+    Status st = runDeviceWork([&](DeviceWork& work) -> Status {
+        auto scratch = beginBuild(work, sizeInfo.updateScratchSize);
+        if (!scratch) {
+            return scratch.status();
+        }
+        buildInfo.scratchData.deviceAddress = scratch.value();
+        const VkAccelerationStructureBuildRangeInfoKHR* pRange = ranges.data();
+        vkCmdBuildAccelerationStructuresKHR(
+            static_cast<VulkanCommandList*>(work.cmd.get())->vkCommandBuffer(), 1u, &buildInfo,
+            &pRange);
+        return Status::ok();
+    });
+    if (st.isOk() && readsHostMemory(desc)) {
+        st = waitDeviceWork();
     }
-    buildInfo.scratchData.deviceAddress = scratchRes.value();
-
-    auto cmdRes = beginCommandList(QueueType::Graphics);
-    if (!cmdRes) {
-        return cmdRes.status();
-    }
-    auto* vkCmd = static_cast<VulkanCommandList*>(cmdRes.value().get());
-    const VkAccelerationStructureBuildRangeInfoKHR* pRange = ranges.data();
-    vkCmdBuildAccelerationStructuresKHR(vkCmd->vkCommandBuffer(), 1u, &buildInfo, &pRange);
-    return submitAndWait(cmdRes.takeValue());
+    return st;
 }
 
 Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& desc) {
@@ -4066,16 +4248,7 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
         return instBufRes.status();
     }
     const BufferHandle instBuf = instBufRes.value();
-    // The build was submitted and its wait failed: see createBlas().
-    bool buildMayBeRunning = false;
-    auto releaseBuffer = [&](BufferHandle b) {
-        if (buildMayBeRunning) {
-            retireBuffer(b);
-        } else {
-            destroyBuffer(b);
-        }
-    };
-    ScopeExit destroyInstances([&]() { releaseBuffer(instBuf); });
+    ScopeExit destroyInstances([&]() { retireBuffer(instBuf); }); // once the build read them
     if (!vkInstances.empty()) {
         Status upSt = uploadBuffer(instBuf, vkInstances.data(),
                                    vkInstances.size() * sizeof(VkAccelerationStructureInstanceKHR));
@@ -4127,15 +4300,11 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
             return;
         }
         if (vkAs != VK_NULL_HANDLE) {
-            if (buildMayBeRunning) {
-                retireNative([this, vkAs]() {
-                    vkDestroyAccelerationStructureKHR(device_, vkAs, allocationCallbacks());
-                });
-            } else {
+            retireNative([this, vkAs]() {
                 vkDestroyAccelerationStructureKHR(device_, vkAs, allocationCallbacks());
-            }
+            });
         }
-        releaseBuffer(storageBuf);
+        retireBuffer(storageBuf);
     });
 
     const VulkanBuffer* storageVk = getBuffer(storageBuf);
@@ -4162,26 +4331,20 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
     range.primitiveCount = instCount;
     const VkAccelerationStructureBuildRangeInfoKHR* pRange = &range;
 
-    {
-        std::lock_guard<std::mutex> scratchLock(asBuildMutex_);
-        auto scratchRes = ensureAsScratchLocked(sizeInfo.buildScratchSize);
-        if (!scratchRes) {
-            return scratchRes.status();
+    Status built = runDeviceWork([&](DeviceWork& work) -> Status {
+        auto scratch = beginBuild(work, sizeInfo.buildScratchSize);
+        if (!scratch) {
+            return scratch.status();
         }
         buildInfo.dstAccelerationStructure = vkAs;
-        buildInfo.scratchData.deviceAddress = scratchRes.value();
-
-        auto cmdRes = beginCommandList(QueueType::Graphics);
-        if (!cmdRes) {
-            return cmdRes.status();
-        }
-        auto* vkCmd = static_cast<VulkanCommandList*>(cmdRes.value().get());
-        vkCmdBuildAccelerationStructuresKHR(vkCmd->vkCommandBuffer(), 1u, &buildInfo, &pRange);
-        Status st = submitAndWait(cmdRes.takeValue());
-        if (!st.isOk()) {
-            buildMayBeRunning = true;
-            return st;
-        }
+        buildInfo.scratchData.deviceAddress = scratch.value();
+        vkCmdBuildAccelerationStructuresKHR(
+            static_cast<VulkanCommandList*>(work.cmd.get())->vkCommandBuffer(), 1u, &buildInfo,
+            &pRange);
+        return Status::ok();
+    });
+    if (!built.isOk()) {
+        return built;
     }
 
     VkAccelerationStructureDeviceAddressInfoKHR addrInfo{
@@ -4192,10 +4355,16 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
     out.handle = vkAs;
     out.storageBuffer = storageBuf;
     out.deviceAddress = vkGetAccelerationStructureDeviceAddressKHR(device_, &addrInfo);
+    if (bindlessHeap_.mirrorsAccelerationStructures()) {
+        // Slot 0 is about to be rewritten, and the frames in flight trace through it.
+        if (Status st = waitIdle(); !st.isOk()) {
+            return st;
+        }
+    }
     out.bindlessIndex = bindlessHeap_.registerAccelerationStructure(vkAs);
     if (out.bindlessIndex == kInvalidBindlessIndex &&
         bindlessHeap_.hasAccelerationStructureBinding()) {
-        // cleanupOnFailure destroys the TLAS: its build completed, nothing references it.
+        // cleanupOnFailure retires the TLAS: nothing references it.
         return Result<AccelerationStructureHandle>::error(
             StatusCode::OutOfBounds, "createTlas: bindless acceleration structure heap full");
     }
@@ -4209,6 +4378,13 @@ Result<AccelerationStructureHandle> VulkanDevice::createTlas(const TlasDesc& des
 }
 
 void VulkanDevice::destroyAccelerationStructure(AccelerationStructureHandle handle) {
+    if (deferToOpenBatch([this, handle]() { retireAccelerationStructure(handle); })) {
+        return;
+    }
+    if (deviceWorkInFlight()) {
+        retireAccelerationStructure(handle);
+        return;
+    }
     VulkanAccelerationStructure removed{};
     {
         ResourceWriteLock lock(resourceMutex_);
@@ -4360,6 +4536,15 @@ Result<std::unique_ptr<CommandList>> VulkanDevice::beginCommandList(QueueType qu
 }
 
 Result<u64> VulkanDevice::submit(std::unique_ptr<CommandList> cmd, const SubmitInfo& submitInfo) {
+    // The uploads this thread batched come first.
+    if (Status st = flushOpenBatch(); !st.isOk()) {
+        return st;
+    }
+    return submitList(std::move(cmd), submitInfo);
+}
+
+Result<u64> VulkanDevice::submitList(std::unique_ptr<CommandList> cmd,
+                                     const SubmitInfo& submitInfo) {
     CYVEYL_TRACE_SCOPE("Cyveyl.VulkanDevice.submit");
     if (isDeviceLost()) {
         return Result<u64>::error(StatusCode::DeviceLost,
@@ -4396,11 +4581,19 @@ Result<u64> VulkanDevice::submitImpl(CommandBatch batch, const SubmitInfo& submi
     std::array<VkSemaphoreSubmitInfo, kInlineWaits> inlineWaits{};
     std::vector<VkSemaphoreSubmitInfo> heapWaits;
     VkSemaphoreSubmitInfo* waits = inlineWaits.data();
-    if (submitInfo.waits.size() > kInlineWaits) {
-        heapWaits.resize(submitInfo.waits.size());
+    if (submitInfo.waits.size() + 1u > kInlineWaits) {
+        heapWaits.resize(submitInfo.waits.size() + 1u);
         waits = heapWaits.data();
     }
     u32 waitCount = 0u;
+    // Uploads and builds of the device run on the Graphics queue: another queue waits for them.
+    if (batch.queueType != QueueType::Graphics && deviceWorkInFlight()) {
+        VkSemaphoreSubmitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+        wi.semaphore = queueState(QueueType::Graphics).timelineSemaphore;
+        wi.value = lastDeviceWork_.load(std::memory_order_acquire);
+        wi.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        waits[waitCount++] = wi;
+    }
     for (const auto& w : submitInfo.waits) {
         if (w.value == 0ull) {
             continue;
@@ -4481,6 +4674,9 @@ Result<u64> VulkanDevice::submitSemaphoreOperations(QueueType queue, VkSemaphore
                                                     VkSemaphore signalBinary) {
     if (isDeviceLost()) {
         return Result<u64>::error(StatusCode::DeviceLost, "Cannot submit: Vulkan device is lost");
+    }
+    if (Status st = flushOpenBatch(); !st.isOk()) {
+        return st;
     }
     QueueState& q = queueState(queue);
     if (q.submitMutex == nullptr || q.queue == VK_NULL_HANDLE) {
@@ -4673,6 +4869,9 @@ Status VulkanDevice::waitIdle() {
     }
     if (isDeviceLost()) {
         return Status::error(StatusCode::DeviceLost, "Cannot waitIdle: Vulkan device is lost");
+    }
+    if (Status st = flushOpenBatch(); !st.isOk()) {
+        return st;
     }
     Status st = waitIdleAllQueues("vkDeviceWaitIdle");
     if (!st.isOk()) {
@@ -5153,6 +5352,11 @@ void VulkanDevice::deferDestroyBuffer(BufferHandle handle, QueueType queue, u64 
     if (!handle.valid()) {
         return;
     }
+    if (deferToOpenBatch([this, handle, queue, timelineValue]() {
+            deferDestroyBuffer(handle, queue, timelineValue);
+        })) {
+        return;
+    }
     if (isTimelineComplete(queue, timelineValue)) {
         destroyBuffer(handle);
         return;
@@ -5298,6 +5502,11 @@ void VulkanDevice::reclaimRetired(bool force) {
 }
 
 void VulkanDevice::retireNative(std::function<void()> destroy) {
+    if (DeviceWork* work = openBatch(); work != nullptr && work->cmd != nullptr) {
+        work->onSubmitted.push_back(
+            [this, fn = std::move(destroy)]() mutable { retireNative(std::move(fn)); });
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(retireMutex_);
         retiredObjects_.push_back({currentTicketLocked(), std::move(destroy)});
@@ -5306,6 +5515,9 @@ void VulkanDevice::retireNative(std::function<void()> destroy) {
 }
 
 void VulkanDevice::retireBuffer(BufferHandle handle) {
+    if (deferToOpenBatch([this, handle]() { retireBuffer(handle); })) {
+        return;
+    }
     VulkanBuffer removed{};
     {
         ResourceWriteLock lock(resourceMutex_);
@@ -5324,6 +5536,9 @@ void VulkanDevice::retireBuffer(BufferHandle handle) {
 }
 
 void VulkanDevice::retireTexture(TextureHandle handle) {
+    if (deferToOpenBatch([this, handle]() { retireTexture(handle); })) {
+        return;
+    }
     VulkanTexture removed{};
     {
         ResourceWriteLock lock(resourceMutex_);
@@ -5364,6 +5579,9 @@ void VulkanDevice::retireSampler(SamplerHandle handle) {
 }
 
 void VulkanDevice::retireAccelerationStructure(AccelerationStructureHandle handle) {
+    if (deferToOpenBatch([this, handle]() { retireAccelerationStructure(handle); })) {
+        return;
+    }
     VulkanAccelerationStructure removed{};
     {
         ResourceWriteLock lock(resourceMutex_);

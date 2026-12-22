@@ -117,6 +117,9 @@ public:
     // (the fallback once that one is released): the scene TLAS reaches every ray query. Only one
     // TLAS can then be traced at a time, and a frame still in flight traces the newest one.
     void mirrorAccelerationStructuresInSlotZero();
+    [[nodiscard]] bool mirrorsAccelerationStructures() const noexcept {
+        return mirrorSlotZero_;
+    }
 
     // Stable sampled slot: allocated and initialized with the fallback descriptor.
     [[nodiscard]] u32 reserveSampledTexture();

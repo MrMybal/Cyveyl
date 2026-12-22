@@ -119,6 +119,13 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
 - **`PathTraceOffline` no longer loses direct light at its last bounce** (area lights): with
   `maxBounces = 1` a floor kept 38 % of the light of a rectangle at 50 cm. With the default of 4 only
   the fourth bounce gets brighter. *(Rendu B8)*
+- **Uploads and acceleration structure builds no longer wait for the GPU** (`uploadBuffer` into GPU
+  memory, `uploadTextureMips`, `createBlas`, `createClasBlas`, `refitBlas`, `createTlas`). Nothing
+  changes for a caller that submits through `rhi::Device`. **A host that submits to another
+  `VkQueue` itself** waits for `queueTimelineValue(QueueType::Graphics)` before it reads what it just
+  uploaded. *(RHI O1)*
+- **New `rhi::UploadBatch`** (`Device::beginUploadBatch` / `endUploadBatch`): the uploads and builds
+  of a thread in one submission. 200 uploads of 64 KiB: 19.7 → 1.1 ms. *(RHI O1)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

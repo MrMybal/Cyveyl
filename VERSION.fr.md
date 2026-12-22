@@ -128,6 +128,14 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
 - **`PathTraceOffline` ne perd plus de lumière directe à son dernier rebond** (lumières étendues) :
   avec `maxBounces = 1` un sol gardait 38 % de la lumière d'un rectangle à 50 cm. Avec 4, la valeur
   par défaut, seul le quatrième rebond est plus clair. *(Rendu B8)*
+- **Les envois et les constructions de structures d'accélération n'attendent plus le GPU**
+  (`uploadBuffer` vers la mémoire GPU, `uploadTextureMips`, `createBlas`, `createClasBlas`,
+  `refitBlas`, `createTlas`). Rien ne change pour qui soumet par `rhi::Device`. **Un hôte qui soumet
+  lui-même sur une autre `VkQueue`** attend `queueTimelineValue(QueueType::Graphics)` avant de lire
+  ce qu'il vient d'envoyer. *(RHI O1)*
+- **Nouveau `rhi::UploadBatch`** (`Device::beginUploadBatch` / `endUploadBatch`) : les envois et
+  constructions d'un fil d'exécution en une seule soumission. 200 envois de 64 Kio : 19,7 → 1,1 ms.
+  *(RHI O1)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 
