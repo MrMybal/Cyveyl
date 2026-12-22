@@ -48,6 +48,15 @@ struct GpuClusterTask {
     uint lodLevel;
 };
 
+// An instance of a massive batch in the shadow maps (geometry/MassiveInstancing.slang)
+struct GpuShadowInstance {
+    Mat4Col modelMatrix;
+    uint meshIndex;
+    uint materialIndex;
+    uint pad0;
+    uint pad1;
+};
+
 struct GpuVisibleCluster {
     uint instanceIndex;
     uint meshIndex;

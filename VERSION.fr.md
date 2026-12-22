@@ -87,6 +87,19 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   translucide arrête encore les rayons d'ombre. Nouveaux shaders optionnels `ShadowsTested.vs.spv` et
   `ShadowsTested.fs.spv` ; sans eux, les découpes gardent leur ombre pleine dans les cascades et les
   spots. *(Rendu B6)*
+- **Les lots d'instances massives font de l'ombre dans les modes raster** (`RasterPure`,
+  `RasterForward`) : dans les cascades ou clipmaps de virtual shadow map les plus fines,
+  `RenderSettings::massiveShadowCascades` (2 par défaut, 0 pour aucune comme avant), et dans les
+  cartes des spots et des points. Une image avec de tels lots change, et paie le dessin de leurs
+  ombres. Nouveau shader optionnel `MassiveShadowCull.cs.spv` ; sans lui, elles n'en font pas. Les
+  rayons ne les voient toujours pas : c'est écrit dans `GpuScene.h`. *(Rendu B7)*
+- **La limite d'instances massives visibles se règle** : `GpuScene::setMaxVisibleMassiveInstances`
+  (16384 par défaut, comme avant), 240 octets par instance et par image en cours, jamais plus que
+  les instances ajoutées. `MassiveInstancingStats::visibleInstances` ne compte plus celles qui sont
+  perdues : elles sont dans le nouveau `droppedInstances`, avec `shadowInstances` et
+  `droppedShadowInstances`, et un avertissement est écrit une fois. `VsmStats::droppedDraws`
+  (nouveau) compte ce qui ne tient pas dans les virtual shadow maps, les instances massives
+  d'abord. *(Rendu B7)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

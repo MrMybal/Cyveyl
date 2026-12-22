@@ -1,6 +1,9 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Units;
+import cyveyl.raster.ShadowCommon;
+import cyveyl.material.OpenPbrBsdf;
+import cyveyl.material.MaterialSampling;
 #include "cyveyl/common/SceneData.slang"
 #include "cyveyl/geometry/ClusterCullCommon.slang"
 
@@ -41,7 +44,7 @@ struct MassiveCullPushConstants {
     VkDrawIndirectCommandGpu* outDrawArgs;
     VkDrawMeshTasksIndirectCommandGpu* outMeshArgs;
     uint* outVisibleClusterCount; // [0] = visible clusters (never left above the capacity), [1] = dropped
-    uint* outMassiveStats; // [0]=processed, [1]=visibleInstances, [2]=frustumDistCulled, [3]=hizCulled
+    uint* outMassiveStats; // kMassiveStat...
     uint baseInstanceOffset;
     uint maxMassiveVisibleInstances;
     uint maxVisibleClusters;
@@ -54,6 +57,14 @@ struct MassiveCullPushConstants {
 
 [[vk::push_constant]]
 ConstantBuffer<MassiveCullPushConstants> pc;
+
+static const uint kMassiveStatProcessed = 0u;
+static const uint kMassiveStatVisible = 1u; // drawn, never left above the capacity
+static const uint kMassiveStatFrustumOrDistance = 2u;
+static const uint kMassiveStatHiz = 3u;
+static const uint kMassiveStatDropped = 4u; // visible, beyond the capacity
+static const uint kMassiveStatShadow = 5u;
+static const uint kMassiveStatShadowDropped = 6u;
 
 bool isMassiveSphereInFrustum(float3 center, float radius, GpuCameraData cam) {
     [unroll]
@@ -130,6 +141,29 @@ Mat4Col buildInvInstanceMat4(float3 pos, float scale, float yaw, float pitch, fl
     return inv;
 }
 
+// Wind sway of an instance at a time: (sway, pitch), deterministic from its seed and its place.
+// Same phase as before: former horizontal offsets (x, z) in metres = (y, -x) * kMetresPerUnit
+float2 massiveInstanceWind(GpuMassiveBatchHeader b, CompactInstanceData ci, float time) {
+    float phase = float(ci.seed & 0xFFFFu) * 0.0173 + ci.posOffset.y * (0.37 * kMetresPerUnit) -
+                  ci.posOffset.x * (0.29 * kMetresPerUnit);
+    float windAmp = b.windAndDist.y;
+    float windFreq = b.windAndDist.z;
+    return float2(windAmp * sin(time * windFreq + phase),
+                  ci.pitchRad + windAmp * 0.5 * cos(time * windFreq * 0.83 + phase));
+}
+
+bool massiveUsesLod1(GpuMassiveBatchHeader b, float dist) {
+    return (dist >= b.prevBatchOriginCamRelAndLod1.w) && (b.lod1MeshletCount > 0u);
+}
+
+uint massiveMaterial(GpuMassiveBatchHeader b, CompactInstanceData ci) {
+    return (ci.materialOverride != 0xFFFFFFFFu) ? ci.materialOverride : b.defaultMaterialIndex;
+}
+
+float massiveInstanceRadius(GpuMassiveBatchHeader b, CompactInstanceData ci) {
+    return max(b.batchOriginCamRelAndRadius.w * abs(ci.scale), 0.05 * kUnitsPerMetre);
+}
+
 // Wave-aggregated atomic add: one global atomic per wave instead of one per thread.
 uint waveAtomicAdd(uint* counter, uint value) {
     uint total = WaveActiveSum(value);
@@ -141,11 +175,11 @@ uint waveAtomicAdd(uint* counter, uint value) {
     return WaveReadLaneFirst(base) + prefix;
 }
 
-// Reserves `value` consecutive slots of the visible-cluster list per lane with ONE atomic per
-// wave and returns the lane's first slot (`waveEnd` = end of the wave's range, 0 when empty).
-// What exceeds `maxSlots` is given back, so the counter is never left above the capacity (it is
-// a draw count and a mesh-task count), and is counted as dropped in counter[1].
-uint waveReserveClusters(uint* counter, uint value, uint maxSlots, out uint waveEnd) {
+// Reserves `value` consecutive slots of a list per lane with ONE atomic per wave and returns the
+// lane's first slot (`waveEnd` = end of the wave's range, 0 when empty). What exceeds `maxSlots` is
+// given back, so the counter is never left above the capacity (it is a draw count and a mesh-task
+// count), and is counted in `dropped`.
+uint waveReserve(uint* counter, uint* dropped, uint value, uint maxSlots, out uint waveEnd) {
     uint total = WaveActiveSum(value);
     uint prefix = WavePrefixSum(value);
     uint base = 0u;
@@ -154,7 +188,7 @@ uint waveReserveClusters(uint* counter, uint value, uint maxSlots, out uint wave
         if (base + total > maxSlots) {
             uint over = min(total, base + total - maxSlots);
             InterlockedAdd(counter[0], 0u - over);
-            InterlockedAdd(counter[1], over);
+            InterlockedAdd(dropped[0], over);
         }
     }
     base = WaveReadLaneFirst(base);
@@ -175,7 +209,7 @@ void csMassiveInstanceCull(uint3 tid : SV_DispatchThreadID) {
     CompactInstanceData ci = b.instances[active ? instLocalIdx : 0u];
 
     float3 posCamRel = b.batchOriginCamRelAndRadius.xyz + ci.posOffset;
-    float radiusWorld = max(b.batchOriginCamRelAndRadius.w * abs(ci.scale), 0.05 * kUnitsPerMetre);
+    float radiusWorld = massiveInstanceRadius(b, ci);
     float distSq = dot(posCamRel, posCamRel);
     float maxDist = max(b.windAndDist.x, 1.0 * kUnitsPerMetre);
 
@@ -197,11 +231,14 @@ void csMassiveInstanceCull(uint3 tid : SV_DispatchThreadID) {
     }
     bool visible = active && !culledFrustumOrDist && !culledOcclusion;
 
-    (void)waveAtomicAdd(pc.outMassiveStats + 0, active ? 1u : 0u);
-    (void)waveAtomicAdd(pc.outMassiveStats + 2, culledFrustumOrDist ? 1u : 0u);
-    (void)waveAtomicAdd(pc.outMassiveStats + 3, culledOcclusion ? 1u : 0u);
+    (void)waveAtomicAdd(pc.outMassiveStats + kMassiveStatProcessed, active ? 1u : 0u);
+    (void)waveAtomicAdd(pc.outMassiveStats + kMassiveStatFrustumOrDistance, culledFrustumOrDist ? 1u : 0u);
+    (void)waveAtomicAdd(pc.outMassiveStats + kMassiveStatHiz, culledOcclusion ? 1u : 0u);
     // 4. Allocate visible instance slot (bounded safely against overflow)
-    uint visInstSlot = waveAtomicAdd(pc.outMassiveStats + 1, visible ? 1u : 0u);
+    uint instanceWaveEnd = 0u;
+    uint visInstSlot = waveReserve(pc.outMassiveStats + kMassiveStatVisible,
+                                   pc.outMassiveStats + kMassiveStatDropped, visible ? 1u : 0u,
+                                   pc.maxMassiveVisibleInstances, instanceWaveEnd);
     if (visible && visInstSlot >= pc.maxMassiveVisibleInstances) {
         visible = false;
     }
@@ -218,27 +255,19 @@ void csMassiveInstanceCull(uint3 tid : SV_DispatchThreadID) {
     GpuMeshHeader mesh = pc.meshes[b.meshIndex];
 
     if (visible) {
-        // 5. GPU Wind Sway Animation (deterministic per-instance phase, continuous prev-frame motion!)
-        // Same phase as before: former horizontal offsets (x, z) in metres = (y, -x) * kMetresPerUnit
-        float phase = float(ci.seed & 0xFFFFu) * 0.0173 + ci.posOffset.y * (0.37 * kMetresPerUnit) -
-                      ci.posOffset.x * (0.29 * kMetresPerUnit);
-        float windAmp = b.windAndDist.y;
-        float windFreq = b.windAndDist.z;
+        // 5. GPU Wind Sway Animation (continuous prev-frame motion)
         float timeNow = b.windAndDist.w;
-        float timePrev = max(0.0, timeNow - (1.0 / 60.0));
-        float swayNow = windAmp * sin(timeNow * windFreq + phase);
-        float swayPrev = windAmp * sin(timePrev * windFreq + phase);
-        float pitchNow = ci.pitchRad + windAmp * 0.5 * cos(timeNow * windFreq * 0.83 + phase);
-        float pitchPrev = ci.pitchRad + windAmp * 0.5 * cos(timePrev * windFreq * 0.83 + phase);
+        float2 windNow = massiveInstanceWind(b, ci, timeNow);
+        float2 windPrev = massiveInstanceWind(b, ci, max(0.0, timeNow - (1.0 / 60.0)));
 
         float3 prevPosCamRel = b.prevBatchOriginCamRelAndLod1.xyz + ci.posOffset;
-        Mat4Col model = buildInstanceMat4(posCamRel, ci.scale, ci.yawRad, pitchNow, swayNow);
-        Mat4Col prevModel = buildInstanceMat4(prevPosCamRel, ci.scale, ci.yawRad, pitchPrev, swayPrev);
-        invModel = buildInvInstanceMat4(posCamRel, ci.scale, ci.yawRad, pitchNow, swayNow);
+        Mat4Col model = buildInstanceMat4(posCamRel, ci.scale, ci.yawRad, windNow.y, windNow.x);
+        Mat4Col prevModel =
+            buildInstanceMat4(prevPosCamRel, ci.scale, ci.yawRad, windPrev.y, windPrev.x);
+        invModel = buildInvInstanceMat4(posCamRel, ci.scale, ci.yawRad, windNow.y, windNow.x);
 
         // 6. Select LOD meshlet range based on distance
-        float dist = sqrt(distSq);
-        bool useLod1 = (dist >= b.prevBatchOriginCamRelAndLod1.w) && (b.lod1MeshletCount > 0u);
+        bool useLod1 = massiveUsesLod1(b, sqrt(distSq));
         firstM = useLod1 ? b.lod1FirstMeshlet : b.lod0FirstMeshlet;
         mCount = useLod1 ? b.lod1MeshletCount : b.lod0MeshletCount;
         lodLevel = useLod1 ? 1u : 0u;
@@ -249,7 +278,7 @@ void csMassiveInstanceCull(uint3 tid : SV_DispatchThreadID) {
         gi.invModelMatrix = invModel;
         gi.boundingSphere = float4(posCamRel, radiusWorld);
         gi.meshIndex = b.meshIndex;
-        gi.materialIndex = (ci.materialOverride != 0xFFFFFFFFu) ? ci.materialOverride : b.defaultMaterialIndex;
+        gi.materialIndex = massiveMaterial(b, ci);
         gi.flags = 0u;
         gi.firstClusterTask = 0u;
         gi.clusterTaskCount = mCount;
@@ -272,8 +301,8 @@ void csMassiveInstanceCull(uint3 tid : SV_DispatchThreadID) {
         ++keptCount;
     }
     uint waveEnd = 0u;
-    uint outBase = waveReserveClusters(pc.outVisibleClusterCount, keptCount, pc.maxVisibleClusters,
-                                       waveEnd);
+    uint outBase = waveReserve(pc.outVisibleClusterCount, pc.outVisibleClusterCount + 1, keptCount,
+                               pc.maxVisibleClusters, waveEnd);
 
     uint outIdx = outBase;
     for (uint mi = 0u; mi < mCount; ++mi) {
@@ -305,5 +334,103 @@ void csMassiveInstanceCull(uint3 tid : SV_DispatchThreadID) {
     // Mesh-task dispatch covers up to the highest written slot (one update per wave)
     if (waveEnd > 0u && WaveIsFirstLane()) {
         growMeshTaskGrid(pc.outMeshArgs, min(waveEnd, pc.maxVisibleClusters), pc.meshGridWidth);
+    }
+}
+
+// ---- Shadow maps -------------------------------------------------------------------------------
+// The instances of the batches that can shadow in the maps of the frame, whether the camera sees
+// them or not, and their clusters in the form of the ordinary cluster tasks: the shadow passes
+// draw them after those of the scene.
+struct MassiveShadowParams {
+    Mat4Col views[8]; // cascades (or clipmaps of the virtual shadow map), then local lights
+    GpuMassiveBatchHeader* batches;
+    GpuMaterial* materials;
+    GpuShadowInstance* outInstances;
+    GpuClusterTask* outTasks;     // instanceIndex: position in outInstances
+    VkDrawIndirectCommandGpu* outDraw; // instanceCount = tasks written
+    uint* outInstanceCount;
+    uint* outStats; // kMassiveStat...
+    uint viewCount;
+    uint maxInstances;
+    uint maxTasks;
+    uint pad0;
+};
+
+struct MassiveShadowPush {
+    MassiveShadowParams* params;
+    uint batchIndex;
+    uint firstInstance;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<MassiveShadowPush> pcShadow;
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csMassiveShadowCull(uint3 tid : SV_DispatchThreadID) {
+    MassiveShadowParams p = pcShadow.params[0];
+    GpuMassiveBatchHeader b = p.batches[pcShadow.batchIndex];
+    uint index = pcShadow.firstInstance + tid.x;
+    if (index >= b.instanceCount) {
+        return;
+    }
+    CompactInstanceData ci = b.instances[index];
+    float3 posCamRel = b.batchOriginCamRelAndRadius.xyz + ci.posOffset;
+    float radius = massiveInstanceRadius(b, ci);
+    float dist = length(posCamRel);
+    if (dist > max(b.windAndDist.x, 1.0 * kUnitsPerMetre)) {
+        return; // not drawn: no shadow
+    }
+    uint material = massiveMaterial(b, ci);
+    if (materialShadowCaster(p.materials + material) == kShadowCasterNone) {
+        return;
+    }
+    bool seen = false;
+    for (uint v = 0u; v < p.viewCount && !seen; ++v) {
+        seen = shadowViewTouchesSphere(p.views[v], posCamRel, radius);
+    }
+    if (!seen) {
+        return;
+    }
+
+    // What does not fit is given back, and only that: the counters end at the capacity, and what
+    // was reserved before them has no hole (see waveReserve).
+    uint slot;
+    InterlockedAdd(p.outInstanceCount[0], 1u, slot);
+    if (slot >= p.maxInstances) {
+        InterlockedAdd(p.outInstanceCount[0], 0xFFFFFFFFu);
+        InterlockedAdd(p.outStats[kMassiveStatShadowDropped], 1u);
+        return;
+    }
+    // Same detail and same pose as in the image
+    bool useLod1 = massiveUsesLod1(b, dist);
+    uint firstMeshlet = useLod1 ? b.lod1FirstMeshlet : b.lod0FirstMeshlet;
+    uint meshletCount = useLod1 ? b.lod1MeshletCount : b.lod0MeshletCount;
+    float2 wind = massiveInstanceWind(b, ci, b.windAndDist.w);
+    GpuShadowInstance inst;
+    inst.modelMatrix = buildInstanceMat4(posCamRel, ci.scale, ci.yawRad, wind.y, wind.x);
+    inst.meshIndex = b.meshIndex;
+    inst.materialIndex = material;
+    inst.pad0 = 0u;
+    inst.pad1 = 0u;
+    p.outInstances[slot] = inst;
+
+    uint firstTask;
+    InterlockedAdd(p.outDraw[0].instanceCount, meshletCount, firstTask);
+    if (firstTask + meshletCount > p.maxTasks) {
+        uint over = min(meshletCount, firstTask + meshletCount - p.maxTasks);
+        InterlockedAdd(p.outDraw[0].instanceCount, 0u - over);
+        InterlockedAdd(p.outStats[kMassiveStatShadowDropped], 1u);
+        meshletCount -= over;
+    } else {
+        InterlockedAdd(p.outStats[kMassiveStatShadow], 1u);
+    }
+    for (uint i = 0u; i < meshletCount; ++i) {
+        GpuClusterTask task;
+        task.instanceIndex = slot;
+        task.meshIndex = b.meshIndex;
+        task.meshletIndex = firstMeshlet + i;
+        task.lodLevel = useLod1 ? 1u : 0u;
+        p.outTasks[firstTask + i] = task;
     }
 }

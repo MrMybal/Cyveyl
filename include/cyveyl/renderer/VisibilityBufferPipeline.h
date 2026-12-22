@@ -83,9 +83,12 @@ struct PickResult {
 
 struct MassiveInstancingStats {
     u32 processedInstances = 0u;
-    u32 visibleInstances = 0u;
+    u32 visibleInstances = 0u; // drawn, at most GpuScene::maxVisibleMassiveInstances()
     u32 frustumOrDistanceCulled = 0u;
     u32 hizCulled = 0u;
+    u32 droppedInstances = 0u; // visible, beyond the limit: not drawn
+    u32 shadowInstances = 0u;  // in the shadow maps
+    u32 droppedShadowInstances = 0u; // beyond the same limit, or that of the clusters
 };
 
 struct ClusterCullStats {
@@ -222,6 +225,10 @@ public:
     [[nodiscard]] rhi::BufferHandle indirectDrawArgsBuffer() const noexcept {
         return indirectDrawArgsBuf_;
     }
+    // Massive batches are drawn (the device has what their culling needs).
+    [[nodiscard]] bool drawsMassiveInstances() const noexcept {
+        return massiveCullPipeline_.valid();
+    }
     [[nodiscard]] u32 maxClusters() const noexcept {
         return maxClusters_;
     }
@@ -271,7 +278,8 @@ private:
     rhi::BufferHandle pass2StatsBuf_{};
     std::array<rhi::BufferHandle, kMaxFrameSlots> twoPassParamsPass1Buf_{};
     std::array<rhi::BufferHandle, kMaxFrameSlots> twoPassParamsPass2Buf_{};
-    // Host-visible per-slot telemetry readback: [0..3] massive instancing, [4..7] two-pass stats,
+    // Host-visible per-slot telemetry readback: [0..3] and [12..15] massive instancing (kMassiveStat
+    // of MassiveInstancing.slang, 4 first), [4..7] two-pass stats,
     // [8] visible clusters, [9] dropped clusters
     std::array<rhi::BufferHandle, kMaxFrameSlots> telemetryReadbackBuf_{};
     u32 lastReadbackSlot_ = 0u;
@@ -287,6 +295,7 @@ private:
     u32 maxCullGroups_ = 65535u;     // group count bound of one culling dispatch
     u32 meshGridWidth_ = 262144u;    // columns of the mesh-task dispatch grid
     bool overflowLogged_ = false;
+    bool massiveOverflowLogged_ = false;
 };
 
 } // namespace cyveyl::renderer

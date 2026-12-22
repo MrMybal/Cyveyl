@@ -307,7 +307,19 @@ public:
 
     // Massive GPU Indirect Instancing (v0.6): uploads up to 100k+ compact instances ONCE to GPU VRAM;
     // culling (Frustum + Distance + Hi-Z), LOD selection & wind animation execute 100% on GPU!
-    static constexpr u32 kMaxVisibleMassiveInstances = 16384u;
+    // They shadow in the raster modes (RenderSettings::massiveShadowCascades). They are NOT in the
+    // acceleration structures: no shadow ray, reflection, DDGI or path tracing sees them, and
+    // renderStereoFrame() in one multiview pass does not draw them.
+    static constexpr u32 kMaxVisibleMassiveInstances = 16384u; // default of the limit below
+    // Most massive instances drawn in one view, all batches together, and most of them in the
+    // shadow maps of one frame. Beyond it which ones are missing changes from frame to frame: raise
+    // it when MassiveInstancingStats::droppedInstances is not 0. It costs 240 bytes per instance
+    // and per frame slot, never more than the instances added need. VisibilityBufferSettings::
+    // maxClusters bounds their clusters.
+    void setMaxVisibleMassiveInstances(u32 count);
+    [[nodiscard]] u32 maxVisibleMassiveInstances() const noexcept {
+        return maxVisibleMassiveInstances_;
+    }
     // The returned index is the batch's position; rollbackTo() removes the batches of the meshes
     // it drops, which shifts the batches added after them.
     [[nodiscard]] Result<u32> addMassiveInstanceBatch(
@@ -640,6 +652,7 @@ private:
     u32 activeFrameSlot_ = 0u;
     u32 totalClusterTasks_ = 0u;
     u32 massiveTotalInstances_ = 0u;
+    u32 maxVisibleMassiveInstances_ = kMaxVisibleMassiveInstances;
     u32 massiveBaseInstanceOffset_ = 0u;
     f32 animationTimeSec_ = 0.0f;
     u64 contentVersion_ = 1ull;

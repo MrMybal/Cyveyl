@@ -40,6 +40,35 @@ struct ShadowPushConstants {
 constexpr u32 kShadowCastersWhole = 0u;
 constexpr u32 kShadowCastersTested = 1u;
 constexpr u32 kShadowCastersAll = 2u;
+constexpr u32 kShadowCastersMassive = 4u; // bit
+
+struct GpuShadowInstance { // SceneData.slang
+    cyskalyr::Mat4 modelMatrix{};
+    u32 meshIndex = 0u;
+    u32 materialIndex = 0u;
+    u32 pad0 = 0u;
+    u32 pad1 = 0u;
+};
+constexpr u32 kMaxShadowViews = 8u; // 4 cascades, 4 local lights
+struct MassiveShadowParamsGpu {
+    cyskalyr::Mat4 views[kMaxShadowViews]{};
+    u64 batchesAddr = 0ull;
+    u64 materialsAddr = 0ull;
+    u64 outInstancesAddr = 0ull;
+    u64 outTasksAddr = 0ull;
+    u64 outDrawAddr = 0ull;
+    u64 outInstanceCountAddr = 0ull;
+    u64 outStatsAddr = 0ull;
+    u32 viewCount = 0u;
+    u32 maxInstances = 0u;
+    u32 maxTasks = 0u;
+    u32 pad0 = 0u;
+};
+struct MassiveShadowPushGpu {
+    u64 paramsAddr = 0ull;
+    u32 batchIndex = 0u;
+    u32 firstInstance = 0u;
+};
 
 struct GtaoPushConstants {
     u64 cameraAddr = 0ull;
@@ -126,8 +155,17 @@ struct VsmParamsGpu {
     u32 taskCount = 0u;
     u32 maxDraws = 0u;
     u32 taskStride = 0u; // csVsmBuildDraws grid-stride (= dispatchX * 64)
-    u32 pad1 = 0u;
+    u32 massiveClipmaps = 0u;
     u32 pad2 = 0u;
+    u64 massiveInstancesAddr = 0ull;
+    u64 massiveTasksAddr = 0ull;
+    u64 massiveDrawAddr = 0ull;
+    u64 padPtr = 0ull;
+};
+struct VsmPushGpu {
+    u64 paramsAddr = 0ull;
+    u32 massive = 0u;
+    u32 pad = 0u;
 };
 
 struct DdgiUpdateParamsGpu {
@@ -812,7 +850,9 @@ CYVEYL_ASSERT_GPU_LAYOUT(GtaoPushConstants, bias, 32);
 CYVEYL_ASSERT_GPU_LAYOUT(GpuDdgiVolume, flags, 64);
 CYVEYL_ASSERT_GPU_LAYOUT(ResolveScenePointers, localShadowAtlasRes, 784);
 CYVEYL_ASSERT_GPU_LAYOUT(ForwardPlusParamsGpu, taskCount, 144);
-CYVEYL_ASSERT_GPU_LAYOUT(VsmParamsGpu, pad2, 400);
+CYVEYL_ASSERT_GPU_LAYOUT(VsmParamsGpu, padPtr, 432);
+CYVEYL_ASSERT_GPU_LAYOUT(GpuShadowInstance, pad1, 80);
+CYVEYL_ASSERT_GPU_LAYOUT(MassiveShadowParamsGpu, pad0, 584);
 CYVEYL_ASSERT_GPU_LAYOUT(DdgiUpdateParamsGpu, pad1, 144);
 CYVEYL_ASSERT_GPU_LAYOUT(IblPrefilterPushGpu, pad0, 32);
 CYVEYL_ASSERT_GPU_LAYOUT(ClusterLightCullParamsGpu, pad0, 64);
@@ -1380,6 +1420,10 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
     auto fsShadowTested =
         loadStage("Cyveyl.ShadowTestedFS", "cyveyl/raster/Shadows.slang", "fsShadowDepthTested",
                   rhi::ShaderStage::Fragment, "ShadowsTested.fs.spv");
+    // Optional: without it the massive batches cast no shadow
+    auto csMassiveShadow =
+        loadStage("Cyveyl.MassiveShadowCull", "cyveyl/geometry/MassiveInstancing.slang",
+                  "csMassiveShadowCull", rhi::ShaderStage::Compute, "MassiveShadowCull.cs.spv");
     auto csGtao = loadStage("Cyveyl.GtaoCS", "cyveyl/raster/Gtao.slang", "csGtao",
                             rhi::ShaderStage::Compute, "Gtao.cs.spv");
     auto csResolve =
@@ -1472,6 +1516,12 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
             shadowTestedPipeline_ = p.value();
         }
     }
+    if (csMassiveShadow) {
+        if (auto p = device_->createComputePipeline(
+                {csMassiveShadow.value(), "Cyveyl.Pipeline.MassiveShadowCull"})) {
+            massiveShadowPipeline_ = p.value();
+        }
+    }
     if (pGtao) gtaoPipeline_ = pGtao.value();
     if (pResolve) resolvePipeline_ = pResolve.value();
     if (pSsRefract) ssRefractionPipeline_ = pSsRefract.value();
@@ -1525,6 +1575,10 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
         if (ringSt.isOk()) {
             ringSt = createRingParamBuf(sizeof(DepthOfFieldParamsGpu), "Cyveyl.DofParams",
                                         dofParamsBuf_);
+        }
+        if (ringSt.isOk() && massiveShadowPipeline_.valid()) {
+            ringSt = createRingParamBuf(sizeof(MassiveShadowParamsGpu),
+                                        "Cyveyl.MassiveShadowParams", massiveShadowParamsBuf_);
         }
         if (!ringSt.isOk()) {
             return fail(Status::error(StatusCode::AllocationFailed,
@@ -2539,6 +2593,7 @@ VsmStats Renderer::readVsmStats() const {
         stats.requestedPages = raw[0];
         stats.allocatedPhysicalPages = raw[1];
         stats.emittedDraws = raw[2];
+        stats.droppedDraws = raw[3];
     }
     return stats;
 }
@@ -3101,8 +3156,9 @@ void Renderer::shutdown() {
         lightHistory_.reset();
     }
     for (rhi::PipelineHandle* p :
-         {&shadowPipeline_, &shadowTestedPipeline_, &gtaoPipeline_, &resolvePipeline_, &ssRefractionPipeline_,
-          &wboitAccumPipeline_, &wboitCompositePipeline_, &hizSsrPipeline_, &mipFeedbackPipeline_,
+         {&shadowPipeline_, &shadowTestedPipeline_, &massiveShadowPipeline_, &gtaoPipeline_,
+          &resolvePipeline_, &ssRefractionPipeline_, &wboitAccumPipeline_,
+          &wboitCompositePipeline_, &hizSsrPipeline_, &mipFeedbackPipeline_,
           &vtFeedbackPipeline_,
           &stereoMultiviewPipeline_, &stereoToneMapPipeline_, &autoExposureHistPipeline_,
           &autoExposureReducePipeline_, &lightShaftsPipeline_, &fxaaLensPipeline_,
@@ -3139,7 +3195,8 @@ void Renderer::shutdown() {
           &mipFeedbackParamsBuf_, &stereoParamsBuf_, &stereoCamerasBuf_, &volumetricFogParamsBuf_,
           &clusterLightParamsBuf_, &forwardParamsBuf_, &dofParamsBuf_, &hybridParamsBuf_, &ptParamsBuf_,
           &wfPrimaryParamsBuf_, &wfSortParamsBuf_, &restirDiParamsBuf_, &wfTraceParamsBuf_,
-          &restirGiParamsBuf_, &restirPtParamsBuf_, &vsmParamsBuf_, &ddgiParamsBuf_,
+          &restirGiParamsBuf_, &restirPtParamsBuf_, &vsmParamsBuf_,
+          &massiveShadowParamsBuf_, &ddgiParamsBuf_,
           &clusterLightGridBuf_,
           &clusterLightIndicesBuf_, &mipFeedbackReadbackBuf_, &vsmStatsReadbackBuf_,
           &vtFeedbackParamsBuf_, &vtFeedbackReadbackBuf_}) {
@@ -3718,6 +3775,11 @@ struct Renderer::FrameContext {
     std::function<ResolveScenePointers(const graph::RenderGraphContext&)> shadingParams;
     std::function<void(graph::PassBuilder&, rhi::PipelineStage)> readShadingInputs;
     bool useVsm = false;
+    // The massive instances of the shadow maps (recordMassiveShadowCull), valid() when there are
+    u32 massiveCascades = 0u;
+    graph::RgBufferHandle rgMassiveShadowInstances{};
+    graph::RgBufferHandle rgMassiveShadowTasks{};
+    graph::RgBufferHandle rgMassiveShadowDraw{};
     bool useSsr = false;
     bool useClusteredLights = false;
     u32 forwardSamples = 0u;
@@ -5994,6 +6056,113 @@ void Renderer::addWboitPasses(FrameContext& fc, graph::RgTextureHandle opaqueHdr
 // ---------------------------------------------------------------------------------------------
 // MODE 1 — Pure Raster: VSM OR 4-Cascade CSM + local shadows + GTAO + clustered lights + resolve
 // ---------------------------------------------------------------------------------------------
+// Compute pass that lists the instances of the massive batches that can shadow in the maps of the
+// frame, and their clusters: the shadow passes draw them after the cluster tasks of the scene.
+void Renderer::recordMassiveShadowCull(FrameContext& fc) {
+    const auto sceneBufs = fc.sceneBufs;
+    std::array<cyskalyr::Mat4, kMaxShadowViews> views{};
+    u32 viewCount = 0u;
+    fc.massiveCascades = (fc.settings.enableShadows && fc.sunShadows)
+                             ? std::min(fc.settings.massiveShadowCascades, 4u)
+                             : 0u;
+    if (fc.settings.massiveShadowCascades == 0u || sceneBufs.maxMassiveVisibleInstances == 0u ||
+        !massiveShadowPipeline_.valid() || !fc.visibilityRecorded ||
+        !visPipeline_.drawsMassiveInstances()) {
+        fc.massiveCascades = 0u;
+        return;
+    }
+    for (u32 c = 0u; c < fc.massiveCascades; ++c) {
+        views[viewCount++] = fc.csmViewProj[c];
+    }
+    for (u32 l = 0u; l < fc.localShadowCount; ++l) {
+        views[viewCount++] = fc.localShadowViewProj[l];
+    }
+    if (viewCount == 0u) {
+        return;
+    }
+
+    graph::RenderGraph& rg = fc.rg;
+    const u32 maxTasks = visPipeline_.maxClusters();
+    auto gpuBuffer = [&rg](const char* name, u64 size, rhi::BufferUsage more) {
+        rhi::BufferDesc d{};
+        d.size = size;
+        d.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress | more;
+        d.memory = rhi::MemoryUsage::GpuOnly;
+        d.registerBindless = false;
+        d.debugName = name;
+        return rg.createBuffer(name, d);
+    };
+    const auto rgInstances = gpuBuffer(
+        "MassiveShadowInstances",
+        u64{sceneBufs.maxMassiveVisibleInstances} * sizeof(GpuShadowInstance), {});
+    const auto rgTasks =
+        gpuBuffer("MassiveShadowTasks", u64{maxTasks} * sizeof(scene::GpuClusterTask), {});
+    // Indirect draw (16 bytes), then the number of instances
+    const auto rgDraw = gpuBuffer("MassiveShadowDraw", 32ull,
+                                  rhi::BufferUsage::Indirect | rhi::BufferUsage::TransferDst);
+    const auto rgStats = fc.visOut.massiveStats;
+    fc.rgMassiveShadowInstances = rgInstances;
+    fc.rgMassiveShadowTasks = rgTasks;
+    fc.rgMassiveShadowDraw = rgDraw;
+
+    rg.addPass(
+        "MassiveShadow_Clear", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.writeBuffer(rgDraw, rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite);
+        },
+        [rgDraw](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            cmd.fillBuffer(ctx.buffer(rgDraw), 0ull, 4ull, 124u * 3u);
+            cmd.fillBuffer(ctx.buffer(rgDraw), 4ull, 28ull, 0u);
+        });
+    rg.addPass(
+        "MassiveShadow_Cull", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.writeBuffer(rgInstances, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+            b.writeBuffer(rgTasks, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+            b.writeBuffer(rgDraw, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+            b.writeBuffer(rgStats, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+        },
+        [this, sceneBufs, views, viewCount, maxTasks, rgInstances, rgTasks, rgDraw, rgStats,
+         gpuScene = fc.scene,
+         frameSlot = fc.frameSlot](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            MassiveShadowParamsGpu mp{};
+            std::copy(views.begin(), views.end(), mp.views);
+            mp.batchesAddr = sceneBufs.massiveBatchesAddr;
+            mp.materialsAddr = sceneBufs.materialsAddr;
+            mp.outInstancesAddr = device_->getBufferDeviceAddress(ctx.buffer(rgInstances));
+            mp.outTasksAddr = device_->getBufferDeviceAddress(ctx.buffer(rgTasks));
+            mp.outDrawAddr = device_->getBufferDeviceAddress(ctx.buffer(rgDraw));
+            mp.outInstanceCountAddr = mp.outDrawAddr + 16ull;
+            mp.outStatsAddr = device_->getBufferDeviceAddress(ctx.buffer(rgStats));
+            mp.viewCount = viewCount;
+            mp.maxInstances = sceneBufs.maxMassiveVisibleInstances;
+            mp.maxTasks = maxTasks;
+            const rhi::BufferHandle params = massiveShadowParamsBuf_[frameSlot];
+            (void)device_->uploadBuffer(params, &mp, sizeof(mp));
+
+            cmd.bindComputePipeline(massiveShadowPipeline_);
+            MassiveShadowPushGpu push{};
+            push.paramsAddr = device_->getBufferDeviceAddress(params);
+            const u32 limit = device_->capabilities().maxComputeWorkGroupCount[0];
+            const u32 maxGroups = std::min(limit > 0u ? limit : 65535u, 0x03FFFFFFu);
+            for (u32 bi = 0u; bi < gpuScene->massiveBatchCount(); ++bi) {
+                push.batchIndex = bi;
+                const u32 count = gpuScene->massiveBatchInstanceCount(bi);
+                for (u32 first = 0u; first < count;) {
+                    const u32 groups = std::min((count - first - 1u) / 64u + 1u, maxGroups);
+                    push.firstInstance = first;
+                    cmd.pushConstants(push);
+                    cmd.dispatch(groups, 1u, 1u);
+                    first += std::min(count - first, groups * 64u);
+                }
+            }
+        });
+}
+
 void Renderer::recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle& outPool,
                                        graph::RgBufferHandle& outPageTable) {
     graph::RenderGraph& rg = fc.rg;
@@ -6033,8 +6202,12 @@ void Renderer::recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle&
     const u32 maxGroupsX = device_->capabilities().maxComputeWorkGroupCount[0] > 0u
                                ? device_->capabilities().maxComputeWorkGroupCount[0]
                                : 65535u;
-    const u32 buildGroupsX =
-        std::max(1u, std::min((sceneBufs.totalClusterTasks + 63u) / 64u, maxGroupsX));
+    const bool massive = fc.massiveCascades > 0u;
+    // The number of massive clusters is only known by the GPU
+    const u32 buildTasks =
+        std::max(sceneBufs.totalClusterTasks,
+                 massive ? std::min(sceneBufs.maxMassiveVisibleInstances, 65536u) : 0u);
+    const u32 buildGroupsX = std::max(1u, std::min((buildTasks + 63u) / 64u, maxGroupsX));
 
     rg.addPass(
         "VSM_ClearCounters", rhi::QueueType::Graphics,
@@ -6060,9 +6233,18 @@ void Renderer::recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle&
             b.writeBuffer(rgVsmReqs, rhi::PipelineStage::ComputeShader,
                           rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
         },
-        [this, sceneBufs, csmViewProj, csmSplits, vp, frameSlot, depthH,
-         buildGroupsX](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+        [this, sceneBufs, csmViewProj, csmSplits, vp, frameSlot, depthH, buildGroupsX,
+         massiveClipmaps = fc.massiveCascades, rgMassiveInstances = fc.rgMassiveShadowInstances,
+         rgMassiveTasks = fc.rgMassiveShadowTasks, rgMassiveDraw = fc.rgMassiveShadowDraw](
+            const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
             VsmParamsGpu vpm{};
+            if (massiveClipmaps > 0u) {
+                vpm.massiveClipmaps = massiveClipmaps;
+                vpm.massiveInstancesAddr =
+                    device_->getBufferDeviceAddress(ctx.buffer(rgMassiveInstances));
+                vpm.massiveTasksAddr = device_->getBufferDeviceAddress(ctx.buffer(rgMassiveTasks));
+                vpm.massiveDrawAddr = device_->getBufferDeviceAddress(ctx.buffer(rgMassiveDraw));
+            }
             vpm.cameraAddr = sceneBufs.cameraAddr;
             vpm.meshesAddr = sceneBufs.meshesAddr;
             vpm.instancesAddr = sceneBufs.instancesAddr;
@@ -6114,30 +6296,42 @@ void Renderer::recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle&
             cmd.dispatch(1u, 1u, 1u);
         });
 
-    rg.addPass(
-        "VSM_BuildDraws", rhi::QueueType::Graphics,
-        [&](graph::PassBuilder& b) {
-            b.readBuffer(rgVsmActive, rhi::PipelineStage::ComputeShader,
-                         rhi::AccessFlags::ShaderRead);
-            b.writeBuffer(rgVsmItems, rhi::PipelineStage::ComputeShader,
-                          rhi::AccessFlags::ShaderWrite);
-            b.writeBuffer(rgVsmArgs, rhi::PipelineStage::ComputeShader,
-                          rhi::AccessFlags::ShaderWrite);
-            b.writeBuffer(rgVsmCnt, rhi::PipelineStage::ComputeShader,
-                          rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
-            b.writeBuffer(rgVsmStats, rhi::PipelineStage::ComputeShader,
-                          rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
-        },
-        [this, sceneBufs, frameSlot, buildGroupsX](const graph::RenderGraphContext&,
-                                                   rhi::CommandList& cmd) {
-            if (sceneBufs.totalClusterTasks == 0u) {
-                return;
-            }
-            ResolvePushConstants push{device_->getBufferDeviceAddress(vsmParamsBuf_[frameSlot])};
-            cmd.bindComputePipeline(vsmBuildDrawsPipeline_);
-            cmd.pushConstants(push);
-            cmd.dispatch(buildGroupsX, kVsmMaxPhysicalPages, 1u);
-        });
+    // The clusters of the massive batches come second: they are the first to miss a place
+    for (const bool massivePass : {false, true}) {
+        if (massivePass ? !massive : sceneBufs.totalClusterTasks == 0u) {
+            continue;
+        }
+        rg.addPass(
+            massivePass ? "VSM_BuildMassiveDraws" : "VSM_BuildDraws", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                if (massivePass) {
+                    for (const auto buf : {fc.rgMassiveShadowInstances, fc.rgMassiveShadowTasks,
+                                           fc.rgMassiveShadowDraw}) {
+                        b.readBuffer(buf, rhi::PipelineStage::ComputeShader,
+                                     rhi::AccessFlags::ShaderRead);
+                    }
+                }
+                b.readBuffer(rgVsmActive, rhi::PipelineStage::ComputeShader,
+                             rhi::AccessFlags::ShaderRead);
+                b.writeBuffer(rgVsmItems, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderWrite);
+                b.writeBuffer(rgVsmArgs, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderWrite);
+                b.writeBuffer(rgVsmCnt, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+                b.writeBuffer(rgVsmStats, rhi::PipelineStage::ComputeShader,
+                              rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+            },
+            [this, massivePass, frameSlot, buildGroupsX](const graph::RenderGraphContext&,
+                                                         rhi::CommandList& cmd) {
+                VsmPushGpu push{};
+                push.paramsAddr = device_->getBufferDeviceAddress(vsmParamsBuf_[frameSlot]);
+                push.massive = massivePass ? 1u : 0u;
+                cmd.bindComputePipeline(vsmBuildDrawsPipeline_);
+                cmd.pushConstants(push);
+                cmd.dispatch(buildGroupsX, kVsmMaxPhysicalPages, 1u);
+            });
+    }
 
     rg.addPass(
         "VSM_RenderPhysicalPages", rhi::QueueType::Graphics,
@@ -6146,6 +6340,12 @@ void Renderer::recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle&
                          rhi::AccessFlags::ShaderRead);
             b.readBuffer(rgVsmItems, rhi::PipelineStage::VertexShader,
                          rhi::AccessFlags::ShaderRead);
+            if (massive) {
+                b.readBuffer(fc.rgMassiveShadowInstances, rhi::PipelineStage::VertexShader,
+                             rhi::AccessFlags::ShaderRead);
+                b.readBuffer(fc.rgMassiveShadowTasks, rhi::PipelineStage::VertexShader,
+                             rhi::AccessFlags::ShaderRead);
+            }
             b.readBuffer(rgVsmArgs, rhi::PipelineStage::DrawIndirect,
                          rhi::AccessFlags::IndirectCommandRead);
             b.readBuffer(rgVsmCnt, rhi::PipelineStage::DrawIndirect,
@@ -6202,27 +6402,49 @@ void Renderer::recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& out
     const u32 csmAtlasRes = smRes * 2u;
 
     const bool testCutouts = shadowTestedPipeline_.valid() && fc.scene->hasTexturedCutouts();
-    auto drawCasters = [this, sceneBufs, testCutouts](rhi::CommandList& cmd,
-                                                      const cyskalyr::Mat4& lightViewProj) {
-        if (sceneBufs.totalClusterTasks == 0u) {
-            return;
+    const auto rgMassiveInstances = fc.rgMassiveShadowInstances;
+    const auto rgMassiveTasks = fc.rgMassiveShadowTasks;
+    const auto rgMassiveDraw = fc.rgMassiveShadowDraw;
+    const bool massive = rgMassiveDraw.valid();
+    auto readMassive = [&](graph::PassBuilder& b) {
+        if (massive) {
+            b.readBuffer(rgMassiveInstances, rhi::PipelineStage::VertexShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.readBuffer(rgMassiveTasks, rhi::PipelineStage::VertexShader,
+                         rhi::AccessFlags::ShaderRead);
+            b.readBuffer(rgMassiveDraw, rhi::PipelineStage::DrawIndirect,
+                         rhi::AccessFlags::IndirectCommandRead);
         }
+    };
+    auto drawCasters = [this, sceneBufs, testCutouts, rgMassiveInstances, rgMassiveTasks,
+                        rgMassiveDraw](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd,
+                                       const cyskalyr::Mat4& lightViewProj, bool withMassive) {
         ShadowPushConstants spc{};
         spc.lightViewProj = lightViewProj;
         spc.meshesAddr = sceneBufs.meshesAddr;
-        spc.instancesAddr = sceneBufs.instancesAddr;
-        spc.tasksAddr = sceneBufs.clusterTasksAddr;
-        spc.taskCount = sceneBufs.totalClusterTasks;
         spc.materialsAddr = sceneBufs.materialsAddr;
-        spc.casters = testCutouts ? kShadowCastersWhole : kShadowCastersAll;
-        cmd.bindGraphicsPipeline(shadowPipeline_);
-        cmd.pushConstants(spc);
-        cmd.draw(124u * 3u, sceneBufs.totalClusterTasks, 0u, 0u);
+        auto draw = [&](u32 casters, rhi::PipelineHandle pipeline) {
+            cmd.bindGraphicsPipeline(pipeline);
+            if (sceneBufs.totalClusterTasks > 0u) {
+                spc.instancesAddr = sceneBufs.instancesAddr;
+                spc.tasksAddr = sceneBufs.clusterTasksAddr;
+                spc.taskCount = sceneBufs.totalClusterTasks;
+                spc.casters = casters;
+                cmd.pushConstants(spc);
+                cmd.draw(124u * 3u, sceneBufs.totalClusterTasks, 0u, 0u);
+            }
+            if (withMassive) {
+                spc.instancesAddr = device_->getBufferDeviceAddress(ctx.buffer(rgMassiveInstances));
+                spc.tasksAddr = device_->getBufferDeviceAddress(ctx.buffer(rgMassiveTasks));
+                spc.taskCount = 0xFFFFFFFFu; // the draw has the count
+                spc.casters = casters | kShadowCastersMassive;
+                cmd.pushConstants(spc);
+                cmd.drawIndirect(ctx.buffer(rgMassiveDraw), 0ull, 1u, 16u);
+            }
+        };
+        draw(testCutouts ? kShadowCastersWhole : kShadowCastersAll, shadowPipeline_);
         if (testCutouts) {
-            spc.casters = kShadowCastersTested;
-            cmd.bindGraphicsPipeline(shadowTestedPipeline_);
-            cmd.pushConstants(spc);
-            cmd.draw(124u * 3u, sceneBufs.totalClusterTasks, 0u, 0u);
+            draw(kShadowCastersTested, shadowTestedPipeline_);
         }
     };
 
@@ -6240,8 +6462,11 @@ void Renderer::recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& out
 
         rg.addPass(
             "DirectionalShadowMap_CSM4", rhi::QueueType::Graphics,
-            [&](graph::PassBuilder& b) { b.writeDepthAttachment(rgShadowMap); },
-            [drawCasters, csmViewProj, csmAtlasRes, smRes,
+            [&](graph::PassBuilder& b) {
+                readMassive(b);
+                b.writeDepthAttachment(rgShadowMap);
+            },
+            [drawCasters, csmViewProj, csmAtlasRes, smRes, massiveCascades = fc.massiveCascades,
              rgShadowMap](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
                 rhi::RenderingAttachment depthAtt{};
                 depthAtt.texture = ctx.texture(rgShadowMap);
@@ -6264,7 +6489,7 @@ void Renderer::recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& out
                                              0.0f, 1.0f});
                     cmd.setScissor(Rect2D{{static_cast<i32>(tileX), static_cast<i32>(tileY)},
                                           {smRes, smRes}});
-                    drawCasters(cmd, csmViewProj[c]);
+                    drawCasters(ctx, cmd, csmViewProj[c], c < massiveCascades);
                 }
                 cmd.endRendering();
             });
@@ -6285,8 +6510,11 @@ void Renderer::recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& out
 
         rg.addPass(
             "LocalLightShadowAtlas", rhi::QueueType::Graphics,
-            [&](graph::PassBuilder& b) { b.writeDepthAttachment(rgLocalShadowMap); },
-            [drawCasters, localShadowViewProj, localShadowCount,
+            [&](graph::PassBuilder& b) {
+                readMassive(b);
+                b.writeDepthAttachment(rgLocalShadowMap);
+            },
+            [drawCasters, localShadowViewProj, localShadowCount, massive,
              rgLocalShadowMap](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
                 rhi::RenderingAttachment depthAtt{};
                 depthAtt.texture = ctx.texture(rgLocalShadowMap);
@@ -6309,7 +6537,7 @@ void Renderer::recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& out
                                              static_cast<f32>(kLocalTileRes), 0.0f, 1.0f});
                     cmd.setScissor(Rect2D{{static_cast<i32>(tx), static_cast<i32>(ty)},
                                           {kLocalTileRes, kLocalTileRes}});
-                    drawCasters(cmd, localShadowViewProj[sIdx]);
+                    drawCasters(ctx, cmd, localShadowViewProj[sIdx], massive);
                 }
                 cmd.endRendering();
             });
@@ -6458,6 +6686,7 @@ Status Renderer::recordRasterLighting(FrameContext& fc) {
     graph::RgTextureHandle rgVsmPool{};
     graph::RgBufferHandle rgVsmPageTable{};
     graph::RgTextureHandle rgLocalShadowMap{};
+    recordMassiveShadowCull(fc);
     if (fc.useVsm) {
         recordVirtualShadowMaps(fc, rgVsmPool, rgVsmPageTable);
         fc.rgVsmPool = rgVsmPool;

@@ -304,6 +304,67 @@ int main() {
     }
 
     // =========================================================================
+    // PART A1b: More visible instances than the limit: counted, and all drawn once it is raised
+    // =========================================================================
+    {
+        constexpr u32 kSide = 200u;
+        constexpr u32 kField = kSide * kSide;
+        scene::GpuScene scene(*device);
+        const auto mesh = scene.uploadAsset(
+            cyprisme::cookMesh(makeBox(6.0f, 6.0f, 6.0f), cookCfg).takeValue().asset, "Tile");
+        scene::MassiveInstanceBatchDesc desc{};
+        desc.mesh = mesh.value();
+        desc.materialIndex = scene.addMaterial(
+            scene::MaterialBuilder{}.baseColor(0.9f, 0.4f, 0.1f).roughness(0.8f).build());
+        std::vector<scene::CompactInstanceData> tiles(kField);
+        for (u32 i = 0u; i < kField; ++i) {
+            tiles[i].posOffset = {(static_cast<f32>(i % kSide) - 99.5f) * 20.0f,
+                                  (static_cast<f32>(i / kSide) - 99.5f) * 20.0f, 0.0f};
+        }
+        CYVEYL_CHECK(scene.addMassiveInstanceBatch(desc, tiles).isOk());
+        scene::LightDesc sun{};
+        sun.type = scene::LightType::Directional;
+        sun.direction = {-0.3f, 0.5f, 0.85f};
+        sun.intensity = 4.0f;
+        scene.addLight(sun);
+        scene::Camera cam;
+        cam.setPerspective(1.04719755f, kW, kH, 10.0f);
+        cam.lookAt({-100.0, 0.0, 5000.0}, {0.0, 0.0, 0.0});
+        renderer::RenderSettings rs{};
+        rs.mode = renderer::RenderMode::RasterPure;
+        rs.enableTaa = false;
+        rs.enableAutoExposure = false;
+        rs.enableBloom = false;
+        rs.enableGtao = false;
+
+        auto shoot = [&] {
+            CYVEYL_CHECK(renderer.renderFrame(scene, cam, rt, rs).isOk());
+            return readbackRgba8(*device, outTex, {kW, kH});
+        };
+        CYVEYL_CHECK(scene.maxVisibleMassiveInstances() ==
+                     scene::GpuScene::kMaxVisibleMassiveInstances);
+        renderer.resetTemporalHistory();
+        (void)shoot();
+        const auto few = renderer.readMassiveInstancingStats();
+        scene.setMaxVisibleMassiveInstances(kField);
+        renderer.resetTemporalHistory();
+        const auto first = shoot();
+        const auto all = renderer.readMassiveInstancingStats();
+        const auto second = shoot();
+        std::printf("[V06] %u visible instances: %u drawn, %u dropped (shadow maps %u, %u); limit "
+                    "raised: %u drawn, %u dropped (%u, %u)\n",
+                    kField, few.visibleInstances, few.droppedInstances, few.shadowInstances,
+                    few.droppedShadowInstances, all.visibleInstances, all.droppedInstances,
+                    all.shadowInstances, all.droppedShadowInstances);
+        CYVEYL_CHECK(few.visibleInstances == scene::GpuScene::kMaxVisibleMassiveInstances);
+        CYVEYL_CHECK(few.visibleInstances + few.droppedInstances == kField);
+        CYVEYL_CHECK(all.visibleInstances == kField && all.droppedInstances == 0u);
+        CYVEYL_CHECK(all.droppedShadowInstances == 0u);
+        CYVEYL_CHECK(first == second); // nothing missing, so nothing that flickers
+        scene.clear();
+    }
+
+    // =========================================================================
     // PART A2: Massive batches vs mesh bounds away from the pivot, rollbackTo(), stale mesh
     //          handles and streamed mesh swaps
     // =========================================================================

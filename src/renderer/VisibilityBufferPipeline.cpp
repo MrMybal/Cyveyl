@@ -199,6 +199,7 @@ Status VisibilityBufferPipeline::initialize(rhi::Device& device, shader::ShaderS
     maxClusters_ = std::max(1024u, settings.maxClusters);
     occludedCapacity_ = maxClusters_;
     overflowLogged_ = false;
+    massiveOverflowLogged_ = false;
 
     const rhi::DeviceCapabilities& caps = device_->capabilities();
     maxCullGroups_ = caps.maxComputeWorkGroupCount[0] > 0u ? caps.maxComputeWorkGroupCount[0]
@@ -447,7 +448,7 @@ Status VisibilityBufferPipeline::initialize(rhi::Device& device, shader::ShaderS
                              rhi::BufferUsage::TransferSrc,
                          rhi::MemoryUsage::GpuToCpu, "Cyveyl.PickResult");
     // GPU-local atomics targets (copied to per-slot host readback buffers at the end of a frame)
-    auto bMassiveStats = makeBuf(16ull,
+    auto bMassiveStats = makeBuf(32ull,
                                  rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
                                      rhi::BufferUsage::TransferDst | rhi::BufferUsage::TransferSrc,
                                  rhi::MemoryUsage::GpuOnly, "Cyveyl.MassiveInstancingStats");
@@ -497,7 +498,7 @@ Status VisibilityBufferPipeline::initialize(rhi::Device& device, shader::ShaderS
         auto bTpP2 = makeBuf(alignUp(sizeof(TwoPassCullParamsGpu), 64ull),
                              rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress,
                              rhi::MemoryUsage::CpuToGpu, "Cyveyl.TwoPassParamsP2");
-        auto bRb = makeBuf(48ull, rhi::BufferUsage::TransferDst, rhi::MemoryUsage::GpuToCpu,
+        auto bRb = makeBuf(64ull, rhi::BufferUsage::TransferDst, rhi::MemoryUsage::GpuToCpu,
                            "Cyveyl.VisTelemetryReadback");
         if (bTpP1) twoPassParamsPass1Buf_[slot] = bTpP1.value();
         if (bTpP2) twoPassParamsPass2Buf_[slot] = bTpP2.value();
@@ -507,7 +508,7 @@ Status VisibilityBufferPipeline::initialize(rhi::Device& device, shader::ShaderS
             return Status::error(StatusCode::AllocationFailed,
                                  "Failed to allocate VisibilityBuffer per-slot buffers");
         }
-        const u32 zeros[12]{};
+        const u32 zeros[16]{};
         const Status zeroSt =
             device_->uploadBuffer(telemetryReadbackBuf_[slot], zeros, sizeof(zeros));
         if (!zeroSt.isOk()) {
@@ -597,6 +598,7 @@ void VisibilityBufferPipeline::shutdown() {
     hizPendingValid_ = false;
     occludedCapacity_ = maxClusters_;
     overflowLogged_ = false;
+    massiveOverflowLogged_ = false;
     device_ = nullptr;
 }
 
@@ -792,7 +794,7 @@ Status VisibilityBufferPipeline::addCullAndRasterPasses(graph::RenderGraph& rg,
          rgPass2Stats](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
             cmd.fillBuffer(ctx.buffer(visCnt), 0ull, 16ull, 0u);
             cmd.fillBuffer(ctx.buffer(rgMeshArgs), 0ull, 16ull, 0u);
-            cmd.fillBuffer(ctx.buffer(rgMassiveStats), 0ull, 16ull, 0u);
+            cmd.fillBuffer(ctx.buffer(rgMassiveStats), 0ull, 32ull, 0u);
             cmd.fillBuffer(ctx.buffer(rgPass2Stats), 0ull, 16ull, 0u);
             if (useTwoPass) {
                 // Candidate count and group count X = 0, group counts Y = Z = 1
@@ -1334,6 +1336,18 @@ void VisibilityBufferPipeline::addTelemetryReadbackPass(graph::RenderGraph& rg,
                                 last.droppedClusters, maxClusters_);
         }
     }
+    if (!massiveOverflowLogged_) {
+        const MassiveInstancingStats last = readMassiveInstancingStats(slot);
+        if (last.droppedInstances > 0u || last.droppedShadowInstances > 0u) {
+            massiveOverflowLogged_ = true;
+            cyveyl::detail::log(LogLevel::Warning,
+                                "VisibilityBufferPipeline: %u visible massive instances dropped "
+                                "(%u in the shadow maps), not the same ones every frame: raise "
+                                "GpuScene::setMaxVisibleMassiveInstances(), and maxClusters if the "
+                                "clusters are too many; reported once",
+                                last.droppedInstances, last.droppedShadowInstances);
+        }
+    }
     rhi::BufferDesc dummy{};
     const auto rgReadback =
         rg.importBuffer("VisTelemetryReadback", telemetryReadbackBuf_[slot], dummy);
@@ -1352,6 +1366,7 @@ void VisibilityBufferPipeline::addTelemetryReadbackPass(graph::RenderGraph& rg,
         },
         [this, rgReadback](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
             cmd.copyBuffer(massiveStatsBuf_, ctx.buffer(rgReadback), 16ull, 0ull, 0ull);
+            cmd.copyBuffer(massiveStatsBuf_, ctx.buffer(rgReadback), 16ull, 16ull, 48ull);
             cmd.copyBuffer(pass2StatsBuf_, ctx.buffer(rgReadback), 16ull, 0ull, 16ull);
             cmd.copyBuffer(visibleCountBuf_, ctx.buffer(rgReadback), 8ull, 0ull, 32ull);
         });
@@ -1584,6 +1599,11 @@ MassiveInstancingStats VisibilityBufferPipeline::readMassiveInstancingStats(u32 
         stats.visibleInstances = raw[1];
         stats.frustumOrDistanceCulled = raw[2];
         stats.hizCulled = raw[3];
+    }
+    if (device_->readBuffer(telemetryReadbackBuf_[slot], raw, sizeof(raw), 48ull).isOk()) {
+        stats.droppedInstances = raw[0];
+        stats.shadowInstances = raw[1];
+        stats.droppedShadowInstances = raw[2];
     }
     return stats;
 }

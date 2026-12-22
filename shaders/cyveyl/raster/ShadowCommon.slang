@@ -16,6 +16,20 @@ public static const float kShadowNormalOffsetTexels = 2.0;
 // Constant depth bias, in shadow texels of world distance along the light axis.
 public static const float kShadowDepthBiasTexels = 1.5;
 
+// Whether a sphere can put something in the map of a light, cascade or perspective: it touches the
+// four sides of the volume and is not beyond the far plane. In front of the near plane it still
+// shadows (see "pancaking" in Shadows.slang).
+public bool shadowViewTouchesSphere(Mat4Col vp, float3 center, float radius) {
+    float4 c = mulMat4(vp, float4(center, 1.0));
+    float3 gx = float3(vp.c0.x, vp.c1.x, vp.c2.x);
+    float3 gy = float3(vp.c0.y, vp.c1.y, vp.c2.y);
+    float3 gz = float3(vp.c0.z, vp.c1.z, vp.c2.z);
+    float3 gw = float3(vp.c0.w, vp.c1.w, vp.c2.w);
+    return c.w + c.x >= -radius * length(gw + gx) && c.w - c.x >= -radius * length(gw - gx) &&
+           c.w + c.y >= -radius * length(gw + gy) && c.w - c.y >= -radius * length(gw - gy) &&
+           c.z >= -radius * length(gz);
+}
+
 // ---- Orthographic (directional) projections: clip.w == 1 -----------------------------------
 
 // World size (cm) of one texel of a tileRes x tileRes map covering the cascade box

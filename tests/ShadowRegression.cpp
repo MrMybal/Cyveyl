@@ -5,6 +5,8 @@
 //    not shift the shadow maps of the spots and points after it.
 //  * Rendu B6: a plate cut by its texture shadows where the texture is opaque, as with shadow rays;
 //    glass does not shadow, a panel nearly opaque does. Cascades, virtual shadow map, spot.
+//  * Rendu B7: a plate drawn by a massive batch shadows as an ordinary one, in the image or out of
+//    it, and not at all with massiveShadowCascades = 0.
 #include "RenderFixture.h"
 
 #include "cyveyl/scene/TextureManager.h"
@@ -24,7 +26,8 @@ f32 luma(const test::HdrPixel& p) {
 
 class ShadowScene {
   public:
-    explicit ShadowScene(test::RenderFixture& fx) : fx_(fx), scene(fx.device()) {
+    explicit ShadowScene(test::RenderFixture& fx, f64 height = 150.0, bool massive = false)
+        : fx_(fx), scene(fx.device()) {
         const auto floor = scene.uploadAsset(test::cookBox(500.0f, 500.0f, 5.0f), "Floor");
         const auto plate = scene.uploadAsset(test::cookBox(60.0f, 60.0f, 2.0f), "Plate");
         const u32 grey = scene.addMaterial(
@@ -32,8 +35,17 @@ class ShadowScene {
         plateMaterial = scene.addMaterial(
             scene::MaterialBuilder{}.baseColor(0.6f, 0.6f, 0.6f).roughness(1.0f).build());
         (void)scene.addInstance({floor.value(), {0.0, 0.0, -5.0}, {}, {1.0f, 1.0f, 1.0f}, grey});
-        (void)scene.addInstance(
-            {plate.value(), {0.0, 0.0, 150.0}, {}, {1.0f, 1.0f, 1.0f}, plateMaterial});
+        if (massive) {
+            scene::MassiveInstanceBatchDesc batch{};
+            batch.mesh = plate.value();
+            batch.materialIndex = plateMaterial;
+            std::vector<scene::CompactInstanceData> one(1u);
+            one[0].posOffset = {0.0f, 0.0f, static_cast<f32>(height)};
+            fx.check(scene.addMassiveInstanceBatch(batch, one).isOk(), "addMassiveInstanceBatch");
+        } else {
+            (void)scene.addInstance(
+                {plate.value(), {0.0, 0.0, height}, {}, {1.0f, 1.0f, 1.0f}, plateMaterial});
+        }
         camera.setPerspective(1.0f, kW, kH, 10.0f);
         camera.lookAt({-600.0, 0.0, 350.0}, {0.0, 0.0, 0.0});
     }
@@ -186,7 +198,7 @@ void cutouts(test::RenderFixture& fx) {
     const u32 floorMaterial = scene.addMaterial(grey().build());
     const u32 plateMaterial = scene.addMaterial(grey().build());
     (void)scene.addInstance({floor.value(), {0.0, 0.0, -5.0}, {}, {1.0f, 1.0f, 1.0f}, floorMaterial});
-    (void)scene.addInstance(
+    const auto plateInstance = scene.addInstance(
         {plate.value(), {0.0, 0.0, 200.0}, {}, {1.0f, 1.0f, 1.0f}, plateMaterial});
     scene::Camera camera;
     camera.setPerspective(1.0f, kW, kH, 10.0f);
@@ -208,7 +220,25 @@ void cutouts(test::RenderFixture& fx) {
     if (fx.device().capabilities().hasRayQuery) {
         shadows.push_back({"rays", renderer::RenderMode::Hybrid, false, false});
     }
-    for (const Shadow& how : shadows) {
+    // Then the same plate in a massive batch, which the rays do not see
+    const usize ordinary = shadows.size();
+    for (usize i = 0u; i < ordinary; ++i) {
+        if (shadows[i].mode != renderer::RenderMode::Hybrid) {
+            shadows.push_back(shadows[i]);
+        }
+    }
+    for (usize i = 0u; i < shadows.size(); ++i) {
+        const Shadow& how = shadows[i];
+        const bool massive = i >= ordinary;
+        if (i == ordinary) {
+            scene.removeInstance(plateInstance.value());
+            scene::MassiveInstanceBatchDesc batch{};
+            batch.mesh = plate.value();
+            batch.materialIndex = plateMaterial;
+            std::vector<scene::CompactInstanceData> one(1u);
+            one[0].posOffset = {0.0f, 0.0f, 200.0f};
+            fx.check(scene.addMassiveInstanceBatch(batch, one).isOk(), "addMassiveInstanceBatch");
+        }
         renderer::RenderSettings rs = test::plainSettings(how.mode);
         rs.enableVirtualShadowMaps = how.vsm;
         rs.enableLocalShadows = how.spot;
@@ -233,7 +263,8 @@ void cutouts(test::RenderFixture& fx) {
                 }
             }
             const std::string name =
-                std::string(test::modeName(how.mode)) + ", " + how.name + ", plate " + c.name;
+                std::string(test::modeName(how.mode)) + ", " + how.name +
+                (massive ? ", massive plate " : ", plate ") + c.name;
             std::printf("[Shadow] %s: lit under it %s\n", name.c_str(), lit.c_str());
             fx.check(std::count(lit.begin(), lit.end(), '1') == c.lit, name);
             if (&c == &cases[1]) {
@@ -244,6 +275,51 @@ void cutouts(test::RenderFixture& fx) {
         }
     }
     textures.shutdown();
+}
+
+// Rendu B7
+void massiveBatch(test::RenderFixture& fx) {
+    for (const f64 height : {150.0, 450.0}) { // in the image, above it
+        ShadowScene scenes[2] = {ShadowScene(fx, height, false), ShadowScene(fx, height, true)};
+        for (const renderer::RenderMode mode : kRasterModes) {
+            for (const char* how : {"cascades", "VSM", "spot"}) {
+                renderer::RenderSettings rs = test::plainSettings(mode);
+                rs.enableVirtualShadowMaps = how[0] == 'V';
+                rs.enableLocalShadows = how[0] == 's';
+                scene::LightDesc light = sunAbove();
+                if (how[0] == 's') {
+                    light = spotAbove();
+                    light.worldPos.z = 1500.0;
+                    light.intensity = 5000.0f;
+                }
+                for (ShadowScene& s : scenes) {
+                    s.scene.clearLights();
+                    s.scene.addLight(light);
+                }
+                const auto ordinary = scenes[0].shoot(rs);
+                const auto massive = scenes[1].shoot(rs);
+                const auto stats = fx.renderer().readMassiveInstancingStats();
+                rs.massiveShadowCascades = 0u;
+                const auto none = scenes[1].shoot(rs);
+                const std::string name = std::string(test::modeName(mode)) + ", " + how +
+                                         ", plate at " + std::to_string(static_cast<int>(height));
+                std::printf("[Shadow] %s: under it %.3f of %.3f, in a massive batch %.3f of %.3f "
+                            "(%u drawn, %u in the maps), without massive shadows %.3f\n",
+                            name.c_str(), ordinary.under, ordinary.open, massive.under,
+                            massive.open, stats.visibleInstances, stats.shadowInstances,
+                            none.under);
+                fx.check(ordinary.open > 1.0f && ordinary.under < 0.6f * ordinary.open,
+                         name + ": no shadow to look at");
+                fx.check(std::abs(massive.under - ordinary.under) < 0.01f * ordinary.open &&
+                             std::abs(massive.open - ordinary.open) < 0.01f * ordinary.open,
+                         name + ": a massive instance has another shadow");
+                fx.check(stats.visibleInstances == (height < 300.0 ? 1u : 0u) &&
+                             stats.shadowInstances == 1u && stats.droppedShadowInstances == 0u,
+                         name + ": statistics");
+                fx.check(none.under > 0.9f * none.open, name + ": massiveShadowCascades = 0");
+            }
+        }
+    }
 }
 
 } // namespace
@@ -260,5 +336,6 @@ int main() {
         spotAfterRect(fx, s);
     }
     cutouts(fx);
+    massiveBatch(fx);
     return fx.finish();
 }

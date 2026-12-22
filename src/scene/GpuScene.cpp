@@ -931,6 +931,13 @@ void GpuScene::updateMassiveBatchLodRanges(MassiveBatch& batch, const UploadedMe
     batch.lod1MeshletCount = lod1Count;
 }
 
+void GpuScene::setMaxVisibleMassiveInstances(u32 count) {
+    if (maxVisibleMassiveInstances_ != count) {
+        maxVisibleMassiveInstances_ = count;
+        ++contentVersion_;
+    }
+}
+
 void GpuScene::clearMassiveInstanceBatches() {
     // In-flight frames may still cull/draw these compact instances: retire, never destroy.
     for (auto& b : massiveBatches_) {
@@ -1319,7 +1326,7 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
     }
     massiveBaseInstanceOffset_ = static_cast<u32>(gpuInstances.size());
     const usize totalInstanceCapacity =
-        gpuInstances.size() + (massiveBatches_.empty() ? 0u : kMaxVisibleMassiveInstances);
+        gpuInstances.size() + std::min(maxVisibleMassiveInstances_, massiveTotalInstances_);
     st = ensureDynamicBuffer(instancesBuffer_[slot],
                              totalInstanceCapacity * sizeof(GpuInstanceData), "Cyveyl.Instances");
     if (!st.isOk()) {
@@ -1529,7 +1536,8 @@ GpuSceneBuffers GpuScene::gpuBuffers() const noexcept {
     out.massiveBatchCount = static_cast<u32>(massiveBatches_.size());
     out.massiveTotalInstances = massiveTotalInstances_;
     out.massiveBaseInstanceOffset = massiveBaseInstanceOffset_;
-    out.maxMassiveVisibleInstances = massiveBatches_.empty() ? 0u : kMaxVisibleMassiveInstances;
+    out.maxMassiveVisibleInstances =
+        std::min(maxVisibleMassiveInstances_, massiveTotalInstances_);
     return out;
 }
 

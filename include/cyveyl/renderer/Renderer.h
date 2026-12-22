@@ -120,6 +120,7 @@ struct VsmStats {
     u32 requestedPages = 0u;
     u32 allocatedPhysicalPages = 0u;
     u32 emittedDraws = 0u;
+    u32 droppedDraws = 0u; // beyond the 65536 draws of the maps: their shadow is missing
 };
 
 struct IblEnvironmentSet {
@@ -462,6 +463,7 @@ private:
     void recordStereoForward(FrameContext& fc, Extent2D eyeExtent, bool foveated, u32 vrsWidth,
                              u32 vrsHeight, const cyskalyr::Vec3& rightShift,
                              graph::RgTextureHandle hdrArray, graph::RgTextureHandle depthArray);
+    void recordMassiveShadowCull(FrameContext& fc);
     void recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& outCsm,
                              graph::RgTextureHandle& outLocal);
     void recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle& outPool,
@@ -572,6 +574,7 @@ private:
 
     rhi::PipelineHandle shadowPipeline_{};
     rhi::PipelineHandle shadowTestedPipeline_{}; // optional: materials cut by their texture
+    rhi::PipelineHandle massiveShadowPipeline_{}; // optional: shadows of the massive batches
     rhi::PipelineHandle gtaoPipeline_{};
     rhi::PipelineHandle resolvePipeline_{};
     rhi::PipelineHandle ssRefractionPipeline_{};
@@ -668,6 +671,7 @@ private:
     SlotBuffers restirGiParamsBuf_{};
     SlotBuffers restirPtParamsBuf_{};
     SlotBuffers vsmParamsBuf_{};
+    SlotBuffers massiveShadowParamsBuf_{};
     SlotBuffers ddgiParamsBuf_{};
     // Per-slot GPU buffers rewritten every frame (clustered light grid)
     SlotBuffers clusterLightGridBuf_{};

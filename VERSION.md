@@ -81,6 +81,18 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   In the ray modes any translucent surface still stops the shadow rays. New optional shaders
   `ShadowsTested.vs.spv` and `ShadowsTested.fs.spv`; without them cutouts keep their full shadow in
   the cascades and the spots. *(Rendu B6)*
+- **Massive instance batches cast shadows in the raster modes** (`RasterPure`, `RasterForward`): in
+  the finest cascades or virtual shadow map clipmaps, `RenderSettings::massiveShadowCascades`
+  (default 2, 0 for none as before), and in the maps of the spots and points. An image with such
+  batches changes, and costs the draws of their shadows. New optional shader
+  `MassiveShadowCull.cs.spv`; without it they cast none. The rays still do not see them: documented
+  in `GpuScene.h`. *(Rendu B7)*
+- **The limit on visible massive instances can be set**: `GpuScene::setMaxVisibleMassiveInstances`
+  (default 16384, as before), 240 bytes per instance and frame slot, never more than the instances
+  added. `MassiveInstancingStats::visibleInstances` no longer counts the ones dropped: they are in
+  the new `droppedInstances`, with `shadowInstances` and `droppedShadowInstances`, and a warning is
+  logged once. `VsmStats::droppedDraws` (new) counts what does not fit in the virtual shadow maps,
+  massive instances first. *(Rendu B7)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

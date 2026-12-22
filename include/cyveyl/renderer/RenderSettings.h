@@ -147,6 +147,10 @@ struct RenderSettings {
     // Clustered Light Culling & Local Light Shadows (v0.5)
     bool enableClusteredLights = true;
     bool enableLocalShadows = true;
+    // Shadows of the massive instance batches in the raster modes: in this many of the four
+    // cascades (or clipmaps of the virtual shadow map), from the finest, and in the maps of the
+    // local lights. 0: they cast none.
+    u32 massiveShadowCascades = 2u;
 
     // Forward+ (RenderMode::RasterForward): MSAA samples of the forward pass (1, 2, 4 or 8,
     // lowered to the highest count of DeviceCapabilities::msaaSampleCounts). 1 shades each visible triangle once per

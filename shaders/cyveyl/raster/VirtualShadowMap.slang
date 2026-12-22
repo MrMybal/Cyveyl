@@ -32,7 +32,7 @@ struct VsmDrawItem {
     uint activePageSlot;
     uint taskIndex;
     uint testedMaterial; // material whose texture decides per pixel, kNoTest: none
-    uint pad1;
+    uint massive; // 1: taskIndex is in massiveTasks
 };
 static const uint kNoTest = 0xFFFFFFFFu;
 
@@ -47,7 +47,7 @@ struct VsmParams {
     VsmDrawItem* drawItems;       // up to maxDraws
     VkDrawIndirectCommandGpu* drawArgs; // up to maxDraws
     uint* drawCount;              // 1 u32 for vkCmdDrawIndirectCount
-    uint* vsmStats;               // [0]=requestedPages, [1]=allocatedPhysicalPages, [2]=emittedDraws
+    uint* vsmStats;               // [0]=requestedPages, [1]=allocatedPhysicalPages, [2]=emittedDraws, [3]=droppedDraws
     GpuMaterial* materials;
     Mat4Col clipmapViewProj[4];
     float4 clipmapSplits; // informative: the clipmap is selected by box containment
@@ -57,12 +57,38 @@ struct VsmParams {
     uint taskCount;
     uint maxDraws;
     uint taskStride; // csVsmBuildDraws: grid-stride over cluster tasks (= dispatchX * 64)
-    uint pad1;
+    uint massiveClipmaps; // clipmaps that have the instances of the massive batches, the finest ones
     uint pad2;
+    GpuShadowInstance* massiveInstances;
+    GpuClusterTask* massiveTasks;
+    VkDrawIndirectCommandGpu* massiveDraw; // instanceCount = tasks
+    uint64_t padPtr;
 };
+
+struct VsmCaster {
+    Mat4Col modelMatrix;
+    uint materialIndex;
+    GpuClusterTask task;
+};
+
+VsmCaster vsmLoadCaster(VsmParams p, uint taskIndex, bool massive) {
+    VsmCaster c;
+    if (massive) {
+        c.task = p.massiveTasks[taskIndex];
+        c.modelMatrix = p.massiveInstances[c.task.instanceIndex].modelMatrix;
+        c.materialIndex = p.massiveInstances[c.task.instanceIndex].materialIndex;
+    } else {
+        c.task = p.tasks[taskIndex];
+        c.modelMatrix = p.instances[c.task.instanceIndex].modelMatrix;
+        c.materialIndex = p.instances[c.task.instanceIndex].materialIndex;
+    }
+    return c;
+}
 
 struct VsmPushConstants {
     VsmParams* params;
+    uint massive; // csVsmBuildDraws: the clusters of the massive batches, after those of the scene
+    uint pad;
 };
 
 [[vk::push_constant]]
@@ -275,10 +301,10 @@ void csVsmAllocatePages(uint3 tid : SV_DispatchThreadID) {
 // 2D dispatch: Y = active physical page slot (0..kVsmMaxPhysicalPages-1), X = cluster tasks with a
 // grid-stride loop (taskStride = dispatchX * 64) so the X group count never exceeds
 // maxComputeWorkGroupCount[0] regardless of the scene's cluster task count.
-void vsmEmitDrawForPair(VsmParams p, uint pageSlot, uint taskIdx) {
+void vsmEmitDrawForPair(VsmParams p, uint pageSlot, uint taskIdx, bool massive) {
     VsmActivePageDesc page = p.activePages[pageSlot];
-    GpuClusterTask task = p.tasks[taskIdx];
-    GpuInstanceData inst = p.instances[task.instanceIndex];
+    VsmCaster inst = vsmLoadCaster(p, taskIdx, massive);
+    GpuClusterTask task = inst.task;
     uint caster = materialShadowCaster(p.materials + inst.materialIndex);
     if (caster == kShadowCasterNone) {
         return;
@@ -303,17 +329,18 @@ void vsmEmitDrawForPair(VsmParams p, uint pageSlot, uint taskIdx) {
 
     uint drawIdx = 0u;
     InterlockedAdd(p.drawCount[0], 1u, drawIdx);
+    uint dummyStat = 0u;
     if (drawIdx >= p.maxDraws) {
+        InterlockedAdd(p.vsmStats[3], 1u, dummyStat);
         return;
     }
-    uint dummyStat = 0u;
     InterlockedAdd(p.vsmStats[2], 1u, dummyStat);
 
     VsmDrawItem item;
     item.activePageSlot = pageSlot;
     item.taskIndex = taskIdx;
     item.testedMaterial = (caster == kShadowCasterTested) ? inst.materialIndex : kNoTest;
-    item.pad1 = 0u;
+    item.massive = massive ? 1u : 0u;
     p.drawItems[drawIdx] = item;
 
     VkDrawIndirectCommandGpu cmd;
@@ -330,12 +357,19 @@ void csVsmBuildDraws(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID) {
     VsmParams p = pc.params[0];
     uint allocPages = min(p.vsmStats[1], kVsmMaxPhysicalPages);
     uint pageSlot = gid.y;
-    if (pageSlot >= allocPages || p.taskCount == 0u) {
+    if (pageSlot >= allocPages) {
         return;
     }
+    bool massive = pc.massive != 0u;
+    uint count = p.taskCount;
+    if (massive) {
+        count = (p.activePages[pageSlot].clipmapIdx < p.massiveClipmaps)
+                    ? p.massiveDraw[0].instanceCount
+                    : 0u;
+    }
     uint stride = max(p.taskStride, 64u);
-    for (uint taskIdx = tid.x; taskIdx < p.taskCount; taskIdx += stride) {
-        vsmEmitDrawForPair(p, pageSlot, taskIdx);
+    for (uint taskIdx = tid.x; taskIdx < count; taskIdx += stride) {
+        vsmEmitDrawForPair(p, pageSlot, taskIdx, massive);
     }
 }
 
@@ -358,8 +392,8 @@ VsmVsOut vsVsmShadowDepth(uint vertexId : SV_VertexID, uint instanceId : SV_Star
     VsmParams p = pc.params[0];
     VsmDrawItem item = p.drawItems[instanceId];
     VsmActivePageDesc page = p.activePages[item.activePageSlot];
-    GpuClusterTask task = p.tasks[item.taskIndex];
-    GpuInstanceData inst = p.instances[task.instanceIndex];
+    VsmCaster inst = vsmLoadCaster(p, item.taskIndex, item.massive != 0u);
+    GpuClusterTask task = inst.task;
     GpuMeshHeader mesh = p.meshes[task.meshIndex];
     cyprisme::gpu::GpuMeshlet m = mesh.meshlets[task.meshletIndex];
 

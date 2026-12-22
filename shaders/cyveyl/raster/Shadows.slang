@@ -17,6 +17,7 @@ struct ShadowPushConstants {
 static const uint kCastersWhole = 0u;  // materials that need no test per pixel
 static const uint kCastersTested = 1u; // the others: vsShadowDepthTested, fsShadowDepthTested
 static const uint kCastersAll = 2u;    // both, not tested (the pipeline of the tests is missing)
+static const uint kCastersMassive = 4u; // bit: `instances` holds GpuShadowInstance, not GpuInstanceData
 
 [[vk::push_constant]]
 ConstantBuffer<ShadowPushConstants> shadowPc;
@@ -68,12 +69,19 @@ float4 shadowVertex(uint vertexId, uint instanceId, out GpuMeshHeader mesh, out 
         return kShadowNoTriangle;
     }
     GpuClusterTask task = shadowPc.tasks[instanceId];
-    GpuInstanceData inst = shadowPc.instances[task.instanceIndex];
-    materialIndex = inst.materialIndex;
+    Mat4Col modelMatrix;
+    if ((shadowPc.casters & kCastersMassive) != 0u) {
+        GpuShadowInstance* massive = (GpuShadowInstance*)shadowPc.instances;
+        modelMatrix = massive[task.instanceIndex].modelMatrix;
+        materialIndex = massive[task.instanceIndex].materialIndex;
+    } else {
+        modelMatrix = shadowPc.instances[task.instanceIndex].modelMatrix;
+        materialIndex = shadowPc.instances[task.instanceIndex].materialIndex;
+    }
+    uint casters = shadowPc.casters & ~kCastersMassive;
     uint caster = materialShadowCaster(shadowPc.materials + materialIndex);
     if (caster == kShadowCasterNone ||
-        (shadowPc.casters != kCastersAll &&
-         (caster == kShadowCasterTested) != (shadowPc.casters == kCastersTested))) {
+        (casters != kCastersAll && (caster == kShadowCasterTested) != (casters == kCastersTested))) {
         return kShadowNoTriangle;
     }
     mesh = shadowPc.meshes[task.meshIndex];
@@ -85,9 +93,9 @@ float4 shadowVertex(uint vertexId, uint instanceId, out GpuMeshHeader mesh, out 
         return kShadowNoTriangle;
     }
 
-    float3 centerCamRel = mulMat4Point(inst.modelMatrix, m.boundingSphere.xyz);
-    float maxScale = max(length(inst.modelMatrix.c0.xyz),
-                         max(length(inst.modelMatrix.c1.xyz), length(inst.modelMatrix.c2.xyz)));
+    float3 centerCamRel = mulMat4Point(modelMatrix, m.boundingSphere.xyz);
+    float maxScale = max(length(modelMatrix.c0.xyz),
+                         max(length(modelMatrix.c1.xyz), length(modelMatrix.c2.xyz)));
     uint clusterClass =
         classifyClusterInOrthoLightFrustum(centerCamRel, m.boundingSphere.w * maxScale);
     if (clusterClass == kClusterOutside) {
@@ -99,7 +107,7 @@ float4 shadowVertex(uint vertexId, uint instanceId, out GpuMeshHeader mesh, out 
     globalVert = mesh.meshletVertices[m.vertexOffset + localVert];
 
     float3 localPos = decodeMeshVertexPosition(mesh, globalVert);
-    float3 camRelPos = mulMat4Point(inst.modelMatrix, localPos);
+    float3 camRelPos = mulMat4Point(modelMatrix, localPos);
     float4 clip = mulMat4(shadowPc.lightViewProj, float4(camRelPos, 1.0));
     if (clusterClass == kClusterPancake) {
         clip.z = clip.w; // on the near plane (reversed-Z depth 1)
