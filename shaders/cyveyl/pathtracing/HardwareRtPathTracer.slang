@@ -348,13 +348,16 @@ void rgHardwareRtPathTrace() {
                         float maxDist = (ls.dist >= kLightInfiniteDistance) ? kLightInfiniteDistance
                                                                             : ls.dist * (1.0 - 1e-4);
                         if (!traceHardwareShadowRay(tlas, so, ls.wi, 1e-4 * kUnitsPerMetre, maxDist)) {
+                            // No BSDF ray leaves the last vertex: nothing shares the light with
+                            // this sample there
+                            bool soleSample = ls.isDelta || bounce + 1u == bounces;
 #if defined(CYVEYL_PATH_HOOKS)
-                            float w = ls.isDelta ? 1.0
+                            float w = soleSample ? 1.0
                                                  : powerHeuristic(pmf * ls.pdf,
                                                                   pathHookDirectionPdf(hctx, hv, hBsdf,
                                                                                        ls.wi, e.pdf));
 #else
-                            float w = ls.isDelta ? 1.0 : powerHeuristic(pmf * ls.pdf, e.pdf);
+                            float w = soleSample ? 1.0 : powerHeuristic(pmf * ls.pdf, e.pdf);
 #endif
                             radiance += throughput * e.f * ls.Li * (abs(cosL) * w / (pmf * ls.pdf));
                         }

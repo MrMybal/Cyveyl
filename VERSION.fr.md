@@ -125,6 +125,9 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   brouillard et rayons de lumière la coupaient ; un émetteur de 1 000 nits donne maintenant 1 000 dans
   tous les modes, son bloom est donc plus fort. La limite est celle des demi-flottants, 65 000.
   *(Rendu A2)*
+- **`PathTraceOffline` ne perd plus de lumière directe à son dernier rebond** (lumières étendues) :
+  avec `maxBounces = 1` un sol gardait 38 % de la lumière d'un rectangle à 50 cm. Avec 4, la valeur
+  par défaut, seul le quatrième rebond est plus clair. *(Rendu B8)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

@@ -116,6 +116,9 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
 - **Images change where a value was above 64**: Hybrid, refraction, WBOIT, stereo, SSR, fog and light
   shafts clipped it; an emitter of 1,000 nits now gives 1,000 in every mode, so its bloom is
   stronger. The limit is the one of half floats, 65,000. *(Rendu A2)*
+- **`PathTraceOffline` no longer loses direct light at its last bounce** (area lights): with
+  `maxBounces = 1` a floor kept 38 % of the light of a rectangle at 50 cm. With the default of 4 only
+  the fourth bounce gets brighter. *(Rendu B8)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 
