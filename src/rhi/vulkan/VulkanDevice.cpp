@@ -5,6 +5,7 @@ CYVEYL_TRACE_VALUE_DEFINE(kTraceUploadBytes, "Cyveyl.RHI.uploadBytes", "bytes", 
 #include "rhi/vulkan/VulkanDevice.h"
 
 #include "cyveyl/core/Log.h"
+#include "cyveyl/core/Path.h"
 #include "rhi/vulkan/VulkanCommandList.h"
 #include "rhi/vulkan/VulkanFeatureChain.h"
 #include "rhi/vulkan/AdrenoSpirv.h"
@@ -4679,7 +4680,7 @@ Status VulkanDevice::initializePipelineCache(const std::string& path) {
     std::vector<u8> initialData;
     pipelineCacheLoadedFromDisk_ = false;
     if (!path.empty()) {
-        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        std::ifstream ifs(pathFromUtf8(path), std::ios::binary | std::ios::ate);
         if (ifs.is_open()) {
             const std::streamsize fileSize = ifs.tellg();
             if (fileSize >= static_cast<std::streamsize>(sizeof(PipelineCacheDiskHeader))) {
@@ -4764,7 +4765,7 @@ Status VulkanDevice::savePipelineCache(std::string_view filePath) const {
         return bytesRes.status();
     }
     const auto& bytes = bytesRes.value();
-    std::filesystem::path p(filePath);
+    const std::filesystem::path p = pathFromUtf8(filePath);
     if (p.has_parent_path()) {
         std::error_code ec;
         std::filesystem::create_directories(p.parent_path(), ec);
@@ -4778,7 +4779,7 @@ Status VulkanDevice::savePipelineCache(std::string_view filePath) const {
         std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) {
             return Status::error(StatusCode::IoError,
-                                 "Failed to open pipeline cache file for writing: " + tmp.string());
+                                 "Failed to open pipeline cache file for writing: " + pathToUtf8(tmp));
         }
         ofs.write(reinterpret_cast<const char*>(bytes.data()),
                   static_cast<std::streamsize>(bytes.size()));
@@ -4787,7 +4788,7 @@ Status VulkanDevice::savePipelineCache(std::string_view filePath) const {
             std::error_code ignored;
             std::filesystem::remove(tmp, ignored);
             return Status::error(StatusCode::IoError,
-                                 "Failed to write pipeline cache file: " + tmp.string());
+                                 "Failed to write pipeline cache file: " + pathToUtf8(tmp));
         }
     }
     std::error_code ec;
@@ -4796,7 +4797,7 @@ Status VulkanDevice::savePipelineCache(std::string_view filePath) const {
         std::error_code ignored;
         std::filesystem::remove(tmp, ignored);
         return Status::error(StatusCode::IoError,
-                             "Failed to put the pipeline cache file in place: " + p.string());
+                             "Failed to put the pipeline cache file in place: " + pathToUtf8(p));
     }
     return Status::ok();
 }

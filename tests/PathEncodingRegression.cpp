@@ -2,6 +2,7 @@
 // their folder. Paths given as text are UTF-8 (cyveyl/core/Path.h). Each part runs in a folder with
 // an accent, which the Windows code pages have, and in a Japanese one, which most do not.
 //  * RHI B1: StreamingManager::registerStreamedMeshFromFile.
+//  * RHI B2: DeviceDesc::pipelineCachePath and Device::savePipelineCache.
 #include "RenderFixture.h"
 
 #include <cyprisme/cook/Writer.h>
@@ -100,6 +101,49 @@ void testStreamedMesh(test::RenderFixture& fx, const fs::path& dir, const std::s
     streaming.shutdown();
 }
 
+void testPipelineCache(test::RenderFixture& fx, const fs::path& dir, const std::string& dirUtf8,
+                       const std::string& label) {
+    const std::string cache = dirUtf8 + "/pipelines.cache";
+    const auto makeDevice = [&] {
+        rhi::DeviceDesc dd{};
+        dd.applicationName = "CyveylPathEncodingRegression.Cache";
+        dd.headless = true;
+        dd.pipelineCachePath = cache;
+        test::applyValidationPolicy(dd);
+        auto res = rhi::createVulkanDevice(dd);
+        fx.check(res.hasValue(), "device with a pipeline cache in " + label);
+        return res;
+    };
+    {
+        auto device = makeDevice();
+        if (!device) {
+            return;
+        }
+        fx.check(!device.value()->pipelineCacheLoadedFromDisk(), label + ": no cache yet");
+        fx.check(device.value()->savePipelineCache(dirUtf8 + "/saved.cache").isOk(),
+                 "savePipelineCache in " + label);
+        fx.check(fs::exists(dir / "saved.cache"), "savePipelineCache wrote in " + label);
+    }
+    fx.check(fs::exists(dir / "pipelines.cache"), "the device saved its cache in " + label);
+    auto again = makeDevice();
+    fx.check(again && again.value()->pipelineCacheLoadedFromDisk(),
+             "the cache is read again from " + label);
+    // Text in the system's own encoding, what path.string() gives, still finds the file
+    try {
+        fx.check(again && again.value()->savePipelineCache((dir / "native.cache").string()).isOk() &&
+                     fs::exists(dir / "native.cache"),
+                 "savePipelineCache(path.string()) in " + label);
+    } catch (const std::system_error&) {
+        std::printf("[INFO] %s has no name in the code page of the system\n", label.c_str());
+    }
+    // Nothing beside: a wrong decoding makes a folder of its own
+    usize entries = 0u;
+    for ([[maybe_unused]] const auto& e : fs::directory_iterator(dir.parent_path())) {
+        ++entries;
+    }
+    fx.check(entries == 2u, label + ": " + std::to_string(entries) + " folders instead of 2");
+}
+
 } // namespace
 
 int main() {
@@ -108,6 +152,8 @@ int main() {
         return rc;
     }
     TempDir temp;
+    const auto tempUtf8 = temp.path.u8string();
+    const std::string root(tempUtf8.begin(), tempUtf8.end());
     for (const char* name : {kAccent, kJapanese}) {
         fs::create_directories(temp.path / fromUtf8(name));
     }
@@ -115,6 +161,7 @@ int main() {
         const std::string label = name == kAccent ? kAccentLabel : kJapaneseLabel;
         const fs::path dir = temp.path / fromUtf8(name);
         testStreamedMesh(fx, dir, label);
+        testPipelineCache(fx, dir, root + "/" + name, label);
     }
     return fx.finish();
 }

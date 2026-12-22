@@ -282,7 +282,7 @@ int main(int argc, char** argv) {
     devDesc.enableValidation = true;
     devDesc.headless = headless;
     devDesc.pipelineCachePath =
-        (std::filesystem::temp_directory_path() / "cyveyl_sandbox.vkcache").string();
+        pathToUtf8(std::filesystem::temp_directory_path() / "cyveyl_sandbox.vkcache");
     devDesc.deviceLostCallback = [](const rhi::DeviceLostInfo& info) {
         std::fprintf(stderr,
                      "[CyveylSandbox] VK_ERROR_DEVICE_LOST in %s (Gfx=%llu, Compute=%llu, "

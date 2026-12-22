@@ -27,6 +27,9 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   et `pathFromUtf8`. Les maillages se diffusent depuis un dossier au nom quelconque
   (`registerStreamedMeshFromFile`) : une lettre hors de la page de code de Windows levait une
   exception. Ces lettres-là demandent Cyprisme 0.8.1 ou plus récent. *(RHI B1)*
+- **`DeviceDesc::pipelineCachePath` et `Device::savePipelineCache` attendent de l'UTF-8** : avec un
+  accent dans le chemin, le cache n'était jamais relu. Un hôte qui donne `path.string()` garde son
+  cache ; préférer `pathToUtf8(path)`. *(RHI B2)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

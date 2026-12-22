@@ -229,7 +229,8 @@ struct DeviceDesc {
     BindlessHeapConfig bindlessConfig{};
     ValidationCallback validationCallback{};
     DeviceLostCallback deviceLostCallback{};
-    // Optional on-disk VkPipelineCache path (loaded on init, saved automatically on shutdown).
+    // Optional on-disk VkPipelineCache path (loaded on init, saved automatically on shutdown), in
+    // UTF-8 (pathToUtf8 of cyveyl/core/Path.h for a std::filesystem::path).
     std::string pipelineCachePath;
     // Persistent host-visible staging ring-buffer size for async Transfer queue uploads (default 32 MiB).
     u64 stagingRingSizeBytes = 32ull * 1024ull * 1024ull;
@@ -412,7 +413,7 @@ public:
         return {};
     }
 
-    // Disk-backed pipeline cache serialization (instant startup across runs)
+    // Disk-backed pipeline cache serialization (instant startup across runs). `filePath` is UTF-8.
     [[nodiscard]] virtual Status savePipelineCache(std::string_view filePath) const = 0;
     [[nodiscard]] virtual Result<std::vector<u8>> serializePipelineCache() const = 0;
     [[nodiscard]] virtual u64 pipelineCacheSizeBytes() const noexcept = 0;

@@ -26,6 +26,9 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   stream from a folder with any letters (`registerStreamedMeshFromFile`): it threw an exception for
   letters outside the Windows code page. Letters outside the code page need Cyprisme 0.8.1 or later.
   *(RHI B1)*
+- **`DeviceDesc::pipelineCachePath` and `Device::savePipelineCache` take UTF-8**: with an accent in
+  the path the cache was never read again. A host that gives `path.string()` keeps its cache; prefer
+  `pathToUtf8(path)`. *(RHI B2)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 
