@@ -356,7 +356,9 @@ struct HistogramExposurePushGpu {
     f32 invLogLumRange = 1.0f / 14.0f;
     f32 adaptSpeed = 0.25f;
     f32 exposureBias = 0.0f;
-    u32 pad0 = 0u;
+    f32 minExposure = 0.1f;
+    f32 maxExposure = 16.0f;
+    f32 minLuminance = 1e-4f;
 };
 
 struct LightShaftsPushGpu {
@@ -794,6 +796,10 @@ struct AutoExposurePushConstants {
     u32 height = 0u;
     f32 adaptSpeed = 0.2f;
     f32 exposureBias = 0.0f;
+    f32 minExposure = 0.1f;
+    f32 maxExposure = 16.0f;
+    f32 minLuminance = 1e-4f;
+    u32 pad0 = 0u;
 };
 
 // Auto-exposure blend towards the metered target for a frame of `deltaTime` seconds:
@@ -803,6 +809,24 @@ constexpr f32 kAutoExposureRatePerSecond = 17.260924f;
 
 f32 autoExposureBlend(f32 deltaTime) noexcept {
     return 1.0f - std::exp(-kAutoExposureRatePerSecond * std::max(deltaTime, 0.0f));
+}
+// What the auto-exposure measures and gives, from RenderSettings::autoExposureMin / Max.
+struct AutoExposureRange {
+    f32 minExposure, maxExposure;
+    f32 minLogLum, maxLogLum; // of the histogram
+    f32 minLuminance;         // below: black
+};
+AutoExposureRange autoExposureRange(const RenderSettings& settings) noexcept {
+    AutoExposureRange r{};
+    // Also the values of a NaN
+    r.minExposure = settings.autoExposureMin > 1e-8f ? std::min(settings.autoExposureMin, 1e8f) : 1e-8f;
+    r.maxExposure = settings.autoExposureMax > r.minExposure ? std::min(settings.autoExposureMax, 1e8f)
+                                                             : r.minExposure;
+    // 14 stops around the default range; more when the bounds are farther apart
+    r.minLogLum = std::max(std::min(-8.0f, cyskalyr::log2(0.18f / r.maxExposure) - 1.0f), -32.0f);
+    r.maxLogLum = std::clamp(cyskalyr::log2(0.18f / r.minExposure) + 2.0f, 6.0f, 16.0f);
+    r.minLuminance = std::min(1e-4f, cyskalyr::exp2(r.minLogLum) * 0.5f);
+    return r;
 }
 
 struct BloomPushConstants {
@@ -883,7 +907,7 @@ CYVEYL_ASSERT_GPU_LAYOUT(HizSsrParamsGpu, resolveAddr, 104);
 CYVEYL_ASSERT_GPU_LAYOUT(MipFeedbackParamsGpu, pad0, 72);
 CYVEYL_ASSERT_GPU_LAYOUT(StereoMultiviewParamsGpu, pad2, 128);
 CYVEYL_ASSERT_GPU_LAYOUT(StereoToneMapPushGpu, pad0, 48);
-CYVEYL_ASSERT_GPU_LAYOUT(HistogramExposurePushGpu, pad0, 48);
+CYVEYL_ASSERT_GPU_LAYOUT(HistogramExposurePushGpu, minLuminance, 56);
 CYVEYL_ASSERT_GPU_LAYOUT(LightShaftsPushGpu, sunVisibility, 48);
 CYVEYL_ASSERT_GPU_LAYOUT(FxaaLensPushGpu, pad1, 48);
 CYVEYL_ASSERT_GPU_LAYOUT(DepthOfFieldParamsGpu, pad1, 56);
@@ -912,7 +936,7 @@ CYVEYL_ASSERT_GPU_LAYOUT(SvgfAtrousPushGpu, pad0, 48);
 CYVEYL_ASSERT_GPU_LAYOUT(TaaPushConstants, historyValid, 32);
 CYVEYL_ASSERT_GPU_LAYOUT(FrameGuidesPushGpu, ioSpecularRadiance, 88);
 static_assert(sizeof(FrameGuidesPushGpu) <= rhi::kMaxPushConstantBytes);
-CYVEYL_ASSERT_GPU_LAYOUT(AutoExposurePushConstants, exposureBias, 28);
+CYVEYL_ASSERT_GPU_LAYOUT(AutoExposurePushConstants, pad0, 44);
 CYVEYL_ASSERT_GPU_LAYOUT(BloomPushConstants, bloomSampledIndex, 32);
 CYVEYL_ASSERT_GPU_LAYOUT(ToneMapPushConstants, lutStrength, 52);
 #undef CYVEYL_ASSERT_GPU_LAYOUT
@@ -3981,8 +4005,10 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
         return st;
     }
 
-    if (settings.resetAccumulation) {
+    // The histories hold radiances in the unit of the frame that wrote them
+    if (settings.resetAccumulation || scene.luminanceUnit() != historyLuminanceUnit_) {
         resetTemporalHistory(); // non-blocking: in-flight frames are not drained
+        historyLuminanceUnit_ = scene.luminanceUnit();
     }
 
     st = processTextureStreaming();
@@ -7918,17 +7944,21 @@ Status Renderer::recordTemporalAndPost(FrameContext& fc) {
         const auto rgHistBuf =
             rg.importBuffer("AutoExposureHistogram", autoExposureHistBuf_, expDummy);
         const auto rgHdrIn = fc.rgHdrCurrent;
-        auto makeHistPush = [this, cfg, postVp](u32 hdrSampledIndex) {
+        auto makeHistPush = [this, cfg, postVp,
+                             range = autoExposureRange(*cfg)](u32 hdrSampledIndex) {
             HistogramExposurePushGpu hp{};
             hp.histogramBufferAddr = device_->getBufferDeviceAddress(autoExposureHistBuf_);
             hp.exposureBufferAddr = device_->getBufferDeviceAddress(exposureBuf_);
             hp.hdrSampledIndex = hdrSampledIndex;
             hp.width = postVp.width;
             hp.height = postVp.height;
-            hp.minLogLum = -8.0f;
-            hp.invLogLumRange = 1.0f / 14.0f;
+            hp.minLogLum = range.minLogLum;
+            hp.invLogLumRange = 1.0f / (range.maxLogLum - range.minLogLum);
             hp.adaptSpeed = autoExposureBlend(cfg->deltaTime);
             hp.exposureBias = cfg->exposureBias;
+            hp.minExposure = range.minExposure;
+            hp.maxExposure = range.maxExposure;
+            hp.minLuminance = range.minLuminance;
             return hp;
         };
         rg.addPass(
@@ -7981,6 +8011,10 @@ Status Renderer::recordTemporalAndPost(FrameContext& fc) {
                 epc.height = postVp.height;
                 epc.adaptSpeed = autoExposureBlend(cfg->deltaTime);
                 epc.exposureBias = cfg->exposureBias;
+                const AutoExposureRange range = autoExposureRange(*cfg);
+                epc.minExposure = range.minExposure;
+                epc.maxExposure = range.maxExposure;
+                epc.minLuminance = range.minLuminance;
                 cmd.bindComputePipeline(autoExposurePipeline_);
                 cmd.pushConstants(epc);
                 cmd.dispatch(1u, 1u, 1u);

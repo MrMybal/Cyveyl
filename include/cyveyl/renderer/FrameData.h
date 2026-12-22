@@ -13,7 +13,8 @@
 //   are unit vectors in world axes.
 // - Sky pixels (no surface) have valid = 0 and the values listed below.
 // - Radiance is linear HDR, before exposure, in the renderer's working units (the units of
-//   hdrColorTarget).
+//   hdrColorTarget): nits divided by GpuScene::luminanceUnit(), as the lights, the sky and the
+//   materials of the GPU buffers. An extension that reads the CPU descriptions divides them too.
 //
 // Motion vectors (FrameBlackboard::motionVectors, RG16F, every mode): mv = prevUV - curUV in UV
 // units (1 = the full width / height, +x right, +y down). The history of a pixel is at

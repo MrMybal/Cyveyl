@@ -121,8 +121,9 @@ Result<u64> LightHistory::prepare(rhi::Device& device, const scene::GpuScene& sc
     record.changeCount = static_cast<u32>(changes_.changes.size());
     std::memcpy(bytes_.data(), &record, sizeof(record));
     for (usize i = 0u; i < committed_.descs.size(); ++i) {
-        const scene::GpuLight light = scene::packLight(
+        scene::GpuLight light = scene::packLight(
             committed_.descs[i], camera.worldPosition(), scene::kNoShadowMap);
+        light.colorAndIntensity.w /= scene.luminanceUnit();
         std::memcpy(bytes_.data() + lightsAt + i * sizeof(light), &light, sizeof(light));
     }
     const auto copyArray = [&](u64 at, const auto& values) {

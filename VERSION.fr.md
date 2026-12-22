@@ -116,6 +116,15 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   `VisibilityClassDraws.cs.spv`) : sans eux tout est dessiné comme avant. Nouveaux
   `GpuScene::hasAlphaTestedMaterials()` et `VisibilityBufferPipeline::addTranslucentDraws()`.
   *(Rendu O2)*
+- **Vraies unités photométriques** : `GpuScene::setLuminanceUnit(nits)` (nouveau, 1 par défaut) divise
+  les lumières, le ciel, l'environnement et l'émission à leur envoi au GPU. Avec 32 768, un soleil de
+  98 304 lux donne l'image d'un soleil de 3. Les extensions qui lisent les descriptions CPU des
+  lumières les divisent par `luminanceUnit()` ; les tampons GPU sont déjà convertis. Nouveaux
+  `RenderSettings::autoExposureMin` et `autoExposureMax` (0,1 et 16, comme avant). *(Rendu A2)*
+- **Les images changent là où une valeur dépassait 64** : Hybrid, réfraction, WBOIT, stéréo, SSR,
+  brouillard et rayons de lumière la coupaient ; un émetteur de 1 000 nits donne maintenant 1 000 dans
+  tous les modes, son bloom est donc plus fort. La limite est celle des demi-flottants, 65 000.
+  *(Rendu A2)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

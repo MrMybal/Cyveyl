@@ -33,6 +33,13 @@ Cyveyl 1.x are ignored (cache format 2) and rebuilt.
 | Material emission (`MaterialBuilder::emission`) | nits |
 | IBL `intensity` | unitless scale of the map's luminance |
 
+These are the units of the host. The renderer itself is made for a sun around 3: the images are half
+floats (65 000 at most), the ray-traced modes bound their noise at 64, the auto-exposure goes from
+0.1 to 16. With real values, give the scene its unit once, `GpuScene::setLuminanceUnit(32768.0f)` for
+a sun of 100 000 lux: every value above is divided by it on its way to the GPU, and the images are
+those of a sun of 3. `RenderSettings::autoExposureMin` and `autoExposureMax` widen the exposure for a
+scene that goes from full sun to a dark room.
+
 The shaders' inverse-square law of point, spot and sphere lights uses the distance in **square
 metres**: the factor lives in one place, `shaders/cyveyl/common/Units.slang`
 (`kSquareMetresPerSquareUnit`). No C++ code computes a falloff.

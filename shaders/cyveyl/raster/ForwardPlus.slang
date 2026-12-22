@@ -525,7 +525,7 @@ float4 forwardEndShade(ForwardShadeState st) {
     float cloudCov = ((st.p.flags & 8u) != 0u) ? st.p.cloudCoverage : 0.0;
     float3 radiance = evaluateOpaqueAmbient(st.mat, st.N, st.V, st.posCamRel, st.ao, sky, st.p,
                                             cloudCov, st.radiance);
-    return float4(max(float3(0.0), radiance), 1.0);
+    return float4(toImageRadiance(radiance), 1.0);
 }
 
 [shader("fragment")]

@@ -1162,7 +1162,7 @@ void csRestirPtSpatialResample(uint3 tid : SV_DispatchThreadID) {
         p.history[pixelIdx] = ptEmptyReservoir(0.0);
         p.sampleHashes[pixelIdx] = 0u;
         float3 skyAndLights = surf.emissionAndMeta.rgb + ptCameraLightRadiance(p, p.camera[0], tid.xy, pv);
-        outHdr[tid.xy] = float4(max(skyAndLights, float3(0.0)), 1.0);
+        outHdr[tid.xy] = float4(toImageRadiance(skyAndLights), 1.0);
         return;
     }
 
@@ -1269,5 +1269,5 @@ void csRestirPtSpatialResample(uint3 tid : SV_DispatchThreadID) {
     }
     float3 total = surf.emissionAndMeta.rgb + ptCameraLightRadiance(p, p.camera[0], tid.xy, pv) +
                    min(max(colour, float3(0.0)), float3(p.fireflyClamp));
-    outHdr[tid.xy] = float4(max(total, float3(0.0)), 1.0);
+    outHdr[tid.xy] = float4(toImageRadiance(total), 1.0);
 }

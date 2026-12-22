@@ -200,7 +200,7 @@ WboitFsOut fsWboitAccum(WboitVsOut input) {
 
     // Fresnel grazing angle increases effective optical opacity of glass
     float effectiveAlpha = clamp(max(alpha, fresnel * 0.85), 0.02, 0.98);
-    float3 clampedRad = min(max(radiance, float3(0.0)), float3(64.0));
+    float3 clampedRad = toImageRadiance(radiance);
 
     // McGuire & Bavoil (2013) linear-depth weight function (Infinite Reversed-Z safe). Its
     // constants assume a depth in METRES: the view depth (cm) is converted first.
@@ -266,5 +266,5 @@ void csWboitComposite(uint3 tid : SV_DispatchThreadID) {
 
     float3 avgColor = accum.rgb / max(accum.a, 1e-5);
     float3 finalRgb = avgColor * (1.0 - revealage) + bg.rgb * revealage;
-    outHdr[tid.xy] = float4(min(max(finalRgb, float3(0.0)), float3(64.0)), 1.0);
+    outHdr[tid.xy] = float4(toImageRadiance(finalRgb), 1.0);
 }

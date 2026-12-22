@@ -21,6 +21,18 @@ public static const float kKilometresPerUnit = 1.0e-5;
 public static const float kSquareMetresPerSquareUnit = 1.0e-4;
 public static const float kSquareUnitsPerSquareMetre = 1.0e4;
 
+// The images hold half floats: above 65504 the value written is not defined.
+public static const float kMaxImageRadiance = 65000.0;
+
+// Radiance as an image can hold it. No other limit: an emitter keeps its brightness.
+public float3 toImageRadiance(float3 radiance) {
+    return min(max(radiance, float3(0.0)), float3(kMaxImageRadiance));
+}
+
+// Bound of what one frame of the ray-traced modes estimates for a pixel, in units of the images
+// (GpuScene::setLuminanceUnit): a rare bright path would leave a spot for many frames.
+public static const float kFireflyGuard = 64.0;
+
 // World up axis.
 public static const float3 kWorldUp = float3(0.0, 0.0, 1.0);
 

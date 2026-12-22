@@ -706,6 +706,7 @@ private:
     rhi::TextureHandle ddgiIrradianceTex_{};
     rhi::TextureHandle ddgiVisibilityTex_{};
     bool ddgiHistoryValid_ = false;
+    f32 historyLuminanceUnit_ = 1.0f; // GpuScene::luminanceUnit() of the histories
     // Volume (world origin xyz, probe spacing) the probe atlases were last updated for: the
     // probes of a moved or rescaled volume are restarted
     std::array<f32, 4> ddgiHistoryVolume_{};

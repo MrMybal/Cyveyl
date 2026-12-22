@@ -87,6 +87,11 @@ struct RenderSettings {
     bool enableBloom = true;
     bool enableAutoExposure = true;
     f32 exposureBias = 0.0f;
+    // Bounds of the auto-exposure, before exposureBias: what the image is multiplied by. A scene
+    // with a mean of 0.18 has an exposure of 1. A scene that goes from the sun to a cellar needs
+    // more than the default range: see GpuScene::setLuminanceUnit for the unit of the images.
+    f32 autoExposureMin = 0.1f;
+    f32 autoExposureMax = 16.0f;
     f32 bloomThreshold = 1.2f;
     f32 bloomIntensity = 0.15f;
 
@@ -108,6 +113,7 @@ struct RenderSettings {
     u32 restirPtNeeCandidates = 16u;
     // ReSTIR PT: per-channel bound of the path-traced radiance of a pixel (firefly guard, biased);
     // 0 disables it. Directly visible emission, sky and lights are never clamped.
+    // The other ray-traced modes have the same bound, fixed at 64.
     f32 restirPtFireflyClamp = 64.0f;
     // ReSTIR PT: caps the temporal confidence of paths duplicated across neighbouring pixels
     // (duplication map, ReSTIR PT Enhanced Section 5) to limit correlation artifacts. The cap

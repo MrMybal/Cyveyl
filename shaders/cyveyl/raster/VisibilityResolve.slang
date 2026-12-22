@@ -110,7 +110,7 @@ void csVisibilityResolve(uint3 tid : SV_DispatchThreadID) {
     radiance = evaluateOpaqueAmbient(mat, N, V, hit.posCamRel, ao, sky, p, cloudCov, radiance);
 
     float2 mv = computeMotionVector(hit.posCamRel, hit.prevPosCamRel, cam);
-    outHdr[tid.xy] = float4(max(float3(0.0), radiance), 1.0);
+    outHdr[tid.xy] = float4(toImageRadiance(radiance), 1.0);
     outMotion[tid.xy] = float4(mv, 0.0, 0.0);
 }
 

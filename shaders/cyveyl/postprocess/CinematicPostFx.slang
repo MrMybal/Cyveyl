@@ -1,4 +1,5 @@
 import cyveyl.common.Bindless;
+import cyveyl.common.Units;
 
 // ---------------------------------------------------------------------------
 // 1. Volumetric Screen-Space Light Shafts / God Rays (Additive HDR Pass)
@@ -62,7 +63,7 @@ void csLightShafts(uint3 tid : SV_DispatchThreadID) {
 
     float radialFalloff = saturate(1.0 - length(uv - sunUv) * 0.65);
     float3 godRay = (shaftAccum / float(kSamples)) * (lsPc.intensity * lsPc.sunVisibility * radialFalloff);
-    hdrOut[tid.xy] = float4(min(baseHdr.rgb + godRay, float3(64.0)), baseHdr.a);
+    hdrOut[tid.xy] = float4(toImageRadiance(baseHdr.rgb + godRay), baseHdr.a);
 }
 
 // ---------------------------------------------------------------------------

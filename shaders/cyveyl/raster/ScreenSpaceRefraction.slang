@@ -140,5 +140,5 @@ void csScreenSpaceRefraction(uint3 tid : SV_DispatchThreadID) {
 
     float3 behind = opaqueHdr.Load(int3(int(tid.x), int(tid.y), 0)).rgb;
     float3 radiance = lerp(behind, surfaceRad, opacity);
-    outHdr[tid.xy] = float4(min(max(radiance, float3(0.0)), float3(64.0)), 1.0);
+    outHdr[tid.xy] = float4(toImageRadiance(radiance), 1.0);
 }

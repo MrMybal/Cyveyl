@@ -242,5 +242,5 @@ void csHizSsr(uint3 tid : SV_DispatchThreadID) {
     } else {
         finalRgb = baseHdr.rgb + F * reflColor * weight;
     }
-    hdrOut[tid.xy] = float4(min(max(finalRgb, float3(0.0)), float3(64.0)), 1.0);
+    hdrOut[tid.xy] = float4(toImageRadiance(finalRgb), 1.0);
 }

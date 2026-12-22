@@ -96,7 +96,7 @@ void csHybridLighting(uint3 tid : SV_DispatchThreadID) {
     RngState rng = RngState(tid.xy, cam.frameIndex, 9001u);
     // Geometric normal facing the camera (robust ray offsets: never the unflipped hit.normal)
     float3 Ng = hit.frontFace ? hit.geomNormal : -hit.geomNormal;
-    float3 radiance = bsdf.emission();
+    float3 radiance = float3(0.0);
     bool useDdgi = (p.ddgiVolume.flags & 1u) != 0u;
     bool multiScale = (p.flags & 1u) != 0u;
     bool sunIsNeeLight = (p.flags & 4u) != 0u; // any directional light, whatever its index
@@ -221,6 +221,8 @@ void csHybridLighting(uint3 tid : SV_DispatchThreadID) {
     radiance += indirectAccum / float(kHybridBounceSamples);
 
     float2 mv = computeMotionVector(hit.posCamRel, hit.prevPosCamRel, cam);
-    outHdr[tid.xy] = float4(min(max(float3(0.0), radiance), float3(64.0)), 1.0);
+    // Firefly guard on the traced light only: the emission of the surface is exact
+    float3 lit = min(max(float3(0.0), radiance), float3(kFireflyGuard));
+    outHdr[tid.xy] = float4(toImageRadiance(lit + bsdf.emission()), 1.0);
     outMotion[tid.xy] = float4(mv, 0.0, 0.0);
 }

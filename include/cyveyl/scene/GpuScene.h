@@ -391,6 +391,17 @@ public:
         skyParams_.iblSamplerIndex = kInvalidBindlessIndex;
         ++contentVersion_;
     }
+    // How many nits one unit of the rendered images is worth, 1 by default. The lights, the sky,
+    // the environment map and the emission of the materials are given in lux, candelas and nits;
+    // they are divided by this unit when they go to the GPU, so every radiance of the renderer
+    // (images, extensions, bloomThreshold, exposure) counts in it. The images hold up to 65 000
+    // units, the noise guards of the ray-traced modes stop at 64, and the exposure is made for
+    // white surfaces near 1: choose a unit that brings the sun around 3. A sun of 100 000 lux:
+    // 32 768. The histories of the renderer start again after a change. Ignored: 0, negative, NaN.
+    void setLuminanceUnit(f32 nits) noexcept;
+    [[nodiscard]] f32 luminanceUnit() const noexcept {
+        return luminanceUnit_;
+    }
     void setPlanetaryBody(const PlanetaryBodyDesc& planet) noexcept {
         planetaryBody_ = planet;
         ++contentVersion_;
@@ -681,6 +692,7 @@ private:
     void touchLights() noexcept;
     std::vector<DecalDesc> decals_;
     GpuSkyParams skyParams_{};
+    f32 luminanceUnit_ = 1.0f;
     PlanetaryBodyDesc planetaryBody_{};
     std::vector<PendingAsyncMeshUpload> pendingAsyncUploads_;
 

@@ -1042,6 +1042,15 @@ GpuLight packLight(const LightDesc& l, const cyskalyr::DVec3& cameraWorldPos,
     return gl;
 }
 
+void GpuScene::setLuminanceUnit(f32 nits) noexcept {
+    if (!(nits > 0.0f) || !std::isfinite(nits) || nits == luminanceUnit_) {
+        return;
+    }
+    luminanceUnit_ = nits;
+    ++materialsVersion_;
+    touchLights();
+}
+
 void GpuScene::touchLights() noexcept {
     static std::atomic<u64> next{0ull};
     lightsVersion_ = ++next;
@@ -1403,8 +1412,18 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
     // 4. OpenPBR Materials buffer (per frame slot, versioned)
     if (materialsSlotVersion_[slot] != materialsVersion_ || !materialsBuffer_[slot].valid()) {
         const GpuMaterial dummyMat{};
-        const void* matData = materials_.empty() ? static_cast<const void*>(&dummyMat)
-                                                 : static_cast<const void*>(materials_.data());
+        std::vector<GpuMaterial> converted;
+        if (luminanceUnit_ != 1.0f) {
+            converted = materials_;
+            for (GpuMaterial& m : converted) {
+                m.emissionAndFuzzRough.x /= luminanceUnit_;
+                m.emissionAndFuzzRough.y /= luminanceUnit_;
+                m.emissionAndFuzzRough.z /= luminanceUnit_;
+            }
+        }
+        const std::vector<GpuMaterial>& source = converted.empty() ? materials_ : converted;
+        const void* matData = source.empty() ? static_cast<const void*>(&dummyMat)
+                                             : static_cast<const void*>(source.data());
         const u64 matBytes = std::max<usize>(1u, materials_.size()) * sizeof(GpuMaterial);
         st = ensureDynamicBuffer(materialsBuffer_[slot], matBytes, "Cyveyl.Materials");
         if (!st.isOk()) {
@@ -1424,6 +1443,7 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
     for (const auto& l : lights_) {
         gpuLights.push_back(packLight(l, camera.worldPosition(),
                                       shadowMaps.slotOf(static_cast<u32>(gpuLights.size()))));
+        gpuLights.back().colorAndIntensity.w /= luminanceUnit_;
     }
     if (gpuLights.empty()) {
         gpuLights.push_back(GpuLight{});
@@ -1470,6 +1490,8 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
 
     // 7. Sky / HDRI IBL / Multi-Scale LWC Planetary Atmosphere parameters
     GpuSkyParams effectiveSky = skyParams_;
+    effectiveSky.sunDirAndIntensity.w /= luminanceUnit_;
+    effectiveSky.iblParams.x /= luminanceUnit_;
     if (planetaryBody_.enabled) {
         const cyskalyr::Vec3 pRel =
             cyskalyr::toCameraRelative(planetaryBody_.worldPos, camera.worldPosition());

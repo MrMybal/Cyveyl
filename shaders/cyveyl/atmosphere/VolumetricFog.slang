@@ -363,5 +363,5 @@ void csVolumetricComposite(uint3 tid : SV_DispatchThreadID) {
     }
 
     float3 composited = sceneCol * fog.a + fog.rgb;
-    hdrOut[tid.xy] = float4(min(max(composited, float3(0.0)), float3(64.0)), 1.0);
+    hdrOut[tid.xy] = float4(toImageRadiance(composited), 1.0);
 }

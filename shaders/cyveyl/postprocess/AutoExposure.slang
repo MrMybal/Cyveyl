@@ -7,6 +7,10 @@ struct AutoExposurePushConstants {
     uint height;
     float adaptSpeed; // blend towards the target this frame: 1 - exp(-deltaTime * rate), in [0, 1]
     float exposureBias;
+    float minExposure; // bounds of the exposure before the bias
+    float maxExposure;
+    float minLuminance; // what a darker pixel counts for
+    uint pad0;
 };
 
 [[vk::push_constant]]
@@ -22,7 +26,7 @@ bool isFiniteFloat(float x) {
 // rate). An unset or non-finite history restarts from the target; a non-finite target (NaN/Inf
 // pixels in the frame) keeps the history instead of poisoning it for good.
 float adaptExposure(float prevExp, float targetExp, float blend, float exposureBias) {
-    bool prevValid = isFiniteFloat(prevExp) && prevExp > 1e-4;
+    bool prevValid = isFiniteFloat(prevExp) && prevExp > 0.0;
     if (!isFiniteFloat(targetExp)) {
         targetExp = prevValid ? prevExp : exp2(exposureBias);
     }
@@ -30,6 +34,11 @@ float adaptExposure(float prevExp, float targetExp, float blend, float exposureB
         prevExp = targetExp;
     }
     return lerp(prevExp, targetExp, clamp(blend, 0.0, 1.0));
+}
+
+// Exposure that brings the mean luminance to a middle grey of 0.18
+float meteredExposure(float avgLum, float minExposure, float maxExposure) {
+    return clamp(0.18 / max(avgLum, 1e-12), minExposure, maxExposure);
 }
 
 groupshared float gsLogLum[64];
@@ -44,7 +53,7 @@ void csAutoExposure(uint3 gtid : SV_GroupThreadID, uint gidx : SV_GroupIndex) {
     uint sy = min(pc.height - 1u, (gtid.y * pc.height) / 8u + pc.height / 16u);
     float3 col = hdrTex.Load(int3(int(sx), int(sy), 0)).rgb;
     float lum = dot(col, float3(0.2126, 0.7152, 0.0722));
-    gsLogLum[gidx] = log2(clamp(lum, 1e-4, 65504.0));
+    gsLogLum[gidx] = log2(clamp(lum, pc.minLuminance, 65504.0));
     GroupMemoryBarrierWithGroupSync();
 
     for (uint stride = 32u; stride > 0u; stride >>= 1u) {
@@ -57,8 +66,7 @@ void csAutoExposure(uint3 gtid : SV_GroupThreadID, uint gidx : SV_GroupIndex) {
     if (gidx == 0u) {
         float avgLogLum = gsLogLum[0] / 64.0;
         float avgLum = exp2(avgLogLum);
-        // Key value 0.18 middle gray
-        float targetExp = clamp(0.18 / max(avgLum, 0.01), 0.1, 16.0) * exp2(pc.exposureBias);
+        float targetExp = meteredExposure(avgLum, pc.minExposure, pc.maxExposure) * exp2(pc.exposureBias);
         pc.exposureBuffer[0] =
             adaptExposure(pc.exposureBuffer[0], targetExp, pc.adaptSpeed, pc.exposureBias);
         pc.exposureBuffer[1] = avgLum;
@@ -78,7 +86,9 @@ struct HistogramExposurePush {
     float invLogLumRange;
     float adaptSpeed; // blend towards the target this frame (see AutoExposurePushConstants)
     float exposureBias;
-    uint pad0;
+    float minExposure;
+    float maxExposure;
+    float minLuminance; // a darker pixel is black: not counted
 };
 
 [[vk::push_constant]]
@@ -97,7 +107,7 @@ void csAutoExposureHistogram(uint3 tid : SV_DispatchThreadID, uint gidx : SV_Gro
         float3 col = hdrTex.Load(int3(int(tid.x), int(tid.y), 0)).rgb;
         float lum = dot(col, float3(0.2126, 0.7152, 0.0722));
         uint bin = 0u;
-        if (lum > 1e-4) {
+        if (lum > histPc.minLuminance) {
             float norm = saturate((log2(lum) - histPc.minLogLum) * histPc.invLogLumRange);
             bin = clamp(uint(norm * 254.0 + 1.0), 1u, 255u);
         }
@@ -162,7 +172,8 @@ void csAutoExposureReduce(uint gidx : SV_GroupIndex) {
 
         float avgLogLum = (usedPixels > 0u) ? (weightedLogSum / float(usedPixels)) : -2.5;
         float avgLum = exp2(avgLogLum);
-        float targetExp = clamp(0.18 / max(avgLum, 0.01), 0.1, 16.0) * exp2(histPc.exposureBias);
+        float targetExp = meteredExposure(avgLum, histPc.minExposure, histPc.maxExposure) *
+                          exp2(histPc.exposureBias);
         histPc.exposureBuffer[0] = adaptExposure(histPc.exposureBuffer[0], targetExp,
                                                  histPc.adaptSpeed, histPc.exposureBias);
         histPc.exposureBuffer[1] = avgLum;

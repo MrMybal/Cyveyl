@@ -1013,6 +1013,8 @@ if(CYVEYL_BUILD_TESTS)
     cyveyl_add_test(cyveyl_path_encoding_regression tests/PathEncodingRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_light_history_regression tests/LightHistoryRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_translucency_regression tests/TranslucencyRegression.cpp Cyprisme::Cook)
+    # Emitters of 1000 nits and more in every mode, scenes in real lux, auto-exposure range
+    cyveyl_add_test(cyveyl_photometric_range_regression tests/PhotometricRangeRegression.cpp Cyprisme::Cook)
     # Mip level of the material textures in every raster pass, generated mips
     cyveyl_add_test(cyveyl_texture_filtering_regression tests/TextureFilteringRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_virtual_texture_regression tests/VirtualTextureRegression.cpp Cyprisme::Cook)

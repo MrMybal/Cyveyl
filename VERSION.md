@@ -108,6 +108,14 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   `VisibilityBufferPlainMesh.fs.spv`, `VisibilityClassDraws.cs.spv`): without them everything is
   drawn as before. New `GpuScene::hasAlphaTestedMaterials()` and
   `VisibilityBufferPipeline::addTranslucentDraws()`. *(Rendu O2)*
+- **Real photometric units**: `GpuScene::setLuminanceUnit(nits)` (new, 1 by default) divides the
+  lights, the sky, the environment map and the emission on their way to the GPU. With 32 768, a sun
+  of 98,304 lux gives the image of a sun of 3. Extensions that read the CPU descriptions of the
+  lights divide them by `luminanceUnit()`; the GPU buffers are already converted. New
+  `RenderSettings::autoExposureMin` and `autoExposureMax` (0.1 and 16, as before). *(Rendu A2)*
+- **Images change where a value was above 64**: Hybrid, refraction, WBOIT, stereo, SSR, fog and light
+  shafts clipped it; an emitter of 1,000 nits now gives 1,000 in every mode, so its bloom is
+  stronger. The limit is the one of half floats, 65,000. *(Rendu A2)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

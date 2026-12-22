@@ -57,7 +57,7 @@ void csToneMapAgX(uint3 tid : SV_DispatchThreadID) {
     float exposure = (pc.useAutoExposure != 0u && pc.exposureBuffer != nullptr)
                          ? pc.exposureBuffer[0]
                          : pc.manualExposure;
-    float3 exposed = max(float3(0.0), hdr * max(exposure, 1e-4));
+    float3 exposed = max(float3(0.0), hdr * max(exposure, 0.0));
 
     float3 mapped = applyToneMapOperator(exposed, pc.toneMapOp);
 

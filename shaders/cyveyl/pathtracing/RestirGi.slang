@@ -561,7 +561,8 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
     // Showing them needs their radiance in the primary surface record and in the emission guide
     // (WavefrontPrimary.slang), otherwise the denoisers demodulate and blur it.
     outHdr[tid.xy] =
-        float4(min(max(noisyRad, float3(0.0)), float3(64.0)) + max(surf.emissionAndMeta.rgb, float3(0.0)),
+        float4(toImageRadiance(min(max(noisyRad, float3(0.0)), float3(kFireflyGuard)) +
+                               max(surf.emissionAndMeta.rgb, float3(0.0))),
                1.0);
 
     if (writeSplit) {
@@ -579,9 +580,9 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
             gStorageTextures[NonUniformResourceIndex(p.outDiffuseStorageIndex)];
         RWTexture2D<float4> outSpecular =
             gStorageTextures[NonUniformResourceIndex(p.outSpecularStorageIndex)];
-        outDiffuse[tid.xy] = float4(min(max(diffuseRad, float3(0.0)), float3(64.0)), 1.0);
+        outDiffuse[tid.xy] = float4(min(max(diffuseRad, float3(0.0)), float3(kFireflyGuard)), 1.0);
         outSpecular[tid.xy] =
-            float4(min(max(specularRad, float3(0.0)), float3(64.0)), hitDistance);
+            float4(min(max(specularRad, float3(0.0)), float3(kFireflyGuard)), hitDistance);
     }
 }
 

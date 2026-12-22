@@ -49,6 +49,8 @@ struct LightDesc {
     //   Point, Spot, AreaSphere : candela (cd), luminous intensity
     //   Directional             : lux (lx), illuminance at normal incidence
     //   AreaRect                : nits (cd/m^2), emitted luminance
+    // Without GpuScene::setLuminanceUnit() the renderer expects a sun around 3: with real values
+    // (100 000 lux) give it a unit, or the auto-exposure and the noise guards are out of range.
     f32 intensity = 3.0f;
     f32 radius = 5.0f;     // centimetres (point, spot and sphere lights)
     f32 angularRadius = 0.05f; // Directional: tangent of the sun's angular radius (soft shadows)

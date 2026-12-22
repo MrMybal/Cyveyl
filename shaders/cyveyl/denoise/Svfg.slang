@@ -279,8 +279,8 @@ void csSvgfAtrous(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID,
                 gSampledTextures[NonUniformResourceIndex(apc.emissionSampledIndex)].Load(p3).rgb;
             // The cap bounds the filtered (noisy) lighting only: the emission guide is exact and
             // was clipped with it (an emitter brighter than 64 came out darker than undenoised)
-            float3 lit = min(max(filteredColor * albedo, float3(0.0)), float3(64.0));
-            dstTex[tid.xy] = float4(lit + max(emission, float3(0.0)), 1.0);
+            float3 lit = min(max(filteredColor * albedo, float3(0.0)), float3(kFireflyGuard));
+            dstTex[tid.xy] = float4(toImageRadiance(lit + max(emission, float3(0.0))), 1.0);
         }
     } else {
         dstTex[tid.xy] = float4(filteredColor, filteredVar);

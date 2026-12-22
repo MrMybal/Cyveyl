@@ -154,7 +154,7 @@ float4 fsStereoMultiview(StereoVsOut input, uint viewId : SV_ViewID) : SV_Target
     float3 F = lerp(float3(fresnelDielectric(NdotV, max(mat.baseParams.z, 1.01))), baseCol, metallic);
     radiance += (1.0 - F) * (1.0 - metallic) * baseCol * irr + F * specIbl;
 
-    return float4(min(max(radiance, float3(0.0)), float3(64.0)), 1.0);
+    return float4(toImageRadiance(radiance), 1.0);
 }
 
 // Stereo Sky Fill + Tone Mapping Compute Pass (operates on Texture2DArray layers 0 & 1)
