@@ -747,9 +747,19 @@ int main() {
                 .isOk());
         cam.lookAt({-330.0, 180.0, 140.0}, meshPos);
         CYVEYL_CHECK(device->waitIdle().isOk());
+        // RHI B14: no time to wait: the answer says whether everything is there
+        CYVEYL_CHECK(
+            streamer.updateMeshStreamingAsync(busyScene, meshH, meshPos, cam, 1u, 0.02f).isOk());
+        const Status noTime = streamer.waitForAsyncStreamingIdle(busyScene, meshH, 1u, 0u);
+        const bool idle = streamer.stats(meshH).inFlightDecodeJobs == 0u &&
+                          busyScene.pendingAsyncUploadCount() == 0u;
+        std::printf("[INFO] waitForAsyncStreamingIdle(0 ms): %s, %s\n", statusCodeName(noTime.code),
+                    idle ? "idle" : "not idle");
+        CYVEYL_CHECK(noTime.code == (idle ? StatusCode::Ok : StatusCode::Timeout));
+
         const auto before = device->stagingRingStats();
         u32 most = 0u;
-        u64 frame = 1ull;
+        u64 frame = 2ull;
         // As fast as the CPU can: uploads are still on their way when the next page is decoded
         using Clock = std::chrono::steady_clock;
         u32 resident = 0u;
@@ -765,6 +775,7 @@ int main() {
             most = std::max(most, busyScene.pendingAsyncUploadCount());
         }
         CYVEYL_CHECK(streamer.waitForAsyncStreamingIdle(busyScene, meshH, frame, 5000u).isOk());
+        CYVEYL_CHECK(streamer.waitForAsyncStreamingIdle(busyScene, meshH, frame, 0u).isOk());
         const auto after = device->stagingRingStats();
         const auto st = streamer.stats(meshH);
         std::printf("[INFO] Pages while uploads are in flight: %u pages, %llu frames, at most %u "

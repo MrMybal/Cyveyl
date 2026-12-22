@@ -149,6 +149,8 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
 - The device going away no longer destroys the view of a texture imported by `importHostTexture()`.
   *(RHI B9)*
 - `Swapchain::waitForPresent()` of an id presented before a resize returns at once. *(RHI B10)*
+- **`StreamingManager::waitForAsyncStreamingIdle()` returns `StatusCode::Timeout`** when pages or
+  uploads are still on their way after `maxWaitMs`; it returned Ok. *(RHI B14)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

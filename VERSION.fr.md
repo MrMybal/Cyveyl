@@ -161,6 +161,8 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   *(RHI B9)*
 - `Swapchain::waitForPresent()` d'un identifiant présenté avant un redimensionnement répond tout de
   suite. *(RHI B10)*
+- **`StreamingManager::waitForAsyncStreamingIdle()` rend `StatusCode::Timeout`** quand des pages ou des
+  envois sont encore en route après `maxWaitMs` ; il rendait Ok. *(RHI B14)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

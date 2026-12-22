@@ -876,7 +876,7 @@ Status StreamingManager::waitForAsyncStreamingIdle(GpuScene& scene, MeshHandle m
     }
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(maxWaitMs);
-    while (std::chrono::steady_clock::now() < deadline) {
+    for (;;) {
         decodePagesHere(*entry);
         const u32 installed = installCompletions(*entry, frameIndex);
         if (installed > 0u) {
@@ -898,6 +898,11 @@ Status StreamingManager::waitForAsyncStreamingIdle(GpuScene& scene, MeshHandle m
         if (entry->pagesInFlight.empty() && !entry->gpuUploadPending &&
             scene.pendingAsyncUploadCount() == 0u) {
             break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            refreshStats(*entry, scene, frameIndex);
+            return Status::error(StatusCode::Timeout,
+                                 "waitForAsyncStreamingIdle: pages or uploads still on their way");
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }

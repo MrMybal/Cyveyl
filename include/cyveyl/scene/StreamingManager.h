@@ -125,7 +125,7 @@ public:
 
     // Optional synchronization helper (for tests/loading screens) that drains async page decodes
     // (queued and already decoding) and pending Transfer queue uploads without calling
-    // vkDeviceWaitIdle().
+    // vkDeviceWaitIdle(). StatusCode::Timeout: some are still on their way after `maxWaitMs`.
     [[nodiscard]] Status waitForAsyncStreamingIdle(GpuScene& scene, MeshHandle mesh, u64 frameIndex,
                                                    u32 maxWaitMs = 2000u);
 
