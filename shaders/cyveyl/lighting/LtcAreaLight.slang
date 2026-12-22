@@ -99,8 +99,10 @@ float3 integrateEdgeVec(float3 v1, float3 v2) {
 
 float integrateLtcPolygon(float3 P, float3 N, float3 V, float3x3 minv, float3 points[4],
                           bool twoSided) {
-    float3 T1 = normalize(V - N * dot(V, N));
-    if (dot(T1, T1) < 1e-6) {
+    float3 T1 = V - N * dot(V, N);
+    if (dot(T1, T1) > 1e-8) {
+        T1 = normalize(T1);
+    } else { // seen along the normal: the lobe is round, any tangent does
         float3 tmpT, tmpB;
         buildOrthonormalBasis(N, tmpT, tmpB);
         T1 = tmpT;

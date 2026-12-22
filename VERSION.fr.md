@@ -181,6 +181,7 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   dépassement a ses ombres. Nouveau : `DeviceCapabilities::maxDrawIndirectCount`. *(Rendu B11)*
 - Les vecteurs de mouvement du vent des instances massives viennent du temps donné à
   `GpuScene::setAnimationTime()`, image après image, au lieu d'un 1/60 s fixe. *(Rendu B12)*
+- Un pixel vu exactement selon la normale garde la lumière des lumières rectangulaires. *(Rendu B13)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

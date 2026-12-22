@@ -9,6 +9,9 @@ namespace {
 constexpr u32 kW = 129u; // odd: the middle of the image is the centre of a pixel
 constexpr u32 kH = 129u;
 
+constexpr renderer::RenderMode kRasterModes[] = {renderer::RenderMode::RasterPure,
+                                                 renderer::RenderMode::RasterForward};
+
 [[nodiscard]] scene::Camera cameraAt(const cyskalyr::DVec3& eye, const cyskalyr::DVec3& at) {
     scene::Camera camera;
     camera.setPerspective(1.0f, kW, kH, 10.0f);
@@ -59,6 +62,39 @@ void windMotion(test::RenderFixture& fx) {
              "wind: the motion of 1/240 s is not a quarter of that of 1/60 s");
 }
 
+// Rendu B13: a pixel that looks straight along the normal, under a rectangular light
+void rectLightHeadOn(test::RenderFixture& fx) {
+    scene::GpuScene scene(fx.device());
+    const auto box = scene.uploadAsset(test::cookBox(100.0f, 100.0f, 100.0f), "Box");
+    const u32 grey = scene.addMaterial(
+        scene::MaterialBuilder{}.baseColor(0.6f, 0.6f, 0.6f).roughness(0.4f).build());
+    (void)scene.addInstance({box.value(), {0.0, 0.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, grey});
+    scene::LightDesc light{};
+    light.type = scene::LightType::AreaRect;
+    light.worldPos = {-400.0, 150.0, 0.0};
+    light.direction = {1.0f, 0.0f, 0.0f};
+    light.intensity = 10.0f;
+    light.range = 3000.0f;
+    scene.addLight(light);
+    scene::Camera camera = cameraAt({-600.0, 0.0, 0.0}, {0.0, 0.0, 0.0});
+    for (const renderer::RenderMode mode : kRasterModes) {
+        fx.renderer().resetTemporalHistory();
+        const test::HdrImage img = fx.shoot(scene, camera, test::plainSettings(mode));
+        usize invalid = 0u;
+        for (const test::HdrPixel& p : img.pixels) {
+            invalid += std::isfinite(p.r + p.g + p.b) ? 0u : 1u;
+        }
+        const test::HdrPixel& centre = img.at(kW / 2u, kH / 2u);
+        const test::HdrPixel& beside = img.at(kW / 2u + 1u, kH / 2u);
+        std::printf("[FrameOutputs] rect light head-on, %s: %zu invalid pixels, centre %.4f, beside "
+                    "%.4f\n",
+                    test::modeName(mode), invalid, centre.g, beside.g);
+        fx.check(invalid == 0u, std::string(test::modeName(mode)) + ": NaN under a rect light");
+        fx.check(std::abs(centre.g - beside.g) < 0.05f * beside.g,
+                 std::string(test::modeName(mode)) + ": the pixel seen head-on stands out");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -68,5 +104,6 @@ int main() {
         return rc;
     }
     windMotion(fx);
+    rectLightHeadOn(fx);
     return fx.finish();
 }
