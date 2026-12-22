@@ -427,6 +427,108 @@ void testBindlessExhaustion(rhi::Device& device, const rhi::BindlessHeapConfig& 
     }
 }
 
+// 6. RHI B13: a texture beyond what the GPU can do is refused, by Cyveyl and not by the layer.
+void testTextureLimits(rhi::Device& device) {
+    rhi::TextureDesc base{};
+    base.extent = {16u, 16u, 1u};
+    base.format = rhi::Format::RGBA8_UNORM;
+    base.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::TransferDst;
+    base.registerBindless = false;
+    base.debugName = "Cyveyl.ErrorPaths.Limits";
+    struct Case {
+        const char* name;
+        rhi::TextureDesc desc;
+    };
+    std::vector<Case> cases;
+    const auto add = [&](const char* name, auto&& change) {
+        cases.push_back({name, base});
+        change(cases.back().desc);
+    };
+    add("too wide", [](rhi::TextureDesc& d) { d.extent.width = 1u << 20u; });
+    add("too high", [](rhi::TextureDesc& d) { d.extent.height = 1u << 20u; });
+    add("too many mips", [](rhi::TextureDesc& d) { d.mipLevels = 6u; }); // 16: five
+    add("too many layers", [](rhi::TextureDesc& d) { d.arrayLayers = 1u << 20u; });
+    add("too deep", [](rhi::TextureDesc& d) {
+        d.dimension = rhi::TextureDimension::Tex3D;
+        d.extent.depth = 1u << 20u;
+    });
+    add("a volume with layers", [](rhi::TextureDesc& d) {
+        d.dimension = rhi::TextureDimension::Tex3D;
+        d.arrayLayers = 2u;
+    });
+    add("a cube of four faces", [](rhi::TextureDesc& d) {
+        d.dimension = rhi::TextureDimension::TexCube;
+        d.arrayLayers = 4u;
+    });
+    add("a cube that is not square", [](rhi::TextureDesc& d) {
+        d.dimension = rhi::TextureDimension::TexCube;
+        d.arrayLayers = 6u;
+        d.extent.width = 32u;
+    });
+    add("a sample count of 3", [](rhi::TextureDesc& d) {
+        d.sampleCount = 3u;
+        d.usage = rhi::TextureUsage::ColorAttachment;
+    });
+    add("more samples than the GPU", [](rhi::TextureDesc& d) {
+        d.sampleCount = 64u;
+        d.usage = rhi::TextureUsage::ColorAttachment;
+    });
+    add("samples and mips", [](rhi::TextureDesc& d) {
+        d.sampleCount = 4u;
+        d.mipLevels = 2u;
+        d.usage = rhi::TextureUsage::ColorAttachment;
+    });
+    const u64 before = device.validationErrorCount();
+    for (const Case& c : cases) {
+        const auto texture = device.createTexture(c.desc);
+        const u64 errors = device.validationErrorCount();
+        if (texture.hasValue() || errors != before) {
+            std::printf("[INFO] texture %s: %s, %llu validation errors\n", c.name,
+                        texture.hasValue() ? "created" : "refused",
+                        static_cast<unsigned long long>(errors - before));
+        }
+        CYVEYL_CHECK(!texture.hasValue());
+        CYVEYL_CHECK(!device.queryTextureMemoryRequirements(c.desc).hasValue());
+        if (texture.hasValue()) {
+            device.destroyTexture(texture.value());
+        }
+    }
+    CYVEYL_CHECK(device.validationErrorCount() == before);
+
+    // At the limits: the full chain, a volume and its mips, a cube array
+    std::vector<rhi::TextureDesc> good(3u, base);
+    good[0].mipLevels = 5u;
+    good[1].dimension = rhi::TextureDimension::Tex3D;
+    good[1].extent = {4u, 4u, 16u};
+    good[1].mipLevels = 5u;
+    good[2].dimension = rhi::TextureDimension::TexCube;
+    good[2].arrayLayers = 6u;
+    good[2].mipLevels = 5u;
+    for (const rhi::TextureDesc& d : good) {
+        const auto texture = device.createTexture(d);
+        CYVEYL_CHECK(texture.hasValue());
+        if (texture) {
+            device.destroyTexture(texture.value());
+        }
+    }
+
+    // Through TextureManager: more mips than the image has
+    scene::TextureManager textures(device);
+    CYVEYL_CHECK(textures.initialize().isOk());
+    scene::Ktx2ImageData img{};
+    img.format = rhi::Format::RGBA8_UNORM;
+    img.width = img.height = 2u;
+    img.mips = {std::vector<u8>(16u), std::vector<u8>(4u), std::vector<u8>(4u)};
+    img.mipLevels = 3u;
+    CYVEYL_CHECK(textures.createTextureFromMips(img, true, "TooManyMips").code() ==
+                 StatusCode::InvalidArgument);
+    img.mips.pop_back();
+    img.mipLevels = 2u;
+    CYVEYL_CHECK(textures.createTextureFromMips(img, false, "FullChain").hasValue());
+    CYVEYL_CHECK(device.waitIdle().isOk());
+    textures.shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -440,6 +542,7 @@ int main() {
         testTimestampQueries(*device);
         testWaitTimelineTimeout(*device);
         testAliasedTextureBounds(*device);
+        testTextureLimits(*device);
         checkNoValidationMessage(*device, "default heap");
     }
     {

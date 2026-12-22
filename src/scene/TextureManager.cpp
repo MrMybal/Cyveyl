@@ -698,6 +698,9 @@ static Status checkMipImage(const rhi::DeviceCapabilities& caps, const Ktx2Image
         img.mips.size() != img.mipLevels) {
         return Status::error(StatusCode::InvalidArgument, "Texture mips: invalid description");
     }
+    if (img.mipLevels > calcFullMipCount(img.width, img.height)) {
+        return Status::error(StatusCode::InvalidArgument, "Texture mips: more mips than the image has");
+    }
     for (const auto& mip : img.mips) {
         if (mip.empty()) {
             return Status::error(StatusCode::InvalidArgument, "Texture mips: an empty mip");
@@ -1106,11 +1109,7 @@ Result<TextureAssetHandle> TextureManager::createProvidedTexture(const ProvidedT
         return Result<TextureAssetHandle>::error(StatusCode::InvalidArgument,
                                                  "createProvidedTexture: invalid description");
     }
-    u32 fullChain = 1u;
-    for (u32 e = std::max(desc.width, desc.height); e > 1u; e >>= 1u) {
-        ++fullChain;
-    }
-    if (desc.mipLevels > fullChain) {
+    if (desc.mipLevels > calcFullMipCount(desc.width, desc.height)) {
         return Result<TextureAssetHandle>::error(StatusCode::InvalidArgument,
                                                  "createProvidedTexture: too many mip levels");
     }

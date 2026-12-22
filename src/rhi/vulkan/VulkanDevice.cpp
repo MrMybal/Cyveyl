@@ -2270,6 +2270,57 @@ Status VulkanDevice::checkTextureSupport(const TextureDesc& desc) const {
         return Status::error(StatusCode::UnsupportedFeature,
                              "Cube array texture without imageCubeArray");
     }
+
+    // What no GPU accepts
+    const bool volume = desc.dimension == TextureDimension::Tex3D;
+    const bool cube = desc.dimension == TextureDimension::TexCube;
+    const u32 longest = std::max({desc.extent.width, desc.extent.height, volume ? desc.extent.depth : 1u});
+    const u32 layers = std::max(1u, desc.arrayLayers);
+    const u32 mips = std::max(1u, desc.mipLevels);
+    if (mips > static_cast<u32>(std::bit_width(longest))) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "Texture with " + std::to_string(mips) + " mips: " +
+                                 std::to_string(longest) + " texels make " +
+                                 std::to_string(std::bit_width(longest)));
+    }
+    if ((!volume && desc.extent.depth > 1u) || (volume && layers > 1u) ||
+        (cube && (layers % 6u != 0u || desc.extent.width != desc.extent.height))) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "Texture: a volume has no layers, only a volume has a depth, a cube has "
+                             "square faces by six");
+    }
+    const u32 samples = std::max(1u, desc.sampleCount);
+    if (!std::has_single_bit(samples) || (samples > 1u && (mips > 1u || volume || cube))) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "Multisampled texture: a 2D texture without mips, of 2, 4 or 8 samples");
+    }
+
+    // What this one accepts, for this format and these usages
+    const VkImageCreateInfo info = makeVkImageCreateInfo(desc, false, uniqueRenderQueueFamilies_);
+    VkImageFormatProperties limits{};
+    const VkResult res = vkGetPhysicalDeviceImageFormatProperties(
+        physicalDevice_, info.format, info.imageType, info.tiling, info.usage, info.flags, &limits);
+    if (res != VK_SUCCESS) {
+        // A driver that does not list a combination may still create it (it did until now)
+        cyveyl::detail::log(LogLevel::Warning,
+                            "Texture '%s': the driver does not announce this format with these "
+                            "usages (%s)",
+                            desc.debugName.c_str(), vkResultName(res));
+        return Status::ok();
+    }
+    if (info.extent.width > limits.maxExtent.width || info.extent.height > limits.maxExtent.height ||
+        info.extent.depth > limits.maxExtent.depth || mips > limits.maxMipLevels ||
+        layers > limits.maxArrayLayers || (samples & limits.sampleCounts) == 0u) {
+        return Status::error(
+            StatusCode::UnsupportedFeature,
+            "Texture beyond the limits of this GPU: " + std::to_string(info.extent.width) + "x" +
+                std::to_string(info.extent.height) + "x" + std::to_string(info.extent.depth) + ", " +
+                std::to_string(layers) + " layers, " + std::to_string(samples) +
+                " samples; at most " + std::to_string(limits.maxExtent.width) + "x" +
+                std::to_string(limits.maxExtent.height) + "x" +
+                std::to_string(limits.maxExtent.depth) + ", " +
+                std::to_string(limits.maxArrayLayers) + " layers");
+    }
     return Status::ok();
 }
 
@@ -2303,6 +2354,9 @@ Result<MemoryRequirements> VulkanDevice::queryTextureMemoryRequirements(
     if (desc.format == Format::Undefined || desc.extent.width == 0u || desc.extent.height == 0u) {
         return Result<MemoryRequirements>::error(StatusCode::InvalidArgument,
                                                  "Invalid texture desc for memory query");
+    }
+    if (Status supported = checkTextureSupport(desc); !supported.isOk()) {
+        return supported;
     }
 
     const VkImageCreateInfo imgInfo = makeVkImageCreateInfo(desc, true, uniqueRenderQueueFamilies_);

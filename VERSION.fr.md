@@ -165,6 +165,9 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   envois sont encore en route après `maxWaitMs` ; il rendait Ok. *(RHI B14)*
 - **`TextureManager::writeKtx2ToMemory()` écrit des fichiers KTX2 conformes** (descripteur de format,
   plus petit mip d'abord). Les anciens fichiers sont toujours lus. *(RHI B12)*
+- **Les textures au-delà des limites du GPU, ou contraires aux règles de Vulkan, sont refusées** par
+  `UnsupportedFeature` ou `InvalidArgument` (taille, couches, échantillons, mips), au lieu d'un
+  comportement indéfini. *(RHI B13)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 
