@@ -93,6 +93,9 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   the new `droppedInstances`, with `shadowInstances` and `droppedShadowInstances`, and a warning is
   logged once. `VsmStats::droppedDraws` (new) counts what does not fit in the virtual shadow maps,
   massive instances first. *(Rendu B7)*
+- **The sky and environment reflected by an opaque surface follow its specular weight**
+  (`specularColorWeight.w`, `MaterialBuilder::specularTint`) in the raster modes, like everything
+  else: a dielectric of weight 0 no longer reflects them. Nothing changes at the default weight, 1.
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

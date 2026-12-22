@@ -100,6 +100,9 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   `droppedShadowInstances`, et un avertissement est écrit une fois. `VsmStats::droppedDraws`
   (nouveau) compte ce qui ne tient pas dans les virtual shadow maps, les instances massives
   d'abord. *(Rendu B7)*
+- **Le ciel et l'environnement reflétés par une surface opaque suivent son poids spéculaire**
+  (`specularColorWeight.w`, `MaterialBuilder::specularTint`) dans les modes raster, comme tout le
+  reste : un diélectrique de poids 0 ne les reflète plus. Rien ne change au poids par défaut, 1.
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

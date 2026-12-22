@@ -4,6 +4,7 @@
 //  * opacity 0.9, 0.5 and 0.1, in the sun, under a plate that shades it, and lit by a rectangle;
 //  * a surface half transmissive hides half of what is behind it;
 //  * through the default pass (screen-space refraction) and through WBOIT.
+// And an opaque surface reflects the sky by the weight of its specular.
 #include "RenderFixture.h"
 
 using namespace cyveyl;
@@ -158,6 +159,25 @@ int main() {
                     }
                 }
             }
+            // The reflection of the sky follows the weight of the specular (specularTint), as in
+            // the lights, the screen-space reflections and the translucent passes
+            s.scene.clearLights();
+            const auto black = [](f32 weight) {
+                return scene::MaterialBuilder{}
+                    .baseColor(0.0f, 0.0f, 0.0f)
+                    .roughness(0.3f)
+                    .specularTint(1.0f, 1.0f, 1.0f, weight)
+                    .build();
+            };
+            const renderer::RenderSettings rs = test::plainSettings(mode);
+            const test::HdrPixel full = s.shoot(rs, black(1.0f));
+            const std::string name = std::string(test::modeName(mode)) + ", sky reflected, weight ";
+            fx.check(full.b > 0.005f, name + "1: nothing to look at");
+            for (const f32 w : {0.5f, 0.0f}) {
+                check(fx, name + std::to_string(w).substr(0u, 3u), s.shoot(rs, black(w)),
+                      mix(s.shoot(rs, black(0.0f)), full, w), 1e-4f);
+            }
+            check(fx, name + "0, a black surface", s.shoot(rs, black(0.0f)), {}, 1e-4f);
         }
     }
     return fx.finish();

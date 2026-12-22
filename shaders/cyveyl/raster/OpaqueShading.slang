@@ -313,8 +313,9 @@ float3 evaluateOpaqueAmbient(GpuMaterial mat, float3 N, float3 V, float3 posCamR
     float metallic = clamp(mat.baseParams.x, 0.0, 1.0);
     float rough = clamp(mat.baseParams.y, 0.04, 1.0);
     float3 specIbl = evaluateIblSpecular(R, rough, sky, (p.flags & 4u) != 0u, cloudCov);
-    float3 F = lerp(float3(fresnelDielectric(NdotV, max(mat.baseParams.z, 1.01))), baseCol,
-                    metallic);
+    float specWeight = clamp(mat.specularColorWeight.w, 0.0, 1.0);
+    float3 F = lerp(
+        float3(fresnelDielectric(NdotV, max(mat.baseParams.z, 1.01)) * specWeight), baseCol, metallic);
     float iblScale = (sky.iblEnvSampledIndex != 0xFFFFFFFFu) ? 1.0 : 0.35;
     float3 ambDiff = baseCol * (1.0 - metallic) * (1.0 - F) * irr * iblScale;
     float3 ambSpec = F * specIbl * iblScale;
