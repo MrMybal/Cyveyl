@@ -14,7 +14,7 @@ next: quickstart
 
 Cyveyl is a C++20 rendering engine for applications that need an offscreen viewport or a Vulkan swapchain. It combines a backend-neutral rendering interface, a render graph, Cyprisme virtualized geometry and a shared OpenPBR material model. You can render a scene with rasterization (visibility-buffer resolve or Forward+), hybrid lighting, real-time path tracing or progressive offline path tracing. A host engine can also own the window, threads, log and allocations, and bring its own neural rendering through Cyveyl's hooks.
 
-The source distribution is version **2.6.0**, under the MIT license. There is no standalone installer in this distribution. Build the libraries and optional sandbox using your local compiler, CySokl 0.4.0, CySkalyr 0.12.1 and Cyprisme 0.8 installations and Slang tools.
+The source distribution is version **2.7.0**, under the MIT license. There is no standalone installer in this distribution. Build the libraries and optional sandbox using your local compiler, CySokl 0.4.0, CySkalyr 0.12.1 and Cyprisme 0.8 installations and Slang tools.
 
 ## Start here {#getting-started}
 

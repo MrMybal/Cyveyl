@@ -3,7 +3,7 @@
 #include <cstdint>
 
 #define CYVEYL_VERSION_MAJOR 2
-#define CYVEYL_VERSION_MINOR 6
+#define CYVEYL_VERSION_MINOR 7
 #define CYVEYL_VERSION_PATCH 0
 
 namespace cyveyl {
@@ -19,7 +19,7 @@ struct VersionInfo {
 }
 
 [[nodiscard]] constexpr const char* versionString() noexcept {
-    return "2.6.0";
+    return "2.7.0";
 }
 
 } // namespace cyveyl

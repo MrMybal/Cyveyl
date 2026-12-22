@@ -4,7 +4,7 @@
 
 ## Distribution actuelle
 
-La version **2.6.0** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **45 suites de tests CTest automatisées** (47 avec la bibliothèque neuronale gelée). Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
+La version **2.7.0** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **59 suites de tests CTest automatisées** (61 avec la bibliothèque neuronale gelée). Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
 
 ### Périmètre & notes
 
@@ -16,6 +16,13 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
 
 ## 2.7.0 — Audit des librairies du 22/12/2026
 
+- **Recompilez tous les programmes qui utilisent Cyveyl** : `RenderSettings`, `Renderer`, `GpuScene`,
+  `Camera`, `DeviceDesc`, `DeviceCapabilities` et `rhi::Device` changent. Une classe qui réalise
+  elle-même `rhi::Device` ajoute `retirePipeline()` et `retireQueryPool()`.
+- **Les shaders vont avec la bibliothèque** : refaites tous les fichiers SPIR-V depuis les sources de
+  cette version. Neuf sont nouveaux, tous facultatifs : `VisibilityBufferPlain.{vs,fs,ms}.spv`,
+  `VisibilityBufferPlainMesh.fs.spv`, `VisibilityClassDraws.cs.spv`, `ShadowsTested.{vs,fs}.spv`,
+  `ShadowCull.cs.spv` et `MassiveShadowCull.cs.spv`. Aucun asset n'est à recuire.
 - **Toutes les images avec des textures ordinaires changent** en raster, en Hybrid, en stéréo et pour
   l'impact primaire de `PathTraceRealtime` (`RestirDiGi`) : les textures sont lues au mip donné par
   les dérivées d'UV du pixel, avec l'anisotropie du sampler, et non plus toujours au mip 0. Le test

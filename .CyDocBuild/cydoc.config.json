@@ -1,6 +1,6 @@
 {
   "name": "Cyveyl",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "defaultLocale": "en",
   "locales": [
     { "code": "en", "label": "English" },

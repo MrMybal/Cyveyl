@@ -2,6 +2,16 @@
 
 > **Known issue — Meta Quest 3 (Adreno 740).** Measured with 2.0.1 and not re-run since: 13 of the 19 tests crash in the shader compiler of the Adreno driver (`libllvm-qgl.so`) when their pipelines are created, as in 1.0.0, and `cyveyl_neural_op_parity_regression` exceeds its tolerance on two F16 convolutions. The 16 compute shaders that crash the compiler with both the 1.0.0 and the 2.0.x SPIR-V: `ClusterCull`, `ClusterCullPass1`, `ClusterCullPass2`, `ClusteredLights`, `DagCutGpu`, `DdgiTraceProbes`, `DdgiUpdateIrradiance`, `DdgiUpdateVisibility`, `DebugVisualize`, `DepthOfField`, `ExtHookSim`, `Gtao`, `HizSsr`, `HybridLighting`, `MassiveInstanceCull`, `MipFeedback`. Cyveyl's GPU passes therefore do not run on this headset. Details, probe and results: [`tools/quest3-adreno/`](../tools/quest3-adreno/README.md).
 >
+> **2.7.0 changes the layout of `RenderSettings`, `renderer::Renderer`, `scene::GpuScene`,
+> `scene::Camera`, `DeviceDesc` and `DeviceCapabilities`, and adds functions to `rhi::Device`**:
+> every consumer must recompile against the 2.7.0 headers, and rebuild all the shaders. A host that
+> builds them from its own list adds the nine optional files named at the top of the 2.7.0 notes in
+> [VERSION.md](../VERSION.md); without them everything is drawn, slower, and cutouts and massive
+> batches lose their exact shadows. What else a host may have to change: paths given as text are
+> UTF-8; a host that submits to another `VkQueue` itself waits for
+> `queueTimelineValue(QueueType::Graphics)` after an upload; an extension that reads the CPU
+> descriptions of the lights divides them by `GpuScene::luminanceUnit()`.
+>
 > **2.6.0 changes the layout of `RenderSettings` and `renderer::Renderer`, and
 > `RenderStage::Count`** (`enableOpaqueLighting`, `enableRayScene`, `RenderStage::OpaqueLighting`):
 > every consumer must recompile against the 2.6.0 headers. A host that builds Cyveyl's shaders from

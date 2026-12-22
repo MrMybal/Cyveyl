@@ -4,7 +4,7 @@
 
 ## Current distribution
 
-Version **2.6.0** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 45 automated CTest suites (47 with the frozen neural library). The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
+Version **2.7.0** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 59 automated CTest suites (61 with the frozen neural library). The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
 
 ### Current scope & notes
 
@@ -16,6 +16,13 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
 
 ## 2.7.0 — Library Audit of 2026-12-22
 
+- **Recompile every consumer**: `RenderSettings`, `Renderer`, `GpuScene`, `Camera`, `DeviceDesc`,
+  `DeviceCapabilities` and `rhi::Device` change. A class that implements `rhi::Device` itself adds
+  `retirePipeline()` and `retireQueryPool()`.
+- **The shaders and the library go together**: rebuild all the SPIR-V files from the sources of this
+  version. Nine are new, all optional: `VisibilityBufferPlain.{vs,fs,ms}.spv`,
+  `VisibilityBufferPlainMesh.fs.spv`, `VisibilityClassDraws.cs.spv`, `ShadowsTested.{vs,fs}.spv`,
+  `ShadowCull.cs.spv` and `MassiveShadowCull.cs.spv`. No asset has to be cooked again.
 - **Every image with ordinary textures changes** in the raster modes, Hybrid, stereo and the primary
   hits of `PathTraceRealtime` (`RestirDiGi`): the textures are now sampled at the mip of the pixel's
   UV derivatives, with the sampler's anisotropy, instead of always mip 0. The alpha test, the path

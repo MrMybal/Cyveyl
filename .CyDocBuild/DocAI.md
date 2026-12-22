@@ -1,6 +1,6 @@
 # Cyveyl integration guide for agents
 
-Cyveyl 2.6.0 is a C++20 Vulkan rendering library in Cyngine's frame (+X forward, +Y right, +Z up, left-handed, centimetres), built on CySokl, CySkalyr and Cyprisme. Its manual is generated with **CyDoc 0.2.0**. Read the human documentation in `Documentation.html` and public headers under `include/cyveyl/`. This sidecar is excluded from the reader's navigation and search.
+Cyveyl 2.7.0 is a C++20 Vulkan rendering library in Cyngine's frame (+X forward, +Y right, +Z up, left-handed, centimetres), built on CySokl, CySkalyr and Cyprisme. Its manual is generated with **CyDoc 0.2.0**. Read the human documentation in `Documentation.html` and public headers under `include/cyveyl/`. This sidecar is excluded from the reader's navigation and search.
 
 - Start with `overview`, `quickstart`, `integration` and `api` in the manual. Route format: `Documentation.html#/en/integration/cmake` (or `fr`).
 - Link `Cyveyl::Cyveyl`, keep Vulkan headers behind the RHI (except the opt-in `cyveyl/interop/VulkanInterop.h`), and consume Cyprisme geometry directly. `Cyveyl::Gltf` exists only when the Cyprisme installation exports `Cyprisme::Gltf`.

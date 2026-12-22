@@ -4,11 +4,11 @@ All GPU tests run headless with **Vulkan Validation Layers (`VK_LAYER_KHRONOS_va
 
 Synchronization validation is on in all of them (`DeviceDesc::enableSynchronizationValidation`, set by `tests/TestSupport.h`; the environment variable `CYVEYL_TESTS_NO_SYNC_VALIDATION` turns it off): a missing barrier fails the test. The layer does not see what a shader reaches through a device address or a bindless array; for those, the skinning, swapchain and device work suites watch the Vulkan calls themselves.
 
-## Automated Test Suite (28 CTest Targets, 30 with `-DCYVEYL_ENABLE_NEURAL=ON`)
+## Automated Test Suite (59 CTest Targets, 61 with `-DCYVEYL_ENABLE_NEURAL=ON`)
 
 | Target | Source | What It Validates |
 | :--- | :--- | :--- |
-| `cyveyl_contracts` | `tests/Contracts.cpp` | Pure CPU contracts: version `2.6.0`, types, SPIR-V reflection, RenderGraph cycle detection, dead-pass culling, Sync2 barriers, VRAM aliasing. |
+| `cyveyl_contracts` | `tests/Contracts.cpp` | Pure CPU contracts: version `2.7.0`, types, SPIR-V reflection, RenderGraph cycle detection, dead-pass culling, Sync2 barriers, VRAM aliasing. |
 | `cyveyl_trace_disabled` | `tests/TraceDisabled.cpp` | CPU only: with `CYVEYL_TRACE_ENABLED=0` the tracing macros compile to nothing and never evaluate their arguments. |
 | `cyveyl_cyskalyr_link_contracts` | `tests/CySkalyrLinkContracts.cpp` | CPU only: the CySokl / CySkalyr headers Cyveyl is compiled against match the linked libraries, a single CySokl in the process, no floating-point contraction or fast-math in Cyveyl or CySkalyr. |
 | `cyveyl_rhi_headless_regression` | `tests/RhiHeadlessRegression.cpp` | Live Vulkan 1.3/1.4 headless execution: BDA compute, BindlessHeap, Dynamic Rendering, VRAM aliasing savings, GpuProfiler timestamps, Slang hot-reload. |
