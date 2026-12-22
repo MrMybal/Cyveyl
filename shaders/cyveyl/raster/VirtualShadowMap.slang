@@ -1,6 +1,8 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.raster.ShadowCommon;
+import cyveyl.material.OpenPbrBsdf;
+import cyveyl.material.MaterialSampling;
 #include "cyveyl/common/SceneData.slang"
 
 // Virtual Shadow Maps (VSM) — 4 Clipmaps x 8x8 Virtual Pages (256 virtual pages @ 256x256 px =
@@ -29,9 +31,10 @@ struct VsmActivePageDesc {
 struct VsmDrawItem {
     uint activePageSlot;
     uint taskIndex;
-    uint pad0;
+    uint testedMaterial; // material whose texture decides per pixel, kNoTest: none
     uint pad1;
 };
+static const uint kNoTest = 0xFFFFFFFFu;
 
 struct VsmParams {
     GpuCameraData* camera;
@@ -45,7 +48,7 @@ struct VsmParams {
     VkDrawIndirectCommandGpu* drawArgs; // up to maxDraws
     uint* drawCount;              // 1 u32 for vkCmdDrawIndirectCount
     uint* vsmStats;               // [0]=requestedPages, [1]=allocatedPhysicalPages, [2]=emittedDraws
-    uint64_t padPtr;              // 16-byte alignment before Mat4Col[4]
+    GpuMaterial* materials;
     Mat4Col clipmapViewProj[4];
     float4 clipmapSplits; // informative: the clipmap is selected by box containment
     uint depthSampledIndex;
@@ -276,6 +279,10 @@ void vsmEmitDrawForPair(VsmParams p, uint pageSlot, uint taskIdx) {
     VsmActivePageDesc page = p.activePages[pageSlot];
     GpuClusterTask task = p.tasks[taskIdx];
     GpuInstanceData inst = p.instances[task.instanceIndex];
+    uint caster = materialShadowCaster(p.materials + inst.materialIndex);
+    if (caster == kShadowCasterNone) {
+        return;
+    }
     GpuMeshHeader mesh = p.meshes[task.meshIndex];
     cyprisme::gpu::GpuMeshlet m = mesh.meshlets[task.meshletIndex];
 
@@ -305,7 +312,7 @@ void vsmEmitDrawForPair(VsmParams p, uint pageSlot, uint taskIdx) {
     VsmDrawItem item;
     item.activePageSlot = pageSlot;
     item.taskIndex = taskIdx;
-    item.pad0 = 0u;
+    item.testedMaterial = (caster == kShadowCasterTested) ? inst.materialIndex : kNoTest;
     item.pad1 = 0u;
     p.drawItems[drawIdx] = item;
 
@@ -336,6 +343,8 @@ void csVsmBuildDraws(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID) {
 struct VsmVsOut {
     float4 position : SV_Position;
     float2 tileUv : TEXCOORD0;
+    float2 uv : TEXCOORD1;
+    nointerpolation uint testedMaterial : TEXCOORD2;
 };
 
 [shader("vertex")]
@@ -343,6 +352,8 @@ VsmVsOut vsVsmShadowDepth(uint vertexId : SV_VertexID, uint instanceId : SV_Star
     VsmVsOut o;
     o.position = float4(0.0, 0.0, -2.0, 1.0);
     o.tileUv = float2(-1.0, -1.0);
+    o.uv = float2(0.0, 0.0);
+    o.testedMaterial = kNoTest;
 
     VsmParams p = pc.params[0];
     VsmDrawItem item = p.drawItems[instanceId];
@@ -381,6 +392,10 @@ VsmVsOut vsVsmShadowDepth(uint vertexId : SV_VertexID, uint instanceId : SV_Star
 
     o.position = float4(atlasNdc * pageClip.w, pageClip.z, pageClip.w);
     o.tileUv = tileUv;
+    o.testedMaterial = item.testedMaterial;
+    if (item.testedMaterial != kNoTest) {
+        o.uv = decodeMeshVertexUv0(mesh, globalVert);
+    }
     return o;
 }
 
@@ -388,6 +403,10 @@ VsmVsOut vsVsmShadowDepth(uint vertexId : SV_VertexID, uint instanceId : SV_Star
 void fsVsmShadowDepth(VsmVsOut input) {
     if (input.tileUv.x < 0.0 || input.tileUv.x > 1.0 || input.tileUv.y < 0.0 ||
         input.tileUv.y > 1.0) {
+        discard;
+    }
+    if (input.testedMaterial != kNoTest &&
+        !materialShadowsAt(pc.params[0].materials + input.testedMaterial, input.uv)) {
         discard;
     }
 }

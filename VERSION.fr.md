@@ -79,6 +79,14 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   ciel) ; en Hybrid il ne change pas. Les reflets du verre sont maintenant ombrés, et une lumière
   rectangulaire ne donne plus à une surface transmissive la lumière diffuse d'une opaque.
   *(Rendu B5)*
+- **Les ombres raster lisent les matériaux** (cascades, virtual shadow maps, spots et points) : une
+  surface découpée par sa texture (`AlphaMasked`) fait de l'ombre là où la texture est opaque, comme
+  les rayons d'ombre, et non plus un rectangle plein. Une surface translucide fait de l'ombre là où
+  elle cache au moins la moitié de ce qui est derrière elle (opacité fois 1 - transmission) : une
+  vitre n'en fait pas, un panneau d'opacité 0,9 en fait. Dans les modes à rayons, toute surface
+  translucide arrête encore les rayons d'ombre. Nouveaux shaders optionnels `ShadowsTested.vs.spv` et
+  `ShadowsTested.fs.spv` ; sans eux, les découpes gardent leur ombre pleine dans les cascades et les
+  spots. *(Rendu B6)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

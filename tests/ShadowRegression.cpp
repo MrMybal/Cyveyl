@@ -3,7 +3,11 @@
 //    list of lights.
 //  * Rendu B2: a rectangular light that asks for shadows, which it does not have in raster, does
 //    not shift the shadow maps of the spots and points after it.
+//  * Rendu B6: a plate cut by its texture shadows where the texture is opaque, as with shadow rays;
+//    glass does not shadow, a panel nearly opaque does. Cascades, virtual shadow map, spot.
 #include "RenderFixture.h"
+
+#include "cyveyl/scene/TextureManager.h"
 
 using namespace cyveyl;
 
@@ -132,6 +136,116 @@ void spotAfterRect(test::RenderFixture& fx, ShadowScene& s) {
     }
 }
 
+// Rendu B6
+void cutouts(test::RenderFixture& fx) {
+    scene::TextureManager textures(fx.device());
+    fx.check(textures.initialize().isOk(), "TextureManager::initialize");
+    // Left half cut, right half kept
+    constexpr u32 kSize = 64u;
+    std::vector<u8> texels(static_cast<usize>(kSize) * kSize * 4u, 255u);
+    for (u32 i = 0u; i < kSize * kSize; ++i) {
+        texels[i * 4u + 3u] = (i % kSize) < kSize / 2u ? 0u : 255u;
+    }
+    const u32 half = textures.bindlessIndex(
+        textures.createTextureRgba8(kSize, kSize, texels, true, true, false, "Half").takeValue());
+    const auto grey = [] {
+        return scene::MaterialBuilder{}.baseColor(0.6f, 0.6f, 0.6f).roughness(1.0f);
+    };
+    const auto textured = [&] {
+        return grey().albedoTexture(half, textures.defaultPbrSamplerIndex());
+    };
+    scene::GpuMaterial masked = textured().build();
+    masked.surfaceFlags |= static_cast<u32>(cyprisme::SurfaceFlags::AlphaMasked);
+    masked.alphaCutoff = 0.5f;
+
+    // What the floor shows under the four quarters of the plate: lit or not
+    struct Case {
+        const char* name;
+        scene::GpuMaterial material;
+        int lit; // quarters
+    };
+    const Case cases[] = {
+        {"opaque", grey().build(), 0},
+        {"cut by its texture", masked, 2},
+        {"blended by its texture", textured().opacity(0.98f).build(), 2},
+        {"opacity 0.9", grey().opacity(0.9f).build(), 0},
+        {"opacity 0.2", grey().opacity(0.2f).build(), 4},
+        {"glass", grey().transmission(1.0f).build(), 4},
+    };
+
+    scene::GpuScene scene(fx.device());
+    cyprisme::RawMesh raw = test::makeBox(100.0f, 100.0f, 2.0f);
+    for (auto& m : raw.materials) {
+        m.flags = cyprisme::SurfaceFlags::AlphaMasked; // what the rays read
+    }
+    cyprisme::CookSettings cook{};
+    cook.buildClusterDag = false;
+    cook.buildRtMetadata = true;
+    const auto plate = scene.uploadAsset(cyprisme::cookMesh(raw, cook).takeValue().asset, "Plate");
+    const auto floor = scene.uploadAsset(test::cookBox(500.0f, 500.0f, 5.0f), "Floor");
+    const u32 floorMaterial = scene.addMaterial(grey().build());
+    const u32 plateMaterial = scene.addMaterial(grey().build());
+    (void)scene.addInstance({floor.value(), {0.0, 0.0, -5.0}, {}, {1.0f, 1.0f, 1.0f}, floorMaterial});
+    (void)scene.addInstance(
+        {plate.value(), {0.0, 0.0, 200.0}, {}, {1.0f, 1.0f, 1.0f}, plateMaterial});
+    scene::Camera camera;
+    camera.setPerspective(1.0f, kW, kH, 10.0f);
+    camera.lookAt({-600.0, 0.0, 100.0}, {0.0, 0.0, 0.0});
+
+    struct Shadow {
+        const char* name;
+        renderer::RenderMode mode;
+        bool vsm;
+        bool spot;
+    };
+    std::vector<Shadow> shadows;
+    std::string cutHalf;
+    for (const auto mode : kRasterModes) {
+        shadows.push_back({"cascades", mode, false, false});
+        shadows.push_back({"VSM", mode, true, false});
+        shadows.push_back({"spot", mode, false, true});
+    }
+    if (fx.device().capabilities().hasRayQuery) {
+        shadows.push_back({"rays", renderer::RenderMode::Hybrid, false, false});
+    }
+    for (const Shadow& how : shadows) {
+        renderer::RenderSettings rs = test::plainSettings(how.mode);
+        rs.enableVirtualShadowMaps = how.vsm;
+        rs.enableLocalShadows = how.spot;
+        scene.clearLights();
+        scene.addLight(how.spot ? spotAbove() : sunAbove());
+        for (const Case& c : cases) {
+            if (how.mode == renderer::RenderMode::Hybrid && c.lit != 0 && &c != &cases[1]) {
+                continue; // a shadow ray stops at any translucent surface
+            }
+            scene.updateMaterial(plateMaterial, c.material);
+            fx.renderer().resetTemporalHistory();
+            const test::HdrImage img = fx.shoot(scene, camera, rs);
+            const auto at = [&](f64 x, f64 y) {
+                const auto px = test::pixelOf(camera, {x, y, 0.0}, kW, kH);
+                return luma(img.mean(px[0], px[1], 1u));
+            };
+            const f32 open = at(0.0, 200.0);
+            std::string lit;
+            for (const f64 x : {-45.0, 45.0}) {
+                for (const f64 y : {-45.0, 45.0}) {
+                    lit += at(x, y) > 0.5f * open ? '1' : '0';
+                }
+            }
+            const std::string name =
+                std::string(test::modeName(how.mode)) + ", " + how.name + ", plate " + c.name;
+            std::printf("[Shadow] %s: lit under it %s\n", name.c_str(), lit.c_str());
+            fx.check(std::count(lit.begin(), lit.end(), '1') == c.lit, name);
+            if (&c == &cases[1]) {
+                // The same half in every technique
+                cutHalf = cutHalf.empty() ? lit : cutHalf;
+                fx.check(lit == cutHalf, name + ": another half");
+            }
+        }
+    }
+    textures.shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -145,5 +259,6 @@ int main() {
         sunAnywhere(fx, s);
         spotAfterRect(fx, s);
     }
+    cutouts(fx);
     return fx.finish();
 }

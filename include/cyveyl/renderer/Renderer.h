@@ -571,6 +571,7 @@ private:
     bool pathTracerCoopVec_ = false;
 
     rhi::PipelineHandle shadowPipeline_{};
+    rhi::PipelineHandle shadowTestedPipeline_{}; // optional: materials cut by their texture
     rhi::PipelineHandle gtaoPipeline_{};
     rhi::PipelineHandle resolvePipeline_{};
     rhi::PipelineHandle ssRefractionPipeline_{};

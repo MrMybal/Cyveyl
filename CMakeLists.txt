@@ -432,6 +432,8 @@ if(CYVEYL_HAS_SLANGC)
     set(_spv_furnace_cs "${_cyveyl_shader_out_dir}/OpenPbrFurnace.cs.spv")
     set(_spv_shadow_vs "${_cyveyl_shader_out_dir}/Shadows.vs.spv")
     set(_spv_shadow_fs "${_cyveyl_shader_out_dir}/Shadows.fs.spv")
+    set(_spv_shadow_tested_vs "${_cyveyl_shader_out_dir}/ShadowsTested.vs.spv")
+    set(_spv_shadow_tested_fs "${_cyveyl_shader_out_dir}/ShadowsTested.fs.spv")
     set(_spv_gtao_cs "${_cyveyl_shader_out_dir}/Gtao.cs.spv")
     set(_spv_resolve_cs "${_cyveyl_shader_out_dir}/VisibilityResolve.cs.spv")
     set(_spv_ss_refract_cs "${_cyveyl_shader_out_dir}/ScreenSpaceRefraction.cs.spv")
@@ -567,6 +569,8 @@ if(CYVEYL_HAS_SLANGC)
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/material/OpenPbrBsdf.slang" ENTRY csFurnaceTest STAGE compute OUTPUT "${_spv_furnace_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/Shadows.slang" ENTRY vsShadowDepth STAGE vertex OUTPUT "${_spv_shadow_vs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/Shadows.slang" ENTRY fsShadowDepth STAGE fragment OUTPUT "${_spv_shadow_fs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/Shadows.slang" ENTRY vsShadowDepthTested STAGE vertex OUTPUT "${_spv_shadow_tested_vs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/Shadows.slang" ENTRY fsShadowDepthTested STAGE fragment OUTPUT "${_spv_shadow_tested_fs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/Gtao.slang" ENTRY csGtao STAGE compute OUTPUT "${_spv_gtao_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VisibilityResolve.slang" ENTRY csVisibilityResolve STAGE compute OUTPUT "${_spv_resolve_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/ScreenSpaceRefraction.slang" ENTRY csScreenSpaceRefraction STAGE compute OUTPUT "${_spv_ss_refract_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
@@ -743,7 +747,7 @@ if(CYVEYL_HAS_SLANGC)
         "${_spv_vis_ms}" "${_spv_vis_mfs}"
         "${_spv_dbg_cs}" "${_spv_pick_cs}"
         "${_spv_furnace_cs}"
-        "${_spv_shadow_vs}" "${_spv_shadow_fs}"
+        "${_spv_shadow_vs}" "${_spv_shadow_fs}" "${_spv_shadow_tested_vs}" "${_spv_shadow_tested_fs}"
         "${_spv_gtao_cs}" "${_spv_resolve_cs}"
         "${_spv_ss_refract_cs}"
         "${_spv_vol_inject_cs}" "${_spv_vol_accum_cs}" "${_spv_vol_comp_cs}"

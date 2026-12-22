@@ -44,6 +44,41 @@ public bool materialAlphaTestPasses(GpuMaterial mat, float2 uv, float mipLod) {
     return alpha >= mat.alphaCutoff;
 }
 
+// ---- Shadow maps -------------------------------------------------------------------------------
+// A shadow map keeps a depth or none: a translucent surface shadows where it hides at least half of
+// what is behind it (opacity, of the material and of its texture, times 1 - transmission). A panel
+// of opacity 0.9 shadows, glass does not.
+public static const uint kShadowCasterNone = 0u;
+public static const uint kShadowCasterWhole = 1u;  // every pixel: no need to read the textures
+public static const uint kShadowCasterTested = 2u; // where materialShadowsAt()
+
+float materialShadowOpacity(GpuMaterial* mat) {
+    float opacity = 1.0 - mat.diffuseAndSubsurface.y;
+    if ((mat.surfaceFlags & kMaterialFlagTranslucent) != 0u) {
+        opacity *= mat.baseColorWeight.w;
+    }
+    return opacity;
+}
+
+public uint materialShadowCaster(GpuMaterial* mat) {
+    if (materialShadowOpacity(mat) < 0.5) {
+        return kShadowCasterNone;
+    }
+    bool textureCuts = (mat.surfaceFlags & (kMaterialFlagAlphaMasked | kMaterialFlagTranslucent)) != 0u;
+    bool textured = mat.albedoTexIndex != 0xFFFFFFFFu && mat.samplerIndex != 0xFFFFFFFFu;
+    return (textureCuts && textured) ? kShadowCasterTested : kShadowCasterWhole;
+}
+
+// For the pixels of a kShadowCasterTested material. Mip 0, like every alpha test.
+public bool materialShadowsAt(GpuMaterial* mat, float2 uv) {
+    float alpha = sampleMaterialTexture(mat.albedoTexIndex, mat.samplerIndex, uv, 0.0).a;
+    if ((mat.surfaceFlags & kMaterialFlagAlphaMasked) != 0u && alpha < mat.alphaCutoff) {
+        return false;
+    }
+    return (mat.surfaceFlags & kMaterialFlagTranslucent) == 0u ||
+           alpha * materialShadowOpacity(mat) >= 0.5;
+}
+
 public struct ResolvedSurfaceMaterial {
     public GpuMaterial mat;
     public float3 normal;

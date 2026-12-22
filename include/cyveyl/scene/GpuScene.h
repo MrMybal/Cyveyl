@@ -412,6 +412,17 @@ public:
     [[nodiscard]] u32 liveMaterialCount() const noexcept {
         return static_cast<u32>(materials_.size() - freeMaterialSlots_.size());
     }
+    // Materials whose texture cuts their shadow in the shadow maps (alpha test, translucency)
+    [[nodiscard]] bool hasTexturedCutouts() const noexcept {
+        constexpr u32 kCut = static_cast<u32>(cyprisme::SurfaceFlags::AlphaMasked) |
+                             static_cast<u32>(cyprisme::SurfaceFlags::Translucent);
+        for (const auto& m : materials_) {
+            if ((m.surfaceFlags & kCut) != 0u && m.albedoTexIndex != kInvalidBindlessIndex) {
+                return true;
+            }
+        }
+        return false;
+    }
     [[nodiscard]] bool hasTranslucentMaterials() const noexcept {
         for (const auto& m : materials_) {
             if (m.diffuseAndSubsurface.y > 0.01f ||

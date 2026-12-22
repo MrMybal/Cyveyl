@@ -1,5 +1,7 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
+import cyveyl.material.OpenPbrBsdf;
+import cyveyl.material.MaterialSampling;
 #include "cyveyl/common/SceneData.slang"
 
 struct ShadowPushConstants {
@@ -8,10 +10,13 @@ struct ShadowPushConstants {
     GpuInstanceData* instances;
     GpuClusterTask* tasks;
     uint taskCount;
-    uint pad0;
-    uint pad1;
-    uint pad2;
+    uint casters; // kCasters...
+    GpuMaterial* materials;
 };
+
+static const uint kCastersWhole = 0u;  // materials that need no test per pixel
+static const uint kCastersTested = 1u; // the others: vsShadowDepthTested, fsShadowDepthTested
+static const uint kCastersAll = 2u;    // both, not tested (the pipeline of the tests is missing)
 
 [[vk::push_constant]]
 ConstantBuffer<ShadowPushConstants> shadowPc;
@@ -49,24 +54,35 @@ uint classifyClusterInOrthoLightFrustum(float3 centerCamRel, float radius) {
     return (c.z - rz > 1.0) ? kClusterPancake : kClusterInside;
 }
 
+static const float4 kShadowNoTriangle = float4(0.0, 0.0, -2.0, 1.0);
+
 // Vertex-less shadow depth pass rendering all meshlet triangles into a shadow map tile.
 // Issued as ONE instanced draw per cascade / local light: draw(124 * 3, taskCount, 0, 0), the
 // instance index selects the cluster task (firstInstance must be 0).
-[shader("vertex")]
-float4 vsShadowDepth(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
-    : SV_Position {
+float4 shadowVertex(uint vertexId, uint instanceId, out GpuMeshHeader mesh, out uint globalVert,
+                    out uint materialIndex) {
+    mesh = (GpuMeshHeader)0;
+    globalVert = 0u;
+    materialIndex = 0u;
     if (instanceId >= shadowPc.taskCount) {
-        return float4(0.0, 0.0, -2.0, 1.0);
+        return kShadowNoTriangle;
     }
     GpuClusterTask task = shadowPc.tasks[instanceId];
     GpuInstanceData inst = shadowPc.instances[task.instanceIndex];
-    GpuMeshHeader mesh = shadowPc.meshes[task.meshIndex];
+    materialIndex = inst.materialIndex;
+    uint caster = materialShadowCaster(shadowPc.materials + materialIndex);
+    if (caster == kShadowCasterNone ||
+        (shadowPc.casters != kCastersAll &&
+         (caster == kShadowCasterTested) != (shadowPc.casters == kCastersTested))) {
+        return kShadowNoTriangle;
+    }
+    mesh = shadowPc.meshes[task.meshIndex];
     cyprisme::gpu::GpuMeshlet m = mesh.meshlets[task.meshletIndex];
 
     uint localTriIdx = vertexId / 3u;
     uint triCorner = vertexId % 3u;
     if (localTriIdx >= m.triangleCount) {
-        return float4(0.0, 0.0, -2.0, 1.0);
+        return kShadowNoTriangle;
     }
 
     float3 centerCamRel = mulMat4Point(inst.modelMatrix, m.boundingSphere.xyz);
@@ -75,12 +91,12 @@ float4 vsShadowDepth(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceI
     uint clusterClass =
         classifyClusterInOrthoLightFrustum(centerCamRel, m.boundingSphere.w * maxScale);
     if (clusterClass == kClusterOutside) {
-        return float4(0.0, 0.0, -2.0, 1.0);
+        return kShadowNoTriangle;
     }
 
     uint localVert = readMeshletTriangleLocalVertex(
         mesh.meshletTriangles, m.triangleOffset + localTriIdx * 3u + triCorner);
-    uint globalVert = mesh.meshletVertices[m.vertexOffset + localVert];
+    globalVert = mesh.meshletVertices[m.vertexOffset + localVert];
 
     float3 localPos = decodeMeshVertexPosition(mesh, globalVert);
     float3 camRelPos = mulMat4Point(inst.modelMatrix, localPos);
@@ -91,5 +107,37 @@ float4 vsShadowDepth(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceI
     return clip;
 }
 
+[shader("vertex")]
+float4 vsShadowDepth(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+    : SV_Position {
+    GpuMeshHeader mesh;
+    uint globalVert;
+    uint materialIndex;
+    return shadowVertex(vertexId, instanceId, mesh, globalVert, materialIndex);
+}
+
 [shader("fragment")]
 void fsShadowDepth() {}
+
+struct ShadowTestedVsOut {
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+    nointerpolation uint materialIndex : TEXCOORD1;
+};
+
+[shader("vertex")]
+ShadowTestedVsOut vsShadowDepthTested(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID) {
+    ShadowTestedVsOut o;
+    GpuMeshHeader mesh;
+    uint globalVert;
+    o.position = shadowVertex(vertexId, instanceId, mesh, globalVert, o.materialIndex);
+    o.uv = (o.position.z < -1.0) ? float2(0.0) : decodeMeshVertexUv0(mesh, globalVert);
+    return o;
+}
+
+[shader("fragment")]
+void fsShadowDepthTested(ShadowTestedVsOut input) {
+    if (!materialShadowsAt(shadowPc.materials + input.materialIndex, input.uv)) {
+        discard;
+    }
+}

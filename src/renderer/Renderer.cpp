@@ -34,10 +34,12 @@ struct ShadowPushConstants {
     u64 instancesAddr = 0ull;
     u64 tasksAddr = 0ull;
     u32 taskCount = 0u;
-    u32 pad0 = 0u;
-    u32 pad1 = 0u;
-    u32 pad2 = 0u;
+    u32 casters = 0u; // kShadowCasters...
+    u64 materialsAddr = 0ull;
 };
+constexpr u32 kShadowCastersWhole = 0u;
+constexpr u32 kShadowCastersTested = 1u;
+constexpr u32 kShadowCastersAll = 2u;
 
 struct GtaoPushConstants {
     u64 cameraAddr = 0ull;
@@ -115,7 +117,7 @@ struct VsmParamsGpu {
     u64 drawArgsAddr = 0ull;
     u64 drawCountAddr = 0ull;
     u64 vsmStatsAddr = 0ull;
-    u64 padPtr = 0ull;
+    u64 materialsAddr = 0ull;
     cyskalyr::Mat4 clipmapViewProj[4]{};
     cyskalyr::Vec4 clipmapSplits{1000.0f, 2800.0f, 7500.0f, 22000.0f}; // cm
     u32 depthSampledIndex = 0u;
@@ -805,7 +807,7 @@ cyskalyr::Mat4 lightView(const cyskalyr::Vec3& eye, const cyskalyr::Vec3& target
     static_assert(offsetof(T, lastMember) + sizeof(T::lastMember) == (bytes),                     \
                   #T " must match its Slang declaration (scalar layout)")
 
-CYVEYL_ASSERT_GPU_LAYOUT(ShadowPushConstants, pad2, 104);
+CYVEYL_ASSERT_GPU_LAYOUT(ShadowPushConstants, materialsAddr, 104);
 CYVEYL_ASSERT_GPU_LAYOUT(GtaoPushConstants, bias, 32);
 CYVEYL_ASSERT_GPU_LAYOUT(GpuDdgiVolume, flags, 64);
 CYVEYL_ASSERT_GPU_LAYOUT(ResolveScenePointers, localShadowAtlasRes, 784);
@@ -1371,6 +1373,13 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
                               rhi::ShaderStage::Vertex, "Shadows.vs.spv");
     auto fsShadow = loadStage("Cyveyl.ShadowFS", "cyveyl/raster/Shadows.slang", "fsShadowDepth",
                               rhi::ShaderStage::Fragment, "Shadows.fs.spv");
+    // Optional: without them cutouts cast a full shadow
+    auto vsShadowTested =
+        loadStage("Cyveyl.ShadowTestedVS", "cyveyl/raster/Shadows.slang", "vsShadowDepthTested",
+                  rhi::ShaderStage::Vertex, "ShadowsTested.vs.spv");
+    auto fsShadowTested =
+        loadStage("Cyveyl.ShadowTestedFS", "cyveyl/raster/Shadows.slang", "fsShadowDepthTested",
+                  rhi::ShaderStage::Fragment, "ShadowsTested.fs.spv");
     auto csGtao = loadStage("Cyveyl.GtaoCS", "cyveyl/raster/Gtao.slang", "csGtao",
                             rhi::ShaderStage::Compute, "Gtao.cs.spv");
     auto csResolve =
@@ -1455,6 +1464,14 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
 
     // Adopt every created pipeline first so that fail() destroys them
     if (pShadow) shadowPipeline_ = pShadow.value();
+    if (vsShadowTested && fsShadowTested) {
+        shDesc.vertexShader = vsShadowTested.value();
+        shDesc.fragmentShader = fsShadowTested.value();
+        shDesc.debugName = "Cyveyl.Pipeline.ShadowMapTested";
+        if (auto p = device_->createGraphicsPipeline(shDesc)) {
+            shadowTestedPipeline_ = p.value();
+        }
+    }
     if (pGtao) gtaoPipeline_ = pGtao.value();
     if (pResolve) resolvePipeline_ = pResolve.value();
     if (pSsRefract) ssRefractionPipeline_ = pSsRefract.value();
@@ -3084,7 +3101,7 @@ void Renderer::shutdown() {
         lightHistory_.reset();
     }
     for (rhi::PipelineHandle* p :
-         {&shadowPipeline_, &gtaoPipeline_, &resolvePipeline_, &ssRefractionPipeline_,
+         {&shadowPipeline_, &shadowTestedPipeline_, &gtaoPipeline_, &resolvePipeline_, &ssRefractionPipeline_,
           &wboitAccumPipeline_, &wboitCompositePipeline_, &hizSsrPipeline_, &mipFeedbackPipeline_,
           &vtFeedbackPipeline_,
           &stereoMultiviewPipeline_, &stereoToneMapPipeline_, &autoExposureHistPipeline_,
@@ -6049,6 +6066,7 @@ void Renderer::recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle&
             vpm.cameraAddr = sceneBufs.cameraAddr;
             vpm.meshesAddr = sceneBufs.meshesAddr;
             vpm.instancesAddr = sceneBufs.instancesAddr;
+            vpm.materialsAddr = sceneBufs.materialsAddr;
             vpm.tasksAddr = sceneBufs.clusterTasksAddr;
             vpm.pageRequestsAddr = device_->getBufferDeviceAddress(vsmPageRequestsBuf_);
             vpm.pageTableAddr = device_->getBufferDeviceAddress(vsmPageTableBuf_);
@@ -6183,6 +6201,31 @@ void Renderer::recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& out
     const u32 smRes = shadowMapResolution_;
     const u32 csmAtlasRes = smRes * 2u;
 
+    const bool testCutouts = shadowTestedPipeline_.valid() && fc.scene->hasTexturedCutouts();
+    auto drawCasters = [this, sceneBufs, testCutouts](rhi::CommandList& cmd,
+                                                      const cyskalyr::Mat4& lightViewProj) {
+        if (sceneBufs.totalClusterTasks == 0u) {
+            return;
+        }
+        ShadowPushConstants spc{};
+        spc.lightViewProj = lightViewProj;
+        spc.meshesAddr = sceneBufs.meshesAddr;
+        spc.instancesAddr = sceneBufs.instancesAddr;
+        spc.tasksAddr = sceneBufs.clusterTasksAddr;
+        spc.taskCount = sceneBufs.totalClusterTasks;
+        spc.materialsAddr = sceneBufs.materialsAddr;
+        spc.casters = testCutouts ? kShadowCastersWhole : kShadowCastersAll;
+        cmd.bindGraphicsPipeline(shadowPipeline_);
+        cmd.pushConstants(spc);
+        cmd.draw(124u * 3u, sceneBufs.totalClusterTasks, 0u, 0u);
+        if (testCutouts) {
+            spc.casters = kShadowCastersTested;
+            cmd.bindGraphicsPipeline(shadowTestedPipeline_);
+            cmd.pushConstants(spc);
+            cmd.draw(124u * 3u, sceneBufs.totalClusterTasks, 0u, 0u);
+        }
+    };
+
     // One INSTANCED draw per cascade / local light (instance = cluster task, see Shadows.slang);
     // orthographic cascades additionally reject clusters outside the light frustum in the VS.
     if (fc.settings.enableShadows && fc.sunShadows && !fc.useVsm) {
@@ -6198,7 +6241,7 @@ void Renderer::recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& out
         rg.addPass(
             "DirectionalShadowMap_CSM4", rhi::QueueType::Graphics,
             [&](graph::PassBuilder& b) { b.writeDepthAttachment(rgShadowMap); },
-            [this, sceneBufs, csmViewProj, csmAtlasRes, smRes,
+            [drawCasters, csmViewProj, csmAtlasRes, smRes,
              rgShadowMap](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
                 rhi::RenderingAttachment depthAtt{};
                 depthAtt.texture = ctx.texture(rgShadowMap);
@@ -6213,7 +6256,6 @@ void Renderer::recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& out
                 ri.depthAttachment = depthAtt;
 
                 cmd.beginRendering(ri);
-                cmd.bindGraphicsPipeline(shadowPipeline_);
                 for (u32 c = 0u; c < 4u; ++c) {
                     const u32 tileX = (c & 1u) * smRes;
                     const u32 tileY = (c >> 1u) * smRes;
@@ -6222,16 +6264,7 @@ void Renderer::recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& out
                                              0.0f, 1.0f});
                     cmd.setScissor(Rect2D{{static_cast<i32>(tileX), static_cast<i32>(tileY)},
                                           {smRes, smRes}});
-                    ShadowPushConstants spc{};
-                    spc.lightViewProj = csmViewProj[c];
-                    spc.meshesAddr = sceneBufs.meshesAddr;
-                    spc.instancesAddr = sceneBufs.instancesAddr;
-                    spc.tasksAddr = sceneBufs.clusterTasksAddr;
-                    spc.taskCount = sceneBufs.totalClusterTasks;
-                    cmd.pushConstants(spc);
-                    if (sceneBufs.totalClusterTasks > 0u) {
-                        cmd.draw(124u * 3u, sceneBufs.totalClusterTasks, 0u, 0u);
-                    }
+                    drawCasters(cmd, csmViewProj[c]);
                 }
                 cmd.endRendering();
             });
@@ -6253,7 +6286,7 @@ void Renderer::recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& out
         rg.addPass(
             "LocalLightShadowAtlas", rhi::QueueType::Graphics,
             [&](graph::PassBuilder& b) { b.writeDepthAttachment(rgLocalShadowMap); },
-            [this, sceneBufs, localShadowViewProj, localShadowCount,
+            [drawCasters, localShadowViewProj, localShadowCount,
              rgLocalShadowMap](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
                 rhi::RenderingAttachment depthAtt{};
                 depthAtt.texture = ctx.texture(rgLocalShadowMap);
@@ -6268,7 +6301,6 @@ void Renderer::recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& out
                 ri.depthAttachment = depthAtt;
 
                 cmd.beginRendering(ri);
-                cmd.bindGraphicsPipeline(shadowPipeline_);
                 for (u32 sIdx = 0u; sIdx < localShadowCount; ++sIdx) {
                     const u32 tx = (sIdx & 1u) * kLocalTileRes;
                     const u32 ty = (sIdx >> 1u) * kLocalTileRes;
@@ -6277,16 +6309,7 @@ void Renderer::recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& out
                                              static_cast<f32>(kLocalTileRes), 0.0f, 1.0f});
                     cmd.setScissor(Rect2D{{static_cast<i32>(tx), static_cast<i32>(ty)},
                                           {kLocalTileRes, kLocalTileRes}});
-                    ShadowPushConstants spc{};
-                    spc.lightViewProj = localShadowViewProj[sIdx];
-                    spc.meshesAddr = sceneBufs.meshesAddr;
-                    spc.instancesAddr = sceneBufs.instancesAddr;
-                    spc.tasksAddr = sceneBufs.clusterTasksAddr;
-                    spc.taskCount = sceneBufs.totalClusterTasks;
-                    cmd.pushConstants(spc);
-                    if (sceneBufs.totalClusterTasks > 0u) {
-                        cmd.draw(124u * 3u, sceneBufs.totalClusterTasks, 0u, 0u);
-                    }
+                    drawCasters(cmd, localShadowViewProj[sIdx]);
                 }
                 cmd.endRendering();
             });

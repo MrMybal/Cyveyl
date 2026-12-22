@@ -74,6 +74,13 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   surfaces too in these modes (it had no shadow, and about three times their sky light); in Hybrid it
   does not change. The highlights of glass are now shadowed, and a rectangular light no longer gives
   a transmissive surface the diffuse light of an opaque one. *(Rendu B5)*
+- **Raster shadows read the materials** (cascades, virtual shadow maps, spots and points): a surface
+  cut by its texture (`AlphaMasked`) shadows where the texture is opaque, like the shadow rays, and
+  no longer as a full rectangle. A translucent surface shadows where it hides at least half of what
+  is behind it (opacity times 1 - transmission): glass casts no shadow, a panel of opacity 0.9 does.
+  In the ray modes any translucent surface still stops the shadow rays. New optional shaders
+  `ShadowsTested.vs.spv` and `ShadowsTested.fs.spv`; without them cutouts keep their full shadow in
+  the cascades and the spots. *(Rendu B6)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 
