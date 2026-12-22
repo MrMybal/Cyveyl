@@ -70,6 +70,15 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   la lumière, `lights()` n'a pas de trou. Un hôte qui appelle `clearLights()` puis rajoute tout a le
   même résultat tant que chaque lumière garde son rang. Une scène dont les lumières ne changent pas
   donne la même image, au bit près. *(Rendu B3)*
+- **`MaterialBuilder::opacity()` est bien une opacité en `RasterPure` et `RasterForward`** : la passe
+  par défaut (réfraction en espace écran) ajoutait la surface à un fond gardé à 100 %, sans ombre ni
+  lumière ambiante. Le pixel vaut maintenant `lerp(fond, surface éclairée, opacité)`, la surface ayant
+  la lumière, les ombres et l'ambiant qu'elle a quand elle est opaque ; la part d'une surface qui ne
+  transmet pas (`transmission` sous 1) cache le fond. WBOIT a aussi les ombres et l'ambiant des
+  surfaces opaques dans ces modes (il n'avait aucune ombre, et environ trois fois leur lumière du
+  ciel) ; en Hybrid il ne change pas. Les reflets du verre sont maintenant ombrés, et une lumière
+  rectangulaire ne donne plus à une surface transmissive la lumière diffuse d'une opaque.
+  *(Rendu B5)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

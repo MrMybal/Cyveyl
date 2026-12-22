@@ -224,7 +224,8 @@ void evaluateDirectLight(GpuLight l, float3 posCamRel, float3 V, float3 N, float
         float3 baseCol = bsdf.mat.baseColorWeight.rgb * bsdf.mat.baseColorWeight.w;
         float metallic = clamp(bsdf.mat.baseParams.x, 0.0, 1.0);
         float rough = clamp(bsdf.mat.baseParams.y, 0.04, 1.0);
-        float3 diffCol = baseCol * (1.0 - metallic);
+        float transW = clamp(bsdf.mat.diffuseAndSubsurface.y, 0.0, 1.0);
+        float3 diffCol = baseCol * ((1.0 - metallic) * (1.0 - transW));
         float f0Diel = pow((max(bsdf.mat.baseParams.z, 1.01) - 1.0) /
                            (max(bsdf.mat.baseParams.z, 1.01) + 1.0), 2.0);
         float3 f0 = lerp(float3(f0Diel), baseCol, metallic);

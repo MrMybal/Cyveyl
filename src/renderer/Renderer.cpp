@@ -191,14 +191,19 @@ struct WboitAccumParamsGpu {
     u64 materialsAddr = 0ull;
     u64 lightsAddr = 0ull;
     u64 skyAddr = 0ull;
+    u64 shadingAddr = 0ull; // ResolveScenePointers (raster modes), 0 in Hybrid
     u32 lightCount = 0u;
     u32 width = 0u;
     u32 height = 0u;
     u32 flags = 0u;
     f32 depthWeightScale = 1.0f;
     f32 cloudCoverage = 0.0f;
-    u32 pad0 = 0u;
-    u32 pad1 = 0u;
+};
+
+// Parameters of a translucent pass, then those of the opaque shading it shares
+struct WboitUploadGpu {
+    WboitAccumParamsGpu params;
+    ResolveScenePointers shading;
 };
 
 struct WboitCompositePushGpu {
@@ -383,6 +388,7 @@ struct ScreenSpaceRefractionParamsGpu {
     u64 materialsAddr = 0ull;
     u64 lightsAddr = 0ull;
     u64 skyAddr = 0ull;
+    u64 shadingAddr = 0ull; // ResolveScenePointers
     u32 lightCount = 0u;
     u32 opaqueHdrSampledIndex = 0u;
     u32 translucentVisSampledIndex = 0u;
@@ -391,6 +397,11 @@ struct ScreenSpaceRefractionParamsGpu {
     u32 width = 0u;
     u32 height = 0u;
     u32 flags = 0u;
+};
+
+struct ScreenSpaceRefractionUploadGpu {
+    ScreenSpaceRefractionParamsGpu params;
+    ResolveScenePointers shading;
 };
 
 // Members from the most aligned to the least: Mat4 / Vec4 (16) first, so that the C++ layout and
@@ -804,7 +815,7 @@ CYVEYL_ASSERT_GPU_LAYOUT(DdgiUpdateParamsGpu, pad1, 144);
 CYVEYL_ASSERT_GPU_LAYOUT(IblPrefilterPushGpu, pad0, 32);
 CYVEYL_ASSERT_GPU_LAYOUT(ClusterLightCullParamsGpu, pad0, 64);
 CYVEYL_ASSERT_GPU_LAYOUT(MotionBlurPushGpu, maxVelocityPixels, 32);
-CYVEYL_ASSERT_GPU_LAYOUT(WboitAccumParamsGpu, pad1, 88);
+CYVEYL_ASSERT_GPU_LAYOUT(WboitAccumParamsGpu, cloudCoverage, 88);
 CYVEYL_ASSERT_GPU_LAYOUT(WboitCompositePushGpu, pad1, 32);
 CYVEYL_ASSERT_GPU_LAYOUT(HizSsrParamsGpu, resolveAddr, 104);
 CYVEYL_ASSERT_GPU_LAYOUT(MipFeedbackParamsGpu, pad0, 72);
@@ -814,7 +825,7 @@ CYVEYL_ASSERT_GPU_LAYOUT(HistogramExposurePushGpu, pad0, 48);
 CYVEYL_ASSERT_GPU_LAYOUT(LightShaftsPushGpu, sunVisibility, 48);
 CYVEYL_ASSERT_GPU_LAYOUT(FxaaLensPushGpu, pad1, 48);
 CYVEYL_ASSERT_GPU_LAYOUT(DepthOfFieldParamsGpu, pad1, 56);
-CYVEYL_ASSERT_GPU_LAYOUT(ScreenSpaceRefractionParamsGpu, flags, 88);
+CYVEYL_ASSERT_GPU_LAYOUT(ScreenSpaceRefractionParamsGpu, flags, 96);
 CYVEYL_ASSERT_GPU_LAYOUT(VolumetricFogParamsGpu, noiseOrigin, 432);
 static_assert(offsetof(VolumetricFogParamsGpu, fogParams) == 272, "VolumetricFogParams::fogParams");
 static_assert(offsetof(VolumetricFogParamsGpu, cameraAddr) == 304, "VolumetricFogParams::camera");
@@ -1482,7 +1493,7 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
         Status ringSt = createRingParamBuf(sizeof(ResolveScenePointers), "Cyveyl.ResolveParams",
                                            resolveParamsBuf_);
         if (ringSt.isOk()) {
-            ringSt = createRingParamBuf(sizeof(ScreenSpaceRefractionParamsGpu),
+            ringSt = createRingParamBuf(sizeof(ScreenSpaceRefractionUploadGpu),
                                         "Cyveyl.ScreenSpaceRefractionParams",
                                         ssRefractionParamsBuf_);
         }
@@ -1688,7 +1699,7 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
                 {csWboitComp.value(), "Cyveyl.Pipeline.WboitComposite"});
             if (pAcc) wboitAccumPipeline_ = pAcc.value();
             if (pComp) wboitCompositePipeline_ = pComp.value();
-            Status s = (pAcc && pComp) ? createRingParamBuf(sizeof(WboitAccumParamsGpu),
+            Status s = (pAcc && pComp) ? createRingParamBuf(sizeof(WboitUploadGpu),
                                                             "Cyveyl.WboitParams", wboitParamsBuf_)
                                        : Status::error(StatusCode::PipelineCreationFailed,
                                                        "pipeline creation failed");
@@ -3685,6 +3696,10 @@ struct Renderer::FrameContext {
     bool activeDdgi = false;
     bool useWboit = false;
     bool useRasterRefraction = false;
+    // Raster modes: parameters of the opaque shading and the graph resources it reads at a stage,
+    // for the passes that light other surfaces the same way (empty in the other modes)
+    std::function<ResolveScenePointers(const graph::RenderGraphContext&)> shadingParams;
+    std::function<void(graph::PassBuilder&, rhi::PipelineStage)> readShadingInputs;
     bool useVsm = false;
     bool useSsr = false;
     bool useClusteredLights = false;
@@ -5858,12 +5873,22 @@ void Renderer::addWboitPasses(FrameContext& fc, graph::RgTextureHandle opaqueHdr
                               rhi::PipelineStage::LateFragmentTests,
                           rhi::AccessFlags::DepthStencilRead,
                           rhi::TextureLayout::DepthStencilReadOnly);
+            if (fc.readShadingInputs) {
+                fc.readShadingInputs(b, rhi::PipelineStage::FragmentShader);
+            }
             b.writeColorAttachment(rgWboitAccum);
             b.writeColorAttachment(rgWboitReveal);
         },
         [this, cfg, sceneBufs, vp, frameSlot, depthH = visOut.depthBuffer, rgWboitAccum,
-         rgWboitReveal](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
-            WboitAccumParamsGpu wp{};
+         rgWboitReveal, shadingParams = fc.shadingParams](const graph::RenderGraphContext& ctx,
+                                                          rhi::CommandList& cmd) {
+            const u64 paramsAddr = device_->getBufferDeviceAddress(wboitParamsBuf_[frameSlot]);
+            WboitUploadGpu upload{};
+            WboitAccumParamsGpu& wp = upload.params;
+            if (shadingParams) {
+                upload.shading = shadingParams(ctx);
+                wp.shadingAddr = paramsAddr + offsetof(WboitUploadGpu, shading);
+            }
             wp.cameraAddr = sceneBufs.cameraAddr;
             wp.meshesAddr = sceneBufs.meshesAddr;
             wp.instancesAddr = sceneBufs.instancesAddr;
@@ -5879,7 +5904,7 @@ void Renderer::addWboitPasses(FrameContext& fc, graph::RgTextureHandle opaqueHdr
                        (cfg->enableVolumetricClouds ? 2u : 0u);
             wp.depthWeightScale = cfg->wboitDepthWeightScale;
             wp.cloudCoverage = cfg->cloudCoverage;
-            (void)device_->uploadBuffer(wboitParamsBuf_[frameSlot], &wp, sizeof(wp));
+            (void)device_->uploadBuffer(wboitParamsBuf_[frameSlot], &upload, sizeof(upload));
 
             rhi::RenderingAttachment attAccum{};
             attAccum.texture = ctx.texture(rgWboitAccum);
@@ -5912,7 +5937,7 @@ void Renderer::addWboitPasses(FrameContext& fc, graph::RgTextureHandle opaqueHdr
                                      static_cast<f32>(vp.height), 0.0f, 1.0f});
             cmd.setScissor(Rect2D{{0, 0}, vp});
             cmd.bindGraphicsPipeline(wboitAccumPipeline_);
-            ResolvePushConstants push{device_->getBufferDeviceAddress(wboitParamsBuf_[frameSlot])};
+            ResolvePushConstants push{paramsAddr};
             cmd.pushConstants(push);
             // Two-pass Hi-Z re-test also writes rescued clusters into IndirectDrawArgs, so this
             // covers every visible cluster of the frame.
@@ -6577,7 +6602,7 @@ Status Renderer::recordRasterLighting(FrameContext& fc) {
     };
 
     // Shading inputs read by the resolve or the forward pass at `stage`
-    auto readShadingInputs = [&](graph::PassBuilder& b, rhi::PipelineStage stage) {
+    auto readShadingInputs = [=](graph::PassBuilder& b, rhi::PipelineStage stage) {
         if (rgShadowMap.valid()) {
             b.readTexture(rgShadowMap, stage, rhi::AccessFlags::ShaderRead,
                           rhi::TextureLayout::DepthStencilReadOnly);
@@ -6599,6 +6624,9 @@ Status Renderer::recordRasterLighting(FrameContext& fc) {
             b.readSampledTexture(rgGtao, stage);
         }
     };
+
+    fc.shadingParams = makeResolveParams;
+    fc.readShadingInputs = readShadingInputs;
 
     if (!fc.lightOpaque) {
         addSkyMotionPass(fc, rgOpaqueHdr);
@@ -6829,11 +6857,17 @@ Status Renderer::recordRasterLighting(FrameContext& fc) {
                 b.readSampledTexture(rgTransVis, rhi::PipelineStage::ComputeShader);
                 b.readBuffer(visOut.visibleClusters, rhi::PipelineStage::ComputeShader,
                              rhi::AccessFlags::ShaderRead);
+                readShadingInputs(b, rhi::PipelineStage::ComputeShader);
                 b.writeStorageTexture(rgHdrRaw);
             },
-            [this, cfg, sceneBufs, vp, frameSlot, rgOpaqueHdr, rgTransVis,
-             rgHdrRaw](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
-                ScreenSpaceRefractionParamsGpu sp{};
+            [this, cfg, sceneBufs, vp, frameSlot, rgOpaqueHdr, rgTransVis, rgHdrRaw,
+             makeResolveParams](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+                const u64 paramsAddr =
+                    device_->getBufferDeviceAddress(ssRefractionParamsBuf_[frameSlot]);
+                ScreenSpaceRefractionUploadGpu upload{};
+                upload.shading = makeResolveParams(ctx);
+                ScreenSpaceRefractionParamsGpu& sp = upload.params;
+                sp.shadingAddr = paramsAddr + offsetof(ScreenSpaceRefractionUploadGpu, shading);
                 sp.cameraAddr = sceneBufs.cameraAddr;
                 sp.meshesAddr = sceneBufs.meshesAddr;
                 sp.instancesAddr = sceneBufs.instancesAddr;
@@ -6854,9 +6888,9 @@ Status Renderer::recordRasterLighting(FrameContext& fc) {
                 sp.height = vp.height;
                 sp.flags = (cfg->enableMultiScaleAtmosphere ? 1u : 0u) |
                            (cfg->enableVolumetricClouds ? 2u : 0u);
-                (void)device_->uploadBuffer(ssRefractionParamsBuf_[frameSlot], &sp, sizeof(sp));
-                ResolvePushConstants push{
-                    device_->getBufferDeviceAddress(ssRefractionParamsBuf_[frameSlot])};
+                (void)device_->uploadBuffer(ssRefractionParamsBuf_[frameSlot], &upload,
+                                            sizeof(upload));
+                ResolvePushConstants push{paramsAddr};
                 cmd.bindComputePipeline(ssRefractionPipeline_);
                 cmd.pushConstants(push);
                 cmd.dispatch((vp.width + 7u) / 8u, (vp.height + 7u) / 8u, 1u);

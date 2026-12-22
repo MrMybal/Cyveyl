@@ -8,6 +8,7 @@ import cyveyl.material.VirtualTexture;
 
 // cyprisme::SurfaceFlags::AlphaMasked (GpuMaterial::surfaceFlags / GpuRtInstanceData::surfaceFlags)
 public static const uint kMaterialFlagAlphaMasked = (1u << 1u);
+public static const uint kMaterialFlagTranslucent = (1u << 2u);
 
 // One material texture, ordinary (bindless) or virtual (VirtualTexture.slang), sampled at the level
 // of the UV derivatives when hasGrad, else at mipLod.

@@ -1,13 +1,4 @@
-import cyveyl.common.Bindless;
-import cyveyl.common.Camera;
-import cyveyl.common.Sampling;
-import cyveyl.common.Units;
-import cyveyl.common.Lights;
-import cyveyl.material.SlabInterface;
-import cyveyl.material.OpenPbrBsdf;
-import cyveyl.material.MaterialSampling;
-import cyveyl.atmosphere.SkyAndMultiScale;
-#include "cyveyl/material/MaterialEval.slang"
+#include "cyveyl/raster/OpaqueShading.slang"
 
 struct ScreenSpaceRefractionParams {
     GpuCameraData* camera;
@@ -17,6 +8,7 @@ struct ScreenSpaceRefractionParams {
     GpuMaterial* materials;
     GpuLight* lights;
     GpuSkyParams* sky;
+    ResolveScenePointers* shading; // lights, shadows and ambient of the opaque surfaces
     uint lightCount;
     uint opaqueHdrSampledIndex;
     uint translucentVisSampledIndex;
@@ -34,7 +26,10 @@ struct ScreenSpaceRefractionPush {
 [[vk::push_constant]]
 ConstantBuffer<ScreenSpaceRefractionPush> pc;
 
-// Mode 1 Raster Pure — Ordered Translucency & Screen-Space Refraction with Snell offset + Beer-Lambert
+// Raster modes: nearest translucent surface of each pixel, in front of the opaque image.
+//   surface = transmission * (refracted background, Beer-Lambert, Snell offset)
+//           + (1 - transmission) * (the surface lit as an opaque one)
+//   pixel   = lerp(background, surface, opacity)
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csScreenSpaceRefraction(uint3 tid : SV_DispatchThreadID) {
@@ -63,6 +58,13 @@ void csScreenSpaceRefraction(uint3 tid : SV_DispatchThreadID) {
     SurfaceHit hit =
         decodeVisibilitySurface(rawVis, uv, cam, p.meshes, p.instances, p.visibleClusters);
     GpuMaterial rawMat = p.materials[hit.materialIndex];
+    // MaterialBuilder::opacity() is kept in the base weight: it is not a darker colour
+    float opacity = 1.0;
+    bool blended = (rawMat.surfaceFlags & kMaterialFlagTranslucent) != 0u;
+    if (blended) {
+        opacity = clamp(rawMat.baseColorWeight.w, 0.0, 1.0);
+        rawMat.baseColorWeight.w = 1.0;
+    }
 
     float3 V = normalize(-hit.posCamRel);
     float3 N = hit.normal;
@@ -74,6 +76,9 @@ void csScreenSpaceRefraction(uint3 tid : SV_DispatchThreadID) {
         resolveMaterialTexturesForViewGrad(rawMat, hit.uv, hit.uvDx, hit.uvDy, N, hit.tangent,
                                            hit.bitangent, 0.0, V);
     GpuMaterial mat = rm.mat;
+    if (blended) {
+        opacity *= rm.alpha;
+    }
     N = rm.normal;
     hit.tangent = rm.tangent;
     hit.bitangent = rm.bitangent;
@@ -115,21 +120,25 @@ void csScreenSpaceRefraction(uint3 tid : SV_DispatchThreadID) {
     float3 beerAtten = exp(-sigmaA * thickness);
     float3 refractedRad = bg * beerAtten;
 
-    // Specular environment reflection + direct OpenPBR highlights
+    // Reflection of the sky over the refracted background
     float3 R = reflect(-V, N);
     float3 reflSky = evaluatePhysicalSky(R, sky, (p.flags & 1u) != 0u);
-    float3 directSpec = bsdf.emission();
+    float3 glass = lerp(refractedRad, reflSky, F);
+
+    // Same light, shadows and ambient as an opaque surface. The occlusion of GTAO is the one of
+    // the surface behind: none here.
+    ResolveScenePointers shading = p.shading[0];
+    float cloudCov = ((shading.flags & 8u) != 0u) ? shading.cloudCoverage : 0.0;
+    float3 ambient = evaluateOpaqueAmbient(mat, N, V, hit.posCamRel, 1.0, sky, shading, cloudCov,
+                                           float3(0.0));
+    float linearDepth = mulMat4(cam.view, float4(hit.posCamRel, 1.0)).x; // view +X = depth
+    float3 surfaceRad = glass * transW + ambient * (1.0 - transW) + bsdf.emission();
     for (uint li = 0u; li < p.lightCount; ++li) {
-        // Shared light model (common/Lights.slang)
-        LightIncidence inc = evaluateLightIncidence(p.lights[li], hit.posCamRel);
-        float NdotL = max(dot(N, inc.wi), 0.0);
-        if (inc.valid && NdotL > 1e-4) {
-            BsdfEval e = bsdf.eval(V, inc.wi, N, hit.tangent, hit.bitangent);
-            directSpec += e.f * (inc.Li * NdotL);
-        }
+        evaluateDirectLight(p.lights[li], hit.posCamRel, V, N, hit.tangent, hit.bitangent,
+                            linearDepth, bsdf, shading, surfaceRad);
     }
 
-    float3 surfaceRad = lerp(refractedRad, reflSky, F) * transW +
-                        (1.0 - transW) * bg + directSpec;
-    outHdr[tid.xy] = float4(min(max(surfaceRad, float3(0.0)), float3(64.0)), 1.0);
+    float3 behind = opaqueHdr.Load(int3(int(tid.x), int(tid.y), 0)).rgb;
+    float3 radiance = lerp(behind, surfaceRad, opacity);
+    outHdr[tid.xy] = float4(min(max(radiance, float3(0.0)), float3(64.0)), 1.0);
 }

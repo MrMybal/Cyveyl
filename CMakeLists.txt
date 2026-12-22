@@ -993,6 +993,7 @@ if(CYVEYL_BUILD_TESTS)
     # Mip level of the material textures in every raster pass, generated mips
     cyveyl_add_test(cyveyl_shadow_regression tests/ShadowRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_light_history_regression tests/LightHistoryRegression.cpp Cyprisme::Cook)
+    cyveyl_add_test(cyveyl_translucency_regression tests/TranslucencyRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_texture_filtering_regression tests/TextureFilteringRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_virtual_texture_regression tests/VirtualTextureRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_forward_plus_regression tests/ForwardPlusRegression.cpp Cyprisme::Cook)

@@ -1,14 +1,4 @@
-import cyveyl.common.Bindless;
-import cyveyl.common.Camera;
-import cyveyl.common.Sampling;
-import cyveyl.common.Units;
-import cyveyl.common.Lights;
-import cyveyl.material.SlabInterface;
-import cyveyl.material.OpenPbrBsdf;
-import cyveyl.material.MaterialSampling;
-import cyveyl.atmosphere.SkyAndMultiScale;
-import cyveyl.lighting.LtcAreaLight;
-#include "cyveyl/material/MaterialEval.slang"
+#include "cyveyl/raster/OpaqueShading.slang"
 
 struct WboitAccumParams {
     GpuCameraData* camera;
@@ -18,14 +8,13 @@ struct WboitAccumParams {
     GpuMaterial* materials;
     GpuLight* lights;
     GpuSkyParams* sky;
+    ResolveScenePointers* shading; // shadows and ambient of the opaque surfaces, null in Hybrid
     uint lightCount;
     uint width;
     uint height;
     uint flags; // bit0=multiScaleAtmosphere, bit1=volumetricClouds
     float depthWeightScale;
     float cloudCoverage;
-    uint pad0;
-    uint pad1;
 };
 
 struct WboitAccumPush {
@@ -45,16 +34,7 @@ struct WboitVsOut {
 };
 
 bool isTranslucentMaterial(GpuMaterial mat) {
-    return (mat.diffuseAndSubsurface.y > 0.01) || ((mat.surfaceFlags & 4u) != 0u);
-}
-
-float3 decodeWboitSpotDir(uint xyPacked, uint zPacked) {
-    float dx = f16tof32(xyPacked & 0xFFFFu);
-    float dy = f16tof32((xyPacked >> 16u) & 0xFFFFu);
-    float dz = f16tof32(zPacked & 0xFFFFu);
-    float3 d = float3(dx, dy, dz);
-    float len = length(d);
-    return (len > 1e-4) ? (d / len) : -kWorldUp;
+    return (mat.diffuseAndSubsurface.y > 0.01) || ((mat.surfaceFlags & kMaterialFlagTranslucent) != 0u);
 }
 
 // ---------------------------------------------------------------------------
@@ -190,33 +170,13 @@ WboitFsOut fsWboitAccum(WboitVsOut input) {
     float3 radiance = bsdf.emission();
 
     // Unified OpenPBR direct lighting (Directional, Point, Spot, Analytical LTC AreaRect)
+    ResolveScenePointers shading = (ResolveScenePointers)0; // no shadow
+    if (p.shading != nullptr) {
+        shading = p.shading[0];
+    }
     for (uint li = 0u; li < p.lightCount; ++li) {
-        GpuLight l = p.lights[li];
-        uint lType = lightType(l);
-        if (lType == kLightAreaRect) {
-            float3 rectNormal = decodeLightAxis(l);
-            float3 baseCol = bsdf.mat.baseColorWeight.rgb * bsdf.mat.baseColorWeight.w;
-            float metallic = clamp(bsdf.mat.baseParams.x, 0.0, 1.0);
-            float rough = clamp(bsdf.mat.baseParams.y, 0.04, 1.0);
-            float3 diffCol = baseCol * (1.0 - metallic);
-            float iorVal = max(bsdf.mat.baseParams.z, 1.01);
-            float f0Diel = pow((iorVal - 1.0) / (iorVal + 1.0), 2.0);
-            float3 f0 = lerp(float3(f0Diel), baseCol, metallic);
-            LtcEvalResult ltc = evaluateRectAreaLightLtc(
-                input.posCamRel, N, V, l.posOrDirAndType.xyz, rectNormal, l.radiusAndRange.x,
-                l.radiusAndRange.z, l.radiusAndRange.w, rough, diffCol, f0,
-                l.colorAndIntensity.rgb * l.colorAndIntensity.w, l.radiusAndRange.y);
-            radiance += ltc.diffuse + ltc.specular;
-            continue;
-        }
-
-        // Shared light model (common/Lights.slang)
-        LightIncidence inc = evaluateLightIncidence(l, input.posCamRel);
-        float NdotL = max(dot(N, inc.wi), 0.0);
-        if (inc.valid && NdotL > 0.0) {
-            BsdfEval e = bsdf.eval(V, inc.wi, N, T, B);
-            radiance += e.f * (inc.Li * NdotL);
-        }
+        evaluateDirectLight(p.lights[li], input.posCamRel, V, N, T, B, input.linearDepth, bsdf,
+                            shading, radiance);
     }
 
     // IBL / Physical Sky ambient diffuse + Fresnel GGX specular reflection
@@ -230,7 +190,13 @@ WboitFsOut fsWboitAccum(WboitVsOut input) {
     float3 specIbl = evaluateIblSpecular(R, rough, sky, (p.flags & 1u) != 0u, cloudCov);
     float fresnel = fresnelDielectric(NdotV, ior) * clamp(mat.specularColorWeight.w, 0.0, 1.0);
     float3 F = lerp(float3(fresnel), baseCol, metallic);
-    radiance += (1.0 - F) * (1.0 - metallic) * baseCol * irr + F * specIbl;
+    if (p.shading != nullptr) {
+        // The surface keeps its brightness when its opacity leaves 1
+        radiance = evaluateOpaqueAmbient(mat, N, V, input.posCamRel, 1.0, sky, shading, cloudCov,
+                                         radiance);
+    } else {
+        radiance += (1.0 - F) * (1.0 - metallic) * baseCol * irr + F * specIbl;
+    }
 
     // Fresnel grazing angle increases effective optical opacity of glass
     float effectiveAlpha = clamp(max(alpha, fresnel * 0.85), 0.02, 0.98);

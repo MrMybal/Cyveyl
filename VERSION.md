@@ -66,6 +66,14 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   `addLight` returns the light's id, `lights()` has no hole. A host that calls `clearLights()` and
   adds everything again gets the same result as long as each light keeps its rank. A scene whose
   lights do not change gives the same image, bit for bit. *(Rendu B3)*
+- **`MaterialBuilder::opacity()` is an opacity in `RasterPure` and `RasterForward`**: the default pass
+  (screen-space refraction) added the surface to a background kept at 100 %, without shadow or
+  ambient. The pixel is now `lerp(background, lit surface, opacity)`, the surface having the light,
+  shadows and ambient it has when opaque; the part of a surface that does not transmit
+  (`transmission` below 1) hides the background. WBOIT has the shadows and the ambient of the opaque
+  surfaces too in these modes (it had no shadow, and about three times their sky light); in Hybrid it
+  does not change. The highlights of glass are now shadowed, and a rectangular light no longer gives
+  a transmissive surface the diffuse light of an opaque one. *(Rendu B5)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 
