@@ -179,6 +179,8 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   shader : images mélangées à leur historique (DDGI), compteurs. *(Rendu B10)*
 - La carte d'ombre virtuelle grandit avec la scène, de 65 536 à 1 048 576 dessins : l'image qui suit un
   dépassement a ses ombres. Nouveau : `DeviceCapabilities::maxDrawIndirectCount`. *(Rendu B11)*
+- Les vecteurs de mouvement du vent des instances massives viennent du temps donné à
+  `GpuScene::setAnimationTime()`, image après image, au lieu d'un 1/60 s fixe. *(Rendu B12)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

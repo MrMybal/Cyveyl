@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -134,7 +135,7 @@ struct alignas(16) GpuMassiveBatchHeader {
     u32 lod0MeshletCount = 0u;
     u32 lod1FirstMeshlet = 0u;
     u32 lod1MeshletCount = 0u;
-    u32 pad0 = 0u;
+    f32 prevTimeSec = 0.0f; // of the previous frame; windAndDist.w: of this one
     u32 pad1 = 0u;
     u32 pad2 = 0u;
 };
@@ -331,6 +332,8 @@ public:
     [[nodiscard]] Result<u32> addMassiveInstanceBatch(
         const MassiveInstanceBatchDesc& desc, std::span<const CompactInstanceData> instances);
     void clearMassiveInstanceBatches();
+    // The time of the wind, in seconds. The motion vectors come from the time of the previous
+    // syncToGpu(): stopping the time stops them.
     void setAnimationTime(f32 timeSeconds) noexcept {
         if (animationTimeSec_ != timeSeconds) {
             ++contentVersion_;
@@ -687,6 +690,7 @@ private:
     u32 maxVisibleMassiveInstances_ = kMaxVisibleMassiveInstances;
     u32 massiveBaseInstanceOffset_ = 0u;
     f32 animationTimeSec_ = 0.0f;
+    std::optional<f32> prevAnimationTimeSec_; // of the last syncToGpu()
     u64 contentVersion_ = 1ull;
 
     std::vector<GpuMaterial> materials_;

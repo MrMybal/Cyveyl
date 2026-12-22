@@ -1387,6 +1387,7 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
                                                 prevOriginCamRel.z, mb.desc.lod1Distance};
             hdr.windAndDist = {mb.desc.maxDrawDistance, mb.desc.windStrength,
                                mb.desc.windFrequency, animationTimeSec_};
+            hdr.prevTimeSec = prevAnimationTimeSec_.value_or(animationTimeSec_);
             hdr.defaultMaterialIndex = mb.desc.materialIndex;
             hdr.lod0FirstMeshlet = mb.lod0FirstMeshlet;
             hdr.lod0MeshletCount = mb.lod0MeshletCount;
@@ -1555,6 +1556,7 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
         inst.prevScale = inst.desc.scale;
         inst.hasPrev = true;
     }
+    prevAnimationTimeSec_ = animationTimeSec_;
     //    Same for GPU-deformed meshes: the previous deformation was consumed by this frame, the
     //    next one has zero deformation motion unless a new evaluation is bound before it. The
     //    header copy uploaded into this frame slot keeps its own previous positions.

@@ -28,7 +28,7 @@ struct GpuMassiveBatchHeader {
     uint lod0MeshletCount;
     uint lod1FirstMeshlet;
     uint lod1MeshletCount;
-    uint pad0;
+    float prevTimeSec; // time of the previous frame
     uint pad1;
     uint pad2;
 };
@@ -254,9 +254,8 @@ void csMassiveInstanceCull(uint3 tid : SV_DispatchThreadID) {
 
     if (visible) {
         // 5. GPU Wind Sway Animation (continuous prev-frame motion)
-        float timeNow = b.windAndDist.w;
-        float2 windNow = massiveInstanceWind(b, ci, timeNow);
-        float2 windPrev = massiveInstanceWind(b, ci, max(0.0, timeNow - (1.0 / 60.0)));
+        float2 windNow = massiveInstanceWind(b, ci, b.windAndDist.w);
+        float2 windPrev = massiveInstanceWind(b, ci, b.prevTimeSec);
 
         float3 prevPosCamRel = b.prevBatchOriginCamRelAndLod1.xyz + ci.posOffset;
         Mat4Col model = buildInstanceMat4(posCamRel, ci.scale, ci.yawRad, windNow.y, windNow.x);
