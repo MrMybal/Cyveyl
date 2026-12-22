@@ -56,6 +56,18 @@ ConstantBuffer<RestirGiPush> pc;
 //               WavefrontCommon.selectSpatialNeighbours);
 //               reconnection Jacobian |J| = (cos_r / cos_q) * (|x_q - x_s|^2 / |x_r - x_s|^2)
 //               using the stored sample normal; samples outside [1/10, 10] are rejected
+//   narrow      The 1/M weights above assume that the other reservoir could have produced the
+//   lobes       samples this pixel needs. A narrow lobe (smooth metal, clear coat, gloss) breaks
+//               that: the lobe of a neighbour, or of the previous frame once the camera moves,
+//               points elsewhere. Its sample has almost no target here, its M still counts, and
+//               the reflection of a metal at roughness 0.08 lost three quarters of its energy.
+//               Where a surface has such a lobe (narrowestLobe) the reuse takes pairwise MIS
+//               weights instead, as ReSTIR PT does (csRestirPtInitialTemporal,
+//               csRestirPtSpatialResample): the two reservoirs share the weight of a sample in
+//               proportion to what each target gives to it, and each of the k neighbours takes part
+//               for 1/k. That is one more target evaluation for the history and two for each
+//               neighbour. Broad lobes do not need it: 1/M loses 10 % of a metal at roughness
+//               0.35 and 3 % at 0.5.
 // Sky samples store a direction (sample normal = 0): J = 1, visibility to infinity.
 // Delta primary samples (W < 0) are not reusable and are added as-is.
 static const float kTemporalMCap = 20.0;
@@ -64,6 +76,8 @@ static const float kDuplicationBeta = 0.1;
 static const int kDuplicationRadius = 8; // 17 x 17 window, 288 other pixels
 static const float kStoredMCap = 20.0;
 static const float kMaxJacobian = 10.0;
+static const float kNarrowLobeRoughness = 0.5;
+static const float kNarrowLobeLag = 0.5; // see lobeHistoryCap
 
 struct GiTargetEval {
     float3 contrib; // f |cos| Lo
@@ -72,6 +86,16 @@ struct GiTargetEval {
     bool valid;
     float3 diffuseContrib; // share of contrib leaving through the diffuse base
 };
+
+GiTargetEval invalidGiTarget() {
+    GiTargetEval r;
+    r.contrib = float3(0.0);
+    r.wi = float3(0.0, 0.0, 1.0);
+    r.maxDist = 0.0;
+    r.valid = false;
+    r.diffuseContrib = float3(0.0);
+    return r;
+}
 
 // Reconstructs the visible-point BSDF from the G-buffer record (texture-resolved albedo,
 // roughness, metallic; other lobes from the material). The tangent frame is not stored in
@@ -85,6 +109,25 @@ OpenPbrSlab primarySurfaceBsdf(GpuPrimarySurface surf, GpuMaterial mat) {
     OpenPbrSlab bsdf;
     bsdf.mat = mat;
     return bsdf;
+}
+
+// Roughness of the narrowest specular lobe. Below kNarrowLobeRoughness the 1/M weights do not hold
+// (see the file header). Reads three members only: it runs for every neighbour of every pixel.
+float narrowestLobe(RestirGiParams p, uint pixelIdx) {
+    float roughness = abs(p.surfaces[pixelIdx].albedoAndRough.w);
+    uint matId = asuint(p.surfaces[pixelIdx].normalAndMatId.w);
+    float2 coat = p.materials[matId].thinFilmParams.zw; // weight, roughness
+    return coat.x > 0.0 ? min(roughness, coat.y) : roughness;
+}
+
+// History length a lobe of this roughness allows between two frames. The history follows the
+// surface, not the reflection: once the lobe has moved by more than its width, what the history
+// still brings comes from rare samples of a huge weight, and the reflection darkens between them.
+// Keeps the frames during which the lobe moves by kNarrowLobeLag x its width (alpha), no limit when
+// nothing moves. `n` is exact, `prevN` went through a 16-bit float texture.
+float lobeHistoryCap(float roughness, float3 x, float3 n, float3 prevX, float3 prevN) {
+    float moved = length(normalize(x) - normalize(prevX)) + 2.0 * max(length(n - prevN) - 1e-3, 0.0);
+    return kNarrowLobeLag * roughness * roughness / max(moved, 1e-6);
 }
 
 GiTargetEval evalGiTarget(GpuPrimarySurface surf, OpenPbrSlab bsdf, float3 samplePos,
@@ -131,6 +174,24 @@ GiTargetEval evalGiTarget(GpuPrimarySurface surf, OpenPbrSlab bsdf, float3 sampl
     r.diffuseContrib = e.fDiffuse * abs(cosL) * sampleRad;
     r.valid = luminanceRec709(r.contrib) > 0.0;
     return r;
+}
+
+// Point the previous frame saw at the centre of pixel `px`, `dist` away from the previous camera
+// and relative to it (its view-projection has no translation). `fallback` without perspective.
+float3 previousVisiblePoint(GpuCameraData cam, int2 px, float dist, float3 fallback) {
+    Mat4Col m = cam.prevViewProj;
+    float3 rowX = float3(m.c0.x, m.c1.x, m.c2.x);
+    float3 rowY = float3(m.c0.y, m.c1.y, m.c2.y);
+    float3 rowW = float3(m.c0.w, m.c1.w, m.c2.w);
+    float3 yw = cross(rowY, rowW);
+    float det = dot(rowX, yw);
+    if (abs(det) < 1e-9) {
+        return fallback;
+    }
+    // Jittered images hold ndc - jitter; the matrix is jitter-free
+    float2 ndc = (float2(px) + 0.5) * cam.viewportAndInv.zw * 2.0 - 1.0 + cam.jitterCurPrev.zw;
+    float3 dir = yw * ndc.x + cross(rowW, rowX) * ndc.y + cross(rowX, rowY);
+    return normalize(dir) * (det > 0.0 ? dist : -dist);
 }
 
 // Identity of a stored GI sample: shifted copies of one initial candidate keep the same position
@@ -200,6 +261,8 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
     GpuReservoirGi combined = emptyReservoirGi();
     float3 indirectRad = float3(0.0);
     float3 indirectDiffuse = float3(0.0);
+    GiTargetEval best = invalidGiTarget(); // evaluation of the sample held by `combined`
+    float bestPHat = 0.0;                  // and its target value
     float hitDistance = 0.0; // of the indirect sample, 0 = unknown (delta paths, no sample)
     bool curIsDelta = (cur.sampleNormalAndW.w < 0.0);
 
@@ -207,16 +270,27 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
         // Smooth mirror / glass: the full path contribution was computed by WavefrontTrace
         indirectRad = cur.sampleRadianceAndSum.rgb;
     } else {
+        float lobe = narrowestLobe(p, pixelIdx);
+        bool narrow = p.enableRestirGi != 0u && lobe < kNarrowLobeRoughness;
         // 0. Current pixel's initial sample (M = 1, W = 1/p_source)
         if (cur.samplePosAndM.w > 0.0 && cur.sampleNormalAndW.w > 0.0) {
             GiTargetEval t = evalGiTarget(surf, bsdf, cur.samplePosAndM.xyz, cur.sampleNormalAndW.xyz,
                                           cur.sampleRadianceAndSum.rgb);
             float pHat = t.valid ? luminanceRec709(t.contrib) : 0.0;
             float w = pHat * cur.sampleNormalAndW.w * cur.samplePosAndM.w;
-            updateReservoirGi(combined, cur.samplePosAndM.xyz, cur.sampleNormalAndW.xyz,
-                              cur.sampleRadianceAndSum.rgb, w, cur.samplePosAndM.w, rng.nextFloat());
+            if (updateReservoirGi(combined, cur.samplePosAndM.xyz, cur.sampleNormalAndW.xyz,
+                                  cur.sampleRadianceAndSum.rgb, w, cur.samplePosAndM.w,
+                                  rng.nextFloat())) {
+                best = t;
+                bestPHat = pHat;
+            }
         } else if (cur.samplePosAndM.w > 0.0) {
             combined.samplePosAndM.w += cur.samplePosAndM.w; // valid but zero-weight candidate
+        } else if (narrow) {
+            // An empty initial reservoir is a BSDF sample that failed (direction under the
+            // surface): an estimate of zero, which counts with M = 1. Without it a coat over a
+            // rough base gains 12 %. The 1/M weights of broad lobes skip it.
+            combined.samplePosAndM.w = 1.0;
         }
         float curM = max(cur.samplePosAndM.w, 1.0);
 
@@ -239,50 +313,132 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
                     if (prevND.w > 0.0 && depthRelErr < 0.10 && normDot > 0.88) {
                         uint prevIdx = uint(prevPx.y) * p.width + uint(prevPx.x);
                         GpuReservoirGi prevGi = p.prevGiReservoirs[prevIdx];
+                        float prevM = 0.0;
                         if (prevGi.samplePosAndM.w > 0.0 && prevGi.sampleNormalAndW.w == 0.0) {
                             // History without a usable sample (zero target, or found occluded by
                             // the final shading): an estimate of zero that still counts with its
                             // M. Skipping it would average the non-zero frames only.
-                            combined.samplePosAndM.w += min(prevGi.samplePosAndM.w, kTemporalMCap * curM);
+                            prevM = min(prevGi.samplePosAndM.w, kTemporalMCap * curM);
                         } else if (prevGi.samplePosAndM.w > 0.0 && prevGi.sampleNormalAndW.w > 0.0) {
                             float dup = p.duplicationScores[prevIdx];
                             float cap = (dup > 0.0)
                                             ? lerp(kTemporalMCap, kMinTemporalMCap,
                                                    pow(min(dup, 1.0), kDuplicationBeta))
                                             : kTemporalMCap;
-                            float prevM = min(prevGi.samplePosAndM.w, cap * curM);
+                            prevM = min(prevGi.samplePosAndM.w, cap * curM);
+                        }
+                        // Narrow lobe: pairwise MIS between this pixel's initial sample and the history
+                        bool pairwise = narrow && prevM > 0.0;
+                        float3 cameraDelta = cam.cameraDeltaAndNear.xyz;
+                        // The previous frame's surface: point and normal of its pixel, this material
+                        GpuPrimarySurface prevSurf = surf;
+                        if (pairwise) {
+                            prevSurf.posAndDepth.xyz = previousVisiblePoint(
+                                cam, prevPx, prevND.w, surf.posAndDepth.xyz - cameraDelta);
+                            prevSurf.normalAndMatId.xyz = prevND.xyz;
+                            prevM = min(prevM, lobeHistoryCap(lobe, surf.posAndDepth.xyz,
+                                                              surf.normalAndMatId.xyz,
+                                                              prevSurf.posAndDepth.xyz, prevND.xyz));
+                        }
+                        float mC = combined.samplePosAndM.w;
+                        float totalM = mC + prevM;
+                        if (pairwise && bestPHat > 0.0) {
+                            // The initial sample as seen by the previous frame
+                            float3 bestN = combined.sampleNormalAndW.xyz;
+                            bool sky = dot(bestN, bestN) < 1e-6;
+                            GiTargetEval o = evalGiTarget(
+                                prevSurf, bsdf,
+                                combined.samplePosAndM.xyz - (sky ? float3(0.0) : cameraDelta),
+                                combined.sampleNormalAndW.xyz, combined.sampleRadianceAndSum.rgb);
+                            float pPrev = o.valid ? luminanceRec709(o.contrib) : 0.0;
+                            // Scaled by the total M, like the 1/M weights
+                            combined.sampleRadianceAndSum.w *=
+                                totalM * bestPHat / (mC * bestPHat + prevM * pPrev);
+                        }
+                        if (prevM > 0.0 && prevGi.sampleNormalAndW.w > 0.0) {
                             // Previous-frame camera-relative positions -> current camera space
                             bool prevSky = dot(prevGi.sampleNormalAndW.xyz, prevGi.sampleNormalAndW.xyz) < 1e-6;
-                            float3 samplePos = prevSky ? prevGi.samplePosAndM.xyz
-                                                       : (prevGi.samplePosAndM.xyz + cam.cameraDeltaAndNear.xyz);
+                            float3 samplePos =
+                                prevGi.samplePosAndM.xyz + (prevSky ? float3(0.0) : cameraDelta);
                             GiTargetEval t = evalGiTarget(surf, bsdf, samplePos,
                                                           prevGi.sampleNormalAndW.xyz,
                                                           prevGi.sampleRadianceAndSum.rgb);
                             float pHat = t.valid ? luminanceRec709(t.contrib) : 0.0;
-                            float w = pHat * prevGi.sampleNormalAndW.w * prevM;
-                            updateReservoirGi(combined, samplePos, prevGi.sampleNormalAndW.xyz,
-                                              prevGi.sampleRadianceAndSum.rgb, w, prevM,
-                                              rng.nextFloat());
+                            float mis = prevM;
+                            if (pairwise && pHat > 0.0) {
+                                float pPrev = prevGi.sampleRadianceAndSum.w; // stored by the previous frame
+                                mis = totalM * prevM * pPrev / (prevM * pPrev + mC * pHat);
+                            }
+                            float w = pHat * prevGi.sampleNormalAndW.w * mis;
+                            if (updateReservoirGi(combined, samplePos, prevGi.sampleNormalAndW.xyz,
+                                                  prevGi.sampleRadianceAndSum.rgb, w, prevM,
+                                                  rng.nextFloat())) {
+                                best = t;
+                                bestPHat = pHat;
+                            }
+                        } else {
+                            combined.samplePosAndM.w += prevM;
                         }
                     }
                 }
             }
 
             // 2. Spatial reuse of up to 4 neighbours' initial reservoirs, chosen by compatibility
-            //    (csRestirSelectNeighbours), with the reconnection Jacobian
+            //    (csRestirSelectNeighbours), with the reconnection Jacobian. Weights: 1/M, or
+            //    pairwise MIS when this pixel or one of the neighbours has a narrow lobe.
             uint4 nbSel = p.spatialNeighbours[pixelIdx];
+            uint nbCount = 0u;
+            for (uint n = 0u; n < kMaxSpatialNeighbours; ++n) {
+                uint nbIdx = nbSel[n];
+                if (nbIdx != kNoNeighbour && p.curGiReservoirs[nbIdx].sampleNormalAndW.w >= 0.0) {
+                    ++nbCount;
+                    narrow = narrow || narrowestLobe(p, nbIdx) < kNarrowLobeRoughness;
+                }
+            }
+            bool pairwise = narrow && nbCount > 0u;
+            float share = 1.0 / float(max(nbCount, 1u));
+            // Pairwise MIS: the initial and temporal samples form the canonical reservoir, which
+            // comes back after the neighbours with the weight they leave to it (misC).
+            GpuReservoirGi canonical = combined;
+            GiTargetEval bestC = best;
+            float pC = bestPHat;
+            float mC = canonical.samplePosAndM.w;
+            float misC = 0.0;
+            if (pairwise) {
+                combined = emptyReservoirGi();
+                combined.samplePosAndM.w = mC;
+            }
             for (uint n = 0u; n < kMaxSpatialNeighbours; ++n) {
                 uint nbIdx = nbSel[n];
                 if (nbIdx == kNoNeighbour) {
                     continue;
                 }
-                GpuPrimarySurface nbSurf = p.surfaces[nbIdx];
                 GpuReservoirGi nbGi = p.curGiReservoirs[nbIdx];
-                if (nbGi.samplePosAndM.w <= 0.0 || nbGi.sampleNormalAndW.w < 0.0) {
-                    continue; // empty, or a delta sample that cannot be reused
+                if (nbGi.sampleNormalAndW.w < 0.0 || (!pairwise && nbGi.samplePosAndM.w <= 0.0)) {
+                    continue; // a delta sample that cannot be reused, or empty
+                }
+                float mN = max(nbGi.samplePosAndM.w, 1.0);
+                GpuPrimarySurface nbSurf = p.surfaces[nbIdx];
+                OpenPbrSlab nbBsdf = bsdf; // the neighbour's own one is only needed by pairwise MIS
+                if (pairwise) {
+                    nbBsdf = primarySurfaceBsdf(nbSurf, p.materials[asuint(nbSurf.normalAndMatId.w)]);
+                    if (pC > 0.0) {
+                        // The canonical sample as seen by the neighbour
+                        float pN = 0.0;
+                        float J = reconnectionJacobian(nbSurf.posAndDepth.xyz, surf.posAndDepth.xyz,
+                                                       canonical.samplePosAndM.xyz,
+                                                       canonical.sampleNormalAndW.xyz);
+                        if (J > 1.0 / kMaxJacobian && J < kMaxJacobian) {
+                            GiTargetEval t = evalGiTarget(nbSurf, nbBsdf, canonical.samplePosAndM.xyz,
+                                                          canonical.sampleNormalAndW.xyz,
+                                                          canonical.sampleRadianceAndSum.rgb);
+                            pN = t.valid ? luminanceRec709(t.contrib) * J : 0.0;
+                        }
+                        misC += share * (mC * share * pC) / (mC * share * pC + mN * pN);
+                    }
                 }
                 if (nbGi.sampleNormalAndW.w == 0.0) {
-                    combined.samplePosAndM.w += nbGi.samplePosAndM.w; // zero estimate: M still counts
+                    combined.samplePosAndM.w += mN; // zero estimate: M still counts
                     continue;
                 }
                 float J = reconnectionJacobian(surf.posAndDepth.xyz, nbSurf.posAndDepth.xyz,
@@ -294,41 +450,63 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
                                               nbGi.sampleNormalAndW.xyz,
                                               nbGi.sampleRadianceAndSum.rgb);
                 float pHat = t.valid ? luminanceRec709(t.contrib) : 0.0;
-                float w = pHat * nbGi.sampleNormalAndW.w * nbGi.samplePosAndM.w * J;
-                updateReservoirGi(combined, nbGi.samplePosAndM.xyz, nbGi.sampleNormalAndW.xyz,
-                                  nbGi.sampleRadianceAndSum.rgb, w, nbGi.samplePosAndM.w,
-                                  rng.nextFloat());
+                float mis = mN;
+                if (pairwise && pHat > 0.0) {
+                    // The neighbour's own target for its sample
+                    GiTargetEval o = evalGiTarget(nbSurf, nbBsdf, nbGi.samplePosAndM.xyz,
+                                                  nbGi.sampleNormalAndW.xyz,
+                                                  nbGi.sampleRadianceAndSum.rgb);
+                    float pN = o.valid ? luminanceRec709(o.contrib) : 0.0;
+                    mis = share * mN * pN / (mN * pN + mC * share * pHat * J);
+                }
+                float w = pHat * nbGi.sampleNormalAndW.w * mis * J;
+                if (updateReservoirGi(combined, nbGi.samplePosAndM.xyz, nbGi.sampleNormalAndW.xyz,
+                                      nbGi.sampleRadianceAndSum.rgb, w, mN, rng.nextFloat())) {
+                    best = t;
+                    bestPHat = pHat;
+                }
+            }
+            if (pairwise) {
+                if (pC > 0.0) {
+                    // misC * p_hat * W with W = w_sum / (M * p_hat)
+                    if (updateReservoirGi(combined, canonical.samplePosAndM.xyz,
+                                          canonical.sampleNormalAndW.xyz,
+                                          canonical.sampleRadianceAndSum.rgb,
+                                          misC * canonical.sampleRadianceAndSum.w / mC, 0.0,
+                                          rng.nextFloat())) {
+                        best = bestC;
+                        bestPHat = pC;
+                    }
+                }
+                // These weights already sum to one: cancels the division by M below
+                combined.sampleRadianceAndSum.w *= combined.samplePosAndM.w;
             }
         }
 
         // 3. Final shading with the selected sample + visibility of the reconnection segment
         if (combined.samplePosAndM.w > 0.0 && combined.sampleRadianceAndSum.w > 0.0) {
-            GiTargetEval t = evalGiTarget(surf, bsdf, combined.samplePosAndM.xyz,
-                                          combined.sampleNormalAndW.xyz,
-                                          combined.sampleRadianceAndSum.rgb);
-            float pHat = t.valid ? luminanceRec709(t.contrib) : 0.0;
-            float W = (pHat > 0.0)
-                          ? combined.sampleRadianceAndSum.w / (combined.samplePosAndM.w * pHat)
+            float W = (bestPHat > 0.0)
+                          ? combined.sampleRadianceAndSum.w / (combined.samplePosAndM.w * bestPHat)
                           : 0.0;
             combined.sampleNormalAndW.w = W;
             if (W > 0.0) {
                 float3 N = surf.normalAndMatId.xyz;
-                float side = (dot(t.wi, N) >= 0.0) ? 1.0 : -1.0;
+                float side = (dot(best.wi, N) >= 0.0) ? 1.0 : -1.0;
                 float3 origin = surf.posAndDepth.xyz +
                                 N * (side * (1e-3 * kUnitsPerMetre + 1e-5 * surf.posAndDepth.w));
-                // t.wi / t.maxDist start at the visible point itself: from the offset origin that
+                // best.wi / best.maxDist start at the visible point itself: from the offset origin that
                 // ray reaches the sample's own surface before maxDist (two facing planes H apart:
                 // at d (1 - offset / H), i.e. always occluded for H < 1000 offsets ~ 1 m). Aim at
                 // the sample offset to its lit side instead, as ptShift does (RestirPt.slang).
-                float3 shadowDir = t.wi;
-                float shadowDist = t.maxDist;
+                float3 shadowDir = best.wi;
+                float shadowDist = best.maxDist;
                 bool skySample = dot(combined.sampleNormalAndW.xyz, combined.sampleNormalAndW.xyz) < 1e-6;
                 if (!skySample) {
                     float3 seg = offsetRayOrigin(combined.samplePosAndM.xyz,
-                                                 combined.sampleNormalAndW.xyz, -t.wi) - origin;
+                                                 combined.sampleNormalAndW.xyz, -best.wi) - origin;
                     shadowDist = length(seg);
                     shadowDir = seg / max(shadowDist, 1e-12);
-                    if (dot(shadowDir, t.wi) <= 0.0) {
+                    if (dot(shadowDir, best.wi) <= 0.0) {
                         shadowDist = 0.0; // endpoints closer than the offsets: nothing in between
                     }
                 }
@@ -336,8 +514,8 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
                                !traceShadowRay(p.tlasIndex, origin, shadowDir, 1e-4 * kUnitsPerMetre,
                                                shadowDist, p.rtMeshes, p.rtInstances, p.materials);
                 if (visible) {
-                    indirectRad = t.contrib * W;
-                    indirectDiffuse = t.diffuseContrib * W;
+                    indirectRad = best.contrib * W;
+                    indirectDiffuse = best.diffuseContrib * W;
                     hitDistance = skySample ? 0.0 : length(combined.samplePosAndM.xyz - surf.posAndDepth.xyz);
                 } else {
                     combined.sampleNormalAndW.w = 0.0;
@@ -348,6 +526,7 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
         }
         // Bounded history for the next frame (W unchanged: it is per-sample, M only scales reuse)
         combined.samplePosAndM.w = min(combined.samplePosAndM.w, kStoredMCap);
+        combined.sampleRadianceAndSum.w = bestPHat; // the pairwise weights of the next frame need it
     }
 
     p.outGiReservoirs[pixelIdx] = combined;

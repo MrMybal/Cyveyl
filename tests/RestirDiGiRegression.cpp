@@ -11,6 +11,12 @@
 //   is lit by the floor's bounce alone. The final visibility ray of ReSTIR GI used to start at the
 //   ceiling and stop 0.1 % short of the sample: with the origin offset it reached the sample's own
 //   surface first, so every sample closer than 1 m was "occluded" (ceiling exactly black).
+// View C - smooth spheres in a closed room lit by a spot on its ceiling (ReSTIR GI): steel, clear
+//   coat over a dark base, dark and grey glossy dielectrics. No light reaches them directly. The
+//   sample of a neighbour, or of the previous frame once the camera moves, falls outside the narrow
+//   reflection of this pixel: counting its M with a zero weight (1 / M reuse) divided the
+//   reflection by up to five. Each sphere is compared on its own pixels, with a camera at rest
+//   then moving sideways.
 // Images are read back linearly (tone mapping off, no clipping); the denoiser is off.
 
 #include "cyveyl/Cyveyl.h"
@@ -23,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <vector>
 
 namespace {
@@ -66,6 +73,46 @@ cyprisme::RawMesh makeBox(float hx, float hy, float hz) {
         m.indices.push_back(base + 3);
     }
     m.materials.push_back({"BoxMat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
+    m.submeshes.push_back({0u, 0u, static_cast<cyprisme::u32>(m.indices.size())});
+    return m;
+}
+
+// UV sphere with smooth normals (radius in centimetres).
+cyprisme::RawMesh makeSphere(float radius, cyprisme::u32 stacks, cyprisme::u32 slices) {
+    cyprisme::RawMesh m;
+    constexpr float kPi = 3.14159265358979f;
+    for (cyprisme::u32 i = 0; i <= stacks; ++i) {
+        const float v = static_cast<float>(i) / static_cast<float>(stacks);
+        for (cyprisme::u32 j = 0; j <= slices; ++j) {
+            const float u = static_cast<float>(j) / static_cast<float>(slices);
+            const float sinT = std::sin(v * kPi);
+            const cyskalyr::Vec3 n{sinT * std::cos(u * 2.0f * kPi), sinT * std::sin(u * 2.0f * kPi),
+                                   std::cos(v * kPi)};
+            m.positions.push_back(n * radius);
+            m.normals.push_back(n);
+            m.uv0.push_back({u, v});
+        }
+    }
+    // Front faces: cross(b - a, c - a) along the outward normal
+    const auto push = [&](cyprisme::u32 a, cyprisme::u32 b, cyprisme::u32 c) {
+        m.indices.push_back(a);
+        m.indices.push_back(b);
+        m.indices.push_back(c);
+    };
+    const cyprisme::u32 row = slices + 1u;
+    for (cyprisme::u32 i = 0; i < stacks; ++i) {
+        for (cyprisme::u32 j = 0; j < slices; ++j) {
+            const cyprisme::u32 a = i * row + j;
+            const cyprisme::u32 b = a + row;
+            if (i + 1u < stacks) {
+                push(a, b, b + 1u);
+            }
+            if (i > 0u) {
+                push(a, b + 1u, a + 1u);
+            }
+        }
+    }
+    m.materials.push_back({"SphereMat", cyprisme::SurfaceFlags::DefaultOpaque, 0.5f, 0u});
     m.submeshes.push_back({0u, 0u, static_cast<cyprisme::u32>(m.indices.size())});
     return m;
 }
@@ -257,6 +304,8 @@ int main() {
     base.enableSvgf = false;
     base.exposureBias = -6.0f;
 
+    scene::GpuScene* current = &gpuScene; // scene rendered by the two functions below
+
     // Offline reference, 512 spp. Its maxBounces counts scattering vertices from the visible
     // point, the real-time tracer's counts bounces after it: offline 4 == real-time 3.
     auto reference = [&]() {
@@ -267,12 +316,14 @@ int main() {
         s.samplesPerPixel = 16u;
         for (u32 f = 0u; f < 32u; ++f) {
             s.resetAccumulation = (f == 0u);
-            CYVEYL_CHECK(renderer.renderFrame(gpuScene, cam, rt, s).isOk());
+            CYVEYL_CHECK(renderer.renderFrame(*current, cam, rt, s).isOk());
         }
         return readback();
     };
-    // Mean luminance of `frames` real-time frames after `warmup` frames of history
-    auto realtime = [&](bool restirDi, bool restirGi, u32 warmup, u32 frames, bool& finite) {
+    // Mean of `frames` real-time images after `warmup` frames of history. `beforeFrame(f)` runs
+    // before each frame, warm-up included.
+    std::function<void(u32)> beforeFrame;
+    auto realtimeImage = [&](bool restirDi, bool restirGi, u32 warmup, u32 frames, bool& finite) {
         renderer.resetTemporalHistory();
         auto s = base;
         s.mode = renderer::RenderMode::PathTraceRealtime;
@@ -280,17 +331,25 @@ int main() {
         s.maxBounces = 3u;
         s.enableRestirDi = restirDi;
         s.enableRestirGi = restirGi;
-        double sum = 0.0;
+        std::vector<float> mean(static_cast<usize>(kW) * kH * 3u, 0.0f);
         for (u32 f = 0u; f < warmup + frames; ++f) {
-            CYVEYL_CHECK(renderer.renderFrame(gpuScene, cam, rt, s).isOk());
+            if (beforeFrame) {
+                beforeFrame(f);
+            }
+            CYVEYL_CHECK(renderer.renderFrame(*current, cam, rt, s).isOk());
             if (f < warmup) {
                 continue;
             }
             const auto img = readback();
             finite = finite && std::all_of(img.begin(), img.end(), [](float v) { return std::isfinite(v); });
-            sum += meanLuminance(img);
+            for (usize i = 0; i < mean.size(); ++i) {
+                mean[i] += img[i] / static_cast<float>(frames);
+            }
         }
-        return sum / static_cast<double>(frames);
+        return mean;
+    };
+    auto realtime = [&](bool restirDi, bool restirGi, u32 warmup, u32 frames, bool& finite) {
+        return meanLuminance(realtimeImage(restirDi, restirGi, warmup, frames, finite));
     };
 
     // ---- View A: ReSTIR DI with many range-limited lights -------------------------------------
@@ -334,9 +393,145 @@ int main() {
     CYVEYL_CHECK(std::abs(plainB - 1.0) < 0.08);
     CYVEYL_CHECK(std::abs(restirB - 1.0) < 0.15);
 
+    // ---- View C: ReSTIR GI on smooth surfaces ---------------------------------------------------
+    // A closed room of 5 x 5 x 3 m. The spot points at the ceiling: the spheres only receive light
+    // that bounced, and what they reflect ranges from the bright ceiling to the dark floor.
+    scene::GpuScene roomScene(*device);
+    {
+        auto mSlab =
+            roomScene.uploadAsset(cook(makeBox(280.0f, 280.0f, 10.0f)), "RoomSlab").takeValue();
+        auto mWallX =
+            roomScene.uploadAsset(cook(makeBox(10.0f, 280.0f, 170.0f)), "RoomWallX").takeValue();
+        auto mWallY =
+            roomScene.uploadAsset(cook(makeBox(280.0f, 10.0f, 170.0f)), "RoomWallY").takeValue();
+        const u32 matWhite = roomScene.addMaterial(
+            scene::MaterialBuilder{}.baseColor(0.75f, 0.75f, 0.75f).roughness(0.9f).build());
+        const u32 matWarm = roomScene.addMaterial(
+            scene::MaterialBuilder{}.baseColor(0.60f, 0.35f, 0.20f).roughness(0.9f).build());
+        const u32 matDark = roomScene.addMaterial(
+            scene::MaterialBuilder{}.baseColor(0.15f, 0.15f, 0.18f).roughness(0.9f).build());
+        (void)roomScene.addInstance({mSlab, {0.0, 0.0, -10.0}, {}, {1, 1, 1}, matDark});
+        (void)roomScene.addInstance({mSlab, {0.0, 0.0, 310.0}, {}, {1, 1, 1}, matWhite});
+        (void)roomScene.addInstance({mWallX, {260.0, 0.0, 150.0}, {}, {1, 1, 1}, matWhite});
+        (void)roomScene.addInstance({mWallX, {-260.0, 0.0, 150.0}, {}, {1, 1, 1}, matWarm});
+        (void)roomScene.addInstance({mWallY, {0.0, 260.0, 150.0}, {}, {1, 1, 1}, matWhite});
+        (void)roomScene.addInstance({mWallY, {0.0, -260.0, 150.0}, {}, {1, 1, 1}, matWarm});
+        scene::GpuSkyParams sky = roomScene.skyParams();
+        sky.sunDirAndIntensity.w = 0.0f;
+        sky.zenithColorAndScale.w = 0.0f;
+        roomScene.setSkyParams(sky);
+        scene::LightDesc l{};
+        l.type = scene::LightType::Spot;
+        l.worldPos = {-60.0, 0.0, 200.0};
+        l.direction = {0.0f, 0.0f, 1.0f};
+        l.color = {1.0f, 1.0f, 1.0f};
+        l.intensity = 12.0f;
+        l.range = 600.0f;
+        l.spotInnerConeRad = 0.7f;
+        l.spotOuterConeRad = 1.0f;
+        (void)roomScene.addLight(l);
+    }
+    struct SmoothSphere {
+        const char* name;
+        double y;
+        scene::GpuMaterial material;
+    };
+    constexpr double kSphereX = 80.0;
+    constexpr double kSphereZ = 110.0;
+    constexpr double kSphereR = 36.0;
+    const SmoothSphere spheres[] = {
+        {"steel .08", -126.0,
+         scene::MaterialBuilder{}
+             .baseColor(0.56f, 0.57f, 0.58f)
+             .metallic(1.0f)
+             .roughness(0.08f)
+             .build()},
+        {"clear coat .05", -42.0,
+         scene::MaterialBuilder{}
+             .baseColor(0.02f, 0.02f, 0.02f)
+             .roughness(0.8f)
+             .coat(1.0f, 0.05f)
+             .build()},
+        {"black gloss .08", 42.0,
+         scene::MaterialBuilder{}.baseColor(0.01f, 0.01f, 0.01f).roughness(0.08f).build()},
+        {"grey gloss .08", 126.0,
+         scene::MaterialBuilder{}.baseColor(0.5f, 0.5f, 0.5f).roughness(0.08f).build()},
+    };
+    {
+        auto mSphere = roomScene
+                           .uploadAsset(cook(makeSphere(static_cast<float>(kSphereR), 64u, 128u)),
+                                        "SmoothSphere")
+                           .takeValue();
+        for (const SmoothSphere& s : spheres) {
+            (void)roomScene.addInstance({mSphere,
+                                         {kSphereX, s.y, kSphereZ},
+                                         {},
+                                         {1, 1, 1},
+                                         roomScene.addMaterial(s.material)});
+        }
+    }
+    current = &roomScene;
+    const cyskalyr::DVec3 eyeC{-220.0, 0.0, 110.0};
+    cam.lookAt(eyeC, {kSphereX, 0.0, kSphereZ});
+    // Mean luminance over the pixels whose centre sees the sphere (camera level, looking along +X:
+    // image right = +Y). Which way is up does not matter: the mask is symmetric.
+    const auto sphereMean = [&](const std::vector<float>& img, double sphereY, u32& pixels) {
+        const double tanHalf = std::tan(0.5 * 1.04719755);
+        double sum = 0.0;
+        pixels = 0u;
+        for (u32 y = 0u; y < kH; ++y) {
+            for (u32 x = 0u; x < kW; ++x) {
+                const double dy = ((x + 0.5) / kW * 2.0 - 1.0) * tanHalf;
+                const double dz = ((y + 0.5) / kH * 2.0 - 1.0) * tanHalf;
+                const double len = std::sqrt(1.0 + dy * dy + dz * dz);
+                const double along = ((kSphereX - eyeC.x) + sphereY * dy) / len;
+                const double dist2 =
+                    (kSphereX - eyeC.x) * (kSphereX - eyeC.x) + sphereY * sphereY - along * along;
+                if (dist2 < (0.97 * kSphereR) * (0.97 * kSphereR)) {
+                    const usize i = (static_cast<usize>(y) * kW + x) * 3u;
+                    sum += 0.2126 * img[i] + 0.7152 * img[i + 1u] + 0.0722 * img[i + 2u];
+                    ++pixels;
+                }
+            }
+        }
+        return sum / std::max(pixels, 1u);
+    };
+    const auto refC = reference();
+    std::printf("[INFO] view C reference (512 spp): mean luminance %.6f, max %.4f\n",
+                meanLuminance(refC), static_cast<double>(maxValue(refC)));
+    CYVEYL_CHECK(maxValue(refC) < 0.9f);
+    const auto plainC = realtimeImage(true, false, 0u, 64u, finite);
+    const auto restirC = realtimeImage(true, true, 16u, 128u, finite);
+    // Same view, the camera going 2 cm to the left and to the right of it, 0.5 cm per frame: the
+    // spheres move by half a pixel, the reflections by more than their width in a few frames.
+    beforeFrame = [&](u32 f) {
+        const int phase = static_cast<int>(f % 16u); // 0 1 2 3 4 3 .. 0 -1 .. -4 .. -1
+        const int offset = phase < 4 ? phase : (phase < 12 ? 8 - phase : phase - 16);
+        cam.lookAt({eyeC.x, eyeC.y + 0.5 * offset, eyeC.z}, {kSphereX, 0.5 * offset, kSphereZ});
+    };
+    const auto movingC = realtimeImage(true, true, 16u, 128u, finite);
+    beforeFrame = nullptr;
+    CYVEYL_CHECK(finite);
+    for (const SmoothSphere& s : spheres) {
+        u32 pixels = 0u;
+        const double ref = sphereMean(refC, s.y, pixels);
+        const double plain = sphereMean(plainC, s.y, pixels) / ref;
+        const double restir = sphereMean(restirC, s.y, pixels) / ref;
+        const double moving = sphereMean(movingC, s.y, pixels) / ref;
+        std::printf("[INFO] view C %-15s (%u pixels, reference %.6f): initial GI sample only %.4f, "
+                    "ReSTIR GI %.4f, moving camera %.4f\n",
+                    s.name, pixels, ref, plain, restir, moving);
+        CYVEYL_CHECK(pixels > 300u);
+        CYVEYL_CHECK(ref > 1e-5);
+        CYVEYL_CHECK(std::abs(plain - 1.0) < 0.10);
+        CYVEYL_CHECK(std::abs(restir - 1.0) < 0.10);
+        CYVEYL_CHECK(std::abs(moving - 1.0) < 0.10);
+    }
+
     device->destroyBuffer(rbBuf);
     device->destroyTexture(outTex);
     renderer.shutdown();
+    roomScene.clear();
     gpuScene.clear();
     shaderSys.clear();
     CYVEYL_CHECK(device->waitIdle().isOk());

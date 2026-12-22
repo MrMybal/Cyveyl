@@ -95,7 +95,8 @@ public struct GpuReservoirDi {
 //                              W < 0 marks a NON-reusable delta sample (smooth mirror/glass):
 //                              sampleRadianceAndSum.rgb is then the final indirect contribution
 //   sampleRadianceAndSum.rgb : outgoing radiance Lo at the sample toward the visible point
-//   sampleRadianceAndSum.w   : running weight sum during resampling
+//   sampleRadianceAndSum.w   : running weight sum during resampling; in the history, target value
+//                              of the sample at the pixel that stored it
 public struct GpuReservoirGi {
     public float4 samplePosAndM;
     public float4 sampleNormalAndW;
