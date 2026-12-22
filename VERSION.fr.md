@@ -140,6 +140,9 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   tous les personnages d'une image en deux soumissions, sans attente. 24 personnages avec ray
   tracing : environ 25 → 0,6 ms de processeur. La version pour un maillage reste, et n'attend plus
   non plus ; préférer la nouvelle dès deux personnages. *(RHI O2)*
+- **Un maillage en streaming n'a qu'un envoi en vol à la fois** : les pages reçues entre-temps partent
+  ensemble dans le suivant (15 pages une par une : 1,1 → 0,4 Mio envoyés). Nouveau
+  `GpuScene::hasPendingUpload(mesh)`. *(RHI O3)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

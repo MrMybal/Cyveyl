@@ -7,6 +7,7 @@
 
 #include "../src/scene/MeshletLod.h"
 
+#include <chrono>
 #include <cyprisme/cook/Cooker.h>
 #include <cyprisme/cook/Writer.h>
 #include <cyprisme/runtime/Reader.h>
@@ -730,6 +731,55 @@ int main() {
 
         streamer.unregisterStreamedMesh(meshH);
         xfScene.clear();
+    }
+
+    // =========================================================================
+    // PART 5 (RHI O3): pages that arrive while an upload is on its way go in the next one
+    // =========================================================================
+    {
+        scene::GpuScene busyScene(*device);
+        auto meshH = busyScene.uploadAsset(rootAsset, "StreamedBusySphere").takeValue();
+        cyprisme::PageStreamerConfig sCfg{};
+        sCfg.budgetBytes = totalPageBytes * 2ull;
+        sCfg.maxLoadsPerFrame = 1u;
+        CYVEYL_CHECK(
+            streamer.registerStreamedMesh(busyScene, meshH, readRootOnly(), serialized, sCfg)
+                .isOk());
+        cam.lookAt({-330.0, 180.0, 140.0}, meshPos);
+        CYVEYL_CHECK(device->waitIdle().isOk());
+        const auto before = device->stagingRingStats();
+        u32 most = 0u;
+        u64 frame = 1ull;
+        // As fast as the CPU can: uploads are still on their way when the next page is decoded
+        using Clock = std::chrono::steady_clock;
+        u32 resident = 0u;
+        auto lastPage = Clock::now(); // the pages of the view are there: none came for a while
+        while (Clock::now() - lastPage < std::chrono::milliseconds(300)) {
+            if (const u32 now = streamer.stats(meshH).residentPages; now != resident) {
+                resident = now;
+                lastPage = Clock::now();
+            }
+            CYVEYL_CHECK(
+                streamer.updateMeshStreamingAsync(busyScene, meshH, meshPos, cam, frame++, 0.02f)
+                    .isOk());
+            most = std::max(most, busyScene.pendingAsyncUploadCount());
+        }
+        CYVEYL_CHECK(streamer.waitForAsyncStreamingIdle(busyScene, meshH, frame, 5000u).isOk());
+        const auto after = device->stagingRingStats();
+        const auto st = streamer.stats(meshH);
+        std::printf("[INFO] Pages while uploads are in flight: %u pages, %llu frames, at most %u "
+                    "uploads at once, %.1f MiB sent\n",
+                    st.residentPages, static_cast<unsigned long long>(frame), most,
+                    static_cast<double>(after.totalUploadedBytes - before.totalUploadedBytes) /
+                        (1024.0 * 1024.0));
+        CYVEYL_CHECK(most == 1u);
+        CYVEYL_CHECK(st.residentPages > lod0StreamedPages);
+        // The last changes are on the GPU too
+        CYVEYL_CHECK(busyScene.pendingAsyncUploadCount() == 0u);
+        const auto last = busyScene.meshAssetSnapshot(meshH);
+        CYVEYL_CHECK(last != nullptr && last->pages.size() == st.residentPages);
+        streamer.unregisterStreamedMesh(meshH);
+        busyScene.clear();
     }
 
     streamer.shutdown();

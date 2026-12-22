@@ -23,6 +23,7 @@
 #include <cyprisme/shared/GpuMeshlet.h>
 #include <cyprisme/shared/GpuVertex.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <span>
@@ -262,6 +263,11 @@ public:
 
     [[nodiscard]] u32 pendingAsyncUploadCount() const noexcept {
         return static_cast<u32>(pendingAsyncUploads_.size());
+    }
+    // True while new geometry of `handle` is on its way (beginAsyncStreamedMeshUpload()).
+    [[nodiscard]] bool hasPendingUpload(MeshHandle handle) const noexcept {
+        return std::any_of(pendingAsyncUploads_.begin(), pendingAsyncUploads_.end(),
+                           [&](const PendingAsyncMeshUpload& p) { return p.mesh == handle; });
     }
 
     // Binds an active crack-free DAG cut selected by cyprisme::selectDagCut / DagCutGpu.

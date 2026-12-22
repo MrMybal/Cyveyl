@@ -130,6 +130,9 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   all the characters of a frame in two submissions, without waiting. 24 characters with ray tracing:
   about 25 → 0.6 ms of CPU. The version for one mesh stays, and no longer waits either; prefer the
   new one as soon as there are two characters. *(RHI O2)*
+- **A streamed mesh has one upload in flight at a time**: the pages that arrive meanwhile go
+  together in the next one (15 pages one by one: 1.1 → 0.4 MiB sent). New
+  `GpuScene::hasPendingUpload(mesh)`. *(RHI O3)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

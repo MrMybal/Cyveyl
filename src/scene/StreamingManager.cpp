@@ -719,7 +719,10 @@ Status StreamingManager::updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
         entry->gpuUploadPending = true;
     }
 
-    if (entry->gpuUploadPending) {
+    // One upload of a mesh at a time: each one sends the whole mesh, and one overtaken by the next
+    // would be thrown away. The changes made meanwhile go together in the following one.
+    (void)scene.pollAsyncMeshUploads();
+    if (entry->gpuUploadPending && !scene.hasPendingUpload(mesh)) {
         Status upSt = scene.updateStreamedMesh(mesh, entry->asset, "StreamedMeshUpdated");
         if (!upSt.isOk()) {
             return upSt; // gpuUploadPending stays set: the next update uploads again
@@ -733,7 +736,11 @@ Status StreamingManager::updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
         cyprisme::selectDagCut(entry->asset, view, entry->scratch);
     }
 
-    scene.setMeshActiveCut(mesh, entry->scratch.selectedClusters);
+    // While a change waits for the upload in flight, the scene keeps the cut made for that upload: the
+    // new one names pages that it does not bring.
+    if (!entry->gpuUploadPending) {
+        scene.setMeshActiveCut(mesh, entry->scratch.selectedClusters);
+    }
 
     entry->lastStats.selectedClusters = static_cast<u32>(entry->scratch.selectedClusters.size());
     refreshStats(*entry, scene, frameIndex);
@@ -832,9 +839,10 @@ Status StreamingManager::updateMeshStreamingAsync(GpuScene& scene, MeshHandle me
         }
     }
 
-    // 5. If resident pages changed, launch a 100% asynchronous Transfer-queue staging ring upload!
+    // 5. If resident pages changed, launch a 100% asynchronous Transfer-queue staging ring upload,
+    //    once the previous one of this mesh landed (see updateMeshStreaming()).
     entry->gpuUploadPending = entry->gpuUploadPending || residencyChanged;
-    if (entry->gpuUploadPending) {
+    if (entry->gpuUploadPending && !scene.hasPendingUpload(mesh)) {
         auto upRes =
             scene.beginAsyncStreamedMeshUpload(mesh, entry->asset, "StreamedMeshAsyncTransfer");
         if (!upRes) {
@@ -848,7 +856,11 @@ Status StreamingManager::updateMeshStreamingAsync(GpuScene& scene, MeshHandle me
         cyprisme::selectDagCut(entry->asset, view, entry->scratch);
     }
 
-    scene.setMeshActiveCut(mesh, entry->scratch.selectedClusters);
+    // While a change waits for the upload in flight, the scene keeps the cut made for that upload: the
+    // new one names pages that it does not bring.
+    if (!entry->gpuUploadPending) {
+        scene.setMeshActiveCut(mesh, entry->scratch.selectedClusters);
+    }
 
     entry->lastStats.selectedClusters = static_cast<u32>(entry->scratch.selectedClusters.size());
     refreshStats(*entry, scene, frameIndex);
@@ -872,7 +884,7 @@ Status StreamingManager::waitForAsyncStreamingIdle(GpuScene& scene, MeshHandle m
             entry->lastStats.totalLoads += installed;
             entry->gpuUploadPending = true;
         }
-        if (entry->gpuUploadPending) {
+        if (entry->gpuUploadPending && !scene.hasPendingUpload(mesh)) {
             auto upRes =
                 scene.beginAsyncStreamedMeshUpload(mesh, entry->asset, "StreamedMeshAsyncFlush");
             if (!upRes) {
@@ -883,7 +895,8 @@ Status StreamingManager::waitForAsyncStreamingIdle(GpuScene& scene, MeshHandle m
         (void)scene.pollAsyncMeshUploads();
         // pagesInFlight, not asyncLoader.pendingCount(): a page being decoded has left the queue
         // and is not idle yet.
-        if (entry->pagesInFlight.empty() && scene.pendingAsyncUploadCount() == 0u) {
+        if (entry->pagesInFlight.empty() && !entry->gpuUploadPending &&
+            scene.pendingAsyncUploadCount() == 0u) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
