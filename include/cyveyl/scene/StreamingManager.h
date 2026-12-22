@@ -194,7 +194,6 @@ private:
     rhi::Device* device_ = nullptr;
     cyprisme::IPageExecutor* pageExecutor_ = nullptr;
     rhi::PipelineHandle dagCutPipeline_{};
-    u64 lastDagCutTimeline_ = 0ull; // Graphics value of the last GPU cut, any mesh
     std::vector<std::unique_ptr<StreamedEntry>> entries_;
     std::unordered_map<u32, usize> entryByMesh_; // MeshHandle::index -> entries_ index
 };

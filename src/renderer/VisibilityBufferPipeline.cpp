@@ -602,43 +602,44 @@ void VisibilityBufferPipeline::shutdown() {
     if (device_ == nullptr) {
         return;
     }
-    device_->destroyPipeline(cullPipeline_);
-    device_->destroyPipeline(cullPass1Pipeline_);
-    device_->destroyPipeline(cullPass2Pipeline_);
-    device_->destroyPipeline(massiveCullPipeline_);
-    device_->destroyPipeline(hizPipeline_);
-    device_->destroyPipeline(indirectVisPipeline_);
-    device_->destroyPipeline(meshVisPipeline_);
-    device_->destroyPipeline(plainIndirectVisPipeline_);
-    device_->destroyPipeline(plainMeshVisPipeline_);
-    device_->destroyPipeline(classDrawsPipeline_);
-    device_->destroyPipeline(translucentIndirectVisPipeline_);
-    device_->destroyPipeline(translucentMeshVisPipeline_);
-    device_->destroyPipeline(debugVisPipeline_);
-    device_->destroyPipeline(pickPipeline_);
-    device_->destroySampler(hizSampler_);
-    device_->destroyBuffer(visibleClustersBuf_);
-    device_->destroyBuffer(indirectDrawArgsBuf_);
-    device_->destroyBuffer(indirectMeshArgsBuf_);
-    device_->destroyBuffer(visibleCountBuf_);
-    device_->destroyBuffer(meshCountOneBuf_);
-    device_->destroyBuffer(pickResultBuf_);
-    device_->destroyBuffer(massiveStatsBuf_);
-    device_->destroyBuffer(occludedTasksBuf_);
-    device_->destroyBuffer(occludedCountBuf_);
-    device_->destroyBuffer(pass2DrawArgsBuf_);
-    device_->destroyBuffer(pass2StatsBuf_);
+    // Frames still in flight may use these objects.
+    device_->retirePipeline(cullPipeline_);
+    device_->retirePipeline(cullPass1Pipeline_);
+    device_->retirePipeline(cullPass2Pipeline_);
+    device_->retirePipeline(massiveCullPipeline_);
+    device_->retirePipeline(hizPipeline_);
+    device_->retirePipeline(indirectVisPipeline_);
+    device_->retirePipeline(meshVisPipeline_);
+    device_->retirePipeline(plainIndirectVisPipeline_);
+    device_->retirePipeline(plainMeshVisPipeline_);
+    device_->retirePipeline(classDrawsPipeline_);
+    device_->retirePipeline(translucentIndirectVisPipeline_);
+    device_->retirePipeline(translucentMeshVisPipeline_);
+    device_->retirePipeline(debugVisPipeline_);
+    device_->retirePipeline(pickPipeline_);
+    device_->retireSampler(hizSampler_);
+    device_->retireBuffer(visibleClustersBuf_);
+    device_->retireBuffer(indirectDrawArgsBuf_);
+    device_->retireBuffer(indirectMeshArgsBuf_);
+    device_->retireBuffer(visibleCountBuf_);
+    device_->retireBuffer(meshCountOneBuf_);
+    device_->retireBuffer(pickResultBuf_);
+    device_->retireBuffer(massiveStatsBuf_);
+    device_->retireBuffer(occludedTasksBuf_);
+    device_->retireBuffer(occludedCountBuf_);
+    device_->retireBuffer(pass2DrawArgsBuf_);
+    device_->retireBuffer(pass2StatsBuf_);
     for (u32 slot = 0u; slot < kMaxFrameSlots; ++slot) {
-        device_->destroyBuffer(twoPassParamsPass1Buf_[slot]);
-        device_->destroyBuffer(twoPassParamsPass2Buf_[slot]);
-        device_->destroyBuffer(telemetryReadbackBuf_[slot]);
+        device_->retireBuffer(twoPassParamsPass1Buf_[slot]);
+        device_->retireBuffer(twoPassParamsPass2Buf_[slot]);
+        device_->retireBuffer(telemetryReadbackBuf_[slot]);
         twoPassParamsPass1Buf_[slot] = {};
         twoPassParamsPass2Buf_[slot] = {};
         telemetryReadbackBuf_[slot] = {};
     }
     lastReadbackSlot_ = 0u;
     massiveBatchCounts_.clear();
-    device_->destroyTexture(hizTex_);
+    device_->retireTexture(hizTex_);
 
     cullPipeline_ = {};
     cullPass1Pipeline_ = {};

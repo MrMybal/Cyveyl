@@ -71,7 +71,7 @@ Status GpuProfiler::initialize(rhi::Device& device, u32 maxPasses) {
 
 void GpuProfiler::shutdown() {
     if (device_ != nullptr && queryPool_.valid()) {
-        device_->destroyQueryPool(queryPool_);
+        device_->retireQueryPool(queryPool_);
     }
     queryPool_ = rhi::QueryPoolHandle{};
     device_ = nullptr;

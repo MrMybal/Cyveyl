@@ -5667,6 +5667,39 @@ void VulkanDevice::retireAccelerationStructure(AccelerationStructureHandle handl
     reclaimRetired(false);
 }
 
+void VulkanDevice::retirePipeline(PipelineHandle handle) {
+    VulkanPipeline removed{};
+    {
+        ResourceWriteLock lock(resourceMutex_);
+        if (!pipelines_.remove(handle, &removed)) {
+            return;
+        }
+    }
+    if (removed.sbtBuffer.valid()) {
+        retireBuffer(removed.sbtBuffer);
+    }
+    if (removed.pipeline != VK_NULL_HANDLE) {
+        retireNative([this, pipeline = removed.pipeline]() {
+            vkDestroyPipeline(device_, pipeline, allocationCallbacks());
+        });
+    }
+}
+
+void VulkanDevice::retireQueryPool(QueryPoolHandle handle) {
+    VulkanQueryPool removed{};
+    {
+        ResourceWriteLock lock(resourceMutex_);
+        if (!queryPools_.remove(handle, &removed)) {
+            return;
+        }
+    }
+    if (removed.pool != VK_NULL_HANDLE) {
+        retireNative([this, pool = removed.pool]() {
+            vkDestroyQueryPool(device_, pool, allocationCallbacks());
+        });
+    }
+}
+
 Result<u32> VulkanDevice::reserveSampledTextureSlot() {
     const u32 slot = bindlessHeap_.reserveSampledTexture();
     if (slot == kInvalidBindlessIndex) {

@@ -53,7 +53,7 @@ public:
     [[nodiscard]] Status initialize(rhi::Device& device, shader::ShaderSystem& shaderSys,
                                     const std::filesystem::path& shaderSourceRoot,
                                     const std::filesystem::path& precompiledSpvDir);
-    // Waits for the skinning still running on the GPU.
+    // Does not wait: the skinning still running on the GPU keeps what it uses.
     void shutdown();
 
     // Allocates GPU skinning & deformed vertex/bounds buffers for a skinned Cyprisme mesh.
@@ -142,8 +142,6 @@ private:
     rhi::PipelineHandle refitBoundsPipeline_{};
     std::vector<SkinnedEntry> entries_;
     std::unordered_map<u32, usize> entryByMesh_; // MeshHandle::index -> entries_ index
-    // Of the last evaluation of any mesh, unregistered ones included.
-    u64 lastTimeline_ = 0ull;
     std::vector<usize> evaluated_; // entries_ indices of the call in progress
     u64 callIndex_ = 0ull;
 };

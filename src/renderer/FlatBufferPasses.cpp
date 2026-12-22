@@ -152,8 +152,8 @@ Status FlatBufferPasses::initialize(rhi::Device& device, shader::ShaderSystem& s
 
 void FlatBufferPasses::shutdown() noexcept {
     if (device_ != nullptr) {
-        device_->destroyPipeline(toBuffer_);
-        device_->destroyPipeline(toTexture_);
+        device_->retirePipeline(toBuffer_);
+        device_->retirePipeline(toTexture_);
     }
     device_ = nullptr;
     toBuffer_ = {};

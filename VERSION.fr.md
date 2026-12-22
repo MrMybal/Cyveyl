@@ -168,6 +168,10 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
 - **Les textures au-delà des limites du GPU, ou contraires aux règles de Vulkan, sont refusées** par
   `UnsupportedFeature` ou `InvalidArgument` (taille, couches, échantillons, mips), au lieu d'un
   comportement indéfini. *(RHI B13)*
+- **Nouveau : `rhi::Device::retirePipeline()` et `retireQueryPool()`.** Le `shutdown()` de `GpuProfiler`,
+  `FlatBufferPasses`, `VisibilityBufferPipeline`, `StreamingManager`, `SkeletalRefitPipeline`, et ceux
+  de l'upscaler et du débruiteur intégrés peuvent être appelés pendant que le GPU travaille, et aucun
+  n'attend. *(RHI B11)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

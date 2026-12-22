@@ -108,13 +108,9 @@ void SpatialTemporalUpscalerHook::shutdown() {
     if (device_ == nullptr) {
         return;
     }
-    // Frames still in flight may use these objects. The RHI has no deferred pipeline destruction:
-    // wait for the GPU before destroying the pipelines; the sampler and the history are retired.
-    if (temporalUpscalePipeline_.valid() || rcasPipeline_.valid()) {
-        (void)device_->waitIdle();
-    }
-    device_->destroyPipeline(temporalUpscalePipeline_);
-    device_->destroyPipeline(rcasPipeline_);
+    // Frames still in flight may use these objects.
+    device_->retirePipeline(temporalUpscalePipeline_);
+    device_->retirePipeline(rcasPipeline_);
     device_->retireSampler(linearSampler_);
     device_->retireTexture(historyTex_);
     temporalUpscalePipeline_ = {};
@@ -360,11 +356,8 @@ void JointBilateralDenoiserHook::shutdown() {
         return;
     }
     // Same rule as SpatialTemporalUpscalerHook::shutdown(): frames may still be in flight
-    if (temporalPipeline_.valid() || spatialPipeline_.valid()) {
-        (void)device_->waitIdle();
-    }
-    device_->destroyPipeline(temporalPipeline_);
-    device_->destroyPipeline(spatialPipeline_);
+    device_->retirePipeline(temporalPipeline_);
+    device_->retirePipeline(spatialPipeline_);
     device_->retireSampler(linearSampler_);
     device_->retireTexture(demodHistory_[0]);
     device_->retireTexture(demodHistory_[1]);

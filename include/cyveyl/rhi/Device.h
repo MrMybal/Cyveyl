@@ -422,6 +422,8 @@ public:
     virtual void retireTexture(TextureHandle handle) = 0;
     virtual void retireSampler(SamplerHandle handle) = 0;
     virtual void retireAccelerationStructure(AccelerationStructureHandle handle) = 0;
+    virtual void retirePipeline(PipelineHandle handle) = 0;
+    virtual void retireQueryPool(QueryPoolHandle handle) = 0;
 
     // Stable sampled-texture bindless slots: the slot index stays valid while the texture bound
     // behind it is swapped (e.g. texture streaming promotions/evictions). The texture written

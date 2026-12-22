@@ -192,10 +192,7 @@ void StreamingManager::shutdown() {
     }
     entries_.clear();
     entryByMesh_.clear();
-    // Pipelines are destroyed at once: a GPU cut may still be running.
-    (void)device_->waitTimeline(rhi::QueueType::Graphics, lastDagCutTimeline_);
-    lastDagCutTimeline_ = 0ull;
-    device_->destroyPipeline(dagCutPipeline_);
+    device_->retirePipeline(dagCutPipeline_);
     dagCutPipeline_ = {};
     device_ = nullptr;
 }
@@ -669,7 +666,6 @@ Status StreamingManager::updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
             auto tlRes = device_->submit(cmdRes.takeValue());
             if (!tlRes) return tlRes.status();
             entry->dagCutPendingTimeline = tlRes.value();
-            lastDagCutTimeline_ = tlRes.value();
         }
     }
 

@@ -237,6 +237,8 @@ public:
     void retireTexture(TextureHandle handle) override;
     void retireSampler(SamplerHandle handle) override;
     void retireAccelerationStructure(AccelerationStructureHandle handle) override;
+    void retirePipeline(PipelineHandle handle) override;
+    void retireQueryPool(QueryPoolHandle handle) override;
     [[nodiscard]] Result<u32> reserveSampledTextureSlot() override;
     [[nodiscard]] Status writeSampledTextureSlot(u32 slot, TextureHandle texture) override;
     void releaseSampledTextureSlot(u32 slot) override;

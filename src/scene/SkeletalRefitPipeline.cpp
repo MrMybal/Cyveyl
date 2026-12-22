@@ -107,11 +107,8 @@ void SkeletalRefitPipeline::shutdown() {
     }
     entries_.clear();
     entryByMesh_.clear();
-    // Pipelines are destroyed at once.
-    (void)device_->waitTimeline(rhi::QueueType::Graphics, lastTimeline_);
-    lastTimeline_ = 0ull;
-    device_->destroyPipeline(skinPipeline_);
-    device_->destroyPipeline(refitBoundsPipeline_);
+    device_->retirePipeline(skinPipeline_);
+    device_->retirePipeline(refitBoundsPipeline_);
     skinPipeline_ = {};
     refitBoundsPipeline_ = {};
     device_ = nullptr;
@@ -471,7 +468,6 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
     if (!submitted) {
         return submitted.status();
     }
-    lastTimeline_ = submitted.value();
 
     const bool refitBlas = rtScene != nullptr && device_->capabilities().hasRayQuery;
     rhi::UploadBatch batch(*device_); // the BLAS of every mesh in one submission
@@ -479,7 +475,7 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
         SkinnedEntry& entry = entries_[e];
         const u32 slotIdx = entry.nextSlot;
         DeformSlot& slot = entry.slots[slotIdx];
-        slot.writeTimeline = lastTimeline_;
+        slot.writeTimeline = submitted.value();
         // The previous evaluation's positions feed the motion vectors of the skeletal deformation
         // (none on the first evaluation: zero deformation motion).
         const rhi::BufferHandle prevPositions =

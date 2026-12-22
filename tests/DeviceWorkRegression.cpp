@@ -9,10 +9,15 @@
 //    (validation layers);
 //  * uploads never pile up without limit in CPU-visible memory;
 //  * a build that reads CPU-visible geometry still waits, since the caller may write it again.
+//
+// RHI B11: a pipeline or a query pool given back while the GPU uses it is destroyed when it is done
+// (Device::retirePipeline, retireQueryPool), without waiting; so are those of FlatBufferPasses and of
+// GpuProfiler (validation layers).
 #include <volk.h>
 
 #include "RenderFixture.h"
 
+#include "cyveyl/renderer/FlatBufferPasses.h"
 #include "cyveyl/scene/RtScene.h"
 
 #include <chrono>
@@ -286,6 +291,81 @@ class DeviceWork {
         }
     }
 
+    // Given back while the GPU has yet to reach it, behind long copies
+    void retired() {
+        constexpr u64 kLarge = 64ull * 1024ull * 1024ull;
+        const auto from = buffer(kLarge, rhi::MemoryUsage::GpuOnly);
+        const auto to = buffer(kLarge, rhi::MemoryUsage::GpuOnly);
+        const std::filesystem::path shaders = std::filesystem::path(CYVEYL_SOURCE_DIR) / "shaders";
+        renderer::FlatBufferPasses flat;
+        fx_.check(flat.initialize(device_, fx_.shaders(), shaders,
+                                  std::filesystem::path(CYVEYL_SHADER_BINARY_DIR))
+                      .isOk(),
+                  "FlatBufferPasses::initialize");
+        graph::GpuProfiler profiler;
+        fx_.check(profiler.initialize(device_, 8u).isOk(), "GpuProfiler::initialize");
+        rhi::BufferDesc bd{};
+        bd.size = 64ull * 64ull * 16ull;
+        bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress;
+        const auto out = device_.createBuffer(bd).takeValue();
+        rhi::TextureDesc td{};
+        td.extent = {64u, 64u, 1u};
+        td.format = rhi::Format::RGBA8_UNORM;
+        td.usage = rhi::TextureUsage::Sampled | rhi::TextureUsage::Storage |
+                   rhi::TextureUsage::TransferDst;
+        const auto image = device_.createTexture(td).takeValue();
+
+        graph::RenderGraph rg;
+        const auto rgFrom = rg.importBuffer("From", from, {});
+        const auto rgTo = rg.importBuffer("To", to, {});
+        const auto rgImage = rg.importTexture("Image", image, td);
+        const auto rgOut = rg.importBuffer("Out", out, bd);
+        rg.addPass(
+            "Busy", rhi::QueueType::Graphics,
+            [&](graph::PassBuilder& b) {
+                b.readBuffer(rgFrom, rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferRead);
+                b.writeBuffer(rgTo, rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite);
+                b.writeTexture(rgImage, rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite,
+                               rhi::TextureLayout::TransferDst);
+                b.setSideEffect();
+            },
+            [&](const graph::RenderGraphContext&, rhi::CommandList& cmd) {
+                for (u32 i = 0u; i < 64u; ++i) {
+                    cmd.copyBuffer(from, to, kLarge, 0ull, 0ull);
+                    rhi::BarrierBatch again{};
+                    again.memoryBarriers.push_back(
+                        {rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite,
+                         rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite});
+                    cmd.pipelineBarrier(again);
+                }
+                cmd.clearColorTexture(image, rhi::TextureLayout::TransferDst, {});
+            });
+        renderer::TextureToBufferDesc desc{};
+        desc.texture = rgImage;
+        desc.buffer = rgOut;
+        desc.components = 4u;
+        desc.extent = {64u, 64u};
+        flat.addTextureToBuffer(rg, "Flat", desc);
+        fx_.check(rg.compile(&device_).isOk(), "RenderGraph::compile");
+        auto cmd = device_.beginCommandList().takeValue();
+        profiler.beginFrame(*cmd);
+        fx_.check(rg.execute(device_, *cmd, &profiler).hasValue(), "RenderGraph::execute");
+        const u64 value = device_.submit(std::move(cmd)).takeValue();
+        expect("shutdown while the GPU works", 0u, 0u, [&] {
+            flat.shutdown();
+            profiler.shutdown();
+        });
+        fx_.check(device_.waitTimeline(rhi::QueueType::Graphics, value, 0ull).code ==
+                      StatusCode::Timeout,
+                  "the GPU was not busy: the test shows nothing");
+        fx_.check(device_.waitIdle().isOk(), "waitIdle");
+        device_.collectGarbage();
+        device_.destroyBuffer(from);
+        device_.destroyBuffer(to);
+        device_.destroyBuffer(out);
+        device_.destroyTexture(image);
+    }
+
   private:
     [[nodiscard]] static std::vector<u32> ramp(u32 first, u64 bytes) {
         std::vector<u32> v(bytes / 4u);
@@ -318,6 +398,7 @@ int main() {
         t.texture();
         t.accelerationStructures();
         t.meshes();
+        t.retired();
     }
     vkWaitSemaphores = gWatch.wait;
     vkQueueSubmit2 = gWatch.submit;
