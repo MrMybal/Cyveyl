@@ -223,6 +223,39 @@ void captureFormats(test::RenderFixture& fx) {
     }
 }
 
+// No bindless slot left for the TLAS: the frame of a ray-traced mode is refused with the reason, and
+// the next one after a slot is free works. There is no raster frame in between.
+void noSlotForTheTlas(test::RenderFixture& fx) {
+    scene::GpuScene scene(fx.device());
+    const auto box = scene.uploadAsset(test::cookBox(50.0f, 50.0f, 50.0f), "Box").takeValue();
+    const u32 grey = scene.addMaterial(scene::MaterialBuilder{}.build());
+    (void)scene.addInstance({box, {0.0, 0.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, grey});
+    std::vector<rhi::AccelerationStructureHandle> others;
+    StatusCode full = StatusCode::Ok;
+    while (full == StatusCode::Ok && others.size() < 4096u) {
+        const auto tlas = fx.device().createTlas({});
+        full = tlas.status().code;
+        if (tlas) {
+            others.push_back(tlas.value());
+        }
+    }
+    fx.check(full == StatusCode::OutOfBounds, "createTlas gives a TLAS without a slot");
+    scene::Camera camera = cameraAt({-400.0, 0.0, 0.0}, {0.0, 0.0, 0.0});
+    const renderer::RenderSettings rs = test::plainSettings(renderer::RenderMode::PathTraceRealtime);
+    const Status refused = fx.renderer().renderFrame(scene, camera, fx.target, rs);
+    std::printf("[FrameOutputs] %zu TLAS take every slot; the frame: %s\n", others.size(),
+                refused.message.c_str());
+    fx.check(refused.code == StatusCode::OutOfBounds, "the frame without a TLAS is not refused");
+    fx.check(fx.device().waitIdle().isOk(), "waitIdle");
+    for (const auto tlas : others) {
+        fx.device().destroyAccelerationStructure(tlas);
+    }
+    const test::HdrImage img = fx.shoot(scene, camera, rs);
+    fx.check(img.at(kW / 2u, kH / 2u).surface > 0.5f, "no image once a slot is free");
+    scene.clear();
+    fx.check(fx.device().waitIdle().isOk(), "waitIdle");
+}
+
 } // namespace
 
 int main() {
@@ -236,5 +269,17 @@ int main() {
     debugViewScaled(fx);
     pickInFlight(fx);
     captureFormats(fx);
+    if (fx.device().capabilities().hasRayQuery) {
+        // Its own device: the TLAS of the other tests has a slot already
+        test::RenderFixture full("FrameOutputs.NoSlot", kW, kH);
+        if (const int rc = full.init(); rc != 0) {
+            return rc;
+        }
+        noSlotForTheTlas(full);
+        if (const int rc = full.finish(); rc != 0) {
+            (void)fx.finish();
+            return rc;
+        }
+    }
     return fx.finish();
 }

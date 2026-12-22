@@ -4322,9 +4322,9 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
                                                                   : candidate;
     fc.useDdgi = fc.useDdgi && tlasReady;
     if (fc.effectiveMode != candidate) {
-        // Raster fallback renders at the (possibly scaled) render size. Known limit: the camera
-        // jitter was decided above for the requested path-traced mode (none), so this frame's
-        // TAA / hooks get an unjittered image. Only reachable when the TLAS got no bindless slot.
+        // Raster fallback renders at the (possibly scaled) render size. A safeguard that no device
+        // reaches: a TLAS without a bindless slot is refused by createTlas(), so the frame was
+        // already refused by syncFromScene(). The camera jitter was decided for the requested mode.
         bb.renderExtent = fc.vp;
     }
     bb.activeMode = fc.effectiveMode;
