@@ -2,6 +2,8 @@
 // pick, captures (audit of 2026-12-22, minor points of the renderer).
 #include "RenderFixture.h"
 
+#include "cyveyl/renderer/BuiltInHooks.h"
+
 using namespace cyveyl;
 
 namespace {
@@ -95,6 +97,55 @@ void rectLightHeadOn(test::RenderFixture& fx) {
     }
 }
 
+// Rendu B14: a debug view fills the target whatever the render scale
+void debugViewScaled(test::RenderFixture& fx) {
+    scene::GpuScene scene(fx.device());
+    const auto box = scene.uploadAsset(test::cookBox(100.0f, 100.0f, 100.0f), "Box");
+    const u32 grey = scene.addMaterial(scene::MaterialBuilder{}.build());
+    (void)scene.addInstance({box.value(), {0.0, 0.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, grey});
+    scene::Camera camera = cameraAt({-500.0, 150.0, 200.0}, {0.0, 0.0, 0.0});
+    renderer::SpatialTemporalUpscalerHook upscaler;
+    fx.check(upscaler
+                 .initialize(fx.device(), fx.shaders(),
+                             std::filesystem::path(CYVEYL_SOURCE_DIR) / "shaders",
+                             std::filesystem::path(CYVEYL_SHADER_BINARY_DIR))
+                 .isOk(),
+             "SpatialTemporalUpscalerHook::initialize");
+    fx.renderer().setUpscalerHook(&upscaler);
+    for (const auto view : {debug::DebugViewMode::MeshletId, debug::DebugViewMode::DepthLinear}) {
+        std::vector<u8> images[2];
+        for (const bool scaled : {false, true}) {
+            renderer::RenderSettings rs = test::plainSettings(renderer::RenderMode::RasterPure);
+            rs.debugView = view;
+            rs.renderScale = scaled ? 0.5f : 1.0f;
+            fx.renderer().resetTemporalHistory();
+            fx.check(fx.renderer().renderFrame(scene, camera, fx.target, rs).isOk(), "renderFrame");
+            fx.check(fx.renderer()
+                         .captureLdrTexture(fx.target.colorTarget, {kW, kH},
+                                            rhi::TextureLayout::TransferSrc,
+                                            images[scaled ? 1u : 0u])
+                         .isOk(),
+                     "captureLdrTexture");
+        }
+        // Only the edges may differ
+        usize other = 0u;
+        for (usize i = 0u; i < images[0].size() && i < images[1].size(); i += 4u) {
+            int most = 0;
+            for (usize c = 0u; c < 3u; ++c) {
+                most = std::max(most, std::abs(static_cast<int>(images[0][i + c]) -
+                                               static_cast<int>(images[1][i + c])));
+            }
+            other += most > 8 ? 1u : 0u;
+        }
+        std::printf("[FrameOutputs] debug view %s at half scale: %zu pixels of %u differ\n",
+                    std::string(debug::debugViewName(view)).c_str(), other, kW * kH);
+        fx.check(other < static_cast<usize>(kW) * kH / 25u,
+                 std::string(debug::debugViewName(view)) + ": not the same view at half scale");
+    }
+    fx.renderer().setUpscalerHook(nullptr);
+    upscaler.shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -105,5 +156,6 @@ int main() {
     }
     windMotion(fx);
     rectLightHeadOn(fx);
+    debugViewScaled(fx);
     return fx.finish();
 }

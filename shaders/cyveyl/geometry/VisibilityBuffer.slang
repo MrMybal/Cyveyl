@@ -340,8 +340,13 @@ void csDebugVisualize(uint3 tid : SV_DispatchThreadID) {
     RWTexture2D<float4> outTex =
         gStorageTextures[NonUniformResourceIndex(dbgPc.outColorStorageIndex)];
 
-    uint rawVis = visTex.Load(int3(int(tid.x), int(tid.y), 0));
-    float ndcDepth = depthTex.Load(int3(int(tid.x), int(tid.y), 0)).x;
+    // The image may be larger than the visibility buffer (RenderSettings::renderScale)
+    uint2 visSize;
+    visTex.GetDimensions(visSize.x, visSize.y);
+    uint2 outSize = uint2(dbgPc.width, dbgPc.height);
+    int3 px = int3(int2((2u * tid.xy + 1u) * visSize / (2u * outSize)), 0);
+    uint rawVis = visTex.Load(px);
+    float ndcDepth = depthTex.Load(px).x;
 
     if (rawVis == 0u) {
         outTex[tid.xy] = float4(0.02, 0.03, 0.05, 1.0);

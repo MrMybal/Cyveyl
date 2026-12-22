@@ -4681,7 +4681,7 @@ Status Renderer::recordVisibility(FrameContext& fc) {
         s.debugView == debug::DebugViewMode::DagLodLevel ||
         s.debugView == debug::DebugViewMode::NormalCone ||
         s.debugView == debug::DebugViewMode::DepthLinear) {
-        visPipeline_.addDebugViewPass(rg, scene, visOut, fc.rgOutLdr, fc.vp, s.debugView);
+        visPipeline_.addDebugViewPass(rg, scene, visOut, fc.rgOutLdr, fc.displayVp, s.debugView);
         st = dispatchExtensions(RenderStage::DebugOverlay, rg, bb, fc.extensionInvocations);
         if (!st.isOk()) return st;
         return dispatchExtensions(RenderStage::UiOverlay, rg, bb, fc.extensionInvocations);

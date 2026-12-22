@@ -170,6 +170,8 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
 - The motion vectors of the wind of the massive batches come from the time given by
   `GpuScene::setAnimationTime()`, frame after frame, instead of a fixed 1/60 s. *(Rendu B12)*
 - A pixel seen exactly along the normal keeps the light of the rectangular lights. *(Rendu B13)*
+- The debug views (`MeshletId`, `DagLodLevel`, `NormalCone`, `DepthLinear`) fill the target with
+  `renderScale` < 1. *(Rendu B14)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 
