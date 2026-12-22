@@ -22,6 +22,10 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   tracers, bounces, DDGI and ReSTIR stay at mip 0. Under an upscaler (`renderScale` below 1) the
   mip is the one of the display resolution (`Camera::setTextureGradientScale`, set by the renderer;
   `GpuCameraData::pad0` becomes `textureGradScale`, same layout). *(Rendu B4)*
+- **Paths are UTF-8 text**: `cyveyl/core/Path.h` (new) has `pathToUtf8` and `pathFromUtf8`. Meshes
+  stream from a folder with any letters (`registerStreamedMeshFromFile`): it threw an exception for
+  letters outside the Windows code page. Letters outside the code page need Cyprisme 0.8.1 or later.
+  *(RHI B1)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

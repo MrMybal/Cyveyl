@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cyveyl/core/Log.h"
+#include "cyveyl/core/Path.h"
 #include "cyveyl/core/Status.h"
 #include "cyveyl/core/Types.h"
 #include "cyveyl/core/Version.h"

@@ -972,6 +972,8 @@ if(CYVEYL_BUILD_TESTS)
     # Ray-traced techniques: pipelines created on first use or by prepareTechniques(), not at init.
     cyveyl_add_test(cyveyl_renderer_techniques_regression tests/RendererTechniquesRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_texture_on_demand_regression tests/TextureOnDemandRegression.cpp Cyprisme::Cook)
+    # Files in folders with letters outside ASCII and outside the Windows code page
+    cyveyl_add_test(cyveyl_path_encoding_regression tests/PathEncodingRegression.cpp Cyprisme::Cook)
     # Mip level of the material textures in every raster pass, generated mips
     cyveyl_add_test(cyveyl_texture_filtering_regression tests/TextureFilteringRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_virtual_texture_regression tests/VirtualTextureRegression.cpp Cyprisme::Cook)

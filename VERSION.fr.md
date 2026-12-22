@@ -23,6 +23,10 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   (`renderScale` sous 1), le mip est celui de la résolution d'affichage
   (`Camera::setTextureGradientScale`, posé par le renderer ; `GpuCameraData::pad0` devient
   `textureGradScale`, même disposition). *(Rendu B4)*
+- **Les chemins donnés en texte sont en UTF-8** : `cyveyl/core/Path.h` (nouveau) fournit `pathToUtf8`
+  et `pathFromUtf8`. Les maillages se diffusent depuis un dossier au nom quelconque
+  (`registerStreamedMeshFromFile`) : une lettre hors de la page de code de Windows levait une
+  exception. Ces lettres-là demandent Cyprisme 0.8.1 ou plus récent. *(RHI B1)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

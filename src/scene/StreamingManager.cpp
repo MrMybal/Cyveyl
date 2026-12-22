@@ -2,6 +2,7 @@
 #include "cyveyl/scene/StreamingManager.h"
 
 #include "cyveyl/core/Log.h"
+#include "cyveyl/core/Path.h"
 #include "cyveyl/graph/RenderGraph.h"
 
 #include <algorithm>
@@ -75,6 +76,37 @@ MeshLocalView meshLocalView(const Camera& camera, const cyskalyr::DVec3& instanc
     view.projectionScale = camera.projectionScale() * (maxScale / minScale);
     view.nearDistance = camera.nearPlane() / maxScale;
     return view;
+}
+
+// The page file mapped in memory, or read through a stream when it cannot be mapped. Null on error.
+[[nodiscard]] std::shared_ptr<cyprisme::IPageIoBackend> openPageFile(
+    const std::filesystem::path& path, std::string& failure) {
+    const auto open = [&](const std::string& name) -> std::shared_ptr<cyprisme::IPageIoBackend> {
+        if (auto mapped = cyprisme::MappedFilePageIoBackend::create(name); mapped.isOk()) {
+            return mapped.value();
+        }
+        auto file = cyprisme::FilePageIoBackend::create(name);
+        if (!file.isOk()) {
+            failure = file.status().message;
+            return nullptr;
+        }
+        return file.value();
+    };
+    const std::string utf8 = pathToUtf8(path);
+    if (auto backend = open(utf8)) {
+        return backend;
+    }
+#if defined(_WIN32)
+    // Cyprisme takes UTF-8 since 0.8.1. 0.8.0 reads the name in the code page of the system.
+    try {
+        if (const std::string native = path.string(); native != utf8) {
+            return open(native);
+        }
+    } catch (const std::exception&) {
+        // The path has no name in the code page: keep the first error
+    }
+#endif
+    return nullptr;
 }
 
 } // namespace
@@ -509,17 +541,10 @@ Status StreamingManager::registerStreamedMeshFromFile(GpuScene& scene, MeshHandl
     auto entry = std::make_unique<StreamedEntry>();
     entry->mesh = mesh;
     entry->asset = std::move(initialAsset);
-    const std::string pathStr = cyprismeFilePath.string();
-    auto mapRes = cyprisme::MappedFilePageIoBackend::create(pathStr);
-    if (mapRes.isOk()) {
-        entry->ioBackend = mapRes.value();
-    } else {
-        auto fileRes = cyprisme::FilePageIoBackend::create(pathStr);
-        if (!fileRes.isOk()) {
-            return Status::error(StatusCode::IoError,
-                                 "FilePageIoBackend::create failed: " + fileRes.status().message);
-        }
-        entry->ioBackend = fileRes.value();
+    std::string failure;
+    entry->ioBackend = openPageFile(cyprismeFilePath, failure);
+    if (entry->ioBackend == nullptr) {
+        return Status::error(StatusCode::IoError, "FilePageIoBackend::create failed: " + failure);
     }
     return finishRegisterEntry(scene, std::move(entry), config);
 }
