@@ -113,8 +113,10 @@ Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig&
 
     std::vector<VkDescriptorSetLayoutBinding> bindings;
     std::vector<VkDescriptorBindingFlags> bindingFlags;
-    std::vector<VkDescriptorPoolSize> poolSizes;
-    bool anyUpdateAfterBind = false;
+    std::vector<VkDescriptorPoolSize>& poolSizes = poolSizes_;
+    poolSizes.clear();
+    bool& anyUpdateAfterBind = updateAfterBind_;
+    anyUpdateAfterBind = false;
 
     auto flagsFor = [&](bool updateAfterBind) -> VkDescriptorBindingFlags {
         VkDescriptorBindingFlags f = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
@@ -232,47 +234,101 @@ Status VulkanBindlessHeap::initialize(VkDevice device, const BindlessHeapConfig&
     setVkObjectName(device_, VK_OBJECT_TYPE_PIPELINE_LAYOUT,
                     reinterpret_cast<u64>(pipelineLayout_), "Cyveyl.GlobalPipelineLayout");
 
-    VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolInfo.flags = anyUpdateAfterBind ? static_cast<VkDescriptorPoolCreateFlags>(
-                                           VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT)
-                                     : 0u;
-    poolInfo.maxSets = 1u;
-    poolInfo.poolSizeCount = static_cast<u32>(poolSizes.size());
-    poolInfo.pPoolSizes = poolSizes.data();
-
-    res = vkCreateDescriptorPool(device_, &poolInfo, allocCallbacks_, &descriptorPool_);
-    if (res != VK_SUCCESS) {
-        shutdown();
-        return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
-                             "vkCreateDescriptorPool(BindlessHeap)");
+    u64 descriptorsPerSet = 0ull;
+    for (const VkDescriptorPoolSize& size : poolSizes) {
+        descriptorsPerSet += size.descriptorCount;
     }
-
-    VkDescriptorSetAllocateInfo allocInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    allocInfo.descriptorPool = descriptorPool_;
-    allocInfo.descriptorSetCount = 1u;
-    allocInfo.pSetLayouts = &setLayout_;
-
-    res = vkAllocateDescriptorSets(device_, &allocInfo, &descriptorSet_);
+    maxSets_ = kMaxSets;
+    if (updateAfterBind_ && limits.maxDescriptorsInAllPools > 0u) {
+        maxSets_ = static_cast<u32>(std::clamp<u64>(
+            limits.maxDescriptorsInAllPools / descriptorsPerSet, 1ull, kMaxSets));
+    }
+    DescriptorSet first{};
+    res = createSet(first);
     if (res != VK_SUCCESS) {
         shutdown();
         return vkErrorStatus(StatusCode::DeviceCreationFailed, res,
                              "vkAllocateDescriptorSets(BindlessHeap)");
     }
-    setVkObjectName(device_, VK_OBJECT_TYPE_DESCRIPTOR_SET,
-                    reinterpret_cast<u64>(descriptorSet_), "Cyveyl.BindlessDescriptorSet");
-
+    sets_.push_back(std::move(first));
+    currentSet_ = 0u;
     return Status::ok();
+}
+
+VkResult VulkanBindlessHeap::createSet(DescriptorSet& out) {
+    // A pool per set: one more can be made at any time.
+    VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    poolInfo.flags = updateAfterBind_ ? static_cast<VkDescriptorPoolCreateFlags>(
+                                            VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT)
+                                      : 0u;
+    poolInfo.maxSets = 1u;
+    poolInfo.poolSizeCount = static_cast<u32>(poolSizes_.size());
+    poolInfo.pPoolSizes = poolSizes_.data();
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkResult res = vkCreateDescriptorPool(device_, &poolInfo, allocCallbacks_, &pool);
+    if (res != VK_SUCCESS) {
+        return res;
+    }
+    VkDescriptorSetAllocateInfo allocInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    allocInfo.descriptorPool = pool;
+    allocInfo.descriptorSetCount = 1u;
+    allocInfo.pSetLayouts = &setLayout_;
+    res = vkAllocateDescriptorSets(device_, &allocInfo, &out.set);
+    if (res != VK_SUCCESS) {
+        vkDestroyDescriptorPool(device_, pool, allocCallbacks_);
+        return res;
+    }
+    out.pool = pool;
+    setVkObjectName(device_, VK_OBJECT_TYPE_DESCRIPTOR_SET, reinterpret_cast<u64>(out.set),
+                    "Cyveyl.BindlessDescriptorSet");
+    return VK_SUCCESS;
+}
+
+bool VulkanBindlessHeap::addSetLocked() {
+    if (sets_.size() >= maxSets_) {
+        return false;
+    }
+    DescriptorSet added{};
+    if (createSet(added) != VK_SUCCESS) {
+        maxSets_ = static_cast<u32>(sets_.size()); // not tried again at every texture
+        return false;
+    }
+    std::vector<VkCopyDescriptorSet> copies;
+    const auto copy = [&](u32 binding, const SlotAllocator& slots) {
+        if (slots.used() == 0u) {
+            return;
+        }
+        VkCopyDescriptorSet c{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
+        c.srcSet = sets_[currentSet_].set;
+        c.srcBinding = binding;
+        c.dstSet = added.set;
+        c.dstBinding = binding;
+        c.descriptorCount = slots.used();
+        copies.push_back(c);
+    };
+    copy(storageBuffersBinding_, storageBufferSlots_);
+    copy(sampledTexturesBinding_, sampledTextureSlots_);
+    copy(storageTexturesBinding_, storageTextureSlots_);
+    copy(samplersBinding_, samplerSlots_);
+    if (hasAccelerationStructures_) {
+        copy(accelerationStructuresBinding_, accelerationStructureSlots_);
+    }
+    vkUpdateDescriptorSets(device_, 0u, nullptr, static_cast<u32>(copies.size()), copies.data());
+    sets_.push_back(std::move(added));
+    return true;
 }
 
 void VulkanBindlessHeap::shutdown() {
     if (device_ == VK_NULL_HANDLE) {
         return;
     }
-    if (descriptorPool_ != VK_NULL_HANDLE) {
-        vkDestroyDescriptorPool(device_, descriptorPool_, allocCallbacks_);
-        descriptorPool_ = VK_NULL_HANDLE;
-        descriptorSet_ = VK_NULL_HANDLE;
+    for (const DescriptorSet& s : sets_) {
+        vkDestroyDescriptorPool(device_, s.pool, allocCallbacks_);
     }
+    sets_.clear();
+    currentSet_ = 0u;
+    freshSlots_.clear();
+    submittedLists_ = 0ull;
     if (pipelineLayout_ != VK_NULL_HANDLE) {
         vkDestroyPipelineLayout(device_, pipelineLayout_, allocCallbacks_);
         pipelineLayout_ = VK_NULL_HANDLE;
@@ -342,6 +398,62 @@ void VulkanBindlessHeap::mirrorAccelerationStructuresInSlotZero() {
     writeFallbackLocked(BindlessSlotKind::AccelerationStructure, 0u);
 }
 
+void VulkanBindlessHeap::writeEverySetLocked(VkWriteDescriptorSet& write) {
+    for (DescriptorSet& s : sets_) {
+        write.dstSet = s.set;
+        vkUpdateDescriptorSets(device_, 1u, &write, 0u, nullptr);
+        if (write.dstBinding == sampledTexturesBinding_ && !s.missed.empty()) {
+            // Every set holds the same again: nothing older may come back into this one.
+            std::erase_if(s.missed, [&](const SampledWrite& w) {
+                return w.slot == write.dstArrayElement;
+            });
+        }
+    }
+}
+
+void VulkanBindlessHeap::writeSampledLocked(VkDescriptorSet set, const SampledWrite& w) {
+    VkDescriptorImageInfo imgInfo{};
+    imgInfo.imageView = w.view;
+    imgInfo.imageLayout = w.layout;
+
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set;
+    write.dstBinding = sampledTexturesBinding_;
+    write.dstArrayElement = w.slot;
+    write.descriptorCount = 1u;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    write.pImageInfo = &imgInfo;
+    vkUpdateDescriptorSets(device_, 1u, &write, 0u, nullptr);
+}
+
+VkDescriptorSet VulkanBindlessHeap::bindSet(u32& setIndex) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    setIndex = currentSet_;
+    ++sets_[currentSet_].recording;
+    return sets_[currentSet_].set;
+}
+
+VkDescriptorSet VulkanBindlessHeap::set(u32 setIndex) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return sets_[setIndex].set;
+}
+
+void VulkanBindlessHeap::submitSet(u32 setIndex, QueueType queue, u64 value) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    DescriptorSet& s = sets_[setIndex];
+    --s.recording;
+    // Should the submission fail, the queue's next one signals this value.
+    s.lastUse[static_cast<usize>(queue)] = value;
+    ++submittedLists_;
+}
+
+void VulkanBindlessHeap::abandonSet(u32 setIndex) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (setIndex < sets_.size()) {
+        --sets_[setIndex].recording;
+    }
+}
+
 void VulkanBindlessHeap::writeStorageBufferLocked(u32 index, VkBuffer buffer, VkDeviceSize offset,
                                                   VkDeviceSize range) {
     VkDescriptorBufferInfo bufInfo{};
@@ -350,13 +462,12 @@ void VulkanBindlessHeap::writeStorageBufferLocked(u32 index, VkBuffer buffer, Vk
     bufInfo.range = range;
 
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = descriptorSet_;
     write.dstBinding = storageBuffersBinding_;
     write.dstArrayElement = index;
     write.descriptorCount = 1u;
     write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     write.pBufferInfo = &bufInfo;
-    vkUpdateDescriptorSets(device_, 1u, &write, 0u, nullptr);
+    writeEverySetLocked(write);
 }
 
 void VulkanBindlessHeap::writeImageLocked(u32 binding, VkDescriptorType type, u32 index,
@@ -367,13 +478,12 @@ void VulkanBindlessHeap::writeImageLocked(u32 binding, VkDescriptorType type, u3
     imgInfo.imageLayout = layout;
 
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = descriptorSet_;
     write.dstBinding = binding;
     write.dstArrayElement = index;
     write.descriptorCount = 1u;
     write.descriptorType = type;
     write.pImageInfo = &imgInfo;
-    vkUpdateDescriptorSets(device_, 1u, &write, 0u, nullptr);
+    writeEverySetLocked(write);
 }
 
 void VulkanBindlessHeap::writeSamplerLocked(u32 index, VkSampler sampler) {
@@ -383,13 +493,12 @@ void VulkanBindlessHeap::writeSamplerLocked(u32 index, VkSampler sampler) {
     imgInfo.imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = descriptorSet_;
     write.dstBinding = samplersBinding_;
     write.dstArrayElement = index;
     write.descriptorCount = 1u;
     write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
     write.pImageInfo = &imgInfo;
-    vkUpdateDescriptorSets(device_, 1u, &write, 0u, nullptr);
+    writeEverySetLocked(write);
 }
 
 void VulkanBindlessHeap::writeAccelerationStructureLocked(u32 index,
@@ -401,16 +510,15 @@ void VulkanBindlessHeap::writeAccelerationStructureLocked(u32 index,
 
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     write.pNext = &asInfo;
-    write.dstSet = descriptorSet_;
     write.dstBinding = accelerationStructuresBinding_;
     write.dstArrayElement = index;
     write.descriptorCount = 1u;
     write.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-    vkUpdateDescriptorSets(device_, 1u, &write, 0u, nullptr);
+    writeEverySetLocked(write);
 }
 
 void VulkanBindlessHeap::writeFallbackLocked(BindlessSlotKind kind, u32 index) {
-    if (descriptorSet_ == VK_NULL_HANDLE) {
+    if (sets_.empty()) {
         return;
     }
     switch (kind) {
@@ -511,17 +619,83 @@ u32 VulkanBindlessHeap::reserveSampledTexture() {
         return kInvalidBindlessIndex;
     }
     writeFallbackLocked(BindlessSlotKind::SampledTexture, index);
+    freshSlots_[index] = submittedLists_;
     return index;
 }
 
-void VulkanBindlessHeap::writeSampledTexture(u32 index, VkImageView imageView,
-                                             VkImageLayout layout) {
+std::optional<VulkanBindlessHeap::QueueValues> VulkanBindlessHeap::writeSampledTexture(
+    u32 index, VkImageView imageView, VkImageLayout layout, const QueueValues& completed) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (index == kInvalidBindlessIndex || index >= sampledTextureSlots_.capacity()) {
-        return;
+    if (index == kInvalidBindlessIndex || index >= sampledTextureSlots_.capacity() ||
+        sets_.empty()) {
+        return std::nullopt;
     }
-    writeImageLocked(sampledTexturesBinding_, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, index,
-                     imageView, layout);
+    if (const auto fresh = freshSlots_.find(index); fresh != freshSlots_.end()) {
+        const bool unread = fresh->second == submittedLists_;
+        freshSlots_.erase(fresh);
+        if (unread) {
+            writeImageLocked(sampledTexturesBinding_, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, index,
+                             imageView, layout);
+            return std::nullopt;
+        }
+    }
+
+    const auto running = [&](const DescriptorSet& s) {
+        for (usize q = 0u; q < completed.size(); ++q) {
+            if (s.lastUse[q] > completed[q]) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (running(sets_[currentSet_])) {
+        if (sets_[currentSet_].recording > 0u) {
+            // The lists being recorded with this set will read the slot as it is when they run:
+            // with the previous texture, which the caller retires now, they would outlive it.
+            return sets_[currentSet_].lastUse;
+        }
+        // No other set has a list being recorded: it would have been the current one then.
+        u32 next = static_cast<u32>(sets_.size());
+        u32 oldest = currentSet_;
+        for (u32 i = 0u; i < sets_.size(); ++i) {
+            if (i == currentSet_) {
+                continue;
+            }
+            if (!running(sets_[i])) {
+                next = i;
+                break;
+            }
+            if (oldest == currentSet_ || sets_[i].lastUse < sets_[oldest].lastUse) {
+                oldest = i;
+            }
+        }
+        if (next == sets_.size() && !addSetLocked()) {
+            return sets_[oldest].lastUse;
+        }
+        DescriptorSet& target = sets_[next];
+        for (const SampledWrite& w : target.missed) {
+            writeSampledLocked(target.set, w);
+        }
+        target.missed.clear();
+        currentSet_ = next;
+    }
+
+    const SampledWrite w{index, imageView, layout};
+    for (u32 i = 0u; i < sets_.size(); ++i) {
+        if (i == currentSet_) {
+            writeSampledLocked(sets_[i].set, w);
+            continue;
+        }
+        std::vector<SampledWrite>& missed = sets_[i].missed;
+        const auto same = std::find_if(missed.begin(), missed.end(),
+                                       [&](const SampledWrite& m) { return m.slot == index; });
+        if (same != missed.end()) {
+            *same = w;
+        } else {
+            missed.push_back(w);
+        }
+    }
+    return std::nullopt;
 }
 
 void VulkanBindlessHeap::releaseSlot(BindlessSlotKind kind, u32 index) {
@@ -557,6 +731,12 @@ void VulkanBindlessHeap::releaseSlot(BindlessSlotKind kind, u32 index) {
         if (index == slotZeroSource_) {
             writeFallbackLocked(kind, 0u);
             slotZeroSource_ = kInvalidBindlessIndex;
+        }
+    }
+    if (kind == BindlessSlotKind::SampledTexture) {
+        freshSlots_.erase(index);
+        for (DescriptorSet& s : sets_) {
+            std::erase_if(s.missed, [&](const SampledWrite& w) { return w.slot == index; });
         }
     }
     writeFallbackLocked(kind, index);

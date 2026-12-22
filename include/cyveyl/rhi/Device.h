@@ -401,6 +401,9 @@ public:
     // Stable sampled-texture bindless slots: the slot index stays valid while the texture bound
     // behind it is swapped (e.g. texture streaming promotions/evictions). The texture written
     // into a slot must stay alive until it is replaced and the previous frames using it retired.
+    // A write is for the command lists submitted from then on: those in flight keep reading the
+    // previous texture. It does not wait for them, unless they hold every copy of the bindless set
+    // (more than three frames in flight), or a list being recorded shares the set they use.
     // releaseSampledTextureSlot() is GPU-safe (deferred like retireTexture()).
     [[nodiscard]] virtual Result<u32> reserveSampledTextureSlot() = 0;
     [[nodiscard]] virtual Status writeSampledTextureSlot(u32 slot, TextureHandle texture) = 0;

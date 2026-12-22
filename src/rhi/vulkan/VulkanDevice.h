@@ -102,6 +102,7 @@ struct CommandBatch {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     u64 signalValue = 0ull;
+    u32 bindlessSet = ~0u; // VulkanBindlessHeap::bindSet(), until submitSet() or abandonSet()
 };
 
 class VulkanDevice final : public Device {
@@ -291,9 +292,8 @@ public:
     [[nodiscard]] VkPipelineLayout globalPipelineLayout() const noexcept {
         return bindlessHeap_.pipelineLayout();
     }
-    [[nodiscard]] VkDescriptorSet globalDescriptorSet() const noexcept {
-        return bindlessHeap_.descriptorSet();
-    }
+    // The bindless set for a command list that binds it (the same all along the list).
+    [[nodiscard]] VkDescriptorSet bindGlobalDescriptorSet(CommandBatch& batch);
     [[nodiscard]] u32 queueFamilyIndex(QueueType queue) const noexcept;
     [[nodiscard]] VkQueue vkQueue(QueueType queue) const noexcept;
     [[nodiscard]] VkPipelineCache vkPipelineCache() const noexcept {

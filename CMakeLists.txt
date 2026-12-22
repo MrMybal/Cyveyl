@@ -918,10 +918,13 @@ if(CYVEYL_BUILD_TESTS)
     target_include_directories(cyveyl_frame_interpolation_regression SYSTEM PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include")
     # Tests that watch or replace Vulkan entry points through volk's function pointers: the
-    # swapchain under driver failures, the synchronization of the skinning.
+    # swapchain under driver failures, the synchronization of the skinning, the bindless slots
+    # rewritten under the GPU.
     cyveyl_add_test(cyveyl_swapchain_regression tests/SwapchainRegression.cpp)
     cyveyl_add_test(cyveyl_skinning_regression tests/SkinningRegression.cpp Cyprisme::Cook)
-    foreach(_t cyveyl_swapchain_regression cyveyl_skinning_regression)
+    cyveyl_add_test(cyveyl_bindless_slot_regression tests/BindlessSlotRegression.cpp Cyprisme::Cook)
+    foreach(_t cyveyl_swapchain_regression cyveyl_skinning_regression
+               cyveyl_bindless_slot_regression)
         target_include_directories(${_t} SYSTEM PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/volk"
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include")

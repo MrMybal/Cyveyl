@@ -278,7 +278,7 @@ void VulkanCommandList::bindGraphicsPipeline(PipelineHandle pipeline) {
     }
     vkCmdBindPipeline(batch_.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeline);
     if (!graphicsBindlessBound_) {
-        const VkDescriptorSet set = device_.globalDescriptorSet();
+        const VkDescriptorSet set = device_.bindGlobalDescriptorSet(batch_);
         vkCmdBindDescriptorSets(batch_.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 device_.globalPipelineLayout(), kBindlessDescriptorSetIndex, 1u,
                                 &set, 0u, nullptr);
@@ -301,7 +301,7 @@ void VulkanCommandList::bindComputePipeline(PipelineHandle pipeline) {
     }
     vkCmdBindPipeline(batch_.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipeline);
     if (!computeBindlessBound_) {
-        const VkDescriptorSet set = device_.globalDescriptorSet();
+        const VkDescriptorSet set = device_.bindGlobalDescriptorSet(batch_);
         vkCmdBindDescriptorSets(batch_.cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                 device_.globalPipelineLayout(), kBindlessDescriptorSetIndex, 1u,
                                 &set, 0u, nullptr);
@@ -324,7 +324,7 @@ void VulkanCommandList::bindRayTracingPipeline(PipelineHandle pipeline) {
     }
     vkCmdBindPipeline(batch_.cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, p->pipeline);
     if (!rtBindlessBound_) {
-        const VkDescriptorSet set = device_.globalDescriptorSet();
+        const VkDescriptorSet set = device_.bindGlobalDescriptorSet(batch_);
         vkCmdBindDescriptorSets(batch_.cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
                                 device_.globalPipelineLayout(), kBindlessDescriptorSetIndex, 1u,
                                 &set, 0u, nullptr);

@@ -1200,6 +1200,7 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
             heapLimits.maxStageAccelerationStructures =
                 propsAccel.maxPerStageDescriptorUpdateAfterBindAccelerationStructures;
             heapLimits.maxPerStageResources = props12.maxPerStageUpdateAfterBindResources;
+            heapLimits.maxDescriptorsInAllPools = props12.maxUpdateAfterBindDescriptorsInAllPools;
         } else {
             heapLimits.maxSetStorageBuffers = lim.maxDescriptorSetStorageBuffers;
             heapLimits.maxStageStorageBuffers = lim.maxPerStageDescriptorStorageBuffers;
@@ -4288,6 +4289,10 @@ void VulkanDevice::releaseCommandBatch(CommandBatch batch) {
     if (batch.pool == VK_NULL_HANDLE) {
         return;
     }
+    if (batch.bindlessSet != ~0u) {
+        bindlessHeap_.abandonSet(batch.bindlessSet); // never submitted
+        batch.bindlessSet = ~0u;
+    }
     QueueState& q = queueState(batch.queueType);
     std::lock_guard<std::mutex> lock(q.poolMutex);
     vkResetCommandPool(device_, batch.pool, 0u);
@@ -4437,6 +4442,11 @@ Result<u64> VulkanDevice::submitImpl(CommandBatch batch, const SubmitInfo& submi
         vkSubmit.signalSemaphoreInfoCount = 1u;
         vkSubmit.pSignalSemaphoreInfos = &signalInfo;
 
+        if (batch.bindlessSet != ~0u) {
+            // Before the submission: another thread may rewrite a slot of the set meanwhile.
+            bindlessHeap_.submitSet(batch.bindlessSet, batch.queueType, signalValue);
+            batch.bindlessSet = ~0u;
+        }
         res = vkQueueSubmit2(q.queue, 1u, &vkSubmit, VK_NULL_HANDLE);
         if (res == VK_SUCCESS) {
             q.lastSubmittedValue.store(signalValue, std::memory_order_release);
@@ -5413,8 +5423,29 @@ Status VulkanDevice::writeSampledTextureSlot(u32 slot, TextureHandle texture) {
     const VkImageLayout layout = isDepthFormat(format)
                                      ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
                                      : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    bindlessHeap_.writeSampledTexture(slot, view, layout);
-    return Status::ok();
+    for (;;) {
+        VulkanBindlessHeap::QueueValues completed{};
+        for (usize i = 0u; i < completed.size(); ++i) {
+            completed[i] = completedTimelineValue(static_cast<QueueType>(i));
+        }
+        const auto busy = bindlessHeap_.writeSampledTexture(slot, view, layout, completed);
+        if (!busy) {
+            return Status::ok();
+        }
+        // Every copy of the bindless set is read by the GPU (more frames in flight than copies),
+        // or a command list being recorded has bound the one in use.
+        for (usize i = 0u; i < busy->size(); ++i) {
+            Status st = waitTimeline(static_cast<QueueType>(i), (*busy)[i]);
+            if (!st.isOk()) {
+                return st;
+            }
+        }
+    }
+}
+
+VkDescriptorSet VulkanDevice::bindGlobalDescriptorSet(CommandBatch& batch) {
+    return batch.bindlessSet == ~0u ? bindlessHeap_.bindSet(batch.bindlessSet)
+                                    : bindlessHeap_.set(batch.bindlessSet);
 }
 
 void VulkanDevice::releaseSampledTextureSlot(u32 slot) {

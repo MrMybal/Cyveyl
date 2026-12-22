@@ -42,6 +42,11 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   `VK_SUBOPTIMAL_KHR`. *(RHI B16)*
 - **Les sommets et meshlets animés sont rendus visibles à l'image suivante** par une barrière ;
   aucune n'était posée. *(RHI B17)*
+- **Une texture changée derrière un emplacement stable ne touche plus les images en vol**
+  (`Device::writeSampledTextureSlot`, mips chargés par l'hôte, streaming de textures) : elles gardent
+  l'ancienne texture, les suivantes lisent la nouvelle. L'index ne change pas et rien n'attend ;
+  jusqu'à trois copies de plus du jeu de descripteurs bindless sont créées, seulement quand un tel
+  changement a lieu. *(RHI B18)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

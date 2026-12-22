@@ -4,7 +4,10 @@
 #include "cyveyl/rhi/BindlessHeap.h"
 #include "rhi/vulkan/VulkanCommon.h"
 
+#include <array>
 #include <mutex>
+#include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace cyveyl::rhi::vk {
@@ -49,6 +52,8 @@ struct BindlessHeapLimits {
     u32 maxSetAccelerationStructures = 0u;
     u32 maxStageAccelerationStructures = 0u;
     u32 maxPerStageResources = 0u;
+    // Descriptors of every UPDATE_AFTER_BIND pool together (0: no such limit applies).
+    u32 maxDescriptorsInAllPools = 0u;
 };
 
 class VulkanBindlessHeap final : public BindlessHeap {
@@ -70,9 +75,20 @@ public:
     [[nodiscard]] VkPipelineLayout pipelineLayout() const noexcept {
         return pipelineLayout_;
     }
-    [[nodiscard]] VkDescriptorSet descriptorSet() const noexcept {
-        return descriptorSet_;
-    }
+
+    // The set the shaders index is one of a few copies: a slot can only be rewritten while no
+    // submitted command list that may read it runs, so writeSampledTexture() writes a copy the GPU
+    // does not use, which the lists bind from then on. A heap whose slots are never rewritten under
+    // the GPU keeps a single set.
+    //
+    // A command list binds the current set: every bindSet() is followed by one submitSet() (just
+    // before the submission that signals `value` on `queue`) or one abandonSet().
+    [[nodiscard]] VkDescriptorSet bindSet(u32& setIndex);
+    [[nodiscard]] VkDescriptorSet set(u32 setIndex) const; // of a list that bound it
+    void submitSet(u32 setIndex, QueueType queue, u64 value);
+    void abandonSet(u32 setIndex);
+    // Timeline values, one per queue (QueueType).
+    using QueueValues = std::array<u64, 3>;
     [[nodiscard]] bool hasAccelerationStructureBinding() const noexcept {
         return hasAccelerationStructures_;
     }
@@ -104,8 +120,13 @@ public:
 
     // Stable sampled slot: allocated and initialized with the fallback descriptor.
     [[nodiscard]] u32 reserveSampledTexture();
-    // Rewrites an already allocated sampled slot.
-    void writeSampledTexture(u32 index, VkImageView imageView, VkImageLayout layout);
+    // Rewrites a reserved sampled slot for the command lists that bind the heap from now on, and
+    // for those being recorded; the submitted ones keep what they read. `completed` holds the
+    // values the queues have reached. Returns the values to wait for, then to call again, when
+    // every copy of the set is in use (nothing was written).
+    [[nodiscard]] std::optional<QueueValues> writeSampledTexture(u32 index, VkImageView imageView,
+                                                                 VkImageLayout layout,
+                                                                 const QueueValues& completed);
 
     // Rewrites the slot with the fallback descriptor and returns it to the free list. The caller
     // (VulkanDevice) only calls this once every GPU submission that may index the slot completed.
@@ -123,6 +144,10 @@ private:
         [[nodiscard]] u32 capacity() const noexcept {
             return capacity_;
         }
+        // Slots handed out at least once: [0, used).
+        [[nodiscard]] u32 used() const noexcept {
+            return nextIndex_;
+        }
 
     private:
         u32 capacity_ = 0u;
@@ -130,6 +155,26 @@ private:
         u32 allocated_ = 0u;
         std::vector<u32> freeList_;
     };
+
+    // The frames in flight (3 at most) and the one being recorded.
+    static constexpr u32 kMaxSets = 4u;
+    struct SampledWrite {
+        u32 slot = 0u;
+        VkImageView view = VK_NULL_HANDLE;
+        VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    };
+    struct DescriptorSet {
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        u32 recording = 0u;      // command lists that bound it and are not submitted yet
+        QueueValues lastUse{};   // of the last list submitted with it, per queue
+        std::vector<SampledWrite> missed; // rewrites made in the current set only
+    };
+    [[nodiscard]] VkResult createSet(DescriptorSet& out);
+    [[nodiscard]] bool addSetLocked(); // a copy of the current set, last in sets_
+    // One write, in every set: only for a slot no submitted command list reads.
+    void writeEverySetLocked(VkWriteDescriptorSet& write);
+    void writeSampledLocked(VkDescriptorSet set, const SampledWrite& write);
 
     void writeStorageBufferLocked(u32 index, VkBuffer buffer, VkDeviceSize offset,
                                   VkDeviceSize range);
@@ -143,8 +188,15 @@ private:
     const VkAllocationCallbacks* allocCallbacks_ = nullptr;
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
-    VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
-    VkDescriptorSet descriptorSet_ = VK_NULL_HANDLE;
+    std::vector<DescriptorSet> sets_;
+    u32 currentSet_ = 0u;
+    std::vector<VkDescriptorPoolSize> poolSizes_; // of one set
+    bool updateAfterBind_ = false;
+    u32 maxSets_ = 1u; // kMaxSets within the limits of the device
+    // Slots reserved and not written yet -> submittedLists_ then: nobody reads one of them as long
+    // as no command list was submitted with the heap since.
+    std::unordered_map<u32, u64> freshSlots_;
+    u64 submittedLists_ = 0ull;
     bool hasAccelerationStructures_ = false;
 
     VkBuffer fallbackBuffer_ = VK_NULL_HANDLE;
@@ -163,7 +215,7 @@ private:
     bool mirrorSlotZero_ = false;                  // see mirrorAccelerationStructuresInSlotZero()
     u32 slotZeroSource_ = kInvalidBindlessIndex;   // the slot whose structure slot 0 holds
 
-    mutable std::mutex mutex_;
+    mutable std::mutex mutex_; // taken last (under the submit and pool mutexes of a queue)
     SlotAllocator storageBufferSlots_;
     SlotAllocator sampledTextureSlots_;
     SlotAllocator storageTextureSlots_;
