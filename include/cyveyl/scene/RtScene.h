@@ -93,6 +93,9 @@ public:
                                        u32 vertexCount, u32 vertexStride = 16u,
                                        rhi::BufferHandle deformedNormalsBuf = {});
     [[nodiscard]] bool canRefitMesh(u32 meshIndex) const noexcept;
+    // Also that the BLAS was built from this GpuScene::meshGeometryVersion(): a mesh whose geometry
+    // was replaced has the BLAS of the old one until the next syncFromScene() builds it again.
+    [[nodiscard]] bool canRefitMesh(u32 meshIndex, u64 geometryVersion) const noexcept;
 
     [[nodiscard]] bool isReady() const noexcept {
         return tlas_.valid() && tlasBindlessIndex_ != kInvalidBindlessIndex;

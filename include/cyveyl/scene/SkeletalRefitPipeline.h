@@ -104,6 +104,9 @@ private:
         u32 vertexCount = 0u;
         u32 meshletCount = 0u;
         u32 maxBones = 0u;
+        // GpuScene::meshGeometryVersion() the buffers below were made from: they hold addresses of
+        // the scene's buffers, which a streamed or reloaded mesh replaces
+        u64 geometryVersion = 0ull;
         rhi::BufferHandle bindMeshHeaderBuf{};
         rhi::BufferHandle skinWeightsBuf{};
         std::array<DeformSlot, kDeformSlots> slots{};
@@ -114,6 +117,7 @@ private:
 
     SkinnedEntry* findEntry(MeshHandle mesh) noexcept;
     const SkinnedEntry* findEntry(MeshHandle mesh) const noexcept;
+    [[nodiscard]] Status buildEntry(const GpuScene& scene, MeshHandle mesh, SkinnedEntry& out);
     void retireEntryBuffers(SkinnedEntry& e);
     [[nodiscard]] Status waitSlotWrites(const DeformSlot& slot) const;
 

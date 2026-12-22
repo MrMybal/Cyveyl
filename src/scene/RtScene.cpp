@@ -803,6 +803,10 @@ bool RtScene::canRefitMesh(u32 meshIndex) const noexcept {
            blasEntries_[meshIndex].allowUpdate && !blasEntries_[meshIndex].usedHardwareClas;
 }
 
+bool RtScene::canRefitMesh(u32 meshIndex, u64 geometryVersion) const noexcept {
+    return canRefitMesh(meshIndex) && blasEntries_[meshIndex].geometryVersion == geometryVersion;
+}
+
 Status RtScene::refitMeshBlas(u32 meshIndex, rhi::BufferHandle deformedPositionsBuf,
                               u32 vertexCount, u32 vertexStride,
                               rhi::BufferHandle deformedNormalsBuf) {

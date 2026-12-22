@@ -57,6 +57,10 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   pour la lumière directionnelle des cascades. *(Rendu B1)*
 - **Une lumière rectangulaire avec `castShadows` ne décale plus les ombres des spots et des points
   qui la suivent**, et ne prend plus une des quatre tuiles. *(Rendu B2)*
+- **Un maillage animé peut être streamé ou rechargé** : `evaluateAndRefit()` voit la nouvelle
+  géométrie et l'anime. Il lisait les tampons libérés de l'ancienne. Nouveau
+  `RtScene::canRefitMesh(mesh, version)`. Jusqu'au `syncFromScene()` puis à l'évaluation suivants,
+  le ray tracing voit le nouveau maillage dans sa pose de repos. *(RHI B3)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

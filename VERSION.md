@@ -54,6 +54,10 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   cascades. *(Rendu B1)*
 - **A rectangular light with `castShadows` no longer shifts the shadow maps of the spots and points
   after it**, nor takes one of the four tiles. *(Rendu B2)*
+- **A skinned mesh may be streamed or reloaded**: `evaluateAndRefit()` notices the new geometry and
+  skins it. It read the freed buffers of the old one. New `RtScene::canRefitMesh(mesh, version)`.
+  Until the next `syncFromScene()` and evaluation, ray tracing sees the new mesh in its rest pose.
+  *(RHI B3)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

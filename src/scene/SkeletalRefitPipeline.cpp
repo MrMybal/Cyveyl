@@ -181,6 +181,19 @@ Status SkeletalRefitPipeline::registerSkinnedMesh(const GpuScene& scene, MeshHan
     if (findEntry(mesh) != nullptr) {
         return Status::error(StatusCode::InvalidArgument, "Skinned mesh already registered");
     }
+    SkinnedEntry e{};
+    Status st = buildEntry(scene, mesh, e);
+    if (!st.isOk()) {
+        return st;
+    }
+    entryByMesh_[mesh.index] = entries_.size();
+    entries_.push_back(e);
+    return Status::ok();
+}
+
+// Everything that depends on the geometry of the mesh. `out` is written on success only.
+Status SkeletalRefitPipeline::buildEntry(const GpuScene& scene, MeshHandle mesh,
+                                         SkinnedEntry& out) {
     const auto* asset = scene.meshAssetSnapshot(mesh);
     const auto* header = scene.meshHeader(mesh);
     const auto sceneMeshlets = scene.meshletsBuffer(mesh);
@@ -206,6 +219,7 @@ Status SkeletalRefitPipeline::registerSkinnedMesh(const GpuScene& scene, MeshHan
 
     SkinnedEntry e{};
     e.mesh = mesh;
+    e.geometryVersion = scene.meshGeometryVersion(mesh);
     e.vertexCount = static_cast<u32>(allWeights.size());
     e.meshletCount = header->meshletCount;
     e.maxBones = static_cast<u32>(std::max<usize>(64u, asset->skeletal.bones.size()));
@@ -297,8 +311,7 @@ Status SkeletalRefitPipeline::registerSkinnedMesh(const GpuScene& scene, MeshHan
         if (!st.isOk()) return fail(st);
     }
 
-    entryByMesh_[mesh.index] = entries_.size();
-    entries_.push_back(e);
+    out = e;
     return Status::ok();
 }
 
@@ -308,6 +321,19 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
     auto* entry = findEntry(mesh);
     if (entry == nullptr || device_ == nullptr) {
         return Status::error(StatusCode::NotFound, "Skinned mesh not registered");
+    }
+
+    // The mesh was streamed or reloaded since: its vertices, its meshlets and their number are
+    // others, and the buffers the entry points to are being freed. Nothing of the old deformation
+    // can serve (no previous positions either: one frame without deformation motion).
+    if (entry->geometryVersion != scene.meshGeometryVersion(mesh)) {
+        SkinnedEntry rebuilt{};
+        const Status rebuiltStatus = buildEntry(scene, mesh, rebuilt);
+        if (!rebuiltStatus.isOk()) {
+            return rebuiltStatus;
+        }
+        retireEntryBuffers(*entry);
+        *entry = rebuilt;
     }
 
     // After this evaluation the latest slot becomes the previous deformation (still read by the
@@ -321,8 +347,9 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
             device_->queueTimelineValue(rhi::QueueType::AsyncCompute);
     }
 
+    // The ring advances once the work is submitted: a call that fails before leaves the slot free,
+    // and a few failures in a row do not bring the ring back to the slots on screen.
     const u32 slotIdx = entry->nextSlot;
-    entry->nextSlot = (entry->nextSlot + 1u) % kDeformSlots;
     DeformSlot& slot = entry->slots[slotIdx];
 
     // Host-written parameter buffers of this slot may only be rewritten once the frames that last
@@ -438,6 +465,7 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
     if (!st.isOk()) return st;
     auto execRes = rg.executeMultiQueue(*device_);
     if (!execRes) return execRes.status();
+    entry->nextSlot = (slotIdx + 1u) % kDeformSlots;
     auto& receipt = execRes.value();
     slot.writeGraphicsTimeline = receipt.graphicsTimelineValue;
     slot.writeComputeTimeline = receipt.computeTimelineValue;
@@ -471,7 +499,7 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
     // with allowUpdate. Device::refitBlas() is a separate synchronous submission without wait
     // semaphores, so the skinning results must be complete before it is issued.
     if (rtScene != nullptr && device_->capabilities().hasRayQuery &&
-        rtScene->canRefitMesh(mesh.index)) {
+        rtScene->canRefitMesh(mesh.index, entry->geometryVersion)) {
         st = waitSlotWrites(slot);
         if (!st.isOk()) return st;
         st = rtScene->refitMeshBlas(mesh.index, slot.deformedPositionsBuf, entry->vertexCount,

@@ -5,6 +5,9 @@
 //    every stage, and to the host.
 //  * shutdown() while the GPU still skins destroys nothing it uses (nor does the streaming's).
 //  * RHI B19: a mesh is no longer skinned: its memory comes back, the others go on.
+//  * RHI B3: the scene replaces the geometry of a skinned mesh (streaming, reload): the new one is
+//    skinned, nothing reads the buffers of the old one. Evaluations that fail do not bring the
+//    ring of buffers back to the one on screen.
 #include <volk.h>
 
 #include "RenderFixture.h"
@@ -42,9 +45,28 @@ VKAPI_ATTR void VKAPI_CALL watchBarrier(VkCommandBuffer cmd, const VkDependencyI
     gBarrier(cmd, info);
 }
 
-// A box whose vertices all follow bone 1.
-cyprisme::CyprismeAsset cookSkinnedBox(f32 half) {
+PFN_vkBeginCommandBuffer gBegin = nullptr;
+bool gFailBegin = false;
+VKAPI_ATTR VkResult VKAPI_CALL failingBegin(VkCommandBuffer cmd,
+                                            const VkCommandBufferBeginInfo* info) {
+    return gFailBegin ? VK_ERROR_OUT_OF_DEVICE_MEMORY : gBegin(cmd, info);
+}
+
+// Boxes (one in the other) whose vertices all follow bone 1.
+cyprisme::CyprismeAsset cookSkinnedBox(f32 half, u32 boxes = 1u) {
     cyprisme::RawMesh m = test::makeBox(half, half, half);
+    for (u32 b = 1u; b < boxes; ++b) {
+        const f32 size = half * (1.0f - 0.1f * static_cast<f32>(b));
+        const cyprisme::RawMesh inner = test::makeBox(size, size, size);
+        const u32 base = static_cast<u32>(m.positions.size());
+        m.positions.insert(m.positions.end(), inner.positions.begin(), inner.positions.end());
+        m.normals.insert(m.normals.end(), inner.normals.begin(), inner.normals.end());
+        m.uv0.insert(m.uv0.end(), inner.uv0.begin(), inner.uv0.end());
+        for (const u32 i : inner.indices) {
+            m.indices.push_back(base + i);
+        }
+    }
+    m.submeshes[0].indexCount = static_cast<u32>(m.indices.size());
     cyprisme::SkeletonBone root{};
     root.name = "Root";
     root.parentIndex = -1;
@@ -194,6 +216,100 @@ void unregister(test::RenderFixture& fx, scene::SkeletalRefitPipeline& skin) {
     fx.check(fx.device().waitIdle().isOk(), "waitIdle");
 }
 
+// RHI B3
+void geometryReplaced(test::RenderFixture& fx, scene::SkeletalRefitPipeline& skin) {
+    rhi::Device& device = fx.device();
+    scene::GpuScene scene(device);
+    std::optional<scene::RtScene> rt;
+    if (device.capabilities().hasRayQuery) {
+        rt.emplace(device);
+    }
+    // Bounds along X of the skinned vertices, and their number
+    struct Skinned {
+        usize vertices = 0u;
+        f32 lo = 1.0e9f, hi = -1.0e9f;
+    };
+    const auto read = [&](scene::MeshHandle mesh) {
+        Skinned out{};
+        auto positions = skin.readbackDeformedPositions(mesh);
+        for (const cyskalyr::Vec4& p : positions ? positions.value()
+                                                 : std::vector<cyskalyr::Vec4>{}) {
+            ++out.vertices;
+            out.lo = std::min(out.lo, p.x);
+            out.hi = std::max(out.hi, p.x);
+        }
+        return out;
+    };
+    const auto mesh = scene.uploadAsset(cookSkinnedBox(10.0f), "Skinned").takeValue();
+    (void)scene.addInstance({mesh, {200.0, 0.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, 0u});
+    scene::Camera camera;
+    camera.setPerspective(1.0f, 64u, 64u, 10.0f);
+    camera.lookAt({0.0, 0.0, 0.0}, {200.0, 0.0, 0.0});
+    const auto sync = [&] {
+        fx.check(!rt || rt->syncFromScene(scene, camera).isOk(), "RtScene::syncFromScene");
+    };
+    const auto settings = test::plainSettings(renderer::RenderMode::RasterPure);
+    const auto draw = [&] {
+        fx.check(fx.renderer().renderFrame(scene, camera, fx.target, settings).isOk(),
+                 "renderFrame");
+    };
+    sync();
+    fx.check(skin.registerSkinnedMesh(scene, mesh).isOk(), "registerSkinnedMesh");
+    for (int i = 0; i < 3; ++i) {
+        fx.check(skin.evaluateAndRefit(scene, rt ? &*rt : nullptr, mesh, pose(5.0f)).isOk(),
+                 "evaluateAndRefit");
+        draw();
+    }
+    const Skinned before = read(mesh);
+    fx.check(before.vertices > 0u && std::abs(before.hi - 15.0f) < 0.1f, "skinned positions");
+
+    // Twice as many vertices, another size; then back
+    for (const auto& [half, boxes] : {std::pair{40.0f, 2u}, std::pair{20.0f, 1u}}) {
+        const auto asset = cookSkinnedBox(half, boxes);
+        fx.check(scene.updateStreamedMesh(mesh, asset, "Skinned").isOk(), "updateStreamedMesh");
+        fx.check(device.waitIdle().isOk(), "waitIdle");
+        (void)scene.pollAsyncMeshUploads();
+        for (int i = 0; i < 4; ++i) { // what the scene replaced is freed
+            draw();
+            fx.check(device.waitIdle().isOk(), "waitIdle");
+            device.collectGarbage();
+        }
+        for (int i = 0; i < 3; ++i) {
+            const Status st =
+                skin.evaluateAndRefit(scene, rt ? &*rt : nullptr, mesh, pose(7.0f));
+            fx.check(st.isOk(), "evaluateAndRefit after the change: " + st.message);
+            draw();
+            sync(); // the next evaluation refits the new BLAS
+        }
+        const Skinned after = read(mesh);
+        std::printf("[Skinning] geometry replaced: %zu vertices, x from %.1f to %.1f (expected %zu, "
+                    "%.1f to %.1f)\n",
+                    after.vertices, after.lo, after.hi, before.vertices * boxes, 7.0f - half,
+                    7.0f + half);
+        fx.check(after.vertices == before.vertices * boxes && std::abs(after.lo - 7.0f + half) < 0.1f &&
+                     std::abs(after.hi - 7.0f - half) < 0.1f,
+                 "the old geometry was skinned");
+    }
+
+    // A few evaluations that fail (no memory for the commands), then one that succeeds
+    const auto boundPositions = [&] { return scene.meshHeader(mesh)->deformedNormalsAddr; };
+    for (u32 failures = 1u; failures <= 6u; ++failures) {
+        const u64 onScreen = boundPositions();
+        gFailBegin = true;
+        for (u32 i = 0u; i < failures; ++i) {
+            fx.check(!skin.evaluateAndRefit(scene, nullptr, mesh, pose(1.0f)).isOk(),
+                     "the injected error was not reported");
+        }
+        gFailBegin = false;
+        fx.check(skin.evaluateAndRefit(scene, nullptr, mesh, pose(2.0f)).isOk(), "evaluateAndRefit");
+        fx.check(boundPositions() != onScreen,
+                 std::to_string(failures) + " failures: the buffers on screen were written again");
+        draw();
+    }
+    fx.check(fx.device().waitIdle().isOk(), "waitIdle");
+    fx.check(skin.unregisterSkinnedMesh(scene, mesh), "unregisterSkinnedMesh");
+}
+
 } // namespace
 
 int main() {
@@ -206,10 +322,13 @@ int main() {
     gBarrier = vkCmdPipelineBarrier2;
     vkCmdDispatch = watchDispatch;
     vkCmdPipelineBarrier2 = watchBarrier;
+    gBegin = vkBeginCommandBuffer;
+    vkBeginCommandBuffer = failingBegin;
     {
         scene::SkeletalRefitPipeline skin;
         const std::filesystem::path shaders = std::filesystem::path(CYVEYL_SOURCE_DIR) / "shaders";
-        for (const auto& part : {visibleToTheFrames, shutdownWhileSkinning, unregister}) {
+        for (const auto& part : {visibleToTheFrames, shutdownWhileSkinning, unregister,
+                                 geometryReplaced}) {
             fx.check(skin.initialize(fx.device(), fx.shaders(), shaders,
                                      std::filesystem::path(CYVEYL_SHADER_BINARY_DIR))
                          .isOk(),
