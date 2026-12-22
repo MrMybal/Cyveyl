@@ -917,11 +917,15 @@ if(CYVEYL_BUILD_TESTS)
     cyveyl_add_test(cyveyl_frame_interpolation_regression tests/FrameInterpolationRegression.cpp Cyprisme::Cook)
     target_include_directories(cyveyl_frame_interpolation_regression SYSTEM PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include")
-    # Swapchain under driver failures: the test replaces volk's function pointers.
+    # Tests that watch or replace Vulkan entry points through volk's function pointers: the
+    # swapchain under driver failures, the synchronization of the skinning.
     cyveyl_add_test(cyveyl_swapchain_regression tests/SwapchainRegression.cpp)
-    target_include_directories(cyveyl_swapchain_regression SYSTEM PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/volk"
-        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include")
+    cyveyl_add_test(cyveyl_skinning_regression tests/SkinningRegression.cpp Cyprisme::Cook)
+    foreach(_t cyveyl_swapchain_regression cyveyl_skinning_regression)
+        target_include_directories(${_t} SYSTEM PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/volk"
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include")
+    endforeach()
     # Host feature chain merge without a device: includes CyveylRhi's private Vulkan headers.
     cyveyl_add_test(cyveyl_feature_chain_merge_regression tests/FeatureChainMergeRegression.cpp)
     set_tests_properties(cyveyl_feature_chain_merge_regression PROPERTIES LABELS cpu)

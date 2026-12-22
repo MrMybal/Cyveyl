@@ -40,6 +40,8 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   `resize()` suivant repart de zéro. *(RHI B15)*
 - **Une seule nouvelle swapchain, et non une par image**, pour un pilote qui répond toujours
   `VK_SUBOPTIMAL_KHR`. *(RHI B16)*
+- **Les sommets et meshlets animés sont rendus visibles à l'image suivante** par une barrière ;
+  aucune n'était posée. *(RHI B17)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

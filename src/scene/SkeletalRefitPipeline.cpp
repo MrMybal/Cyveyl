@@ -393,6 +393,17 @@ Status SkeletalRefitPipeline::evaluateAndRefit(GpuScene& scene, RtScene* rtScene
             cmd.bindComputePipeline(refitBoundsPipeline_);
             cmd.pushConstants(push);
             cmd.dispatch((meshletCount + 63u) / 64u, 1u, 1u);
+            // The frames submitted next read what both passes wrote through its device address, in
+            // stages this graph knows nothing of (task, mesh, vertex, compute, acceleration
+            // structure builds), and a graph ends without a barrier after the last write of an
+            // imported buffer. The refitted bounds are read by the host.
+            rhi::BarrierBatch toReaders{};
+            toReaders.memoryBarriers.push_back(rhi::MemoryBarrierDesc{
+                rhi::PipelineStage::ComputeShader, rhi::AccessFlags::ShaderWrite,
+                rhi::PipelineStage::AllCommands | rhi::PipelineStage::Host,
+                rhi::AccessFlags::MemoryRead | rhi::AccessFlags::MemoryWrite |
+                    rhi::AccessFlags::HostRead});
+            cmd.pipelineBarrier(toReaders);
         });
 
     Status st = rg.compile(device_);

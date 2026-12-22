@@ -38,6 +38,8 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   *(RHI B15)*
 - **One new swapchain, not one per frame**, for a driver that answers `VK_SUBOPTIMAL_KHR` for ever.
   *(RHI B16)*
+- **Skinned vertices and meshlets are made visible to the next frame** by a barrier; none was
+  recorded. *(RHI B17)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 
