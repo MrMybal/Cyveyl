@@ -54,6 +54,8 @@ private:
     [[nodiscard]] Status createSyncObjects(u32 imageCount);
     void destroySyncObjects();
     [[nodiscard]] bool suboptimalNeedsRecreation();
+    [[nodiscard]] bool surfaceChangedSinceCreation(
+        const VkSurfaceCapabilitiesKHR& caps) const noexcept;
     [[nodiscard]] Status surfaceLostStatus(const char* context);
     [[nodiscard]] Status surfaceErrorStatus(VkResult res, const char* context);
 
@@ -87,6 +89,8 @@ private:
         VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     VkExtent2D surfaceExtentAtCreation_{};
     u32 suboptimalReportsSinceQuery_ = 0u;
+    // One recreation was asked for because of VK_SUBOPTIMAL_KHR since the surface last changed.
+    bool suboptimalRecreated_ = false;
     u32 recreationCount_ = 0u;
     PresentMode presentMode_ = PresentMode::Fifo;
     u32 minImageCount_ = 0u;

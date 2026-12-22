@@ -38,6 +38,8 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   `resize()` rendait `DeviceCreationFailed`, il rend maintenant `SwapchainOutOfDate`, comme
   l'acquisition et la présentation. Après un autre échec de création, `needsResize()` est vrai et le
   `resize()` suivant repart de zéro. *(RHI B15)*
+- **Une seule nouvelle swapchain, et non une par image**, pour un pilote qui répond toujours
+  `VK_SUBOPTIMAL_KHR`. *(RHI B16)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

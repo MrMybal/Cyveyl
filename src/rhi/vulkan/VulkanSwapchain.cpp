@@ -379,6 +379,9 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
     extent_ = Extent2D{chosenExtent.width, chosenExtent.height};
     needsResize_ = false;
     recreateRequired_ = false;
+    if (surfaceChangedSinceCreation(caps)) {
+        suboptimalRecreated_ = false; // another surface state: the next report counts again
+    }
     preTransformDiffers_ = (createInfo.preTransform != caps.currentTransform);
     surfaceTransformAtCreation_ = caps.currentTransform;
     surfaceExtentAtCreation_ = caps.currentExtent;
@@ -437,14 +440,17 @@ Status VulkanSwapchain::createSwapchainResources(Extent2D targetExtent) {
 }
 
 bool VulkanSwapchain::suboptimalNeedsRecreation() {
-    if (!preTransformDiffers_) {
+    if (!preTransformDiffers_ && !suboptimalRecreated_) {
+        suboptimalRecreated_ = true;
         return true;
     }
     // Android also reports VK_SUBOPTIMAL_KHR while preTransform is not the surface's transform,
     // which is what this swapchain chose: only a surface that changed since needs a new one. The
-    // surface query is not free there, so it does not run on every report.
-    constexpr u32 kReportsPerSurfaceQuery = 64u;
-    if (++suboptimalReportsSinceQuery_ < kReportsPerSurfaceQuery) {
+    // same for a driver that still reports it once the swapchain was made again for the same
+    // surface: another one each frame, and its waitIdle(), would change nothing. The surface query
+    // is not free, on Android above all, so it does not run on every report.
+    const u32 reportsPerSurfaceQuery = preTransformDiffers_ ? 64u : 8u;
+    if (++suboptimalReportsSinceQuery_ < reportsPerSurfaceQuery) {
         return false;
     }
     suboptimalReportsSinceQuery_ = 0u;
@@ -453,6 +459,11 @@ bool VulkanSwapchain::suboptimalNeedsRecreation() {
         VK_SUCCESS) {
         return true;
     }
+    return surfaceChangedSinceCreation(caps);
+}
+
+bool VulkanSwapchain::surfaceChangedSinceCreation(
+    const VkSurfaceCapabilitiesKHR& caps) const noexcept {
     return caps.currentTransform != surfaceTransformAtCreation_ ||
            caps.currentExtent.width != surfaceExtentAtCreation_.width ||
            caps.currentExtent.height != surfaceExtentAtCreation_.height;

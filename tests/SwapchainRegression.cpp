@@ -4,6 +4,8 @@
 //  * RHI B15: a surface lost during resize() is reported like in acquire and present
 //    (Swapchain::surfaceLost()), and a swapchain retired by a creation that failed is not used
 //    again: neither to present nor as the old swapchain of the next one.
+//  * RHI B16: a driver that answers VK_SUBOPTIMAL_KHR for ever gets one new swapchain, not one per
+//    frame; a surface that changes later still gets one.
 #include <volk.h>
 
 #include "TestSupport.h"
@@ -192,6 +194,39 @@ void surfaceLostInResize(rhi::Device& device) {
     CYVEYL_CHECK(gFake.creations == 1u && gFake.oldSwapchain == VK_NULL_HANDLE);
 }
 
+// RHI B16
+void suboptimalForEver(rhi::Device& device) {
+    gFake = {};
+    Presenter p(device);
+    CYVEYL_CHECK(p.open());
+    if (p.swapchain == nullptr) {
+        return;
+    }
+    gFake.suboptimal = true;
+    gFake.capabilityQueries = 0u;
+    constexpr u32 kFrames = 200u;
+    for (u32 f = 0u; f < kFrames; ++f) {
+        CYVEYL_CHECK(p.frame().isOk());
+    }
+    std::printf("[INFO] always suboptimal: %u frames, %u new swapchains, %u surface queries\n",
+                kFrames, p.swapchain->recreationCount(), gFake.capabilityQueries);
+    CYVEYL_CHECK(p.swapchain->recreationCount() == 1u);
+    CYVEYL_CHECK(gFake.capabilityQueries < kFrames);
+
+#if defined(_WIN32)
+    // The surface changes: reports count again
+    p.window.resize(kW + 40u, kH + 20u);
+    for (u32 f = 0u; f < kFrames; ++f) {
+        const Status st = p.frame();
+        CYVEYL_CHECK(st.isOk() || st.code == StatusCode::SwapchainOutOfDate);
+    }
+    CYVEYL_CHECK(p.swapchain->extent().width == kW + 40u);
+    CYVEYL_CHECK(p.swapchain->extent().height == kH + 20u);
+    CYVEYL_CHECK(p.swapchain->recreationCount() <= 3u);
+#endif
+    gFake = {};
+}
+
 } // namespace
 
 int main() {
@@ -219,6 +254,7 @@ int main() {
     }
     installFakeDriver();
     surfaceLostInResize(*device);
+    suboptimalForEver(*device);
 
     CYVEYL_CHECK(device->waitIdle().isOk());
     const u64 errors = device->validationErrorCount();

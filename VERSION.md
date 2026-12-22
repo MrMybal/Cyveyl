@@ -36,6 +36,8 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   gave `DeviceCreationFailed` where it now gives `SwapchainOutOfDate`, like acquire and present. After
   another failure of the creation, `needsResize()` is true and the next `resize()` starts afresh.
   *(RHI B15)*
+- **One new swapchain, not one per frame**, for a driver that answers `VK_SUBOPTIMAL_KHR` for ever.
+  *(RHI B16)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 
