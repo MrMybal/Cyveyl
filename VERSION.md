@@ -29,6 +29,9 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
 - **`DeviceDesc::pipelineCachePath` and `Device::savePipelineCache` take UTF-8**: with an accent in
   the path the cache was never read again. A host that gives `path.string()` keeps its cache; prefer
   `pathToUtf8(path)`. *(RHI B2)*
+- **The mips made by `createTextureRgba8` for sRGB images are brighter**, those of the light: the
+  sRGB bytes were averaged without decoding them (a checkerboard kept 43 % of its light). Alpha,
+  UNORM images and textures that come with their mips do not change. *(RHI B4)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

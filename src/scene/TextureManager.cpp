@@ -99,7 +99,34 @@ u32 calcFullMipCount(u32 w, u32 h) noexcept {
     return levels;
 }
 
-std::vector<u8> downsampleRgba8Box(const std::vector<u8>& src, u32 sw, u32 sh, u32 dw, u32 dh) {
+// sRGB bytes to linear light on 16 bits, and back. Two neighbouring sRGB bytes are at least 19
+// linear steps apart: a byte that goes through both tables is unchanged.
+struct SrgbTables {
+    std::array<u16, 256> toLinear{};
+    std::array<u8, 65536> toSrgb{};
+    SrgbTables() {
+        for (u32 i = 0u; i < 256u; ++i) {
+            const f64 s = static_cast<f64>(i) / 255.0;
+            const f64 l = s <= 0.04045 ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
+            toLinear[i] = static_cast<u16>(std::lround(l * 65535.0));
+        }
+        for (u32 i = 0u; i < 65536u; ++i) {
+            const f64 l = static_cast<f64>(i) / 65535.0;
+            const f64 s = l <= 0.0031308 ? l * 12.92 : 1.055 * std::pow(l, 1.0 / 2.4) - 0.055;
+            toSrgb[i] = static_cast<u8>(std::lround(s * 255.0));
+        }
+    }
+};
+
+const SrgbTables& srgbTables() {
+    static const SrgbTables tables;
+    return tables;
+}
+
+// Half-size average. `srgb`: the colour is averaged as light, not as sRGB bytes; alpha never is.
+std::vector<u8> downsampleRgba8Box(const std::vector<u8>& src, u32 sw, u32 sh, u32 dw, u32 dh,
+                                   bool srgb) {
+    const SrgbTables* tables = srgb ? &srgbTables() : nullptr;
     std::vector<u8> dst(static_cast<usize>(dw) * dh * 4u, 0u);
     for (u32 y = 0u; y < dh; ++y) {
         const u32 sy0 = std::min(y * 2u, sh - 1u);
@@ -113,6 +140,14 @@ std::vector<u8> downsampleRgba8Box(const std::vector<u8>& src, u32 sw, u32 sh, u
             const usize i11 = (static_cast<usize>(sy1) * sw + sx1) * 4u;
             const usize o = (static_cast<usize>(y) * dw + x) * 4u;
             for (int c = 0; c < 4; ++c) {
+                if (tables != nullptr && c < 3) {
+                    const u32 light = static_cast<u32>(tables->toLinear[src[i00 + c]]) +
+                                      tables->toLinear[src[i10 + c]] +
+                                      tables->toLinear[src[i01 + c]] +
+                                      tables->toLinear[src[i11 + c]];
+                    dst[o + c] = tables->toSrgb[(light + 2u) >> 2u];
+                    continue;
+                }
                 const u32 sum = static_cast<u32>(src[i00 + c]) + static_cast<u32>(src[i10 + c]) +
                                 static_cast<u32>(src[i01 + c]) + static_cast<u32>(src[i11 + c]);
                 dst[o + c] = static_cast<u8>((sum + 2u) >> 2u);
@@ -514,7 +549,7 @@ Result<TextureAssetHandle> TextureManager::createTextureRgba8(u32 width, u32 hei
     for (u32 m = 1u; m < img.mipLevels; ++m) {
         const u32 nw = std::max(1u, cw >> 1u);
         const u32 nh = std::max(1u, ch >> 1u);
-        img.mips[m] = downsampleRgba8Box(img.mips[m - 1u], cw, ch, nw, nh);
+        img.mips[m] = downsampleRgba8Box(img.mips[m - 1u], cw, ch, nw, nh, srgb);
         cw = nw;
         ch = nh;
     }

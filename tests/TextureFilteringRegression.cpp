@@ -4,6 +4,9 @@
 //    finest mip of the test texture is red and every other one green: near the camera the surface
 //    is red, far from it green. At a lower render resolution (upscaler), the mip stays the one of
 //    the display resolution.
+//  * RHI B4: the mips createTextureRgba8() makes of an sRGB image are averages of light, not of
+//    sRGB bytes: a black and white checkerboard is half as bright as white from far away. Alpha
+//    and UNORM images are averaged as they are.
 #include "RenderFixture.h"
 
 using namespace cyveyl;
@@ -240,6 +243,78 @@ void testMipSelection(test::RenderFixture& fx) {
     textures.shutdown();
 }
 
+// What a plate far from the camera shows of a texture made by createTextureRgba8(): the average the
+// coarse mips hold.
+void testGeneratedMips(test::RenderFixture& fx) {
+    scene::TextureManager textures(fx.device());
+    fx.check(textures.initialize().isOk(), "TextureManager::initialize");
+    const cyprisme::CyprismeAsset plate = test::cookBox(0.5f, 50.0f, 50.0f);
+    const auto farPixel = [&](const scene::GpuMaterial& mat, bool wboit) {
+        scene::GpuScene scene(fx.device());
+        const auto mesh = scene.uploadAsset(plate, "Plate").takeValue();
+        const u32 m = scene.addMaterial(mat);
+        fx.check(scene.addInstance({mesh, {400.5, 0.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, m}).hasValue(),
+                 "addInstance");
+        scene::Camera cam;
+        cam.setPerspective(1.04719755f, kW, kH, 1.0f);
+        cam.lookAt({0.0, 0.0, 0.0}, {100.0, 0.0, 0.0});
+        renderer::RenderSettings s = test::plainSettings(RenderMode::RasterPure);
+        s.enableWboit = wboit;
+        return fx.shoot(scene, cam, s).mean(kW / 2u, kH / 2u, 4u);
+    };
+    // One texel in two: `a`, then `b`
+    const auto checkerboard = [&](std::array<u8, 4> a, std::array<u8, 4> b, bool srgb) {
+        constexpr u32 kSize = 256u;
+        std::vector<u8> texels(static_cast<usize>(kSize) * kSize * 4u);
+        for (u32 y = 0u; y < kSize; ++y) {
+            for (u32 x = 0u; x < kSize; ++x) {
+                const auto& c = ((x + y) & 1u) == 0u ? a : b;
+                std::copy(c.begin(), c.end(),
+                          texels.begin() + static_cast<std::ptrdiff_t>((y * kSize + x) * 4u));
+            }
+        }
+        return textures.bindlessIndex(
+            textures.createTextureRgba8(kSize, kSize, texels, srgb, true, false, "Checkerboard")
+                .takeValue());
+    };
+    const auto emissive = [&](u32 slot) {
+        return scene::MaterialBuilder{}
+            .baseColor(0.0f, 0.0f, 0.0f)
+            .roughness(1.0f)
+            .emission(kNits, kNits, kNits)
+            .emissiveTexture(slot, textures.defaultPbrSamplerIndex());
+    };
+    const auto expect = [&](f32 value, f32 wanted, const std::string& what) {
+        fx.check(std::abs(value / kNits - wanted) < 0.02f, what + ": " +
+                                                               std::to_string(value / kNits) +
+                                                               " instead of " +
+                                                               std::to_string(wanted));
+    };
+    const std::array<u8, 4> black{0u, 0u, 0u, 255u};
+    const std::array<u8, 4> white{255u, 255u, 255u, 255u};
+    expect(farPixel(emissive(checkerboard(black, white, true)).build(), false).g, 0.5f,
+           "sRGB checkerboard");
+    expect(farPixel(emissive(checkerboard(black, white, false)).build(), false).g, 0.5f,
+           "UNORM checkerboard");
+    // A flat colour stays itself through every mip: sRGB 128 is 0.2159
+    const std::array<u8, 4> grey{128u, 128u, 128u, 255u};
+    expect(farPixel(emissive(checkerboard(grey, grey, true)).build(), false).g, 0.2159f,
+           "flat sRGB colour");
+    // Alpha is not a colour: half covered is an opacity of one half
+    const auto holes = checkerboard({255u, 255u, 255u, 0u}, white, true);
+    const HdrPixel half = farPixel(scene::MaterialBuilder{}
+                                       .roughness(1.0f)
+                                       .emission(kNits, kNits, kNits)
+                                       .albedoTexture(holes, textures.defaultPbrSamplerIndex())
+                                       .opacity(0.98f)
+                                       .build(),
+                                   true);
+    // Two layers, the faces of the plate: 1 - (1 - 0.49)^2 = 0.74
+    fx.check(half.g > 0.68f * kNits && half.g < 0.82f * kNits,
+             "alpha of the sRGB checkerboard: " + std::to_string(half.g / kNits));
+    textures.shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -248,5 +323,6 @@ int main() {
         return rc;
     }
     testMipSelection(fx);
+    testGeneratedMips(fx);
     return fx.finish();
 }
