@@ -138,6 +138,10 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   French Windows ended in an exception. A `.gltf` with separate buffers in such a folder needs
   Cyprisme 0.8.1. A host that reads the messages of a `Status` in the code page of Windows now shows
   UTF-8. *(RHI A1, RHI B5)*
+- **New `DeviceDesc::enableSynchronizationValidation`** (off by default): the validation layer reports
+  a missing barrier. All the GPU tests of Cyveyl use it. **`enableGpuAssistedValidation` now does
+  something**: it was silently ignored; a host that sets it will see the layer start slower and
+  possibly report more. *(RHI A2)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

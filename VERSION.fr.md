@@ -148,6 +148,10 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   japonais sur un Windows français finissait en exception. Un `.gltf` à tampons séparés dans un tel
   dossier demande Cyprisme 0.8.1. Un hôte qui lit les messages d'un `Status` dans la page de code de
   Windows reçoit maintenant de l'UTF-8. *(RHI A1, RHI B5)*
+- **Nouveau `DeviceDesc::enableSynchronizationValidation`** (désactivé par défaut) : la couche de
+  validation signale une barrière manquante. Tous les tests GPU de Cyveyl s'en servent.
+  **`enableGpuAssistedValidation` a maintenant un effet** : elle était ignorée sans rien dire ; un hôte
+  qui la demande verra la couche démarrer plus lentement et peut-être signaler davantage. *(RHI A2)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

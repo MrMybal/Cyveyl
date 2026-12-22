@@ -12,6 +12,7 @@ CYVEYL_TRACE_VALUE_DEFINE(kTraceUploadBytes, "Cyveyl.RHI.uploadBytes", "bytes", 
 #include "rhi/vulkan/VulkanSwapchain.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdio>
@@ -353,6 +354,37 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
         }
     }
 
+    // More checks of the validation layer. The extension is the layer's own: the list above, of the
+    // loader and the drivers, does not have it.
+    VkValidationFeaturesEXT validationFeatures{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
+    std::array<VkValidationFeatureEnableEXT, 2> validationEnables{};
+    u32 validationEnableCount = 0u;
+    if (desc.enableGpuAssistedValidation) {
+        validationEnables[validationEnableCount++] = VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT;
+    }
+    if (desc.enableSynchronizationValidation) {
+        validationEnables[validationEnableCount++] =
+            VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT;
+    }
+    bool useValidationFeatures = false;
+    if (validationEnabled_ && validationEnableCount > 0u) {
+        u32 layerExtCount = 0u;
+        vkEnumerateInstanceExtensionProperties(kValidationLayerName, &layerExtCount, nullptr);
+        std::vector<VkExtensionProperties> layerExts(layerExtCount);
+        if (layerExtCount > 0u) {
+            vkEnumerateInstanceExtensionProperties(kValidationLayerName, &layerExtCount,
+                                                   layerExts.data());
+        }
+        useValidationFeatures = hasExtension(layerExts, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+        if (useValidationFeatures) {
+            enabledInstanceExts.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+        } else {
+            cyveyl::detail::log(LogLevel::Warning,
+                                "The validation layer has no VK_EXT_validation_features: neither "
+                                "GPU-assisted nor synchronization validation");
+        }
+    }
+
     const u32 requestedApiVersion =
         (loaderApiVersion >= VK_API_VERSION_1_4) ? VK_API_VERSION_1_4 : VK_API_VERSION_1_3;
 
@@ -382,19 +414,15 @@ Status VulkanDevice::initialize(const DeviceDesc& desc) {
     instanceInfo.ppEnabledExtensionNames =
         enabledInstanceExts.empty() ? nullptr : enabledInstanceExts.data();
 
-    VkValidationFeaturesEXT validationFeatures{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
-    VkValidationFeatureEnableEXT gpuAssisted = VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT;
     // Instance chain: instanceInfo -> [validationFeatures] -> messengerInfo. The messenger create
     // info itself keeps pNext == nullptr so it can be reused for vkCreateDebugUtilsMessengerEXT.
     const bool wantMessenger = hasDebugUtils && (validationEnabled_ || desc.enableValidation);
     if (wantMessenger) {
         instanceInfo.pNext = &messengerInfo;
     }
-    if (validationEnabled_ && desc.enableGpuAssistedValidation &&
-        hasExtension(availableExts, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME)) {
-        // VK_EXT_validation_features is provided by the validation layer.
-        validationFeatures.enabledValidationFeatureCount = 1u;
-        validationFeatures.pEnabledValidationFeatures = &gpuAssisted;
+    if (useValidationFeatures) {
+        validationFeatures.enabledValidationFeatureCount = validationEnableCount;
+        validationFeatures.pEnabledValidationFeatures = validationEnables.data();
         validationFeatures.pNext = instanceInfo.pNext;
         instanceInfo.pNext = &validationFeatures;
     }

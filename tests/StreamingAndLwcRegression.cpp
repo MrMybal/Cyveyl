@@ -304,6 +304,11 @@ int main() {
         auto busy = device->beginCommandList(rhi::QueueType::Graphics).takeValue();
         for (u32 i = 0u; i < 64u; ++i) {
             busy->copyBuffer(from, to, big.size);
+            rhi::BarrierBatch again{};
+            again.memoryBarriers.push_back(
+                {rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite,
+                 rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite});
+            busy->pipelineBarrier(again);
         }
         CYVEYL_CHECK(device->submit(std::move(busy)).hasValue());
         CYVEYL_CHECK(

@@ -219,6 +219,11 @@ struct DeviceDesc {
     bool enableValidation = true;
     bool requireValidationLayers = false;
     bool enableGpuAssistedValidation = false;
+    // With enableValidation: the layer also looks for commands that read or write the same memory
+    // without a barrier between them ("... hazard detected"), at a cost of CPU time. It sees
+    // copies, attachments, acceleration structure builds and what layout transitions protect; it
+    // does not see what a shader reaches through a device address or the bindless arrays.
+    bool enableSynchronizationValidation = false;
     bool headless = true;
     // Cyngine: instance extensions the host's window library needs to present to its windows
     // (CySlyn: requiredVulkanInstanceExtensions). Used when headless is false; an extension the

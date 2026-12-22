@@ -2,6 +2,8 @@
 
 All GPU tests run headless with **Vulkan Validation Layers (`VK_LAYER_KHRONOS_validation`) enabled** and assert **0 errors and 0 warnings** across both **Release** and **Debug** builds.
 
+Synchronization validation is on in all of them (`DeviceDesc::enableSynchronizationValidation`, set by `tests/TestSupport.h`; the environment variable `CYVEYL_TESTS_NO_SYNC_VALIDATION` turns it off): a missing barrier fails the test. The layer does not see what a shader reaches through a device address or a bindless array; for those, the skinning, swapchain and device work suites watch the Vulkan calls themselves.
+
 ## Automated Test Suite (28 CTest Targets, 30 with `-DCYVEYL_ENABLE_NEURAL=ON`)
 
 | Target | Source | What It Validates |
@@ -47,6 +49,7 @@ All GPU tests run headless with **Vulkan Validation Layers (`VK_LAYER_KHRONOS_va
 | `cyveyl_fake_neural_consumer_regression` | `tests/FakeNeuralConsumerRegression.cpp` | B11 integration: a fake consumer (reconstruction hook, flat buffers, raw Vulkan native pass reading them by `VkBuffer`) gives the expected image texel for texel, without any neural library. |
 | `cyveyl_scene_lifecycle_regression` | `tests/SceneLifecycleRegression.cpp` | Texture, mesh and material lifetime: generations, slots reused, `removeMesh` / `removeMaterial` anywhere, `MeshCpuData`, `checkpoint` / `rollbackTo`, memory returned. |
 | `cyveyl_renderer_techniques_regression` | `tests/RendererTechniquesRegression.cpp` | Pipelines created on first use per technique, `prepareTechniques`, same images as pipelines created up front. |
+| `cyveyl_sync_validation_regression` | `tests/SyncValidationRegression.cpp` | The synchronization and GPU-assisted options of `DeviceDesc` reach the validation layer: a barrier left out on purpose is reported, in a command list and between two submissions. |
 | `cyveyl_path_encoding_regression` | `tests/PathEncodingRegression.cpp` | Files in an accented folder and in a Japanese one: streamed meshes, pipeline cache, textures, environments, glTF, captures, shaders with what they include, and the compiler itself. |
 | `cyveyl_texture_filtering_regression` | `tests/TextureFilteringRegression.cpp` | Mip level of the material textures from the pixel's UV derivatives: visibility resolve, Forward+, Hybrid, real-time path tracing primary hits, WBOIT (colour and opacity), refraction, stereo; the display resolution's mip under an upscaler. Generated mips: averages of light for sRGB images, of values for UNORM and alpha. |
 | `cyveyl_texture_on_demand_regression` | `tests/TextureOnDemandRegression.cpp` | Mips loaded by the host: tail only, finer mips added one by one up to the whole texture's image, mips dropped (memory back), mip feedback near and far, destruction with an upload pending. |

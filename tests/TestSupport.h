@@ -5,12 +5,15 @@
 //    layer is MANDATORY (requireValidationLayers). If it is not installed the test is SKIPPED
 //    (exit code 77 = CTest SKIP_RETURN_CODE) instead of passing with an empty
 //    "0 validation errors" criterion.
+//    Synchronization validation is on too (RHI A2): a missing barrier is an error of the test. The
+//    environment variable CYVEYL_TESTS_NO_SYNC_VALIDATION, set to anything, turns it off.
 //  * Capability skips: a test that compares path tracing against raster must not silently
 //    compare raster with raster when ray query is missing -> skip (77).
 
 #include "cyveyl/Cyveyl.h"
 
 #include <cstdio>
+#include <cstdlib>
 
 #ifndef CYVEYL_TESTS_REQUIRE_VALIDATION
 #define CYVEYL_TESTS_REQUIRE_VALIDATION 0
@@ -20,8 +23,18 @@ namespace cyveyl::test {
 
 inline constexpr int kSkipExitCode = 77;
 
+[[nodiscard]] inline bool wantsSyncValidation() noexcept {
+#if defined(_MSC_VER)
+    size_t size = 0u; // of the variable; 0 when there is none
+    return getenv_s(&size, nullptr, 0u, "CYVEYL_TESTS_NO_SYNC_VALIDATION") != 0 || size == 0u;
+#else
+    return std::getenv("CYVEYL_TESTS_NO_SYNC_VALIDATION") == nullptr;
+#endif
+}
+
 inline void applyValidationPolicy(rhi::DeviceDesc& desc) noexcept {
     desc.enableValidation = true;
+    desc.enableSynchronizationValidation = wantsSyncValidation();
     desc.requireValidationLayers = (CYVEYL_TESTS_REQUIRE_VALIDATION != 0);
 }
 
