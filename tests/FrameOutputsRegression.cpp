@@ -185,6 +185,44 @@ void pickInFlight(test::RenderFixture& fx) {
     }
 }
 
+// Rendu B16: captureLdrTexture() reads four bytes a pixel, and refuses what is not RGBA8 or BGRA8
+void captureFormats(test::RenderFixture& fx) {
+    struct Case {
+        rhi::Format format;
+        Extent2D extent;
+        bool good;
+    };
+    constexpr Case kCases[] = {
+        {rhi::Format::RGBA8_UNORM, {16u, 16u}, true},
+        {rhi::Format::BGRA8_UNORM, {16u, 16u}, true},
+        {rhi::Format::RGBA8_UNORM, {8u, 4u}, true}, // a corner of it
+        {rhi::Format::RGBA8_UNORM, {17u, 16u}, false},
+        {rhi::Format::RGBA16_FLOAT, {16u, 16u}, false},
+        {rhi::Format::RGBA32_FLOAT, {16u, 16u}, false},
+        {rhi::Format::R8_UNORM, {16u, 16u}, false},
+        {rhi::Format::R32_FLOAT, {16u, 16u}, false}, // four bytes, but no colour
+    };
+    for (const Case& c : kCases) {
+        rhi::TextureDesc td{};
+        td.extent = {16u, 16u, 1u};
+        td.format = c.format;
+        td.usage = rhi::TextureUsage::TransferSrc | rhi::TextureUsage::TransferDst;
+        const auto texture = fx.device().createTexture(td).takeValue();
+        std::vector<u8> pixels;
+        const Status st = fx.renderer().captureLdrTexture(
+            texture, c.extent, rhi::TextureLayout::Undefined, pixels);
+        const std::string what = "capture of format " +
+                                 std::to_string(static_cast<u32>(c.format)) + ", " +
+                                 std::to_string(c.extent.width) + "x" +
+                                 std::to_string(c.extent.height);
+        fx.check(c.good ? st.isOk() : st.code == StatusCode::InvalidArgument,
+                 what + ": " + (st.isOk() ? "accepted" : st.message));
+        fx.check(!c.good || pixels.size() == static_cast<usize>(c.extent.width) * c.extent.height * 4u,
+                 what + ": size of the image");
+        fx.device().destroyTexture(texture);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -197,5 +235,6 @@ int main() {
     rectLightHeadOn(fx);
     debugViewScaled(fx);
     pickInFlight(fx);
+    captureFormats(fx);
     return fx.finish();
 }

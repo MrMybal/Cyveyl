@@ -186,6 +186,9 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   `renderScale` < 1. *(Rendu B14)*
 - Une texture qui ne sert qu'aux copies (`TransferSrc`, `TransferDst`) n'enfreint plus une règle de
   Vulkan à sa création.
+- `Renderer::captureLdrTexture()` et `captureLdrTextureToFile()` rendent `InvalidArgument` pour un autre
+  format que RGBA8 ou BGRA8, ou une taille plus grande que la texture ; le GPU pouvait être perdu.
+  *(Rendu B16)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

@@ -376,6 +376,7 @@ public:
 
     // Cyngine: reads an RGBA8/BGRA8 LDR texture into memory as RGBA8, four bytes a pixel, top
     // row first, whatever the order of the texture's channels. Waits for the frames in flight.
+    // Any other format, or an extent larger than the texture: InvalidArgument.
     [[nodiscard]] Status captureLdrTexture(
         rhi::TextureHandle texture, Extent2D extent, rhi::TextureLayout currentLayout,
         std::vector<u8>& outRgba,

@@ -2742,9 +2742,21 @@ Status Renderer::captureLdrTexture(rhi::TextureHandle texture, Extent2D extent,
     }
 
     auto texInfoRes = device_->textureInfo(texture);
+    if (!texInfoRes) {
+        return texInfoRes.status();
+    }
+    const rhi::TextureInfo& info = texInfoRes.value();
     const bool isBgra =
-        texInfoRes.isOk() && (texInfoRes.value().format == rhi::Format::BGRA8_UNORM ||
-                              texInfoRes.value().format == rhi::Format::BGRA8_SRGB);
+        info.format == rhi::Format::BGRA8_UNORM || info.format == rhi::Format::BGRA8_SRGB;
+    if (!isBgra && info.format != rhi::Format::RGBA8_UNORM &&
+        info.format != rhi::Format::RGBA8_SRGB) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "captureLdrTexture: the texture is neither RGBA8 nor BGRA8");
+    }
+    if (extent.width > info.extent.width || extent.height > info.extent.height) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "captureLdrTexture: the extent is larger than the texture");
+    }
 
     const u64 bytes = static_cast<u64>(extent.width) * extent.height * 4ull;
     rhi::BufferDesc rbDesc{};

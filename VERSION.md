@@ -174,6 +174,9 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   `renderScale` < 1. *(Rendu B14)*
 - A texture whose usage is only `TransferSrc` or `TransferDst` no longer breaks a rule of Vulkan at its
   creation.
+- `Renderer::captureLdrTexture()` and `captureLdrTextureToFile()` return `InvalidArgument` for a format
+  other than RGBA8 or BGRA8, or an extent larger than the texture; the GPU could be lost.
+  *(Rendu B16)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 
