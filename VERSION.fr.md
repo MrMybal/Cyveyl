@@ -163,6 +163,8 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   suite. *(RHI B10)*
 - **`StreamingManager::waitForAsyncStreamingIdle()` rend `StatusCode::Timeout`** quand des pages ou des
   envois sont encore en route après `maxWaitMs` ; il rendait Ok. *(RHI B14)*
+- **`TextureManager::writeKtx2ToMemory()` écrit des fichiers KTX2 conformes** (descripteur de format,
+  plus petit mip d'abord). Les anciens fichiers sont toujours lus. *(RHI B12)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

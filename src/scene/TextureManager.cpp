@@ -25,23 +25,26 @@ constexpr u8 kKtx2Identifier[12] = {
 };
 
 // KTX2 vkFormat values (VkFormat numbers, no Vulkan header here) of the formats Cyveyl uploads
-// as they are.
+// as they are, and their colour model in the format descriptor of the file (Khronos Data Format).
 struct Ktx2FormatEntry {
     u32 vkFormat;
     rhi::Format format;
+    u8 colorModel;
+    u8 blockSize; // texels, both ways
+    bool srgb = false;
 };
 constexpr Ktx2FormatEntry kKtx2Formats[] = {
-    {37u, rhi::Format::RGBA8_UNORM},     {43u, rhi::Format::RGBA8_SRGB},
-    {133u, rhi::Format::BC1_UNORM},      {134u, rhi::Format::BC1_SRGB},
-    {135u, rhi::Format::BC2_UNORM},      {136u, rhi::Format::BC2_SRGB},
-    {137u, rhi::Format::BC3_UNORM},      {138u, rhi::Format::BC3_SRGB},
-    {139u, rhi::Format::BC4_UNORM},      {140u, rhi::Format::BC4_SNORM},
-    {141u, rhi::Format::BC5_UNORM},      {142u, rhi::Format::BC5_SNORM},
-    {143u, rhi::Format::BC6H_UFLOAT},    {144u, rhi::Format::BC6H_SFLOAT},
-    {145u, rhi::Format::BC7_UNORM},      {146u, rhi::Format::BC7_SRGB},
-    {157u, rhi::Format::ASTC_4x4_UNORM}, {158u, rhi::Format::ASTC_4x4_SRGB},
-    {165u, rhi::Format::ASTC_6x6_UNORM}, {166u, rhi::Format::ASTC_6x6_SRGB},
-    {171u, rhi::Format::ASTC_8x8_UNORM}, {172u, rhi::Format::ASTC_8x8_SRGB},
+    {37u, rhi::Format::RGBA8_UNORM, 1u, 1u},      {43u, rhi::Format::RGBA8_SRGB, 1u, 1u, true},
+    {133u, rhi::Format::BC1_UNORM, 128u, 4u},     {134u, rhi::Format::BC1_SRGB, 128u, 4u, true},
+    {135u, rhi::Format::BC2_UNORM, 129u, 4u},     {136u, rhi::Format::BC2_SRGB, 129u, 4u, true},
+    {137u, rhi::Format::BC3_UNORM, 130u, 4u},     {138u, rhi::Format::BC3_SRGB, 130u, 4u, true},
+    {139u, rhi::Format::BC4_UNORM, 131u, 4u},     {140u, rhi::Format::BC4_SNORM, 131u, 4u},
+    {141u, rhi::Format::BC5_UNORM, 132u, 4u},     {142u, rhi::Format::BC5_SNORM, 132u, 4u},
+    {143u, rhi::Format::BC6H_UFLOAT, 133u, 4u},   {144u, rhi::Format::BC6H_SFLOAT, 133u, 4u},
+    {145u, rhi::Format::BC7_UNORM, 134u, 4u},     {146u, rhi::Format::BC7_SRGB, 134u, 4u, true},
+    {157u, rhi::Format::ASTC_4x4_UNORM, 162u, 4u}, {158u, rhi::Format::ASTC_4x4_SRGB, 162u, 4u, true},
+    {165u, rhi::Format::ASTC_6x6_UNORM, 162u, 6u}, {166u, rhi::Format::ASTC_6x6_SRGB, 162u, 6u, true},
+    {171u, rhi::Format::ASTC_8x8_UNORM, 162u, 8u}, {172u, rhi::Format::ASTC_8x8_SRGB, 162u, 8u, true},
 };
 
 rhi::Format ktx2VkFormatToRhi(u32 vkFmt) noexcept {
@@ -53,13 +56,13 @@ rhi::Format ktx2VkFormatToRhi(u32 vkFmt) noexcept {
     return rhi::Format::Undefined;
 }
 
-u32 rhiToKtx2VkFormat(rhi::Format fmt) noexcept {
+const Ktx2FormatEntry* findKtx2Format(rhi::Format fmt) noexcept {
     for (const Ktx2FormatEntry& e : kKtx2Formats) {
         if (e.format == fmt) {
-            return e.vkFormat;
+            return &e;
         }
     }
-    return 0u;
+    return nullptr;
 }
 
 u32 readU32Le(const u8* p) noexcept {
@@ -81,6 +84,69 @@ void writeU32Le(u8* p, u32 v) noexcept {
 void writeU64Le(u8* p, u64 v) noexcept {
     writeU32Le(p, static_cast<u32>(v & 0xFFFFFFFFull));
     writeU32Le(p + 4, static_cast<u32>((v >> 32ull) & 0xFFFFFFFFull));
+}
+
+// The format descriptor of a KTX2 file: a basic block of the Khronos Data Format, version 2.
+std::vector<u8> ktx2FormatDescriptor(const Ktx2FormatEntry& e, u32 blockBytes) {
+    struct Sample {
+        u32 offset, bits, channel, lower, upper;
+    };
+    constexpr u32 kAlpha = 15u;
+    constexpr u32 kLinear = 0x10u; // alpha of an sRGB format
+    constexpr u32 kSigned = 0x40u;
+    constexpr u32 kFloat = 0x80u;
+    const u32 alpha = kAlpha | (e.srgb ? kLinear : 0u);
+    std::vector<Sample> samples;
+    switch (e.format) {
+    case rhi::Format::RGBA8_UNORM:
+    case rhi::Format::RGBA8_SRGB:
+        samples = {{0u, 8u, 0u, 0u, 255u}, {8u, 8u, 1u, 0u, 255u}, {16u, 8u, 2u, 0u, 255u},
+                   {24u, 8u, alpha, 0u, 255u}};
+        break;
+    case rhi::Format::BC2_UNORM:
+    case rhi::Format::BC2_SRGB:
+    case rhi::Format::BC3_UNORM:
+    case rhi::Format::BC3_SRGB:
+        samples = {{0u, 64u, alpha, 0u, 0xFFFFFFFFu}, {64u, 64u, 0u, 0u, 0xFFFFFFFFu}};
+        break;
+    case rhi::Format::BC4_SNORM:
+        samples = {{0u, 64u, kSigned, 0x80000000u, 0x7FFFFFFFu}};
+        break;
+    case rhi::Format::BC5_UNORM:
+        samples = {{0u, 64u, 0u, 0u, 0xFFFFFFFFu}, {64u, 64u, 1u, 0u, 0xFFFFFFFFu}};
+        break;
+    case rhi::Format::BC5_SNORM:
+        samples = {{0u, 64u, kSigned, 0x80000000u, 0x7FFFFFFFu},
+                   {64u, 64u, 1u | kSigned, 0x80000000u, 0x7FFFFFFFu}};
+        break;
+    case rhi::Format::BC6H_UFLOAT: // bounds: the bits of 0.0f and 1.0f
+        samples = {{0u, 128u, kFloat, 0u, 0x3F800000u}};
+        break;
+    case rhi::Format::BC6H_SFLOAT: // -1.0f and 1.0f
+        samples = {{0u, 128u, kFloat | kSigned, 0xBF800000u, 0x3F800000u}};
+        break;
+    default: // BC1, BC4, BC7, ASTC: one value for the block
+        samples = {{0u, blockBytes * 8u, 0u, 0u, 0xFFFFFFFFu}};
+        break;
+    }
+    const u32 blockSize = 24u + 16u * static_cast<u32>(samples.size());
+    std::vector<u8> out(4u + blockSize, 0u);
+    writeU32Le(out.data(), 4u + blockSize);
+    writeU32Le(out.data() + 8u, 2u | (blockSize << 16u));
+    out[12] = e.colorModel;
+    out[13] = 1u;                // BT.709 primaries
+    out[14] = e.srgb ? 2u : 1u;  // transfer function
+    out[16] = static_cast<u8>(e.blockSize - 1u);
+    out[17] = static_cast<u8>(e.blockSize - 1u);
+    out[20] = static_cast<u8>(blockBytes);
+    for (usize i = 0u; i < samples.size(); ++i) {
+        u8* const at = out.data() + 28u + i * 16u;
+        const Sample& s = samples[i];
+        writeU32Le(at, s.offset | ((s.bits - 1u) << 16u) | (s.channel << 24u));
+        writeU32Le(at + 8u, s.lower);
+        writeU32Le(at + 12u, s.upper);
+    }
+    return out;
 }
 
 // Largest accepted .cube LUT size: the LUT is stored as an (N*N) x N strip, so N*N must stay well
@@ -350,8 +416,8 @@ Result<Ktx2ImageData> TextureManager::parseKtx2(std::span<const u8> bytes) {
 }
 
 Result<std::vector<u8>> TextureManager::writeKtx2ToMemory(const Ktx2ImageData& img) {
-    const u32 vkFormat = rhiToKtx2VkFormat(img.format);
-    if (vkFormat == 0u || img.width == 0u || img.height == 0u || img.mips.empty()) {
+    const Ktx2FormatEntry* const format = findKtx2Format(img.format);
+    if (format == nullptr || img.width == 0u || img.height == 0u || img.mips.empty()) {
         return Result<std::vector<u8>>::error(StatusCode::InvalidArgument,
                                               "Invalid Ktx2ImageData for serialization");
     }
@@ -362,7 +428,7 @@ Result<std::vector<u8>> TextureManager::writeKtx2ToMemory(const Ktx2ImageData& i
         return Result<std::vector<u8>>::error(StatusCode::InvalidArgument,
                                               "Ktx2ImageData dimensions / mip count out of range");
     }
-    // Never produce a container that parseKtx2() (or any KTX2 reader) would reject.
+    // Never produce a container that parseKtx2() would reject.
     for (u32 mip = 0u; mip < levelCount; ++mip) {
         const u64 expected = rhi::computeTextureMipBytes(img.format, std::max(1u, img.width >> mip),
                                                          std::max(1u, img.height >> mip));
@@ -374,20 +440,28 @@ Result<std::vector<u8>> TextureManager::writeKtx2ToMemory(const Ktx2ImageData& i
                     std::to_string(expected));
         }
     }
-    const u64 headerAndIndexBytes = 80ull + static_cast<u64>(levelCount) * 24ull;
-    u64 cursor = alignUp(headerAndIndexBytes, 16ull);
+    // Header, level index, format descriptor, key/value data, then the mips, the smallest first
+    // (KTX 2.0 specification, sections 3 and 4). No supercompression.
+    const u32 blockBytes =
+        static_cast<u32>(rhi::computeTextureMipBytes(img.format, format->blockSize, format->blockSize));
+    const std::vector<u8> descriptor = ktx2FormatDescriptor(*format, blockBytes);
+    constexpr char kWriter[] = "KTXwriter\0Cyveyl"; // key and value, each with its final zero
+    const u64 descriptorOffset = 80ull + static_cast<u64>(levelCount) * 24ull;
+    const u64 keyValueOffset = descriptorOffset + descriptor.size();
+    const u64 keyValueBytes = alignUp(4ull + sizeof(kWriter), 4ull);
 
     std::vector<u64> offsets(levelCount, 0ull);
-    for (u32 mip = 0u; mip < levelCount; ++mip) {
-        cursor = alignUp(cursor, 16ull);
+    u64 cursor = keyValueOffset + keyValueBytes;
+    for (u32 mip = levelCount; mip-- > 0u;) {
+        cursor = alignUp(cursor, static_cast<u64>(blockBytes)); // 4, 8 or 16
         offsets[mip] = cursor;
         cursor += img.mips[mip].size();
     }
 
     std::vector<u8> out(static_cast<usize>(cursor), 0u);
     std::memcpy(out.data(), kKtx2Identifier, 12u);
-    writeU32Le(out.data() + 12u, vkFormat);
-    writeU32Le(out.data() + 16u, rhi::isCompressedFormat(img.format) ? 1u : 1u); // typeSize
+    writeU32Le(out.data() + 12u, format->vkFormat);
+    writeU32Le(out.data() + 16u, 1u); // typeSize: bytes, or blocks
     writeU32Le(out.data() + 20u, img.width);
     writeU32Le(out.data() + 24u, img.height);
     writeU32Le(out.data() + 28u, 0u); // pixelDepth (2D)
@@ -395,6 +469,13 @@ Result<std::vector<u8>> TextureManager::writeKtx2ToMemory(const Ktx2ImageData& i
     writeU32Le(out.data() + 36u, 1u); // faceCount
     writeU32Le(out.data() + 40u, levelCount);
     writeU32Le(out.data() + 44u, 0u); // supercompressionScheme = None
+    writeU32Le(out.data() + 48u, static_cast<u32>(descriptorOffset));
+    writeU32Le(out.data() + 52u, static_cast<u32>(descriptor.size()));
+    writeU32Le(out.data() + 56u, static_cast<u32>(keyValueOffset));
+    writeU32Le(out.data() + 60u, static_cast<u32>(keyValueBytes));
+    std::memcpy(out.data() + descriptorOffset, descriptor.data(), descriptor.size());
+    writeU32Le(out.data() + keyValueOffset, static_cast<u32>(sizeof(kWriter)));
+    std::memcpy(out.data() + keyValueOffset + 4u, kWriter, sizeof(kWriter));
 
     for (u32 mip = 0u; mip < levelCount; ++mip) {
         u8* entry = out.data() + 80u + static_cast<usize>(mip) * 24u;
@@ -402,9 +483,7 @@ Result<std::vector<u8>> TextureManager::writeKtx2ToMemory(const Ktx2ImageData& i
         writeU64Le(entry + 0u, offsets[mip]);
         writeU64Le(entry + 8u, len);
         writeU64Le(entry + 16u, len);
-        if (len > 0ull) {
-            std::memcpy(out.data() + offsets[mip], img.mips[mip].data(), static_cast<usize>(len));
-        }
+        std::memcpy(out.data() + offsets[mip], img.mips[mip].data(), static_cast<usize>(len));
     }
     return out;
 }

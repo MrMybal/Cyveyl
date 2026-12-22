@@ -102,6 +102,92 @@ void writeU64Le(std::vector<u8>& bytes, usize offset, u64 v) {
     }
 }
 
+u64 readLe(const std::vector<u8>& bytes, usize offset, u32 size) {
+    u64 v = 0ull;
+    for (u32 b = 0u; b < size; ++b) {
+        v |= static_cast<u64>(bytes[offset + b]) << (8u * b);
+    }
+    return v;
+}
+
+// RHI B12: what the KTX 2.0 specification asks of a file, and a strict reader checks
+void testKtx2Conformance() {
+    struct Case {
+        rhi::Format format;
+        u32 blockBytes, blockSize;
+        u32 model, transfer; // of the format descriptor
+        u32 samples;
+    };
+    const Case cases[] = {
+        {rhi::Format::RGBA8_UNORM, 4u, 1u, 1u, 1u, 4u}, {rhi::Format::RGBA8_SRGB, 4u, 1u, 1u, 2u, 4u},
+        {rhi::Format::BC1_SRGB, 8u, 4u, 128u, 2u, 1u},  {rhi::Format::BC2_UNORM, 16u, 4u, 129u, 1u, 2u},
+        {rhi::Format::BC3_SRGB, 16u, 4u, 130u, 2u, 2u}, {rhi::Format::BC4_SNORM, 8u, 4u, 131u, 1u, 1u},
+        {rhi::Format::BC5_UNORM, 16u, 4u, 132u, 1u, 2u},
+        {rhi::Format::BC6H_SFLOAT, 16u, 4u, 133u, 1u, 1u},
+        {rhi::Format::BC7_SRGB, 16u, 4u, 134u, 2u, 1u},
+        {rhi::Format::ASTC_6x6_UNORM, 16u, 6u, 162u, 1u, 1u}};
+    for (const Case& c : cases) {
+        scene::Ktx2ImageData img{};
+        img.format = c.format;
+        img.width = 20u;
+        img.height = 12u;
+        for (u32 w = img.width, h = img.height;; w = std::max(1u, w / 2u), h = std::max(1u, h / 2u)) {
+            img.mips.emplace_back(static_cast<usize>(rhi::computeTextureMipBytes(c.format, w, h)),
+                                  static_cast<u8>(img.mips.size() + 1u));
+            if (w == 1u && h == 1u) {
+                break;
+            }
+        }
+        img.mipLevels = static_cast<u32>(img.mips.size());
+        const std::vector<u8> file = scene::TextureManager::writeKtx2ToMemory(img).takeValue();
+        CYVEYL_CHECK(readLe(file, 16u, 4u) == 1ull); // typeSize
+
+        // Format descriptor, right after the level index
+        const u64 dfd = readLe(file, 48u, 4u);
+        const u64 dfdBytes = readLe(file, 52u, 4u);
+        CYVEYL_CHECK(dfd == 80ull + 24ull * img.mipLevels);
+        CYVEYL_CHECK(dfdBytes == 28ull + 16ull * c.samples);
+        const u64 kvd = readLe(file, 56u, 4u);
+        const u64 kvdBytes = readLe(file, 60u, 4u);
+        if (dfd != 0ull && dfd + dfdBytes <= file.size()) {
+            const usize at = static_cast<usize>(dfd);
+            CYVEYL_CHECK(readLe(file, at, 4u) == dfdBytes);
+            CYVEYL_CHECK(readLe(file, at + 4u, 4u) == 0ull);
+            CYVEYL_CHECK(readLe(file, at + 8u, 2u) == 2ull);
+            CYVEYL_CHECK(readLe(file, at + 10u, 2u) == dfdBytes - 4ull);
+            CYVEYL_CHECK(file[at + 12u] == c.model && file[at + 13u] == 1u);
+            CYVEYL_CHECK(file[at + 14u] == c.transfer && file[at + 15u] == 0u);
+            CYVEYL_CHECK(file[at + 16u] == c.blockSize - 1u && file[at + 17u] == c.blockSize - 1u);
+            CYVEYL_CHECK(readLe(file, at + 20u, 4u) == c.blockBytes);
+            u32 bits = 0u;
+            for (u32 s = 0u; s < c.samples; ++s) {
+                const usize sample = at + 28u + 16u * s;
+                CYVEYL_CHECK(readLe(file, sample, 2u) == bits); // one after the other
+                bits += file[sample + 2u] + 1u;
+                CYVEYL_CHECK(readLe(file, sample + 8u, 4u) != readLe(file, sample + 12u, 4u));
+                // Alpha is never sRGB
+                const u32 channel = file[sample + 3u];
+                CYVEYL_CHECK((channel & 15u) != 15u || ((channel & 16u) != 0u) == (c.transfer == 2u));
+            }
+            CYVEYL_CHECK(bits == c.blockBytes * 8u);
+        }
+        CYVEYL_CHECK(kvd == dfd + dfdBytes);
+        CYVEYL_CHECK(kvdBytes > 4ull && kvdBytes % 4ull == 0ull);
+
+        // The smallest mip first, each one aligned on its block and right after the previous one
+        u64 end = kvd + kvdBytes;
+        for (u32 mip = img.mipLevels; mip-- > 0u;) {
+            const u64 offset = readLe(file, 80u + 24u * mip, 8u);
+            CYVEYL_CHECK(offset == (end + c.blockBytes - 1ull) / c.blockBytes * c.blockBytes);
+            end = offset + readLe(file, 88u + 24u * mip, 8u);
+        }
+        CYVEYL_CHECK(end == file.size());
+        const auto back = scene::TextureManager::parseKtx2(file);
+        CYVEYL_CHECK(back.hasValue() && back.value().mips == img.mips &&
+                     back.value().format == img.format);
+    }
+}
+
 void testKtx2Rejection(scene::TextureManager& texMgr) {
     scene::Ktx2ImageData img{};
     img.format = rhi::Format::RGBA8_UNORM;
@@ -358,6 +444,7 @@ int main() {
     {
         scene::TextureManager texMgr(*device);
         CYVEYL_CHECK(texMgr.initialize().isOk());
+        testKtx2Conformance();
         testKtx2Rejection(texMgr);
         texMgr.shutdown();
     }
