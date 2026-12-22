@@ -206,7 +206,8 @@ int main() {
         for (auto& [name, times] : passes) {
             std::sort(times.begin(), times.end());
             if (name == "TOTAL" || name.find("hadow") != std::string::npos ||
-                name.find("Visibility") != std::string::npos || name.find("Cull") != std::string::npos) {
+                name.find("Visibility") != std::string::npos || name.find("Cull") != std::string::npos ||
+                name.find("WBOIT") != std::string::npos || name.find("Refraction") != std::string::npos) {
                 std::printf("  %-36s : %7.4f ms\n", name.c_str(), times[times.size() / 5u]);
             }
         }
@@ -243,6 +244,63 @@ int main() {
         }
         benchPasses("Shadows: field of spheres, sun and 4 spots", field, above, rasterCost);
         field.clear();
+    }
+    {
+        // Overdraw: 96 walls that fill the image, the farthest drawn first, then 1024 spheres
+        scene::TextureManager textures(*device);
+        if (!textures.initialize().isOk()) {
+            std::printf("TextureManager::initialize failed\n");
+            return 1;
+        }
+        std::vector<u8> texels(64u * 64u * 4u, 255u);
+        for (u32 i = 0u; i < 64u * 64u; ++i) {
+            texels[i * 4u + 3u] = ((i ^ (i / 64u)) & 8u) != 0u ? 255u : 0u;
+        }
+        const u32 checker = textures.bindlessIndex(
+            textures.createTextureRgba8(64u, 64u, texels, true, true, false, "Checker").takeValue());
+        scene::GpuScene walls(*device);
+        const auto ball = walls.uploadAsset(sphereAsset, "WallSphere").takeValue();
+        const u32 plain = walls.addMaterial(scene::MaterialBuilder{}.baseColor(0.6f, 0.6f, 0.6f).build());
+        const u32 other = walls.addMaterial(scene::MaterialBuilder{}.baseColor(0.6f, 0.5f, 0.4f).build());
+        const u32 third = walls.addMaterial(scene::MaterialBuilder{}.baseColor(0.4f, 0.5f, 0.6f).build());
+        cyprisme::CookSettings wallCook{};
+        wallCook.buildClusterDag = false;
+        const auto wall =
+            walls.uploadAsset(cyprisme::cookMesh(makeSphere(75.0f, 2, 4), wallCook).takeValue().asset, "Wall")
+                .takeValue(); // an octahedron, flattened
+        for (int i = 0; i < 96; ++i) {
+            (void)walls.addInstance({wall, {6000.0 - i * 50.0, 0.0, 0.0}, {}, {0.01f, 160.0f, 160.0f},
+                                     i % 2 != 0 ? other : plain});
+        }
+        for (int i = 0; i < 1024; ++i) {
+            (void)walls.addInstance({ball, {7000.0 + (i / 32) * 200.0, (i % 32 - 15.5) * 200.0, 0.0}, {}, {1, 1, 1}, plain});
+        }
+        const auto near = walls.addInstance({ball, {500.0, 0.0, 0.0}, {}, {0.01f, 1.0f, 1.0f}, third});
+        walls.addLight(sun);
+        scene::Camera front;
+        front.setPerspective(1.04719755f, kW, kH, 10.0f);
+        front.lookAt({0.0, 0.0, 0.0}, {1000.0, 0.0, 0.0});
+        renderer::RenderSettings s = rasterCost;
+        s.enableShadows = false;
+        s.enableHizOcclusionCull = false; // everything is drawn, whatever the last frame hid
+        for (const bool mesh : {true, false}) {
+            s.preferMeshShaders = mesh;
+            const std::string path = mesh ? "mesh shaders" : "indirect draws";
+            walls.updateMaterial(other, scene::MaterialBuilder{}.baseColor(0.6f, 0.5f, 0.4f).build());
+            walls.updateMaterial(third, scene::MaterialBuilder{}.baseColor(0.4f, 0.5f, 0.6f).build());
+            benchPasses(("Overdraw, " + path + ": opaque").c_str(), walls, front, s);
+            scene::GpuMaterial cut =
+                scene::MaterialBuilder{}.albedoTexture(checker, textures.defaultPbrSamplerIndex()).build();
+            cut.surfaceFlags |= static_cast<u32>(cyprisme::SurfaceFlags::AlphaMasked);
+            cut.alphaCutoff = 0.5f;
+            walls.updateMaterial(other, cut);
+            benchPasses(("Overdraw, " + path + ": one wall in two is cut").c_str(), walls, front, s);
+            walls.updateMaterial(third, scene::MaterialBuilder{}.transmission(0.9f).build());
+            benchPasses(("Overdraw, " + path + ": and one glass").c_str(), walls, front, s);
+        }
+        (void)near;
+        walls.clear();
+        (void)device->waitIdle();
     }
 
     profiler.shutdown();

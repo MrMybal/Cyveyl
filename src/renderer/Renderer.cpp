@@ -5974,14 +5974,17 @@ void Renderer::addWboitPasses(FrameContext& fc, graph::RgTextureHandle opaqueHdr
     revealDesc.usage = rhi::TextureUsage::ColorAttachment | rhi::TextureUsage::Sampled;
     const auto rgWboitReveal = rg.createTexture(revealName, revealDesc);
 
+    // After the two-pass Hi-Z re-test, so with the clusters it rescued
+    const auto draws = visPipeline_.addTranslucentDraws(rg, *fc.scene, visOut);
+
     rg.addPass(
         "WBOIT_Accumulate", rhi::QueueType::Graphics,
         [&](graph::PassBuilder& b) {
             b.readBuffer(visOut.visibleClusters, rhi::PipelineStage::VertexShader,
                          rhi::AccessFlags::ShaderRead);
-            b.readBuffer(visOut.visibleCount, rhi::PipelineStage::DrawIndirect,
+            b.readBuffer(draws.counts, rhi::PipelineStage::DrawIndirect,
                          rhi::AccessFlags::IndirectCommandRead);
-            b.readBuffer(visOut.indirectDrawArgs, rhi::PipelineStage::DrawIndirect,
+            b.readBuffer(draws.draws, rhi::PipelineStage::DrawIndirect,
                          rhi::AccessFlags::IndirectCommandRead);
             b.readTexture(visOut.depthBuffer,
                           rhi::PipelineStage::EarlyFragmentTests |
@@ -5994,7 +5997,7 @@ void Renderer::addWboitPasses(FrameContext& fc, graph::RgTextureHandle opaqueHdr
             b.writeColorAttachment(rgWboitAccum);
             b.writeColorAttachment(rgWboitReveal);
         },
-        [this, cfg, sceneBufs, vp, frameSlot, depthH = visOut.depthBuffer, rgWboitAccum,
+        [this, cfg, sceneBufs, vp, frameSlot, draws, depthH = visOut.depthBuffer, rgWboitAccum,
          rgWboitReveal, shadingParams = fc.shadingParams](const graph::RenderGraphContext& ctx,
                                                           rhi::CommandList& cmd) {
             const u64 paramsAddr = device_->getBufferDeviceAddress(wboitParamsBuf_[frameSlot]);
@@ -6054,10 +6057,7 @@ void Renderer::addWboitPasses(FrameContext& fc, graph::RgTextureHandle opaqueHdr
             cmd.bindGraphicsPipeline(wboitAccumPipeline_);
             ResolvePushConstants push{paramsAddr};
             cmd.pushConstants(push);
-            // Two-pass Hi-Z re-test also writes rescued clusters into IndirectDrawArgs, so this
-            // covers every visible cluster of the frame.
-            cmd.drawIndirectCount(visPipeline_.indirectDrawArgsBuffer(), 0ull,
-                                  visPipeline_.visibleCountBuffer(), 0ull,
+            cmd.drawIndirectCount(ctx.buffer(draws.draws), 0ull, ctx.buffer(draws.counts), 0ull,
                                   visPipeline_.maxClusters(), 16u);
             cmd.endRendering();
         });

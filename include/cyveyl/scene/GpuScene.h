@@ -445,6 +445,17 @@ public:
         return false;
     }
 
+    // A material whose texture cuts holes (alpha test): its pixels cannot be drawn blindly.
+    [[nodiscard]] bool hasAlphaTestedMaterials() const noexcept {
+        for (const auto& m : materials_) {
+            if ((m.surfaceFlags & static_cast<u32>(cyprisme::SurfaceFlags::AlphaMasked)) != 0u &&
+                m.albedoTexIndex != kInvalidIndex && m.samplerIndex != kInvalidIndex) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static constexpr u32 kMaxFrameSlots = 3u;
 
     // Recomputes camera-relative transforms in double precision via cyskalyr::toCameraRelative

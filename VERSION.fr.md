@@ -108,6 +108,14 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   montrer, chaque carte dessine sa liste par un draw indirect. Champ de 196 608 clusters, RTX 3090 :
   cascades 12,4 → 3,3 ms, quatre spots 15,3 → 0,27 ms. Mêmes ombres. Sans ce fichier SPIR-V les
   cartes dessinent tout comme avant, et les lots massifs n'ont pas d'ombre. *(Rendu O1)*
+- **Le visibility buffer dessine d'abord les surfaces opaques, sans test alpha**, puis celles que
+  leur texture découpe ; les passes translucides (réfraction, WBOIT) ne dessinent que les clusters
+  translucides. Mêmes images. RTX 3090, 96 murs plein écran : draws indirects 2,3-3,6 →
+  1,3-2,3 ms, passe translucide 1,1-4,0 → 0,01 ms. Cinq nouveaux fichiers SPIR-V optionnels
+  (`VisibilityBufferPlain.{vs,fs,ms}.spv`, `VisibilityBufferPlainMesh.fs.spv`,
+  `VisibilityClassDraws.cs.spv`) : sans eux tout est dessiné comme avant. Nouveaux
+  `GpuScene::hasAlphaTestedMaterials()` et `VisibilityBufferPipeline::addTranslucentDraws()`.
+  *(Rendu O2)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

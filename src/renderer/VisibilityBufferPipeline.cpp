@@ -95,22 +95,33 @@ struct TwoPassCullPushGpu {
     u64 paramsAddr = 0ull;
 };
 
-struct VisBufferPushConstants {
-    u64 cameraAddr = 0ull;
-    u64 meshesAddr = 0ull;
+// VisibilityBuffer.slang: what the pixels of a visible cluster cost
+constexpr u32 kDrawAll = 0u;
+constexpr u32 kDrawPlain = 1u;
+constexpr u32 kDrawTested = 2u;
+constexpr u32 kDrawTranslucent = 3u;
+
+struct ClassDrawsPushConstants {
     u64 instancesAddr = 0ull;
     u64 visibleClustersAddr = 0ull;
     u64 materialsAddr = 0ull;
-    u32 passMode = 0u;
-    // Translucent pass (passMode 2): bindless index of the opaque depth, tested in the fragment
-    // shader so that the pass can keep the NEAREST translucent fragment in its own depth buffer.
-    u32 opaqueDepthSampledIndex = 0u;
-    // Mesh-shader path: visible-cluster counter and width of the mesh-task dispatch grid
+    u64 drawsAddr = 0ull;
     u64 visibleCountAddr = 0ull;
-    u32 meshGridWidth = 1u;
-    u32 pad0 = 0u;
+    u64 outDrawsAddr = 0ull;
+    u64 outCountsAddr = 0ull;
+    u32 passMode = 0u;
+    u32 capacity = 0u;
+    u32 first = 0u;
+    u32 class0 = 0u;
+    u32 class1 = 0u;
+    u32 meshGridWidth = 0u;
 };
-static_assert(sizeof(VisBufferPushConstants) == 64, "VisBufferPushConstants (VisibilityBuffer.slang)");
+struct ClassDrawCountsGpu {
+    u32 draws[2]{};
+    u32 pad[2]{};
+    u32 meshArgs[2][3]{};
+};
+static_assert(sizeof(ClassDrawsPushConstants) == 80, "ClassDrawsPushConstants (VisibilityBuffer.slang)");
 
 struct alignas(16) GpuPickResultData {
     f32 posCamRelAndDepth[4]{0.0f, 0.0f, 0.0f, 0.0f};
@@ -181,7 +192,25 @@ StridedDispatch stridedDispatch(u32 count, u32 maxGroups) noexcept {
 
 } // namespace
 
+struct VisibilityBufferPipeline::VisBufferPushConstants {
+    u64 cameraAddr = 0ull;
+    u64 meshesAddr = 0ull;
+    u64 instancesAddr = 0ull;
+    u64 visibleClustersAddr = 0ull;
+    u64 materialsAddr = 0ull;
+    u32 passMode = 0u;
+    // Translucent pass (passMode 2): bindless index of the opaque depth, tested in the fragment
+    // shader so that the pass can keep the NEAREST translucent fragment in its own depth buffer.
+    u32 opaqueDepthSampledIndex = 0u;
+    // Mesh-shader path: visible-cluster counter and width of the mesh-task dispatch grid
+    u64 visibleCountAddr = 0ull;
+    u64 classDrawsAddr = 0ull; // 0: every visible cluster
+    u32 meshGridWidth = 1u;
+    u32 pad0 = 0u;
+};
+
 VisibilityBufferPipeline::~VisibilityBufferPipeline() {
+    static_assert(sizeof(VisBufferPushConstants) == 72, "VisBufferPushConstants (VisibilityBuffer.slang)");
     shutdown();
 }
 
@@ -359,6 +388,31 @@ Status VisibilityBufferPipeline::initialize(rhi::Device& device, shader::ShaderS
     }
     indirectVisPipeline_ = gpInd.value();
 
+    // Optional: without these, every cluster goes through the pipelines with the alpha test.
+    auto vsPlain = loadStage("Cyveyl.VisBufferPlainVS", "cyveyl/geometry/VisibilityBuffer.slang",
+                             "vsVisBufferPlain", rhi::ShaderStage::Vertex,
+                             "VisibilityBufferPlain.vs.spv");
+    auto fsPlain = loadStage("Cyveyl.VisBufferPlainFS", "cyveyl/geometry/VisibilityBuffer.slang",
+                             "fsVisBufferPlain", rhi::ShaderStage::Fragment,
+                             "VisibilityBufferPlain.fs.spv");
+    if (vsPlain && fsPlain) {
+        rhi::GraphicsPipelineDesc plainDesc = gfxDesc;
+        plainDesc.vertexShader = vsPlain.value();
+        plainDesc.fragmentShader = fsPlain.value();
+        plainDesc.debugName = "Cyveyl.Pipeline.VisBufferPlainIndirect";
+        if (auto gpPlain = device_->createGraphicsPipeline(plainDesc)) {
+            plainIndirectVisPipeline_ = gpPlain.value();
+        }
+    }
+    if (auto csClass = loadStage("Cyveyl.VisBufferClassDraws",
+                                 "cyveyl/geometry/VisibilityBuffer.slang", "csClassDraws",
+                                 rhi::ShaderStage::Compute, "VisibilityClassDraws.cs.spv")) {
+        if (auto cpClass = device_->createComputePipeline(
+                {csClass.value(), "Cyveyl.Pipeline.VisBufferClassDraws"})) {
+            classDrawsPipeline_ = cpClass.value();
+        }
+    }
+
     // Translucent pipelines write their own depth buffer: the nearest translucent fragment wins,
     // whatever the drawing order (the opaque depth is tested in the fragment shader).
     rhi::GraphicsPipelineDesc transDesc = gfxDesc;
@@ -388,6 +442,22 @@ Status VisibilityBufferPipeline::initialize(rhi::Device& device, shader::ShaderS
             if (gpMesh) {
                 meshVisPipeline_ = gpMesh.value();
                 meshPipeline_ = meshVisPipeline_;
+            }
+            auto msPlain = loadStage("Cyveyl.VisBufferPlainMS",
+                                     "cyveyl/geometry/VisibilityBuffer.slang", "msVisBufferPlain",
+                                     rhi::ShaderStage::Mesh, "VisibilityBufferPlain.ms.spv");
+            auto fsPlainMesh = loadStage(
+                "Cyveyl.VisBufferPlainMeshFS", "cyveyl/geometry/VisibilityBuffer.slang",
+                "fsVisBufferPlainMesh", rhi::ShaderStage::Fragment,
+                "VisibilityBufferPlainMesh.fs.spv");
+            if (msPlain && fsPlainMesh) {
+                rhi::GraphicsPipelineDesc plainMeshDesc = meshDesc;
+                plainMeshDesc.meshShader = msPlain.value();
+                plainMeshDesc.fragmentShader = fsPlainMesh.value();
+                plainMeshDesc.debugName = "Cyveyl.Pipeline.VisBufferPlainMesh";
+                if (auto gpPlainMesh = device_->createGraphicsPipeline(plainMeshDesc)) {
+                    plainMeshVisPipeline_ = gpPlainMesh.value();
+                }
             }
             rhi::GraphicsPipelineDesc transMeshDesc = meshDesc;
             transMeshDesc.depthWriteEnable = true;
@@ -539,6 +609,9 @@ void VisibilityBufferPipeline::shutdown() {
     device_->destroyPipeline(hizPipeline_);
     device_->destroyPipeline(indirectVisPipeline_);
     device_->destroyPipeline(meshVisPipeline_);
+    device_->destroyPipeline(plainIndirectVisPipeline_);
+    device_->destroyPipeline(plainMeshVisPipeline_);
+    device_->destroyPipeline(classDrawsPipeline_);
     device_->destroyPipeline(translucentIndirectVisPipeline_);
     device_->destroyPipeline(translucentMeshVisPipeline_);
     device_->destroyPipeline(debugVisPipeline_);
@@ -578,6 +651,9 @@ void VisibilityBufferPipeline::shutdown() {
     hizPipeline_ = {};
     indirectVisPipeline_ = {};
     meshVisPipeline_ = {};
+    plainIndirectVisPipeline_ = {};
+    plainMeshVisPipeline_ = {};
+    classDrawsPipeline_ = {};
     translucentIndirectVisPipeline_ = {};
     translucentMeshVisPipeline_ = {};
     meshPipeline_ = {};
@@ -751,6 +827,7 @@ Status VisibilityBufferPipeline::addCullAndRasterPasses(graph::RenderGraph& rg,
     if (hasMassiveInstancing) {
         rgInstances = rg.importBuffer("SceneInstances", scene.instancesBuffer(), dummyDesc);
     }
+    out.instances = rgInstances;
 
     const auto sceneBufs = scene.gpuBuffers();
     const bool useHizThisFrame = settings.enableHizOcclusionCull && hizHistoryValid_;
@@ -990,6 +1067,20 @@ Status VisibilityBufferPipeline::addCullAndRasterPasses(graph::RenderGraph& rg,
     }
 
     // Pass 3: Visibility Buffer Rasterization (VK_EXT_mesh_shader or Compute/Indirect fallback)
+    // The clusters without alpha test first, with a fragment shader that reads nothing and never
+    // discards; then the tested ones, hidden by them.
+    const rhi::PipelineHandle testedPipeline = useMesh ? meshVisPipeline_ : indirectVisPipeline_;
+    const rhi::PipelineHandle plainPipeline =
+        useMesh ? plainMeshVisPipeline_ : plainIndirectVisPipeline_;
+    const bool anyTested = scene.hasAlphaTestedMaterials();
+    const bool byClass =
+        anyTested || (settings.passMode == 1u && scene.hasTranslucentMaterials());
+    ClusterDraws classDraws{};
+    if (byClass && plainPipeline.valid()) {
+        classDraws = addClassDrawsPass(rg, scene, out, settings.passMode, kDrawPlain,
+                                       anyTested ? kDrawTested : kDrawAll);
+    }
+    const bool plainFirst = plainPipeline.valid() && (!byClass || classDraws.draws.valid());
     rg.addPass(
         useMesh ? "VisibilityBuffer_MeshShader" : "VisibilityBuffer_Indirect",
         rhi::QueueType::Graphics,
@@ -1010,11 +1101,21 @@ Status VisibilityBufferPipeline::addCullAndRasterPasses(graph::RenderGraph& rg,
                          rhi::AccessFlags::IndirectCommandRead);
             b.readBuffer(rgMeshArgs, rhi::PipelineStage::DrawIndirect,
                          rhi::AccessFlags::IndirectCommandRead);
+            if (classDraws.draws.valid()) {
+                b.readBuffer(classDraws.draws, rhi::PipelineStage::DrawIndirect,
+                             rhi::AccessFlags::IndirectCommandRead);
+                b.readBuffer(classDraws.counts, rhi::PipelineStage::DrawIndirect,
+                             rhi::AccessFlags::IndirectCommandRead);
+                if (useMesh) {
+                    b.readBuffer(classDraws.draws, shaderStage, rhi::AccessFlags::ShaderRead);
+                    b.readBuffer(classDraws.counts, shaderStage, rhi::AccessFlags::ShaderRead);
+                }
+            }
             b.writeColorAttachment(out.visBuffer);
             b.writeDepthAttachment(out.depthBuffer);
         },
-        [this, sceneBufs, viewport, useMesh, passMode = settings.passMode,
-         visHandle = out.visBuffer,
+        [this, sceneBufs, viewport, useMesh, passMode = settings.passMode, testedPipeline,
+         plainPipeline, plainFirst, anyTested, classDraws, visHandle = out.visBuffer,
          depthHandle = out.depthBuffer](const graph::RenderGraphContext& ctx,
                                         rhi::CommandList& cmd) {
             rhi::RenderingAttachment colorAtt{};
@@ -1052,16 +1153,11 @@ Status VisibilityBufferPipeline::addCullAndRasterPasses(graph::RenderGraph& rg,
             pc.visibleCountAddr = device_->getBufferDeviceAddress(visibleCountBuf_);
             pc.meshGridWidth = meshGridWidth_;
 
-            if (useMesh) {
-                cmd.bindGraphicsPipeline(meshVisPipeline_);
-                cmd.pushConstants(pc);
-                cmd.drawMeshTasksIndirectCount(indirectMeshArgsBuf_, 0ull, meshCountOneBuf_, 0ull,
-                                               1u, 12u);
-            } else {
-                cmd.bindGraphicsPipeline(indirectVisPipeline_);
-                cmd.pushConstants(pc);
-                cmd.drawIndirectCount(indirectDrawArgsBuf_, 0ull, visibleCountBuf_, 0ull,
-                                      maxClusters_, 16u);
+            cmd.bindGraphicsPipeline(plainFirst ? plainPipeline : testedPipeline);
+            drawClusters(ctx, cmd, pc, classDraws, 0u, useMesh);
+            if (plainFirst && anyTested) {
+                cmd.bindGraphicsPipeline(testedPipeline);
+                drawClusters(ctx, cmd, pc, classDraws, 1u, useMesh);
             }
 
             cmd.endRendering();
@@ -1265,7 +1361,13 @@ Status VisibilityBufferPipeline::addHizBuildPasses(graph::RenderGraph& rg,
                 b.readWriteColorAttachment(out.visBuffer);
                 b.writeDepthAttachment(out.depthBuffer);
             },
-            [this, sceneBufs, viewport, passMode = settings.passMode, visHandle = out.visBuffer,
+            [this, sceneBufs, viewport, passMode = settings.passMode,
+             // Few clusters: not sorted
+             pipeline = (plainIndirectVisPipeline_.valid() && !scene.hasAlphaTestedMaterials() &&
+                         !(settings.passMode == 1u && scene.hasTranslucentMaterials()))
+                            ? plainIndirectVisPipeline_
+                            : indirectVisPipeline_,
+             visHandle = out.visBuffer,
              depthHandle = out.depthBuffer](const graph::RenderGraphContext& ctx,
                                             rhi::CommandList& cmd) {
                 rhi::RenderingAttachment colorAtt{};
@@ -1299,7 +1401,7 @@ Status VisibilityBufferPipeline::addHizBuildPasses(graph::RenderGraph& rg,
                 pc.materialsAddr = sceneBufs.materialsAddr;
                 pc.passMode = passMode;
 
-                cmd.bindGraphicsPipeline(indirectVisPipeline_);
+                cmd.bindGraphicsPipeline(pipeline);
                 cmd.pushConstants(pc);
                 // pass2StatsBuf_[2] at byte offset 8 holds exact rescued draw count!
                 cmd.drawIndirectCount(pass2DrawArgsBuf_, 0ull, pass2StatsBuf_, 8ull, maxClusters_,
@@ -1509,6 +1611,8 @@ void VisibilityBufferPipeline::addTranslucentPass(graph::RenderGraph& rg,
             : rg.importBuffer("TransIndirectMeshArgs", indirectMeshArgsBuf_, dummyDesc);
     const auto sceneBufs = scene.gpuBuffers();
     const bool useMesh = opaqueVisOut.usedMeshShaders && translucentMeshVisPipeline_.valid();
+    const ClusterDraws draws =
+        addClassDrawsPass(rg, scene, opaqueVisOut, 2u, kDrawTranslucent, kDrawAll);
 
     rg.addPass(
         "VisibilityBuffer_Translucent", rhi::QueueType::Graphics,
@@ -1526,13 +1630,23 @@ void VisibilityBufferPipeline::addTranslucentPass(graph::RenderGraph& rg,
                          rhi::AccessFlags::IndirectCommandRead);
             b.readBuffer(rgMeshArgs, rhi::PipelineStage::DrawIndirect,
                          rhi::AccessFlags::IndirectCommandRead);
+            if (draws.draws.valid()) {
+                b.readBuffer(draws.draws, rhi::PipelineStage::DrawIndirect,
+                             rhi::AccessFlags::IndirectCommandRead);
+                b.readBuffer(draws.counts, rhi::PipelineStage::DrawIndirect,
+                             rhi::AccessFlags::IndirectCommandRead);
+                if (useMesh) {
+                    b.readBuffer(draws.draws, shaderStage, rhi::AccessFlags::ShaderRead);
+                    b.readBuffer(draws.counts, shaderStage, rhi::AccessFlags::ShaderRead);
+                }
+            }
             // D32 depth is registered in the bindless heap with the depth read-only layout
             b.readTexture(opaqueVisOut.depthBuffer, rhi::PipelineStage::FragmentShader,
                           rhi::AccessFlags::ShaderRead, rhi::TextureLayout::DepthStencilReadOnly);
             b.writeDepthAttachment(rgTransDepth);
             b.writeColorAttachment(outTranslucentVisBuffer);
         },
-        [this, sceneBufs, viewport, useMesh, transVisHandle = outTranslucentVisBuffer,
+        [this, sceneBufs, viewport, useMesh, draws, transVisHandle = outTranslucentVisBuffer,
          opaqueDepthHandle = opaqueVisOut.depthBuffer,
          depthHandle = rgTransDepth](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
             rhi::RenderingAttachment colorAtt{};
@@ -1572,19 +1686,111 @@ void VisibilityBufferPipeline::addTranslucentPass(graph::RenderGraph& rg,
             pc.visibleCountAddr = device_->getBufferDeviceAddress(visibleCountBuf_);
             pc.meshGridWidth = meshGridWidth_;
 
-            if (useMesh) {
-                cmd.bindGraphicsPipeline(translucentMeshVisPipeline_);
-                cmd.pushConstants(pc);
-                cmd.drawMeshTasksIndirectCount(indirectMeshArgsBuf_, 0ull, meshCountOneBuf_, 0ull,
-                                               1u, 12u);
-            } else {
-                cmd.bindGraphicsPipeline(translucentIndirectVisPipeline_);
-                cmd.pushConstants(pc);
-                cmd.drawIndirectCount(indirectDrawArgsBuf_, 0ull, visibleCountBuf_, 0ull,
-                                      maxClusters_, 16u);
-            }
+            cmd.bindGraphicsPipeline(useMesh ? translucentMeshVisPipeline_
+                                             : translucentIndirectVisPipeline_);
+            drawClusters(ctx, cmd, pc, draws, 0u, useMesh);
             cmd.endRendering();
         });
+}
+
+void VisibilityBufferPipeline::drawClusters(const graph::RenderGraphContext& ctx,
+                                            rhi::CommandList& cmd, VisBufferPushConstants& pc,
+                                            const ClusterDraws& classDraws, u32 list,
+                                            bool useMesh) const {
+    const bool all = !classDraws.draws.valid();
+    const rhi::BufferHandle draws = all ? indirectDrawArgsBuf_ : ctx.buffer(classDraws.draws);
+    const rhi::BufferHandle counts = all ? visibleCountBuf_ : ctx.buffer(classDraws.counts);
+    const u64 firstDraw = static_cast<u64>(list) * maxClusters_ * 16ull;
+    const u64 countOffset = list * sizeof(u32);
+    pc.classDrawsAddr = all ? 0ull : device_->getBufferDeviceAddress(draws) + firstDraw;
+    pc.visibleCountAddr = device_->getBufferDeviceAddress(counts) + countOffset;
+    cmd.pushConstants(pc);
+    if (!useMesh) {
+        cmd.drawIndirectCount(draws, firstDraw, counts, countOffset, maxClusters_, 16u);
+    } else if (all) {
+        cmd.drawMeshTasksIndirectCount(indirectMeshArgsBuf_, 0ull, meshCountOneBuf_, 0ull, 1u, 12u);
+    } else {
+        cmd.drawMeshTasksIndirectCount(
+            counts, offsetof(ClassDrawCountsGpu, meshArgs) + list * 12ull, meshCountOneBuf_, 0ull,
+            1u, 12u);
+    }
+}
+
+VisibilityBufferPipeline::ClusterDraws VisibilityBufferPipeline::addTranslucentDraws(
+    graph::RenderGraph& rg, const scene::GpuScene& scene, const VisibilityPassOutputs& visOut) {
+    const ClusterDraws sorted =
+        addClassDrawsPass(rg, scene, visOut, 2u, kDrawTranslucent, kDrawAll);
+    return sorted.draws.valid() ? sorted
+                                : ClusterDraws{visOut.indirectDrawArgs, visOut.visibleCount};
+}
+
+VisibilityBufferPipeline::ClusterDraws VisibilityBufferPipeline::addClassDrawsPass(
+    graph::RenderGraph& rg, const scene::GpuScene& scene, const VisibilityPassOutputs& visOut,
+    u32 passMode, u32 class0, u32 class1) {
+    if (!classDrawsPipeline_.valid()) {
+        return {};
+    }
+    rhi::BufferDesc desc{};
+    desc.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect |
+                 rhi::BufferUsage::ShaderDeviceAddress | rhi::BufferUsage::TransferDst;
+    desc.memory = rhi::MemoryUsage::GpuOnly;
+    desc.size = static_cast<u64>(maxClusters_) * 16ull * (class1 == kDrawAll ? 1ull : 2ull);
+    ClusterDraws out{};
+    out.draws = rg.createBuffer("ClassDraws", desc);
+    desc.size = sizeof(ClassDrawCountsGpu);
+    out.counts = rg.createBuffer("ClassDrawCounts", desc);
+
+    rg.addPass(
+        "VisibilityBuffer_ClassDraws", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            for (const auto handle : {visOut.visibleClusters, visOut.visibleCount,
+                                      visOut.indirectDrawArgs, visOut.instances}) {
+                if (handle.valid()) {
+                    b.readBuffer(handle, rhi::PipelineStage::ComputeShader,
+                                 rhi::AccessFlags::ShaderRead);
+                }
+            }
+            b.writeBuffer(out.draws, rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::ShaderWrite);
+            b.writeBuffer(out.counts,
+                          rhi::PipelineStage::Transfer | rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::TransferWrite | rhi::AccessFlags::ShaderRead |
+                              rhi::AccessFlags::ShaderWrite);
+        },
+        [this, sceneBufs = scene.gpuBuffers(), out, passMode, class0,
+         class1](const graph::RenderGraphContext& ctx, rhi::CommandList& cmd) {
+            cmd.fillBuffer(ctx.buffer(out.counts), 0ull, sizeof(ClassDrawCountsGpu), 0u);
+            rhi::BarrierBatch cleared{};
+            cleared.memoryBarriers.push_back(rhi::MemoryBarrierDesc{
+                rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite,
+                rhi::PipelineStage::ComputeShader,
+                rhi::AccessFlags::ShaderRead | rhi::AccessFlags::ShaderWrite});
+            cmd.pipelineBarrier(cleared);
+            ClassDrawsPushConstants pc{};
+            pc.instancesAddr = sceneBufs.instancesAddr;
+            pc.visibleClustersAddr = device_->getBufferDeviceAddress(visibleClustersBuf_);
+            pc.materialsAddr = sceneBufs.materialsAddr;
+            pc.drawsAddr = device_->getBufferDeviceAddress(indirectDrawArgsBuf_);
+            pc.visibleCountAddr = device_->getBufferDeviceAddress(visibleCountBuf_);
+            pc.outDrawsAddr = device_->getBufferDeviceAddress(ctx.buffer(out.draws));
+            pc.outCountsAddr = device_->getBufferDeviceAddress(ctx.buffer(out.counts));
+            pc.passMode = passMode;
+            pc.capacity = maxClusters_;
+            pc.class0 = class0;
+            pc.class1 = class1 == kDrawAll ? 0xFFFFFFFFu : class1;
+            pc.meshGridWidth = meshGridWidth_;
+            cmd.bindComputePipeline(classDrawsPipeline_);
+            // Sized on the capacity: only the GPU knows the count (a group past it returns at once)
+            const u32 maxThreads = stridedDispatch(0xFFFFFFFFu, maxCullGroups_).stride;
+            for (u32 first = 0u; first < maxClusters_;) {
+                const u32 count = std::min(maxClusters_ - first, maxThreads);
+                pc.first = first;
+                cmd.pushConstants(pc);
+                cmd.dispatch(stridedDispatch(count, maxCullGroups_).groups, 1u, 1u);
+                first += count;
+            }
+        });
+    return out;
 }
 
 MassiveInstancingStats VisibilityBufferPipeline::readMassiveInstancingStats(u32 frameSlot) const {

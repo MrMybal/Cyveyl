@@ -4,6 +4,7 @@ import cyveyl.common.Units;
 import cyveyl.material.OpenPbrBsdf;
 import cyveyl.material.MaterialSampling;
 #include "cyveyl/material/MaterialEval.slang"
+#include "cyveyl/geometry/ClusterCullCommon.slang"
 
 struct VisBufferPushConstants {
     GpuCameraData* camera;
@@ -17,12 +18,32 @@ struct VisBufferPushConstants {
     // columns (one dimension of a mesh-task dispatch is only guaranteed 65535 groups), so the
     // last row may hold groups beyond visibleCount[0].
     uint* visibleCount;
+    // The clusters of one class (csClassDraws), visibleCount[0] of them; null: every visible cluster
+    VkDrawIndirectCommandGpu* classDraws;
     uint meshGridWidth;
     uint pad0;
 };
 
 [[vk::push_constant]]
 ConstantBuffer<VisBufferPushConstants> pc;
+
+// The visible clusters by what their pixels cost. The plain ones go to a fragment shader that only
+// writes the id: nothing to read, and with no discard the depth test comes first.
+static const uint kDrawAll = 0u;
+static const uint kDrawPlain = 1u;
+static const uint kDrawTested = 2u;      // alpha test
+static const uint kDrawTranslucent = 3u; // left out by passMode 1, alone in passMode 2
+
+bool isTransmissive(GpuMaterial* mat) {
+    return mat.diffuseAndSubsurface.y > 0.01 || (mat.surfaceFlags & kMaterialFlagTranslucent) != 0u;
+}
+
+uint drawClassOf(GpuMaterial* mat, uint passMode) {
+    if (passMode != 0u && isTransmissive(mat)) {
+        return kDrawTranslucent;
+    }
+    return materialHasAlphaTest(mat) ? kDrawTested : kDrawPlain;
+}
 
 struct VisVsOut {
     float4 position : SV_Position;
@@ -61,6 +82,18 @@ VisVsOut vsVisBuffer(uint vertexId : SV_VertexID, uint instanceId : SV_StartInst
     return o;
 }
 
+// The cluster of a mesh shader group; false for the padding groups of the last grid row.
+bool meshGroupCluster(uint3 groupId, out uint clusterIdx) {
+    clusterIdx = groupId.y * pc.meshGridWidth + groupId.x;
+    if (clusterIdx >= pc.visibleCount[0]) {
+        return false;
+    }
+    if (pc.classDraws != nullptr) {
+        clusterIdx = pc.classDraws[clusterIdx].firstInstance;
+    }
+    return true;
+}
+
 struct VisMeshVertOut {
     float4 position : SV_Position;
     nointerpolation uint clusterIdx : TEXCOORD0;
@@ -83,14 +116,14 @@ void msVisBuffer(
     OutputIndices<uint3, 124> tris,
     OutputPrimitives<VisMeshPrimOut, 124> prims)
 {
-    uint clusterIdx = groupId.y * pc.meshGridWidth + groupId.x;
-    if (clusterIdx >= pc.visibleCount[0]) {
-        SetMeshOutputCounts(0u, 0u); // padding group of the last grid row
+    uint clusterIdx;
+    if (!meshGroupCluster(groupId, clusterIdx)) {
+        SetMeshOutputCounts(0u, 0u);
         return;
     }
-    GpuCameraData cam = pc.camera[0];
     GpuVisibleCluster vc = pc.visibleClusters[clusterIdx];
     GpuInstanceData inst = pc.instances[vc.instanceIndex];
+    GpuCameraData cam = pc.camera[0];
     GpuMeshHeader mesh = pc.meshes[vc.meshIndex];
     cyprisme::gpu::GpuMeshlet m = mesh.meshlets[vc.meshletIndex];
 
@@ -132,11 +165,11 @@ void discardIfBehindOpaque(float4 fragPos) {
 
 void discardIfAlphaMasked(uint materialIndex, float2 uv) {
     GpuMaterial mat = pc.materials[materialIndex];
-    bool isTransmissive = (mat.diffuseAndSubsurface.y > 0.01) || ((mat.surfaceFlags & 4u) != 0u);
-    if (pc.passMode == 1u && isTransmissive) {
+    bool transmissive = isTransmissive(&pc.materials[materialIndex]);
+    if (pc.passMode == 1u && transmissive) {
         discard;
     }
-    if (pc.passMode == 2u && !isTransmissive) {
+    if (pc.passMode == 2u && !transmissive) {
         discard;
     }
     // Shared alpha test (MaterialSampling): identical to RayQuery traversal and HW any-hit
@@ -157,6 +190,121 @@ uint fsVisBufferMesh(VisMeshVertOut vIn, uint primId : SV_PrimitiveID) : SV_Targ
     discardIfBehindOpaque(vIn.position);
     discardIfAlphaMasked(vIn.materialIndex, vIn.uv);
     return ((vIn.clusterIdx << 8u) | (primId & 0xFFu)) + 1u;
+}
+
+// ---- Plain clusters (kDrawPlain) ----------------------------------------------------------------
+struct PlainVsOut {
+    float4 position : SV_Position;
+    nointerpolation uint visId : TEXCOORD0;
+};
+
+[shader("vertex")]
+PlainVsOut vsVisBufferPlain(uint vertexId : SV_VertexID, uint instanceId : SV_StartInstanceLocation) {
+    VisVsOut full = vsVisBuffer(vertexId, instanceId);
+    PlainVsOut o;
+    o.position = full.position;
+    o.visId = full.visId;
+    return o;
+}
+
+[shader("fragment")]
+uint fsVisBufferPlain(PlainVsOut input) : SV_Target0 {
+    return input.visId;
+}
+
+struct PlainMeshVertOut {
+    float4 position : SV_Position;
+    nointerpolation uint clusterIdx : TEXCOORD0;
+};
+
+[shader("mesh")]
+[outputtopology("triangle")]
+[numthreads(64, 1, 1)]
+void msVisBufferPlain(
+    uint3 groupId : SV_GroupID,
+    uint gtid : SV_GroupThreadID,
+    OutputVertices<PlainMeshVertOut, 64> verts,
+    OutputIndices<uint3, 124> tris,
+    OutputPrimitives<VisMeshPrimOut, 124> prims)
+{
+    uint clusterIdx;
+    if (!meshGroupCluster(groupId, clusterIdx)) {
+        SetMeshOutputCounts(0u, 0u);
+        return;
+    }
+    GpuVisibleCluster vc = pc.visibleClusters[clusterIdx];
+    GpuInstanceData inst = pc.instances[vc.instanceIndex];
+    GpuCameraData cam = pc.camera[0];
+    GpuMeshHeader mesh = pc.meshes[vc.meshIndex];
+    cyprisme::gpu::GpuMeshlet m = mesh.meshlets[vc.meshletIndex];
+
+    uint vertCount = min(m.vertexCount, 64u);
+    uint triCount = min(m.triangleCount, 124u);
+    SetMeshOutputCounts(vertCount, triCount);
+    if (gtid < vertCount) {
+        float3 localPos = decodeMeshVertexPosition(mesh, mesh.meshletVertices[m.vertexOffset + gtid]);
+        verts[gtid].position =
+            mulMat4(cam.viewProj, float4(mulMat4Point(inst.modelMatrix, localPos), 1.0));
+        verts[gtid].clusterIdx = clusterIdx;
+    }
+    for (uint t = gtid; t < triCount; t += 64u) {
+        uint first = m.triangleOffset + t * 3u;
+        tris[t] = uint3(readMeshletTriangleLocalVertex(mesh.meshletTriangles, first),
+                        readMeshletTriangleLocalVertex(mesh.meshletTriangles, first + 1u),
+                        readMeshletTriangleLocalVertex(mesh.meshletTriangles, first + 2u));
+        prims[t].primId = t;
+    }
+}
+
+[shader("fragment")]
+uint fsVisBufferPlainMesh(PlainMeshVertOut vIn, uint primId : SV_PrimitiveID) : SV_Target0 {
+    return ((vIn.clusterIdx << 8u) | (primId & 0xFFu)) + 1u;
+}
+
+// ---- The draws of one or two classes ------------------------------------------------------------
+// Copies the draws of the visible clusters into one list per class, each `capacity` long, with its
+// count and its mesh-task dispatch: a pass goes through the clusters of its class and no other.
+struct ClassDrawCounts {
+    uint draws[2];
+    uint pad[2];
+    VkDrawMeshTasksIndirectCommandGpu meshArgs[2];
+};
+struct ClassDrawsPushConstants {
+    GpuInstanceData* instances;
+    GpuVisibleCluster* visibleClusters;
+    GpuMaterial* materials;
+    VkDrawIndirectCommandGpu* draws;
+    uint* visibleCount;
+    VkDrawIndirectCommandGpu* outDraws;
+    ClassDrawCounts* outCounts;
+    uint passMode;
+    uint capacity;
+    uint first;    // first cluster of this dispatch
+    uint class0;   // class of each list (kDrawAll: no such list)
+    uint class1;
+    uint meshGridWidth;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<ClassDrawsPushConstants> classPc;
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csClassDraws(uint3 tid : SV_DispatchThreadID) {
+    uint i = classPc.first + tid.x;
+    if (i >= min(classPc.visibleCount[0], classPc.capacity)) {
+        return;
+    }
+    uint material = classPc.instances[classPc.visibleClusters[i].instanceIndex].materialIndex;
+    uint drawClass = drawClassOf(&classPc.materials[material], classPc.passMode);
+    uint list = drawClass == classPc.class0 ? 0u : (drawClass == classPc.class1 ? 1u : 2u);
+    if (list == 2u) {
+        return;
+    }
+    uint slot;
+    InterlockedAdd(classPc.outCounts.draws[list], 1u, slot);
+    classPc.outDraws[list * classPc.capacity + slot] = classPc.draws[i];
+    growMeshTaskGrid(&classPc.outCounts.meshArgs[list], slot + 1u, classPc.meshGridWidth);
 }
 
 // Debug visualization compute pass (MeshletId, DagLodLevel, NormalCone, WorldNormal, DepthLinear)

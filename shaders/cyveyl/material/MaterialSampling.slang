@@ -44,6 +44,12 @@ public bool materialAlphaTestPasses(GpuMaterial mat, float2 uv, float mipLod) {
     return alpha >= mat.alphaCutoff;
 }
 
+// Whether materialAlphaTestPasses() can answer no: the other materials need no test at all.
+public bool materialHasAlphaTest(GpuMaterial* mat) {
+    return (mat.surfaceFlags & kMaterialFlagAlphaMasked) != 0u && mat.albedoTexIndex != 0xFFFFFFFFu &&
+           mat.samplerIndex != 0xFFFFFFFFu;
+}
+
 // ---- Shadow maps -------------------------------------------------------------------------------
 // A shadow map keeps a depth or none: a translucent surface shadows where it hides at least half of
 // what is behind it (opacity, of the material and of its texture, times 1 - transmission). A panel

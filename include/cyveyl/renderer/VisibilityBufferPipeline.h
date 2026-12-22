@@ -64,6 +64,7 @@ struct VisibilityPassOutputs {
     graph::RgBufferHandle occludedCount{};
     graph::RgBufferHandle pass2DrawArgs{};
     graph::RgBufferHandle pass2Stats{};
+    graph::RgBufferHandle instances{}; // written by the massive instance culling (else invalid)
     bool usedTwoPass = false;
     bool usedHizThisFrame = false;
     bool rasterRecorded = false;
@@ -191,6 +192,17 @@ public:
                             const VisibilityPassOutputs& opaqueVisOut, Extent2D viewport,
                             graph::RgTextureHandle& outTranslucentVisBuffer);
 
+    // The indirect draws of the translucent/transmissive visible clusters alone, for
+    // drawIndirectCount(draws, 0, counts, 0, maxClusters(), 16). Every visible cluster when they
+    // cannot be sorted out: the fragment shader still has to reject the others.
+    struct ClusterDraws {
+        graph::RgBufferHandle draws{};
+        graph::RgBufferHandle counts{};
+    };
+    [[nodiscard]] ClusterDraws addTranslucentDraws(graph::RenderGraph& rg,
+                                                   const scene::GpuScene& scene,
+                                                   const VisibilityPassOutputs& visOut);
+
     // Reads back the last GPU pick result after frame submission completes.
     [[nodiscard]] PickResult readPickResult(const cyskalyr::DVec3& cameraWorldPos) const;
 
@@ -258,6 +270,10 @@ private:
     rhi::PipelineHandle hizPipeline_{};
     rhi::PipelineHandle indirectVisPipeline_{};
     rhi::PipelineHandle meshVisPipeline_{};
+    // Clusters without alpha test (optional: without them every cluster takes the tested ones)
+    rhi::PipelineHandle plainIndirectVisPipeline_{};
+    rhi::PipelineHandle plainMeshVisPipeline_{};
+    rhi::PipelineHandle classDrawsPipeline_{};
     rhi::PipelineHandle translucentIndirectVisPipeline_{};
     rhi::PipelineHandle translucentMeshVisPipeline_{};
     rhi::PipelineHandle debugVisPipeline_{};
@@ -265,6 +281,20 @@ private:
     rhi::PipelineHandle meshPipeline_{}; // alias for meshVisPipeline_
 
     rhi::SamplerHandle hizSampler_{};
+    // Copies the draws of the visible clusters of `class0` and `class1` into two lists of
+    // maxClusters_ entries, one after the other, with their two counts. Invalid handles when the
+    // pipeline is missing.
+    [[nodiscard]] ClusterDraws addClassDrawsPass(graph::RenderGraph& rg,
+                                                 const scene::GpuScene& scene,
+                                                 const VisibilityPassOutputs& visOut, u32 passMode,
+                                                 u32 class0, u32 class1);
+    struct VisBufferPushConstants;
+    // Draws list `list` of `classDraws` with the bound pipeline, or every visible cluster when
+    // there are no lists. Completes and pushes the constants.
+    void drawClusters(const graph::RenderGraphContext& ctx, rhi::CommandList& cmd,
+                      VisBufferPushConstants& pc, const ClusterDraws& classDraws, u32 list,
+                      bool useMesh) const;
+
     rhi::BufferHandle visibleClustersBuf_{};
     rhi::BufferHandle indirectDrawArgsBuf_{};
     rhi::BufferHandle indirectMeshArgsBuf_{};

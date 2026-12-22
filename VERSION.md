@@ -101,6 +101,13 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   Field of 196,608 clusters, RTX 3090: cascades 12.4 → 3.3 ms, four spots 15.3 → 0.27 ms. Same
   shadows. Without that SPIR-V file the maps draw everything as before, and the massive batches cast
   no shadow. *(Rendu O1)*
+- **The visibility buffer draws opaque surfaces first, without the alpha test**, then those cut by
+  their texture; the translucent passes (refraction, WBOIT) only draw the translucent clusters. Same
+  images. RTX 3090, 96 full-screen walls: indirect draws 2.3-3.6 → 1.3-2.3 ms, translucent pass
+  1.1-4.0 → 0.01 ms. Five new optional SPIR-V files (`VisibilityBufferPlain.{vs,fs,ms}.spv`,
+  `VisibilityBufferPlainMesh.fs.spv`, `VisibilityClassDraws.cs.spv`): without them everything is
+  drawn as before. New `GpuScene::hasAlphaTestedMaterials()` and
+  `VisibilityBufferPipeline::addTranslucentDraws()`. *(Rendu O2)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

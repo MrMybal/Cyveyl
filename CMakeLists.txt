@@ -427,6 +427,11 @@ if(CYVEYL_HAS_SLANGC)
     set(_spv_vis_fs "${_cyveyl_shader_out_dir}/VisibilityBuffer.fs.spv")
     set(_spv_vis_ms "${_cyveyl_shader_out_dir}/VisibilityBuffer.ms.spv")
     set(_spv_vis_mfs "${_cyveyl_shader_out_dir}/VisibilityBufferMesh.fs.spv")
+    set(_spv_vis_plain_vs "${_cyveyl_shader_out_dir}/VisibilityBufferPlain.vs.spv")
+    set(_spv_vis_plain_fs "${_cyveyl_shader_out_dir}/VisibilityBufferPlain.fs.spv")
+    set(_spv_vis_plain_ms "${_cyveyl_shader_out_dir}/VisibilityBufferPlain.ms.spv")
+    set(_spv_vis_plain_mfs "${_cyveyl_shader_out_dir}/VisibilityBufferPlainMesh.fs.spv")
+    set(_spv_vis_class_cs "${_cyveyl_shader_out_dir}/VisibilityClassDraws.cs.spv")
     set(_spv_dbg_cs "${_cyveyl_shader_out_dir}/DebugVisualize.cs.spv")
     set(_spv_pick_cs "${_cyveyl_shader_out_dir}/PickPixel.cs.spv")
     set(_spv_furnace_cs "${_cyveyl_shader_out_dir}/OpenPbrFurnace.cs.spv")
@@ -567,6 +572,11 @@ if(CYVEYL_HAS_SLANGC)
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/VisibilityBuffer.slang" ENTRY fsVisBuffer STAGE fragment OUTPUT "${_spv_vis_fs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/VisibilityBuffer.slang" ENTRY msVisBuffer STAGE mesh OUTPUT "${_spv_vis_ms}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/VisibilityBuffer.slang" ENTRY fsVisBufferMesh STAGE fragment OUTPUT "${_spv_vis_mfs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/VisibilityBuffer.slang" ENTRY vsVisBufferPlain STAGE vertex OUTPUT "${_spv_vis_plain_vs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/VisibilityBuffer.slang" ENTRY fsVisBufferPlain STAGE fragment OUTPUT "${_spv_vis_plain_fs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/VisibilityBuffer.slang" ENTRY msVisBufferPlain STAGE mesh OUTPUT "${_spv_vis_plain_ms}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/VisibilityBuffer.slang" ENTRY fsVisBufferPlainMesh STAGE fragment OUTPUT "${_spv_vis_plain_mfs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/VisibilityBuffer.slang" ENTRY csClassDraws STAGE compute OUTPUT "${_spv_vis_class_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/VisibilityBuffer.slang" ENTRY csDebugVisualize STAGE compute OUTPUT "${_spv_dbg_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/VisibilityBuffer.slang" ENTRY csPickPixel STAGE compute OUTPUT "${_spv_pick_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/material/OpenPbrBsdf.slang" ENTRY csFurnaceTest STAGE compute OUTPUT "${_spv_furnace_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
@@ -750,6 +760,7 @@ if(CYVEYL_HAS_SLANGC)
         "${_spv_cull}" "${_spv_hiz}"
         "${_spv_vis_vs}" "${_spv_vis_fs}"
         "${_spv_vis_ms}" "${_spv_vis_mfs}"
+        "${_spv_vis_plain_vs}" "${_spv_vis_plain_fs}" "${_spv_vis_plain_ms}" "${_spv_vis_plain_mfs}" "${_spv_vis_class_cs}"
         "${_spv_dbg_cs}" "${_spv_pick_cs}"
         "${_spv_furnace_cs}"
         "${_spv_shadow_vs}" "${_spv_shadow_fs}" "${_spv_shadow_tested_vs}" "${_spv_shadow_tested_fs}"

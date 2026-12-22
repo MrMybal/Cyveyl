@@ -4,8 +4,11 @@
 //  * opacity 0.9, 0.5 and 0.1, in the sun, under a plate that shades it, and lit by a rectangle;
 //  * a surface half transmissive hides half of what is behind it;
 //  * through the default pass (screen-space refraction) and through WBOIT.
+// Rendu O2: opaque surfaces, surfaces cut by their texture and translucent ones in one image.
 // And an opaque surface reflects the sky by the weight of its specular.
 #include "RenderFixture.h"
+
+#include "cyveyl/scene/TextureManager.h"
 
 using namespace cyveyl;
 
@@ -13,6 +16,7 @@ namespace {
 
 constexpr u32 kW = 192u;
 constexpr u32 kH = 144u;
+constexpr cyskalyr::DVec3 kAway{0.0, 0.0, -20000.0};
 
 // Square facing -X, one face only: WBOIT blends every face, the back of a box too.
 [[nodiscard]] cyprisme::RawMesh square(f32 half) {
@@ -74,7 +78,6 @@ class PanelScene {
     }
 
   private:
-    static constexpr cyskalyr::DVec3 kAway{0.0, 0.0, -20000.0};
     test::RenderFixture& fx_;
     u32 material_ = 0u;
     scene::InstanceHandle panel_{};
@@ -92,6 +95,13 @@ class PanelScene {
     m.b += (b.b - a.b) * t;
     return m;
 }
+[[nodiscard]] test::HdrPixel colour(f32 r, f32 g, f32 b) {
+    test::HdrPixel p{};
+    p.r = r;
+    p.g = g;
+    p.b = b;
+    return p;
+}
 [[nodiscard]] f32 distance(const test::HdrPixel& a, const test::HdrPixel& b) {
     return std::max({std::abs(a.r - b.r), std::abs(a.g - b.g), std::abs(a.b - b.b)});
 }
@@ -101,6 +111,99 @@ void check(test::RenderFixture& fx, const std::string& what, const test::HdrPixe
     std::printf("[Translucency] %s: %.3f %.3f %.3f, expected %.3f %.3f %.3f\n", what.c_str(), got.r,
                 got.g, got.b, expected.r, expected.g, expected.b);
     fx.check(distance(got, expected) < tolerance, what);
+}
+
+// Rendu O2: the clusters without test, those cut by their texture and the translucent ones are drawn
+// apart, from their own lists. A green wall; a red plate with two holes in front of it; a blue
+// panel, half opaque, in front of a hole and of a full quarter; a white box in front of the panel.
+void drawClasses(test::RenderFixture& fx) {
+    scene::TextureManager textures(fx.device());
+    fx.check(textures.initialize().isOk(), "TextureManager::initialize");
+    constexpr u32 kSize = 64u; // left half (u < 0.5) cut
+    std::vector<u8> texels(static_cast<usize>(kSize) * kSize * 4u, 255u);
+    for (u32 i = 0u; i < kSize * kSize; ++i) {
+        texels[i * 4u + 3u] = (i % kSize) < kSize / 2u ? 0u : 255u;
+    }
+    const u32 half = textures.bindlessIndex(
+        textures.createTextureRgba8(kSize, kSize, texels, true, true, false, "Half").takeValue());
+    const auto glow = [](f32 r, f32 g, f32 b) {
+        return scene::MaterialBuilder{}
+            .baseColor(0.0f, 0.0f, 0.0f)
+            .roughness(1.0f)
+            .specularTint(1.0f, 1.0f, 1.0f, 0.0f)
+            .emission(r, g, b);
+    };
+    scene::GpuMaterial cut =
+        glow(1.0f, 0.0f, 0.0f).albedoTexture(half, textures.defaultPbrSamplerIndex()).build();
+    cut.surfaceFlags |= static_cast<u32>(cyprisme::SurfaceFlags::AlphaMasked);
+    cut.alphaCutoff = 0.5f;
+
+    scene::GpuScene scene(fx.device());
+    cyprisme::CookSettings cook{};
+    cook.buildClusterDag = false;
+    const auto panel =
+        scene.uploadAsset(cyprisme::cookMesh(square(100.0f), cook).takeValue().asset, "Panel").takeValue();
+    const auto box = scene.uploadAsset(test::cookBox(10.0f, 10.0f, 10.0f), "Box").takeValue();
+    const u32 green = scene.addMaterial(glow(0.0f, 1.0f, 0.0f).build());
+    const u32 red = scene.addMaterial(cut);
+    const u32 blue = scene.addMaterial(glow(0.0f, 0.0f, 1.0f).opacity(0.5f).build());
+    const u32 white = scene.addMaterial(glow(1.0f, 1.0f, 1.0f).build());
+    (void)scene.addInstance({panel, {300.0, 0.0, 0.0}, {}, {1.0f, 6.0f, 6.0f}, green});
+    const auto plate = scene.addInstance({panel, {0.0, 0.0, 0.0}, {}, {1.0f, 1.0f, 1.0f}, red}).value();
+    const auto glass = scene.addInstance({panel, {-50.0, 0.0, 50.0}, {}, {1.0f, 1.0f, 0.5f}, blue}).value();
+    (void)scene.addInstance({box, {-100.0, 0.0, 40.0}, {}, {1.0f, 1.0f, 1.0f}, white});
+    scene::Camera camera;
+    camera.setPerspective(0.8f, kW, kH, 10.0f);
+    camera.lookAt({-500.0, 0.0, 0.0}, {0.0, 0.0, 0.0});
+
+    struct Point {
+        const char* name;
+        cyskalyr::DVec3 at;
+        bool behindGlass, inHole;
+    };
+    const Point points[] = {
+        {"a hole", {0.0, -50.0, -50.0}, false, true},
+        {"the plate", {0.0, 50.0, -50.0}, false, false},
+        {"a hole behind the glass", {0.0, -50.0, 50.0}, true, true},
+        {"the plate behind the glass", {0.0, 50.0, 50.0}, true, false},
+    };
+    enum class Glass { None, Refraction, Wboit };
+    for (const auto mode : {renderer::RenderMode::RasterPure, renderer::RenderMode::RasterForward}) {
+        for (const bool mesh : {true, false}) {
+            for (const Glass pass : {Glass::None, Glass::Refraction, Glass::Wboit}) {
+                for (const bool plateShown : {true, false}) {
+                    renderer::RenderSettings rs = test::plainSettings(mode);
+                    rs.preferMeshShaders = mesh;
+                    rs.enableWboit = pass == Glass::Wboit;
+                    const cyskalyr::Vec3 one{1.0f, 1.0f, 1.0f};
+                    scene.updateInstanceTransform(
+                        glass, pass != Glass::None ? cyskalyr::DVec3{-50.0, 0.0, 50.0} : kAway, {},
+                        {1.0f, 1.0f, 0.5f});
+                    scene.updateInstanceTransform(
+                        plate, plateShown ? cyskalyr::DVec3{0.0, 0.0, 0.0} : kAway, {}, one);
+                    fx.renderer().resetTemporalHistory();
+                    // Twice: the second image is culled with the depth of the first
+                    (void)fx.shoot(scene, camera, rs);
+                    const test::HdrImage img = fx.shoot(scene, camera, rs);
+                    const std::string what =
+                        std::string(test::modeName(mode)) + (mesh ? ", mesh shaders, " : ", indirect draws, ") +
+                        (pass == Glass::None ? "no glass" : pass == Glass::Wboit ? "WBOIT" : "refraction") +
+                        (plateShown ? "" : ", no plate");
+                    for (const Point& p : points) {
+                        const auto px = test::pixelOf(camera, p.at, kW, kH);
+                        const bool wall = p.inHole || !plateShown;
+                        const f32 behind = p.behindGlass && pass != Glass::None ? 0.5f : 1.0f;
+                        check(fx, what + ": " + p.name, img.at(px[0], px[1]),
+                              colour(wall ? 0.0f : behind, wall ? behind : 0.0f, 1.0f - behind), 0.03f);
+                    }
+                    const auto px = test::pixelOf(camera, {-110.0, 0.0, 40.0}, kW, kH);
+                    check(fx, what + ": the box", img.at(px[0], px[1]), colour(1.0f, 1.0f, 1.0f), 0.03f);
+                }
+            }
+        }
+    }
+    scene.clear();
+    fx.check(fx.device().waitIdle().isOk(), "waitIdle");
 }
 
 } // namespace
@@ -180,5 +283,6 @@ int main() {
             check(fx, name + "0, a black surface", s.shoot(rs, black(0.0f)), {}, 1e-4f);
         }
     }
+    drawClasses(fx);
     return fx.finish();
 }
