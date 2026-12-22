@@ -4,7 +4,7 @@
 
 ## Distribution actuelle
 
-La version **2.7.0** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **59 suites de tests CTest automatisées** (61 avec la bibliothèque neuronale gelée). Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
+La version **2.7.0** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **60 suites de tests CTest automatisées** (62 avec la bibliothèque neuronale gelée). Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
 
 ### Périmètre & notes
 
@@ -202,6 +202,11 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   directement par la caméra, comme `PathTraceOffline` et `RestirPt`. Elles sont dans l'émission donnée
   aux débruiteurs et à un `ReconstructionHook` : leur contour reste net, avec `RestirPt` aussi. Une
   image où une telle lumière est visible change. *(limite connue)*
+- **Les niveaux de détail gardent toutes les parties du maillage** : une petite partie séparée, sans
+  version plus grossière, disparaissait des lots massifs au-delà de `lod1Distance` et d'une instance
+  avec `forcedLodLevel` ; un maillage en flux sans découpe pouvait se réduire à cette seule partie.
+  `forcedLodLevel` au-delà du dernier niveau dessine maintenant la surface la plus grossière au lieu de
+  rien. Les champs de `GpuMassiveBatchHeader` changent (même taille). *(limite connue)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 

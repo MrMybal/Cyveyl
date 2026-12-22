@@ -136,10 +136,11 @@ struct alignas(16) GpuMassiveBatchHeader {
     u32 lod1FirstMeshlet = 0u;
     u32 lod1MeshletCount = 0u;
     f32 prevTimeSec = 0.0f; // of the previous frame; windAndDist.w: of this one
-    u32 pad1 = 0u;
-    u32 pad2 = 0u;
+    u64 lodMeshletsAddr = 0ull; // meshlet indices: lod0FirstMeshlet and lod1FirstMeshlet are in it
 };
-static_assert(sizeof(GpuMassiveBatchHeader) == 96, "GpuMassiveBatchHeader must be 96 bytes");
+static_assert(sizeof(GpuMassiveBatchHeader) == 96 &&
+                  offsetof(GpuMassiveBatchHeader, lodMeshletsAddr) == 88,
+              "GpuMassiveBatchHeader (MassiveInstancing.slang)");
 
 struct InstanceDesc {
     MeshHandle mesh{};
@@ -148,7 +149,9 @@ struct InstanceDesc {
     cyskalyr::Vec3 scale{1.0f, 1.0f, 1.0f};
     u32 materialIndex = 0u;
     u32 flags = 0u;
-    // Optional: filter to a specific LOD level (kInvalidIndex = all resident meshlets or DAG cut)
+    // The whole surface at one level of detail: its clusters, and the parts of the mesh that have no
+    // version that coarse, at their coarsest. kInvalidIndex: the active cut of the mesh, without one
+    // the finest level that is entirely resident.
     u32 forcedLodLevel = kInvalidIndex;
 };
 
@@ -566,6 +569,7 @@ private:
         GpuMeshHeader bindPoseHeader{};
         cyskalyr::Sphere localSphere{};
         std::vector<u32> meshletLodLevels;
+        std::vector<u8> meshletIsRoot; // no coarser cluster replaces it
         // Resident page -> (first flat meshlet, meshlet count) in this mesh's GPU streams.
         std::unordered_map<u32, PageMeshlets> pageMeshlets;
         // Flat meshlet indices of the active cut, resolved against THIS mesh's page layout.
@@ -574,7 +578,11 @@ private:
         std::vector<cyprisme::SelectedClusterRef> requestedCutRefs;
         // Page-relative refs that produced activeCutMeshlets.
         std::vector<cyprisme::SelectedClusterRef> resolvedCutRefs;
-        u32 minResidentLod = 0u;
+        u32 finestLod = 0u; // the finest level that is entirely resident
+        // The indices of its meshlets, then of those of the next level (0: none), follow the
+        // meshlets in meshletsBuf.
+        u32 lod0MeshletCount = 0u;
+        u32 lod1MeshletCount = 0u;
         u64 geometryVersion = 0ull;
         u64 uid = 0ull; // meshUid()
         u64 createdSequence = 0ull; // rollbackTo()
@@ -644,15 +652,8 @@ private:
         MassiveInstanceBatchDesc desc{};
         rhi::BufferHandle compactInstancesBuf{};
         u32 instanceCount = 0u;
-        u32 lod0FirstMeshlet = 0u;
-        u32 lod0MeshletCount = 0u;
-        u32 lod1FirstMeshlet = 0u;
-        u32 lod1MeshletCount = 0u;
         std::vector<u32> overrideMaterials; // materialOverride values of its instances, sorted
     };
-
-    // LOD 0 / LOD 1 meshlet ranges of `batch` in the current meshlet layout of its mesh.
-    static void updateMassiveBatchLodRanges(MassiveBatch& batch, const UploadedMesh& mesh);
 
     [[nodiscard]] Status ensureDynamicBuffer(rhi::BufferHandle& handle, u64 requiredBytes,
                                              std::string_view name);

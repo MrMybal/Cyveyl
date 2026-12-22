@@ -29,8 +29,7 @@ struct GpuMassiveBatchHeader {
     uint lod1FirstMeshlet;
     uint lod1MeshletCount;
     float prevTimeSec; // time of the previous frame
-    uint pad1;
-    uint pad2;
+    uint* lodMeshlets; // meshlet indices: lod0FirstMeshlet and lod1FirstMeshlet are places in it
 };
 
 struct MassiveCullPushConstants {
@@ -291,7 +290,7 @@ void csMassiveInstanceCull(uint3 tid : SV_DispatchThreadID) {
     bool backfaceTest = (pc.cullFlags & 2u) != 0u;
     uint keptCount = 0u;
     for (uint mi = 0u; mi < mCount; ++mi) {
-        cyprisme::gpu::GpuMeshlet m = mesh.meshlets[firstM + mi];
+        cyprisme::gpu::GpuMeshlet m = mesh.meshlets[b.lodMeshlets[firstM + mi]];
         if (backfaceTest && m.normalCone.w < 0.999 && cyprisme::gpu::isMeshletBackfaceCulled(m, camLocal)) {
             continue;
         }
@@ -303,7 +302,7 @@ void csMassiveInstanceCull(uint3 tid : SV_DispatchThreadID) {
 
     uint outIdx = outBase;
     for (uint mi = 0u; mi < mCount; ++mi) {
-        uint meshletIdx = firstM + mi;
+        uint meshletIdx = b.lodMeshlets[firstM + mi];
         cyprisme::gpu::GpuMeshlet m = mesh.meshlets[meshletIdx];
         if (backfaceTest && m.normalCone.w < 0.999 && cyprisme::gpu::isMeshletBackfaceCulled(m, camLocal)) {
             continue;
@@ -426,7 +425,7 @@ void csMassiveShadowCull(uint3 tid : SV_DispatchThreadID) {
         GpuClusterTask task;
         task.instanceIndex = slot;
         task.meshIndex = b.meshIndex;
-        task.meshletIndex = firstMeshlet + i;
+        task.meshletIndex = b.lodMeshlets[firstMeshlet + i];
         task.lodLevel = useLod1 ? 1u : 0u;
         casters.massiveTasks[firstTask + i] = task;
         listShadowCluster(

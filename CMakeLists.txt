@@ -1026,6 +1026,8 @@ if(CYVEYL_BUILD_TESTS)
     cyveyl_add_test(cyveyl_translucency_regression tests/TranslucencyRegression.cpp Cyprisme::Cook)
     # The planetary atmosphere from the ground
     cyveyl_add_test(cyveyl_atmosphere_regression tests/AtmosphereRegression.cpp Cyprisme::Cook)
+    # The massive batches against ordinary instances: levels of detail, two-pass culling
+    cyveyl_add_test(cyveyl_massive_batch_regression tests/MassiveBatchRegression.cpp Cyprisme::Cook)
     # Motion vectors, debug views, picks and captures
     cyveyl_add_test(cyveyl_frame_outputs_regression tests/FrameOutputsRegression.cpp Cyprisme::Cook)
     # Direct light of the reference path tracers against its analytic value, one bounce and more

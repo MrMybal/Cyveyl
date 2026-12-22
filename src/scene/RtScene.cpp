@@ -416,7 +416,7 @@ Status RtScene::buildBlasForMesh(const cyprisme::CyprismeAsset& asset, u32 meshI
         std::vector<u32> clasGlobalIdx32;
         std::vector<u32> clusterTriOffsets;
         std::vector<rhi::ClasClusterInput> clasInputs;
-        const auto lodLevels = detail::meshletLodLevels(asset);
+        const auto lodLevels = detail::residentLods(asset).levels;
 
         for (const auto& cd : clasDescs) {
             const auto* page = asset.findResidentPage(cd.pageIndex);

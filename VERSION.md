@@ -4,7 +4,7 @@
 
 ## Current distribution
 
-Version **2.7.0** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 59 automated CTest suites (61 with the frozen neural library). The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
+Version **2.7.0** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 60 automated CTest suites (62 with the frozen neural library). The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
 
 ### Current scope & notes
 
@@ -190,6 +190,11 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   camera, as `PathTraceOffline` and `RestirPt` do. They are in the emission given to the denoisers
   and to a `ReconstructionHook`: their outline stays sharp, with `RestirPt` as well. An image with an
   area light in view changes. *(known limit)*
+- **The levels of detail keep every part of the mesh**: a small separate part, which has no coarser
+  version, vanished from the massive batches beyond `lod1Distance` and from an instance with
+  `forcedLodLevel`; a streamed mesh without a cut could be reduced to that part alone.
+  `forcedLodLevel` beyond the last level now draws the coarsest surface instead of nothing. The
+  fields of `GpuMassiveBatchHeader` change (same size). *(known limit)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

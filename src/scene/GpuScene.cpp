@@ -49,6 +49,13 @@ cyskalyr::Mat4 invertRigidScaleMat4(const cyskalyr::Vec3& t, const cyskalyr::Qua
 struct FlattenedMesh {
     std::vector<cyprisme::gpu::GpuMeshlet> meshlets;
     std::vector<u32> meshletLodLevels;
+    std::vector<u8> meshletIsRoot;
+    // What the meshlet buffer holds: `meshlets`, then the indices of those of the finest whole
+    // level (lod0MeshletCount) and of the next one (lod1MeshletCount, 0: not resident or none).
+    std::vector<u8> meshletStream;
+    u32 finestLod = 0u;
+    u32 lod0MeshletCount = 0u;
+    u32 lod1MeshletCount = 0u;
     std::unordered_map<u32, std::pair<u32, u32>> pageMeshlets; // page -> (first, count)
     std::vector<u32> meshletVertices;
     std::vector<u8> meshletTriangles;
@@ -56,7 +63,6 @@ struct FlattenedMesh {
     std::vector<cyprisme::gpu::GpuPositionQuantized> posQ16;
     std::vector<cyprisme::gpu::GpuPositionQuantized21> posQ21;
     std::vector<cyprisme::gpu::GpuVertexAttribQuantized> attribs;
-    u32 minResidentLod = 0u;
 
     const void* posPtr = nullptr;
     u64 posBytes = 0ull;
@@ -78,8 +84,7 @@ Status flattenAsset(const cyprisme::CyprismeAsset& asset, FlattenedMesh& out) {
                              "CyprismeAsset has no resident meshlet pages");
     }
     const auto posMode = asset.quantization.positionMode;
-    u32 minResidentLod = 0xFFFFFFFFu;
-    const auto lodLevels = detail::meshletLodLevels(asset);
+    const auto lods = detail::residentLods(asset);
 
     for (usize pageSlot = 0u; pageSlot < asset.pages.size(); ++pageSlot) {
         const auto& page = asset.pages[pageSlot];
@@ -124,17 +129,33 @@ Status flattenAsset(const cyprisme::CyprismeAsset& asset, FlattenedMesh& out) {
             auto m = page.meshlets[mi];
             m.vertexOffset += baseMeshletVertex;
             m.triangleOffset += baseMeshletTriangle;
-            const u32 lod = lodLevels[pageSlot][mi];
-            minResidentLod = std::min(minResidentLod, lod);
             out.meshlets.push_back(m);
-            out.meshletLodLevels.push_back(lod);
+            out.meshletLodLevels.push_back(lods.levels[pageSlot][mi]);
+            out.meshletIsRoot.push_back(lods.isRoot[pageSlot][mi]);
         }
     }
 
     if (out.meshlets.empty()) {
         return Status::error(StatusCode::InvalidArgument, "CyprismeAsset contains zero meshlets");
     }
-    out.minResidentLod = (minResidentLod == 0xFFFFFFFFu) ? 0u : minResidentLod;
+    out.finestLod = lods.finest;
+    std::vector<u32> lodMeshlets;
+    const auto listLevel = [&](u32 lod) {
+        const usize first = lodMeshlets.size();
+        for (u32 mi = 0u; mi < static_cast<u32>(out.meshlets.size()); ++mi) {
+            if (detail::isMeshletAtLod(out.meshletLodLevels[mi], out.meshletIsRoot[mi] != 0u, lod)) {
+                lodMeshlets.push_back(mi);
+            }
+        }
+        return static_cast<u32>(lodMeshlets.size() - first);
+    };
+    out.lod0MeshletCount = listLevel(lods.finest);
+    out.lod1MeshletCount = lods.hasNext ? listLevel(lods.finest + 1u) : 0u;
+    const usize meshletBytes = out.meshlets.size() * sizeof(cyprisme::gpu::GpuMeshlet);
+    const usize listBytes = lodMeshlets.size() * sizeof(u32);
+    out.meshletStream.resize(meshletBytes + listBytes);
+    std::memcpy(out.meshletStream.data(), out.meshlets.data(), meshletBytes);
+    std::memcpy(out.meshletStream.data() + meshletBytes, lodMeshlets.data(), listBytes);
 
     while ((out.meshletTriangles.size() % 4u) != 0u) {
         out.meshletTriangles.push_back(0u);
@@ -284,10 +305,13 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMesh(const cyprisme::Cypri
     UploadedMesh um{};
     um.localSphere = asset.boundingSphere;
     um.meshletLodLevels = std::move(flat.meshletLodLevels);
+    um.meshletIsRoot = std::move(flat.meshletIsRoot);
     for (const auto& [pageIndex, range] : flat.pageMeshlets) {
         um.pageMeshlets[pageIndex] = PageMeshlets{range.first, range.second};
     }
-    um.minResidentLod = flat.minResidentLod;
+    um.finestLod = flat.finestLod;
+    um.lod0MeshletCount = flat.lod0MeshletCount;
+    um.lod1MeshletCount = flat.lod1MeshletCount;
     if (cpuData == MeshCpuData::Copy) {
         um.ownedAsset = std::make_unique<const cyprisme::CyprismeAsset>(asset);
     } else if (cpuData == MeshCpuData::HostKeeps) {
@@ -297,7 +321,7 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMesh(const cyprisme::Cypri
     auto cleanup = [&]() { destroyUploadedMesh(um); };
 
     auto bMeshlets = uploadGpuBuf(
-        flat.meshlets.data(), flat.meshlets.size() * sizeof(cyprisme::gpu::GpuMeshlet), "Meshlets");
+        flat.meshletStream.data(), flat.meshletStream.size(), "Meshlets");
     if (!bMeshlets) return bMeshlets.status();
     um.meshletsBuf = bMeshlets.value();
 
@@ -402,10 +426,13 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMeshAsync(
     UploadedMesh um{};
     um.localSphere = asset.boundingSphere;
     um.meshletLodLevels = std::move(flat.meshletLodLevels);
+    um.meshletIsRoot = std::move(flat.meshletIsRoot);
     for (const auto& [pageIndex, range] : flat.pageMeshlets) {
         um.pageMeshlets[pageIndex] = PageMeshlets{range.first, range.second};
     }
-    um.minResidentLod = flat.minResidentLod;
+    um.finestLod = flat.finestLod;
+    um.lod0MeshletCount = flat.lod0MeshletCount;
+    um.lod1MeshletCount = flat.lod1MeshletCount;
     if (cpuData == MeshCpuData::Copy) {
         um.ownedAsset = std::make_unique<const cyprisme::CyprismeAsset>(asset);
     } else if (cpuData == MeshCpuData::HostKeeps) {
@@ -415,7 +442,7 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMeshAsync(
     auto cleanup = [&]() { destroyUploadedMesh(um); };
 
     auto bMeshlets = allocGpuBuf(
-        flat.meshlets.data(), flat.meshlets.size() * sizeof(cyprisme::gpu::GpuMeshlet), "Meshlets");
+        flat.meshletStream.data(), flat.meshletStream.size(), "Meshlets");
     if (!bMeshlets) return bMeshlets.status();
     um.meshletsBuf = bMeshlets.value();
 
@@ -647,7 +674,7 @@ void GpuScene::reresolveCutAfterSwap(UploadedMesh& mesh) {
         return;
     }
     // Neither the requested nor the previous cut is fully resident in the new streams: fall back to
-    // the finest resident LOD (no holes) until the streaming manager selects a new cut.
+    // the finest whole resident LOD (no holes) until the streaming manager selects a new cut.
     mesh.activeCutMeshlets.clear();
     mesh.resolvedCutRefs.clear();
 }
@@ -661,12 +688,6 @@ void GpuScene::swapInMesh(u32 meshIndex, UploadedMesh&& newMesh) {
     retireUploadedMesh(old);
     old = std::move(newMesh);
     reresolveCutAfterSwap(old);
-    // The meshlet layout changed: the LOD ranges of the batches drawing this mesh index it.
-    for (auto& batch : massiveBatches_) {
-        if (batch.desc.mesh.index == meshIndex) {
-            updateMassiveBatchLodRanges(batch, old);
-        }
-    }
     ++meshesVersion_;
     clusterTasksDirty_ = true;
     ++contentVersion_;
@@ -908,44 +929,12 @@ Result<u32> GpuScene::addMassiveInstanceBatch(const MassiveInstanceBatchDesc& de
     batch.overrideMaterials.erase(
         std::unique(batch.overrideMaterials.begin(), batch.overrideMaterials.end()),
         batch.overrideMaterials.end());
-    updateMassiveBatchLodRanges(batch, meshes_[desc.mesh.index]);
 
     const u32 batchIdx = static_cast<u32>(massiveBatches_.size());
     massiveBatches_.push_back(std::move(batch));
     massiveTotalInstances_ += static_cast<u32>(instances.size());
     ++contentVersion_;
     return batchIdx;
-}
-
-void GpuScene::updateMassiveBatchLodRanges(MassiveBatch& batch, const UploadedMesh& mesh) {
-    // Identify contiguous LOD0 and LOD1 meshlet spans inside the uploaded Cyprisme mesh
-    u32 lod0First = 0u;
-    u32 lod0Count = 0u;
-    u32 lod1First = 0u;
-    u32 lod1Count = 0u;
-    const u32 minLod = mesh.minResidentLod;
-    for (u32 mi = 0u; mi < mesh.header.meshletCount; ++mi) {
-        const u32 lod = (mi < mesh.meshletLodLevels.size()) ? mesh.meshletLodLevels[mi] : minLod;
-        if (lod == minLod) {
-            if (lod0Count == 0u) {
-                lod0First = mi;
-            }
-            ++lod0Count;
-        } else if (lod == minLod + 1u) {
-            if (lod1Count == 0u) {
-                lod1First = mi;
-            }
-            ++lod1Count;
-        }
-    }
-    if (lod0Count == 0u) {
-        lod0First = 0u;
-        lod0Count = mesh.header.meshletCount;
-    }
-    batch.lod0FirstMeshlet = lod0First;
-    batch.lod0MeshletCount = lod0Count;
-    batch.lod1FirstMeshlet = lod1First;
-    batch.lod1MeshletCount = lod1Count;
 }
 
 void GpuScene::setMaxVisibleMassiveInstances(u32 count) {
@@ -1203,11 +1192,10 @@ void GpuScene::rebuildClusterTasks() {
         } else {
             const u32 targetLod = (inst.desc.forcedLodLevel != kInvalidIndex)
                                       ? inst.desc.forcedLodLevel
-                                      : mesh.minResidentLod;
+                                      : mesh.finestLod;
             for (u32 mi = 0u; mi < mesh.header.meshletCount; ++mi) {
-                const u32 lod =
-                    (mi < mesh.meshletLodLevels.size()) ? mesh.meshletLodLevels[mi] : 0u;
-                if (lod != targetLod) {
+                const u32 lod = mesh.meshletLodLevels[mi];
+                if (!detail::isMeshletAtLod(lod, mesh.meshletIsRoot[mi] != 0u, targetLod)) {
                     continue;
                 }
                 clusterTasksCpu_.push_back(GpuClusterTask{i, inst.desc.mesh.index, mi, lod});
@@ -1389,10 +1377,11 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
                                mb.desc.windFrequency, animationTimeSec_};
             hdr.prevTimeSec = prevAnimationTimeSec_.value_or(animationTimeSec_);
             hdr.defaultMaterialIndex = mb.desc.materialIndex;
-            hdr.lod0FirstMeshlet = mb.lod0FirstMeshlet;
-            hdr.lod0MeshletCount = mb.lod0MeshletCount;
-            hdr.lod1FirstMeshlet = mb.lod1FirstMeshlet;
-            hdr.lod1MeshletCount = mb.lod1MeshletCount;
+            hdr.lod0MeshletCount = mesh.lod0MeshletCount;
+            hdr.lod1FirstMeshlet = mesh.lod0MeshletCount;
+            hdr.lod1MeshletCount = mesh.lod1MeshletCount;
+            hdr.lodMeshletsAddr = device_.getBufferDeviceAddress(mesh.meshletsBuf) +
+                                  u64{mesh.header.meshletCount} * sizeof(cyprisme::gpu::GpuMeshlet);
             batchHeaders.push_back(hdr);
         }
         st = ensureDynamicBuffer(massiveBatchesBuffer_[slot],

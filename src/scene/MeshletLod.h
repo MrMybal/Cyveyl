@@ -11,29 +11,72 @@
 
 namespace cyveyl::scene::detail {
 
-// LOD level of every resident meshlet: levels[k][m] is the level of asset.pages[k].meshlets[m].
+// The levels of detail of the resident meshlets: [k][m] stands for asset.pages[k].meshlets[m].
+//
+// A level is a whole surface: the clusters made for it, and the root clusters of the finer levels,
+// which nothing coarser replaces (a small separate part of the mesh stays at level 0).
 //
 // A meshlet's level is the one of its DAG node (node.pageIndex, node.childOffset), as Cyprisme's
 // own geometry extraction reads it. The meshlet's groupIndex is NOT usable for this: a meshlet
 // created by simplifying LOD k clusters names a LOD k group, so reading the level there tags LOD 1
 // meshlets as LOD 0 and draws them over the LOD 0 surface. Assets without DAG nodes fall back to
 // the page's lodMin.
-inline std::vector<std::vector<u32>> meshletLodLevels(const cyprisme::CyprismeAsset& asset) {
-    std::vector<std::vector<u32>> levels(asset.pages.size());
+struct ResidentLods {
+    std::vector<std::vector<u32>> levels;
+    std::vector<std::vector<u8>> isRoot;
+    // The finest level with every cluster resident (none: the finest level with a resident one),
+    // and whether the next one is whole too. The root page alone often holds clusters of level 0,
+    // roots, without holding level 0.
+    u32 finest = 0u;
+    bool hasNext = false;
+};
+
+inline bool isMeshletAtLod(u32 level, bool isRoot, u32 lod) noexcept {
+    return level == lod || (isRoot && level < lod);
+}
+
+inline ResidentLods residentLods(const cyprisme::CyprismeAsset& asset) {
+    ResidentLods lods{};
+    lods.levels.resize(asset.pages.size());
+    lods.isRoot.resize(asset.pages.size());
     for (usize k = 0u; k < asset.pages.size(); ++k) {
-        levels[k].assign(asset.pages[k].meshlets.size(), asset.pages[k].lodMin);
+        lods.levels[k].assign(asset.pages[k].meshlets.size(), asset.pages[k].lodMin);
+        lods.isRoot[k].assign(asset.pages[k].meshlets.size(), asset.dagNodes.empty() ? 1u : 0u);
     }
+    u32 coarsest = 0u;
     for (const auto& node : asset.dagNodes) {
-        for (usize k = 0u; k < asset.pages.size(); ++k) {
-            if (asset.pages[k].pageIndex == node.pageIndex) {
-                if (node.childOffset < levels[k].size()) {
-                    levels[k][node.childOffset] = node.lodLevel;
-                }
-                break;
+        coarsest = std::max(coarsest, node.lodLevel);
+    }
+    std::vector<u8> whole(static_cast<usize>(coarsest) + 1u, asset.dagNodes.empty() ? 0u : 1u);
+    std::vector<const cyprisme::MeshletPageData*> pageLut;
+    cyprisme::buildResidentPageLookup(asset, pageLut);
+    for (const auto& node : asset.dagNodes) {
+        const bool isRoot = node.groupIndex == cyprisme::kInvalidId;
+        const auto* page = node.pageIndex < pageLut.size() ? pageLut[node.pageIndex]
+                                                           : asset.findResidentPage(node.pageIndex);
+        if (page != nullptr && node.childOffset < page->meshlets.size()) {
+            const usize k = static_cast<usize>(page - asset.pages.data());
+            lods.levels[k][node.childOffset] = node.lodLevel;
+            lods.isRoot[k][node.childOffset] = isRoot ? 1u : 0u;
+        } else {
+            for (u32 lod = node.lodLevel; lod <= (isRoot ? coarsest : node.lodLevel); ++lod) {
+                whole[lod] = 0u;
             }
         }
     }
-    return levels;
+    const auto finest = std::find(whole.begin(), whole.end(), u8{1u});
+    if (finest != whole.end()) {
+        lods.finest = static_cast<u32>(finest - whole.begin());
+        lods.hasNext = lods.finest < coarsest && whole[lods.finest + 1u] != 0u;
+        return lods;
+    }
+    lods.finest = std::numeric_limits<u32>::max();
+    for (const auto& page : lods.levels) {
+        for (const u32 level : page) {
+            lods.finest = std::min(lods.finest, level);
+        }
+    }
+    return lods;
 }
 
 // A resident meshlet of a ray-tracing cut: asset.pages[pageSlot].meshlets[localMeshletIndex].
