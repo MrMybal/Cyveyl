@@ -140,7 +140,9 @@ struct alignas(16) GpuSkyParams {
     u32 iblIrradianceSampledIndex = 0xFFFFFFFFu;
     u32 iblSpecularSampledIndex = 0xFFFFFFFFu;
     u32 iblSamplerIndex = 0xFFFFFFFFu;
-    cyskalyr::Vec4 iblParams{1.0f, 4.0f, 0.0f, 0.0f}; // x = intensity (unitless scale of the map's nits), y = maxMip, z = rotationRad
+    // x = intensity (unitless scale of the map's nits), y = maxMip, z = rotationRad, w = altitude of
+    // the camera (cm), written by GpuScene::syncToGpu()
+    cyskalyr::Vec4 iblParams{1.0f, 4.0f, 0.0f, 0.0f};
 };
 
 static_assert(sizeof(GpuSkyParams) == 112, "GpuSkyParams must be 112 bytes");

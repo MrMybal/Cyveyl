@@ -1012,9 +1012,9 @@ if(CYVEYL_BUILD_TESTS)
     # Ray-traced techniques: pipelines created on first use or by prepareTechniques(), not at init.
     cyveyl_add_test(cyveyl_renderer_techniques_regression tests/RendererTechniquesRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_texture_on_demand_regression tests/TextureOnDemandRegression.cpp Cyprisme::Cook)
-    # Files in folders with letters outside ASCII and outside the Windows code page
     # The options of DeviceDesc for the validation layer reach it (RHI A2)
     cyveyl_add_test(cyveyl_sync_validation_regression tests/SyncValidationRegression.cpp)
+    # Files in folders with letters outside ASCII and outside the Windows code page
     if(TARGET Cyveyl::Gltf)
         cyveyl_add_test(cyveyl_path_encoding_regression tests/PathEncodingRegression.cpp Cyprisme::Cook Cyveyl::Gltf)
         target_compile_definitions(cyveyl_path_encoding_regression PRIVATE CYVEYL_HAS_GLTF=1)
@@ -1024,6 +1024,8 @@ if(CYVEYL_BUILD_TESTS)
     endif()
     cyveyl_add_test(cyveyl_light_history_regression tests/LightHistoryRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_translucency_regression tests/TranslucencyRegression.cpp Cyprisme::Cook)
+    # The planetary atmosphere from the ground
+    cyveyl_add_test(cyveyl_atmosphere_regression tests/AtmosphereRegression.cpp Cyprisme::Cook)
     # Direct light of the reference path tracers against its analytic value, one bounce and more
     cyveyl_add_test(cyveyl_reference_path_tracer_regression tests/ReferencePathTracerRegression.cpp Cyprisme::Cook)
     # Emitters of 1000 nits and more in every mode, scenes in real lux, auto-exposure range

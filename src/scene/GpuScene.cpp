@@ -1509,11 +1509,16 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
     GpuSkyParams effectiveSky = skyParams_;
     effectiveSky.sunDirAndIntensity.w /= luminanceUnit_;
     effectiveSky.iblParams.x /= luminanceUnit_;
+    // Centre of the planet from the camera, in 64 bits
+    cyskalyr::DVec3 center{effectiveSky.planetCenterAndRadius.x,
+                           effectiveSky.planetCenterAndRadius.y,
+                           effectiveSky.planetCenterAndRadius.z};
+    f64 radius = effectiveSky.planetCenterAndRadius.w;
     if (planetaryBody_.enabled) {
-        const cyskalyr::Vec3 pRel =
-            cyskalyr::toCameraRelative(planetaryBody_.worldPos, camera.worldPosition());
-        effectiveSky.planetCenterAndRadius = {
-            pRel.x, pRel.y, pRel.z, static_cast<f32>(planetaryBody_.radius)};
+        const cyskalyr::DVec3& eye = camera.worldPosition();
+        center = {planetaryBody_.worldPos.x - eye.x, planetaryBody_.worldPos.y - eye.y,
+                  planetaryBody_.worldPos.z - eye.z};
+        radius = planetaryBody_.radius;
         effectiveSky.atmosphereParams = {
             planetaryBody_.atmosphereHeight,
             planetaryBody_.rayleighScaleHeight,
@@ -1521,6 +1526,17 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
             planetaryBody_.mieG,
         };
     }
+    // Under the surface, where a scene laid on a plane may go, the sky is that of one metre above.
+    // One kilometre: the smallest planet of the shader.
+    radius = std::max(radius, 100000.0);
+    const f64 distance = std::hypot(center.x, center.y, center.z);
+    const f64 altitude = std::max(distance - radius, 100.0);
+    const f64 scale = distance > 0.0 ? (radius + altitude) / distance : 0.0;
+    effectiveSky.planetCenterAndRadius = {
+        static_cast<f32>(center.x * scale), static_cast<f32>(center.y * scale),
+        static_cast<f32>(distance > 0.0 ? center.z * scale : -(radius + altitude)),
+        static_cast<f32>(radius)};
+    effectiveSky.iblParams.w = static_cast<f32>(altitude);
     st = ensureDynamicBuffer(skyBuffer_[slot], sizeof(GpuSkyParams), "Cyveyl.SkyParams");
     if (!st.isOk()) {
         return st;

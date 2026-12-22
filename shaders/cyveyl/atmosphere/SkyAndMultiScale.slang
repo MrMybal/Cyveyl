@@ -9,13 +9,15 @@ public struct GpuSkyParams {
     public float4 sunDirAndIntensity;    // xyz = normalized dir to sun, w = sun radiance
     public float4 zenithColorAndScale;   // rgb = zenith tint, w = sky intensity scale
     public float4 horizonColorAndGround; // rgb = horizon tint, w = ground albedo
-    public float4 planetCenterAndRadius; // xyz = cam-rel planet center (cm), w = planet radius (cm)
+    // xyz = cam-rel planet center (cm), w = planet radius (cm); the altitude of the camera is in
+    // iblParams.w, computed in 64 bits: 32 bits lose it in the size of a planet
+    public float4 planetCenterAndRadius;
     public float4 atmosphereParams;      // x = atm thickness, y = rayleighH, z = mieH (cm), w = mieG
     public uint iblEnvSampledIndex;      // equirectangular HDR environment (0xFFFFFFFF = procedural sky)
     public uint iblIrradianceSampledIndex;
     public uint iblSpecularSampledIndex;
     public uint iblSamplerIndex;
-    public float4 iblParams; // x = intensity, y = maxSpecularMip, z = rotationRad (about up), w = pad
+    public float4 iblParams; // x = intensity, y = maxSpecularMip, z = rotationRad (about up), w = altitude (cm)
 };
 
 // Lat-long environment images are authored Y-up: the Cyngine direction is converted to the
@@ -30,16 +32,18 @@ float2 skyDirToEquirectUv(float3 dir, float rotRad) {
     return float2(u, v);
 }
 
-float2 intersectSphere(float3 ro, float3 rd, float3 center, float radius) {
-    float3 oc = ro - center;
-    float b = dot(oc, rd);
-    float c = dot(oc, oc) - radius * radius;
+// Where a ray enters and leaves a sphere, (-1, -1) when it misses it. b = dot(origin - center,
+// direction); c = |origin - center|^2 - radius^2, which the caller gives: near the surface of a
+// planet the difference of the two squares is only rounding (4 km^2 for the Earth). Neither root is
+// a difference of two close numbers.
+float2 intersectSphere(float b, float c) {
     float h = b * b - c;
     if (h < 0.0) {
         return float2(-1.0, -1.0);
     }
-    h = sqrt(h);
-    return float2(-b - h, -b + h);
+    float far = (b > 0.0) ? -b - sqrt(h) : -b + sqrt(h);
+    float near = (far != 0.0) ? c / far : 0.0;
+    return float2(min(near, far), max(near, far));
 }
 
 public float rayleighPhase(float cosTheta) {
@@ -190,10 +194,15 @@ public float3 evaluatePhysicalSkyEx(float3 rayDir, GpuSkyParams sky, bool multiS
     float3 planetCenterKm = sky.planetCenterAndRadius.xyz * kKilometresPerUnit;
     float planetRKm = max(sky.planetCenterAndRadius.w * kKilometresPerUnit, 1.0);
     float atmHKm = max(sky.atmosphereParams.x * kKilometresPerUnit, 1.0);
-    float atmRKm = planetRKm + atmHKm;
+    float altitudeKm = sky.iblParams.w * kKilometresPerUnit;
 
-    float2 atmHitKm = intersectSphere(float3(0.0), dir, planetCenterKm, atmRKm);
-    float2 groundHitKm = intersectSphere(float3(0.0), dir, planetCenterKm, planetRKm);
+    // |p - center|^2 - radius^2 for the ground, at the camera; the top of the atmosphere is
+    // `atmC` below
+    float groundC = altitudeKm * (2.0 * planetRKm + altitudeKm);
+    float atmC = atmHKm * (2.0 * planetRKm + atmHKm);
+    float viewB = -dot(planetCenterKm, dir);
+    float2 atmHitKm = intersectSphere(viewB, groundC - atmC);
+    float2 groundHitKm = intersectSphere(viewB, groundC);
 
     // Deep space starfield + sun disk when looking into space
     // Hashed in the former axes: the same star field as before.
@@ -231,18 +240,19 @@ public float3 evaluatePhysicalSkyEx(float3 rayDir, GpuSkyParams sky, bool multiS
     for (int i = 0; i < kSteps; ++i) {
         float tKm = tStartKm + (float(i) + 0.5) * dtKm;
         float3 pKm = dir * tKm;
-        float hKm = max(0.0, length(pKm - planetCenterKm) - planetRKm);
+        float c = max(0.0, groundC + tKm * (2.0 * viewB + tKm));
+        float hKm = c / (planetRKm + sqrt(planetRKm * planetRKm + c)); // altitude of the point
         float dR = exp(-hKm / rayleighHKm) * dtMeters;
         float dM = exp(-hKm / mieHKm) * dtMeters;
         optDepthR += dR;
         optDepthM += dM;
 
         // Shadow check against planet body for sunlit atmosphere rim
-        float2 sunGround = intersectSphere(pKm, sunDir, planetCenterKm, planetRKm);
-        if (sunGround.x > 0.0) {
+        float sunB = dot(pKm - planetCenterKm, sunDir);
+        if (intersectSphere(sunB, c).y > 0.0) {
             continue;
         }
-        float2 sunAtm = intersectSphere(pKm, sunDir, planetCenterKm, atmRKm);
+        float2 sunAtm = intersectSphere(sunB, c - atmC);
         float sunDistMeters = max(0.0, sunAtm.y) * 1000.0;
         float sunOptR = exp(-hKm / rayleighHKm) * sunDistMeters * 0.35;
         float sunOptM = exp(-hKm / mieHKm) * sunDistMeters * 0.35;

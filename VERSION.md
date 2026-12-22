@@ -160,6 +160,9 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   `FlatBufferPasses`, `VisibilityBufferPipeline`, `StreamingManager`, `SkeletalRefitPipeline` and of
   the built-in upscaler and denoiser can be called while the GPU works, and none of them waits.
   *(RHI B11)*
+- The planetary atmosphere (`enableMultiScaleAtmosphere`) shows the ground from under 0.8 m of
+  altitude too, and from below the surface; it was black. `GpuSkyParams::iblParams.w` is now the
+  altitude of the camera, written by `GpuScene`. *(Rendu B9)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 
