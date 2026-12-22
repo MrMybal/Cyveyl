@@ -472,6 +472,7 @@ if(CYVEYL_HAS_SLANGC)
     set(_spv_dof_cs "${_cyveyl_shader_out_dir}/DepthOfField.cs.spv")
     set(_spv_massive_cull_cs "${_cyveyl_shader_out_dir}/MassiveInstanceCull.cs.spv")
     set(_spv_massive_shadow_cs "${_cyveyl_shader_out_dir}/MassiveShadowCull.cs.spv")
+    set(_spv_shadow_cull_cs "${_cyveyl_shader_out_dir}/ShadowCull.cs.spv")
     set(_spv_vsm_mark_cs "${_cyveyl_shader_out_dir}/VsmMarkPages.cs.spv")
     set(_spv_vsm_alloc_cs "${_cyveyl_shader_out_dir}/VsmAllocatePages.cs.spv")
     set(_spv_vsm_draws_cs "${_cyveyl_shader_out_dir}/VsmBuildDraws.cs.spv")
@@ -549,6 +550,7 @@ if(CYVEYL_HAS_SLANGC)
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/material/MaterialEval.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/OpaqueShading.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/ShadowCommon.slang"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/ShadowCasters.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/atmosphere/SkyAndMultiScale.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/lighting/LtcAreaLight.slang"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/lighting/DdgiCommon.slang"
@@ -612,6 +614,7 @@ if(CYVEYL_HAS_SLANGC)
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/postprocess/DepthOfField.slang" ENTRY csDepthOfField STAGE compute OUTPUT "${_spv_dof_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} ${_cyveyl_dof_include} DEPENDS ${_common_shader_deps} ${_cyveyl_dof_dep} ${_cyveyl_dof_opts})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/MassiveInstancing.slang" ENTRY csMassiveInstanceCull STAGE compute OUTPUT "${_spv_massive_cull_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/MassiveInstancing.slang" ENTRY csMassiveShadowCull STAGE compute OUTPUT "${_spv_massive_shadow_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/ShadowCull.slang" ENTRY csShadowCull STAGE compute OUTPUT "${_spv_shadow_cull_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VirtualShadowMap.slang" ENTRY csVsmMarkPages STAGE compute OUTPUT "${_spv_vsm_mark_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VirtualShadowMap.slang" ENTRY csVsmAllocatePages STAGE compute OUTPUT "${_spv_vsm_alloc_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VirtualShadowMap.slang" ENTRY csVsmBuildDraws STAGE compute OUTPUT "${_spv_vsm_draws_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
@@ -765,7 +768,7 @@ if(CYVEYL_HAS_SLANGC)
         "${_spv_ibl_irr_cs}" "${_spv_ibl_spec_cs}"
         "${_spv_cluster_lights_cs}" "${_spv_motion_blur_cs}" "${_spv_dof_cs}"
         "${_spv_flat_to_buffer_cs}" "${_spv_flat_to_texture_cs}"
-        "${_spv_massive_cull_cs}" "${_spv_massive_shadow_cs}"
+        "${_spv_massive_cull_cs}" "${_spv_massive_shadow_cs}" "${_spv_shadow_cull_cs}"
         "${_spv_vsm_mark_cs}" "${_spv_vsm_alloc_cs}" "${_spv_vsm_draws_cs}" "${_spv_vsm_vs}" "${_spv_vsm_fs}"
         "${_spv_ddgi_trace_cs}" "${_spv_ddgi_irr_cs}" "${_spv_ddgi_vis_cs}"
         "${_spv_hwrt_rgen}" "${_spv_hwrt_rgen_ser}" "${_spv_hwrt_rchit}" "${_spv_hwrt_rmiss}" "${_spv_hwrt_sh_rchit}" "${_spv_hwrt_sh_rmiss}"
@@ -928,12 +931,13 @@ if(CYVEYL_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include")
     # Tests that watch or replace Vulkan entry points through volk's function pointers: the
     # swapchain under driver failures, the synchronization of the skinning, the bindless slots
-    # rewritten under the GPU.
+    # rewritten under the GPU, the draws of the shadow maps.
     cyveyl_add_test(cyveyl_swapchain_regression tests/SwapchainRegression.cpp)
     cyveyl_add_test(cyveyl_skinning_regression tests/SkinningRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_bindless_slot_regression tests/BindlessSlotRegression.cpp Cyprisme::Cook)
+    cyveyl_add_test(cyveyl_shadow_regression tests/ShadowRegression.cpp Cyprisme::Cook)
     foreach(_t cyveyl_swapchain_regression cyveyl_skinning_regression
-               cyveyl_bindless_slot_regression)
+               cyveyl_bindless_slot_regression cyveyl_shadow_regression)
         target_include_directories(${_t} SYSTEM PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/volk"
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include")
@@ -996,10 +1000,9 @@ if(CYVEYL_BUILD_TESTS)
     cyveyl_add_test(cyveyl_texture_on_demand_regression tests/TextureOnDemandRegression.cpp Cyprisme::Cook)
     # Files in folders with letters outside ASCII and outside the Windows code page
     cyveyl_add_test(cyveyl_path_encoding_regression tests/PathEncodingRegression.cpp Cyprisme::Cook)
-    # Mip level of the material textures in every raster pass, generated mips
-    cyveyl_add_test(cyveyl_shadow_regression tests/ShadowRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_light_history_regression tests/LightHistoryRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_translucency_regression tests/TranslucencyRegression.cpp Cyprisme::Cook)
+    # Mip level of the material textures in every raster pass, generated mips
     cyveyl_add_test(cyveyl_texture_filtering_regression tests/TextureFilteringRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_virtual_texture_regression tests/VirtualTextureRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_forward_plus_regression tests/ForwardPlusRegression.cpp Cyprisme::Cook)

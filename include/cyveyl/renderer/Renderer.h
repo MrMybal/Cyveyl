@@ -463,7 +463,7 @@ private:
     void recordStereoForward(FrameContext& fc, Extent2D eyeExtent, bool foveated, u32 vrsWidth,
                              u32 vrsHeight, const cyskalyr::Vec3& rightShift,
                              graph::RgTextureHandle hdrArray, graph::RgTextureHandle depthArray);
-    void recordMassiveShadowCull(FrameContext& fc);
+    void recordShadowCasters(FrameContext& fc);
     void recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& outCsm,
                              graph::RgTextureHandle& outLocal);
     void recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle& outPool,
@@ -574,6 +574,7 @@ private:
 
     rhi::PipelineHandle shadowPipeline_{};
     rhi::PipelineHandle shadowTestedPipeline_{}; // optional: materials cut by their texture
+    rhi::PipelineHandle shadowCullPipeline_{};   // optional: lists of clusters per shadow map
     rhi::PipelineHandle massiveShadowPipeline_{}; // optional: shadows of the massive batches
     rhi::PipelineHandle gtaoPipeline_{};
     rhi::PipelineHandle resolvePipeline_{};
@@ -671,7 +672,7 @@ private:
     SlotBuffers restirGiParamsBuf_{};
     SlotBuffers restirPtParamsBuf_{};
     SlotBuffers vsmParamsBuf_{};
-    SlotBuffers massiveShadowParamsBuf_{};
+    SlotBuffers shadowParamsBuf_{};
     SlotBuffers ddgiParamsBuf_{};
     // Per-slot GPU buffers rewritten every frame (clustered light grid)
     SlotBuffers clusterLightGridBuf_{};

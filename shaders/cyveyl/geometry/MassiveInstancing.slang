@@ -1,11 +1,9 @@
 import cyveyl.common.Bindless;
 import cyveyl.common.Camera;
 import cyveyl.common.Units;
-import cyveyl.raster.ShadowCommon;
-import cyveyl.material.OpenPbrBsdf;
-import cyveyl.material.MaterialSampling;
 #include "cyveyl/common/SceneData.slang"
 #include "cyveyl/geometry/ClusterCullCommon.slang"
+#include "cyveyl/raster/ShadowCasters.slang"
 
 // 32-byte compact instance record (100,000 instances = 3.2 MB uploaded ONCE to GPU VRAM!)
 struct CompactInstanceData {
@@ -339,21 +337,15 @@ void csMassiveInstanceCull(uint3 tid : SV_DispatchThreadID) {
 
 // ---- Shadow maps -------------------------------------------------------------------------------
 // The instances of the batches that can shadow in the maps of the frame, whether the camera sees
-// them or not, and their clusters in the form of the ordinary cluster tasks: the shadow passes
-// draw them after those of the scene.
+// them or not, and their clusters in the form of the ordinary cluster tasks. The clusters are then
+// listed with those of the scene (ShadowCasters.slang); the virtual shadow map reads them itself.
 struct MassiveShadowParams {
-    Mat4Col views[8]; // cascades (or clipmaps of the virtual shadow map), then local lights
+    ShadowCasterParams* casters; // massiveInstances and massiveTasks are written here
     GpuMassiveBatchHeader* batches;
-    GpuMaterial* materials;
-    GpuShadowInstance* outInstances;
-    GpuClusterTask* outTasks;     // instanceIndex: position in outInstances
-    VkDrawIndirectCommandGpu* outDraw; // instanceCount = tasks written
-    uint* outInstanceCount;
-    uint* outStats; // kMassiveStat...
-    uint viewCount;
+    uint* outCounts; // [0] = instances, [1] = cluster tasks
+    uint* outStats;  // kMassiveStat...
     uint maxInstances;
     uint maxTasks;
-    uint pad0;
 };
 
 struct MassiveShadowPush {
@@ -369,6 +361,8 @@ ConstantBuffer<MassiveShadowPush> pcShadow;
 [numthreads(64, 1, 1)]
 void csMassiveShadowCull(uint3 tid : SV_DispatchThreadID) {
     MassiveShadowParams p = pcShadow.params[0];
+    // Not p.casters: a pointer taken from the copy crashes slangc 2026.23.1
+    ShadowCasterParams* casters = pcShadow.params.casters;
     GpuMassiveBatchHeader b = p.batches[pcShadow.batchIndex];
     uint index = pcShadow.firstInstance + tid.x;
     if (index >= b.instanceCount) {
@@ -382,23 +376,27 @@ void csMassiveShadowCull(uint3 tid : SV_DispatchThreadID) {
         return; // not drawn: no shadow
     }
     uint material = massiveMaterial(b, ci);
-    if (materialShadowCaster(p.materials + material) == kShadowCasterNone) {
+    uint caster = materialShadowCaster(casters.materials + material);
+    if (caster == kShadowCasterNone) {
         return;
     }
-    bool seen = false;
-    for (uint v = 0u; v < p.viewCount && !seen; ++v) {
-        seen = shadowViewTouchesSphere(p.views[v], posCamRel, radius);
+    uint seen = 0u; // bit per view
+    for (uint v = 0u; v < kMaxShadowViews; ++v) {
+        if ((casters.massiveViews & (1u << v)) != 0u &&
+            shadowViewTouchesSphere(casters.views[v], posCamRel, radius)) {
+            seen |= 1u << v;
+        }
     }
-    if (!seen) {
+    if (seen == 0u) {
         return;
     }
 
     // What does not fit is given back, and only that: the counters end at the capacity, and what
     // was reserved before them has no hole (see waveReserve).
     uint slot;
-    InterlockedAdd(p.outInstanceCount[0], 1u, slot);
+    InterlockedAdd(p.outCounts[0], 1u, slot);
     if (slot >= p.maxInstances) {
-        InterlockedAdd(p.outInstanceCount[0], 0xFFFFFFFFu);
+        InterlockedAdd(p.outCounts[0], 0xFFFFFFFFu);
         InterlockedAdd(p.outStats[kMassiveStatShadowDropped], 1u);
         return;
     }
@@ -413,13 +411,13 @@ void csMassiveShadowCull(uint3 tid : SV_DispatchThreadID) {
     inst.materialIndex = material;
     inst.pad0 = 0u;
     inst.pad1 = 0u;
-    p.outInstances[slot] = inst;
+    casters.massiveInstances[slot] = inst;
 
     uint firstTask;
-    InterlockedAdd(p.outDraw[0].instanceCount, meshletCount, firstTask);
+    InterlockedAdd(p.outCounts[1], meshletCount, firstTask);
     if (firstTask + meshletCount > p.maxTasks) {
         uint over = min(meshletCount, firstTask + meshletCount - p.maxTasks);
-        InterlockedAdd(p.outDraw[0].instanceCount, 0u - over);
+        InterlockedAdd(p.outCounts[1], 0u - over);
         InterlockedAdd(p.outStats[kMassiveStatShadowDropped], 1u);
         meshletCount -= over;
     } else {
@@ -431,6 +429,11 @@ void csMassiveShadowCull(uint3 tid : SV_DispatchThreadID) {
         task.meshIndex = b.meshIndex;
         task.meshletIndex = firstMeshlet + i;
         task.lodLevel = useLod1 ? 1u : 0u;
-        p.outTasks[firstTask + i] = task;
+        casters.massiveTasks[firstTask + i] = task;
+        listShadowCluster(
+            casters, seen & casters.drawnViews, (firstTask + i) | kCasterMassive,
+            shadowClusterSphere(inst.modelMatrix,
+                                casters.meshes[b.meshIndex].meshlets[task.meshletIndex]),
+            casters.testCutouts != 0u && caster == kShadowCasterTested);
     }
 }

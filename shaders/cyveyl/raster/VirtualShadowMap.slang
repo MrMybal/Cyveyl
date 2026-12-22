@@ -61,7 +61,7 @@ struct VsmParams {
     uint pad2;
     GpuShadowInstance* massiveInstances;
     GpuClusterTask* massiveTasks;
-    VkDrawIndirectCommandGpu* massiveDraw; // instanceCount = tasks
+    uint* massiveCounts; // [1] = tasks
     uint64_t padPtr;
 };
 
@@ -364,7 +364,7 @@ void csVsmBuildDraws(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID) {
     uint count = p.taskCount;
     if (massive) {
         count = (p.activePages[pageSlot].clipmapIdx < p.massiveClipmaps)
-                    ? p.massiveDraw[0].instanceCount
+                    ? p.massiveCounts[1]
                     : 0u;
     }
     uint stride = max(p.taskStride, 64u);

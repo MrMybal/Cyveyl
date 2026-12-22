@@ -7,6 +7,10 @@
 //    glass does not shadow, a panel nearly opaque does. Cascades, virtual shadow map, spot.
 //  * Rendu B7: a plate drawn by a massive batch shadows as an ordinary one, in the image or out of
 //    it, and not at all with massiveShadowCascades = 0.
+//  * Rendu O1: in a scene of thousands of clusters, no shadow map draws them all, and the shadows of
+//    each cascade are there, that of a caster far above the scene too.
+#include <volk.h>
+
 #include "RenderFixture.h"
 
 #include "cyveyl/scene/TextureManager.h"
@@ -322,6 +326,74 @@ void massiveBatch(test::RenderFixture& fx) {
     }
 }
 
+// Rendu O1
+struct DrawWatch {
+    PFN_vkCmdDraw draw = nullptr;
+    u32 largest = 0u; // instances of the largest direct draw
+} gDraws;
+VKAPI_ATTR void VKAPI_CALL watchDraw(VkCommandBuffer cmd, uint32_t vertices, uint32_t instances,
+                                     uint32_t firstVertex, uint32_t firstInstance) {
+    gDraws.largest = std::max(gDraws.largest, instances);
+    gDraws.draw(cmd, vertices, instances, firstVertex, firstInstance);
+}
+
+void largeScene(test::RenderFixture& fx) {
+    scene::GpuScene scene(fx.device());
+    const auto box = scene.uploadAsset(test::cookBox(50.0f, 50.0f, 5.0f), "Box");
+    const u32 grey = scene.addMaterial(
+        scene::MaterialBuilder{}.baseColor(0.6f, 0.6f, 0.6f).roughness(1.0f).build());
+    const auto add = [&](f64 x, f64 y, f64 z, cyskalyr::Vec3 scale) {
+        (void)scene.addInstance({box.value(), {x, y, z}, {}, scale, grey});
+    };
+    add(0.0, 0.0, -5.0, {800.0f, 800.0f, 1.0f}); // one cluster under every cascade
+    constexpr f64 kPlates[] = {600.0, 2000.0, 5000.0, 15000.0};
+    for (const f64 x : kPlates) {
+        // Low enough to hide no other from the camera. The third is 2 km up: in front of the near
+        // plane of its cascade.
+        const f32 size = static_cast<f32>(x) / 600.0f;
+        add(x, 0.0, x == 5000.0 ? 200000.0 : 100.0, {2.0f * size, size, 0.2f});
+    }
+    // Clusters that shadow nothing the camera sees
+    constexpr i32 kSide = 64;
+    for (i32 y = 0; y < kSide; ++y) {
+        for (i32 x = 0; x < kSide; ++x) {
+            add(-3000.0 - 400.0 * x, 400.0 * (y - kSide / 2), 5.0, {1.0f, 1.0f, 1.0f});
+        }
+    }
+    scene.addLight(sunAbove());
+    scene::Camera camera;
+    camera.setPerspective(1.0f, kW, kH, 10.0f);
+    camera.lookAt({0.0, 0.0, 350.0}, {2000.0, 0.0, 0.0});
+
+    for (const renderer::RenderMode mode : kRasterModes) {
+        for (const bool vsm : {false, true}) {
+            renderer::RenderSettings rs = test::plainSettings(mode);
+            rs.enableVirtualShadowMaps = vsm;
+            fx.renderer().resetTemporalHistory();
+            gDraws.largest = 0u;
+            const test::HdrImage img = fx.shoot(scene, camera, rs);
+            const std::string what =
+                std::string(test::modeName(mode)) + (vsm ? " virtual shadow map" : " cascades");
+            const auto at = [&](f64 x, f64 y) {
+                const auto px = test::pixelOf(camera, {x, y, 0.0}, kW, kH);
+                return luma(img.at(px[0], px[1]));
+            };
+            for (const f64 x : kPlates) {
+                const f32 under = at(x, 0.0);
+                const f32 open = at(x, 0.2 * x);
+                std::printf("[Shadow] large scene, %s, %.0f m: under the plate %.3f, beside %.3f\n",
+                            what.c_str(), x * 0.01, under, open);
+                fx.check(open > 1.0f && under < 0.2f * open,
+                         what + ": no shadow at " + std::to_string(static_cast<int>(x / 100.0)) +
+                             " m");
+            }
+            fx.check(gDraws.largest < static_cast<u32>(kSide * kSide),
+                     what + ": a draw goes through every cluster of the scene (" +
+                         std::to_string(gDraws.largest) + " instances)");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -337,5 +409,9 @@ int main() {
     }
     cutouts(fx);
     massiveBatch(fx);
+    gDraws.draw = vkCmdDraw;
+    vkCmdDraw = watchDraw;
+    largeScene(fx);
+    vkCmdDraw = gDraws.draw;
     return fx.finish();
 }

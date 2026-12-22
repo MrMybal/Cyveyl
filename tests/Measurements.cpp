@@ -2,9 +2,12 @@
 
 #include <cyprisme/cook/Cooker.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <map>
+#include <string>
 #include <vector>
 
 namespace {
@@ -169,6 +172,77 @@ int main() {
                   renderer::RenderMode::PathTraceRealtime);
         benchMode("Mode 4: PathTraceOffline (Ground Truth 1spp step)",
                   renderer::RenderMode::PathTraceOffline);
+    }
+
+    // Cost of the passes that walk every cluster, in scenes much larger than what a view shows.
+    // Low percentile of many frames: what the passes cost when nothing else uses the GPU.
+    auto benchPasses = [&](const char* label, scene::GpuScene& scene, scene::Camera& camera,
+                           renderer::RenderSettings s) {
+        constexpr int kFrames = 80;
+        std::map<std::string, std::vector<f64>> passes;
+        renderer.resetTemporalHistory();
+        for (int i = 0; i < kFrames; ++i) {
+            if (!renderer.renderFrame(scene, camera, rt, s, &profiler).isOk()) {
+                std::printf("  renderFrame failed\n");
+                return;
+            }
+            auto res = profiler.resolve();
+            if (!res || i < 5) {
+                continue;
+            }
+            f64 total = 0.0;
+            std::map<std::string, f64> frame;
+            for (const auto& t : res.value()) {
+                frame[t.name] += t.durationMs;
+                total += t.durationMs;
+            }
+            frame["TOTAL"] = total;
+            for (const auto& [name, ms] : frame) {
+                passes[name].push_back(ms);
+            }
+        }
+        std::printf("\n=== %s (%ux%u, %u cluster tasks) ===\n", label, kW, kH,
+                    scene.gpuBuffers().totalClusterTasks);
+        for (auto& [name, times] : passes) {
+            std::sort(times.begin(), times.end());
+            if (name == "TOTAL" || name.find("hadow") != std::string::npos ||
+                name.find("Visibility") != std::string::npos || name.find("Cull") != std::string::npos) {
+                std::printf("  %-36s : %7.4f ms\n", name.c_str(), times[times.size() / 5u]);
+            }
+        }
+    };
+    renderer::RenderSettings rasterCost{};
+    rasterCost.mode = renderer::RenderMode::RasterPure;
+    rasterCost.enableTaa = false;
+    rasterCost.enableBloom = false;
+    rasterCost.enableGtao = false;
+    {
+        // Spheres over 360 m x 360 m: each cascade and each spot sees a small part of them
+        scene::GpuScene field(*device);
+        const auto ball = field.uploadAsset(sphereAsset, "FieldSphere").takeValue();
+        const u32 grey = field.addMaterial(scene::MaterialBuilder{}.baseColor(0.6f, 0.6f, 0.6f).build());
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                (void)field.addInstance({ball, {(x - 31.5) * 560.0, (y - 31.5) * 560.0, 0.0}, {}, {1, 1, 1}, grey});
+            }
+        }
+        field.addLight(sun);
+        scene::Camera above;
+        above.setPerspective(1.04719755f, kW, kH, 10.0f);
+        above.lookAt({-900.0, 0.0, 450.0}, {900.0, 0.0, 0.0});
+        benchPasses("Shadows: field of spheres, sun", field, above, rasterCost);
+        for (int i = 0; i < 4; ++i) {
+            scene::LightDesc spot{};
+            spot.type = scene::LightType::Spot;
+            spot.worldPos = {i * 600.0, 0.0, 900.0};
+            spot.direction = {0.0f, 0.0f, -1.0f};
+            spot.intensity = 100.0f;
+            spot.range = 1500.0f;
+            spot.castShadows = true;
+            field.addLight(spot);
+        }
+        benchPasses("Shadows: field of spheres, sun and 4 spots", field, above, rasterCost);
+        field.clear();
     }
 
     profiler.shutdown();

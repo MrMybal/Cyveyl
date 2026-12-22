@@ -96,6 +96,11 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
 - **The sky and environment reflected by an opaque surface follow its specular weight**
   (`specularColorWeight.w`, `MaterialBuilder::specularTint`) in the raster modes, like everything
   else: a dielectric of weight 0 no longer reflects them. Nothing changes at the default weight, 1.
+- **Shadow maps of large scenes cost much less**: a compute pass (`ShadowCull.cs.spv`, new) lists the
+  clusters each cascade and local light can show, each map draws its list with an indirect draw.
+  Field of 196,608 clusters, RTX 3090: cascades 12.4 → 3.3 ms, four spots 15.3 → 0.27 ms. Same
+  shadows. Without that SPIR-V file the maps draw everything as before, and the massive batches cast
+  no shadow. *(Rendu O1)*
 
 ## 2.6.0 — Opaque Lighting by an Extension, ReSTIR GI on Smooth Surfaces
 

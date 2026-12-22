@@ -103,6 +103,11 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
 - **Le ciel et l'environnement reflétés par une surface opaque suivent son poids spéculaire**
   (`specularColorWeight.w`, `MaterialBuilder::specularTint`) dans les modes raster, comme tout le
   reste : un diélectrique de poids 0 ne les reflète plus. Rien ne change au poids par défaut, 1.
+- **Les cartes d'ombre des grandes scènes coûtent bien moins** : une passe de calcul
+  (`ShadowCull.cs.spv`, nouveau) liste les clusters que chaque cascade et chaque lumière locale peut
+  montrer, chaque carte dessine sa liste par un draw indirect. Champ de 196 608 clusters, RTX 3090 :
+  cascades 12,4 → 3,3 ms, quatre spots 15,3 → 0,27 ms. Mêmes ombres. Sans ce fichier SPIR-V les
+  cartes dessinent tout comme avant, et les lots massifs n'ont pas d'ombre. *(Rendu O1)*
 
 ## 2.6.0 — Éclairage opaque par une extension, ReSTIR GI sur les surfaces lisses
 
