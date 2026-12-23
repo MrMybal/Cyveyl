@@ -53,7 +53,7 @@ The raster baseline requires Vulkan 1.3 with descriptor indexing, buffer device 
 
 ## Source, build and required libraries
 
-Use **CMake 3.24+**, a **C++20 compiler** and **Python 3**. Windows presets select Visual Studio 2022 x64; portable presets use Ninja. Install **Cyprisme** for the same architecture/configuration first: `Cyprisme::Runtime` is required, and examples, sandbox and GPU tests also use `Cyprisme::Cook`. The optional loader needs `Cyprisme::Gltf`.
+Use **CMake 3.24+**, a **C++20 compiler** and **Python 3**. Windows presets select Visual Studio 2022 x64; portable presets use Ninja. Install **Cyprisme 0.9** for the same architecture/configuration first: `Cyprisme::Runtime` is required, and examples, sandbox and GPU tests also use `Cyprisme::Cook`. The optional loader needs `Cyprisme::Gltf`.
 
 Install **Slang** for rendering-shader compilation and **Khronos Vulkan validation layers** for validation-enabled runs. Set `SLANG_DIR` to the SDK root or put `slangc` on PATH. Vendored Vulkan headers, volk and VMA are included; CMake does not download dependencies. An offline build assumes external dependencies and tools are already installed.
 
@@ -102,7 +102,7 @@ Cyveyl uses the [MIT license](LICENSE). Copyright © 2026 MrMybal CyberAlien.
 
 | Library · source | License · terms | Use / scope |
 | --- | --- | --- |
-| [Cyprisme](https://github.com/MrMybal/Cyprism) | [MIT](https://github.com/MrMybal/Cyprism/blob/main/LICENSE), plus its package notices | External geometry runtime; Cook for examples/tools; optional glTF |
+| [Cyprisme 0.9](https://github.com/MrMybal/Cyprism) | [MIT](https://github.com/MrMybal/Cyprism/blob/main/LICENSE), plus its package notices | External geometry runtime; Cook for examples/tools; optional glTF |
 | [volk](https://github.com/zeux/volk) | [MIT](third_party/licenses/volk.LICENSE.md) | Vendored Vulkan dynamic loader |
 | [VulkanMemoryAllocator](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator) | [MIT](third_party/licenses/vma.LICENSE.txt) | Vendored GPU allocator |
 | [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) | [Apache-2.0 OR MIT](third_party/licenses/vulkan-headers.LICENSE.md) | Vendored API headers |

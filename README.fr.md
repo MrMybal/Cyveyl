@@ -53,7 +53,7 @@ Le rendu raster exige Vulkan 1.3 avec indexation des descripteurs, adresses de b
 
 ## Sources, compilation et bibliothèques nécessaires
 
-Utilisez **CMake 3.24+**, un **compilateur C++20** et **Python 3**. Les presets Windows sélectionnent Visual Studio 2022 x64 ; les presets portables utilisent Ninja. Installez d'abord **Cyprisme** pour la même architecture et configuration : `Cyprisme::Runtime` est requis, et les exemples, le sandbox et les tests GPU utilisent aussi `Cyprisme::Cook`. Le chargeur facultatif demande `Cyprisme::Gltf`.
+Utilisez **CMake 3.24+**, un **compilateur C++20** et **Python 3**. Les presets Windows sélectionnent Visual Studio 2022 x64 ; les presets portables utilisent Ninja. Installez d'abord **Cyprisme 0.9** pour la même architecture et configuration : `Cyprisme::Runtime` est requis, et les exemples, le sandbox et les tests GPU utilisent aussi `Cyprisme::Cook`. Le chargeur facultatif demande `Cyprisme::Gltf`.
 
 Installez **Slang** pour compiler les shaders de rendu et les **couches de validation Vulkan Khronos** pour les exécutions avec validation. Définissez `SLANG_DIR` vers la racine du SDK ou placez `slangc` dans PATH. Les en-têtes Vulkan, volk et VMA sont fournis ; CMake ne télécharge pas de dépendances. Une compilation hors ligne suppose que les dépendances et outils externes sont déjà installés.
 
@@ -102,7 +102,7 @@ Cyveyl utilise la [licence MIT](LICENSE). Copyright © 2026 MrMybal CyberAlien.
 
 | Bibliothèque · sources | Licence · texte | Utilisation / périmètre |
 | --- | --- | --- |
-| [Cyprisme](https://github.com/MrMybal/Cyprism) | [MIT](https://github.com/MrMybal/Cyprism/blob/main/LICENSE), et notices de son paquet | Runtime géométrique externe ; Cook pour les exemples/outils ; glTF facultatif |
+| [Cyprisme 0.9](https://github.com/MrMybal/Cyprism) | [MIT](https://github.com/MrMybal/Cyprism/blob/main/LICENSE), et notices de son paquet | Runtime géométrique externe ; Cook pour les exemples/outils ; glTF facultatif |
 | [volk](https://github.com/zeux/volk) | [MIT](third_party/licenses/volk.LICENSE.md) | Chargeur dynamique Vulkan fourni |
 | [VulkanMemoryAllocator](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator) | [MIT](third_party/licenses/vma.LICENSE.txt) | Allocateur GPU fourni |
 | [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) | [Apache-2.0 OR MIT](third_party/licenses/vulkan-headers.LICENSE.md) | En-têtes d'API fournis |
