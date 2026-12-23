@@ -151,7 +151,9 @@ private:
         std::unordered_map<u32, PageFailure> failedPages;
         // entry.asset changed and GpuScene has not taken it yet (upload to do or to retry)
         bool gpuUploadPending = false;
-        rhi::BufferHandle dagGroupsBuf{};
+        rhi::BufferHandle nodeCreatorsBuf{};   // per DAG node: the group that made it
+        rhi::BufferHandle openableGroupsBuf{}; // 1 bit per group, for the residency of the dispatch
+        std::vector<u32> openableGroupBits;
         rhi::BufferHandle residentMaskBuf{};
         rhi::BufferHandle outGroupsBuf{};
         rhi::BufferHandle outCountBuf{};
@@ -183,6 +185,8 @@ private:
     // Removes the pages of `pages` that failed and are not due for another attempt yet.
     static void dropPagesInBackoff(const StreamedEntry& entry, std::vector<u32>& pages,
                                    u64 frameIndex);
+    // Takes back the queued loads the view no longer needs: their place in the budget is free again.
+    static void cancelLoads(StreamedEntry& entry, const cyprisme::StreamPlan& plan);
     void refreshStats(const StreamedEntry& entry, const GpuScene& scene, u64 frameIndex) const;
     // Stops the decoding of `entry` and retires its GPU buffers.
     void releaseEntry(StreamedEntry& entry);

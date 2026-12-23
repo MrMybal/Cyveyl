@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <thread>
 #include <unordered_set>
@@ -21,17 +22,22 @@ namespace {
 
 struct DagCutParamsGpu {
     u64 dagNodesAddr = 0ull;
-    u64 dagGroupsAddr = 0ull;
+    u64 nodeCreatedByGroupAddr = 0ull;
+    u64 openableGroupBitsAddr = 0ull;
     u64 residentPageMaskAddr = 0ull;
     u64 outSelectedGroupIdsAddr = 0ull;
     u64 outSelectedCountAddr = 0ull;
     u64 outRequestedPageFlagsAddr = 0ull;
+    u32 dagGroupCount = 0u;
+    u32 reserved = 0u;
     cyskalyr::Vec4 cameraLocalAndScale{};
     f32 maxErrorPixels = 1.5f;
     f32 nearDistance = 5.0f; // cm
     u32 dagNodeCount = 0u;
     u32 pageCount = 0u;
 };
+static_assert(offsetof(DagCutParamsGpu, cameraLocalAndScale) == 64u && sizeof(DagCutParamsGpu) == 96u,
+              "DagCutGpu.slang: DagCutParams");
 
 struct DagCutPushGpu {
     u64 paramsAddr = 0ull;
@@ -200,8 +206,9 @@ void StreamingManager::shutdown() {
 void StreamingManager::releaseEntry(StreamedEntry& entry) {
     entry.asyncLoader.stopWorker();
     // GPU-safe: a DagCutGpu dispatch may still be in flight.
-    for (rhi::BufferHandle* h : {&entry.dagGroupsBuf, &entry.residentMaskBuf, &entry.outGroupsBuf,
-                                 &entry.outCountBuf, &entry.outReqFlagsBuf, &entry.paramsBuf}) {
+    for (rhi::BufferHandle* h : {&entry.nodeCreatorsBuf, &entry.openableGroupsBuf, &entry.residentMaskBuf,
+                                 &entry.outGroupsBuf, &entry.outCountBuf, &entry.outReqFlagsBuf,
+                                 &entry.paramsBuf}) {
         if (h->valid()) {
             device_->retireBuffer(*h);
         }
@@ -254,6 +261,15 @@ void StreamingManager::dropPagesInBackoff(const StreamedEntry& entry, std::vecto
     });
 }
 
+void StreamingManager::cancelLoads(StreamedEntry& entry, const cyprisme::StreamPlan& plan) {
+    for (const u32 pageIndex : plan.pagesToCancel) {
+        if (entry.asyncLoader.cancelPending(pageIndex)) { // false: being decoded, it will complete
+            entry.pagesInFlight.erase(pageIndex);
+            entry.streamer.markPageLoadCancelled(pageIndex);
+        }
+    }
+}
+
 u32 StreamingManager::installCompletions(StreamedEntry& entry, u64 frameIndex,
                                          std::unordered_set<u32>* outstanding,
                                          std::string* firstError) {
@@ -266,6 +282,7 @@ u32 StreamingManager::installCompletions(StreamedEntry& entry, u64 frameIndex,
             outstanding->erase(comp.pageIndex);
         }
         if (!comp.status.isOk()) {
+            entry.streamer.markPageFailed(comp.pageIndex, comp.status, frameIndex);
             notePageFailure(entry, comp.pageIndex, comp.status.message, frameIndex);
             if (firstError != nullptr && firstError->empty()) {
                 *firstError =
@@ -460,15 +477,18 @@ Status StreamingManager::finishRegisterEntry(GpuScene& scene, std::unique_ptr<St
         return why;
     };
 
-    Status st = makeBuf(groupCount * sizeof(cyprisme::gpu::GpuClusterGroup),
-                        rhi::MemoryUsage::GpuOnly, "Cyveyl.DagGroups", entry->dagGroupsBuf);
+    const std::vector<u32>& creators = entry->asset.dagTraversal.nodeCreatedByGroup;
+    Status st = makeBuf(std::max<u64>(1ull, creators.size()) * sizeof(u32), rhi::MemoryUsage::GpuOnly,
+                        "Cyveyl.DagNodeCreators", entry->nodeCreatorsBuf);
     if (!st.isOk()) return fail(st);
-    if (!entry->asset.dagGroups.empty()) {
-        st = device_->uploadBuffer(entry->dagGroupsBuf, entry->asset.dagGroups.data(),
-                                   entry->asset.dagGroups.size() *
-                                       sizeof(cyprisme::gpu::GpuClusterGroup));
+    if (!creators.empty()) {
+        st = device_->uploadBuffer(entry->nodeCreatorsBuf, creators.data(),
+                                   creators.size() * sizeof(u32));
         if (!st.isOk()) return fail(st);
     }
+    st = makeBuf((groupCount + 31ull) / 32ull * sizeof(u32), rhi::MemoryUsage::CpuToGpu,
+                 "Cyveyl.DagOpenableGroups", entry->openableGroupsBuf);
+    if (!st.isOk()) return fail(st);
 
     st = makeBuf(pageCount * sizeof(u32), rhi::MemoryUsage::CpuToGpu, "Cyveyl.ResidentPageMask",
                  entry->residentMaskBuf);
@@ -581,7 +601,9 @@ Status StreamingManager::updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
     pollGpuDagCut(*entry);
     const u32 pageCount = static_cast<u32>(std::max<usize>(1u, entry->asset.pageTable.size()));
     const auto dagBuf = scene.dagNodesBuffer(mesh);
+    // A file without its DagTraversal section has no group per node: the CPU cut alone selects.
     if (dagCutPipeline_.valid() && dagBuf.valid() && !entry->asset.dagNodes.empty() &&
+        entry->asset.dagTraversal.nodeCreatedByGroup.size() == entry->asset.dagNodes.size() &&
         entry->dagCutPendingTimeline == 0ull) {
         std::vector<u32> maskU32(pageCount, 0u);
         const auto& maskU8 = entry->streamer.residencyMask();
@@ -591,10 +613,17 @@ Status StreamingManager::updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
         Status upSt = device_->uploadBuffer(entry->residentMaskBuf, maskU32.data(),
                                             maskU32.size() * sizeof(u32));
         if (!upSt.isOk()) return upSt;
+        cyprisme::computeOpenableGroups(entry->asset, maskU8, entry->openableGroupBits);
+        if (!entry->openableGroupBits.empty()) {
+            upSt = device_->uploadBuffer(entry->openableGroupsBuf, entry->openableGroupBits.data(),
+                                         entry->openableGroupBits.size() * sizeof(u32));
+            if (!upSt.isOk()) return upSt;
+        }
 
         DagCutParamsGpu dp{};
         dp.dagNodesAddr = device_->getBufferDeviceAddress(dagBuf);
-        dp.dagGroupsAddr = device_->getBufferDeviceAddress(entry->dagGroupsBuf);
+        dp.nodeCreatedByGroupAddr = device_->getBufferDeviceAddress(entry->nodeCreatorsBuf);
+        dp.openableGroupBitsAddr = device_->getBufferDeviceAddress(entry->openableGroupsBuf);
         dp.residentPageMaskAddr = device_->getBufferDeviceAddress(entry->residentMaskBuf);
         dp.outSelectedGroupIdsAddr = device_->getBufferDeviceAddress(entry->outGroupsBuf);
         dp.outSelectedCountAddr = device_->getBufferDeviceAddress(entry->outCountBuf);
@@ -604,6 +633,7 @@ Status StreamingManager::updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
         dp.nearDistance = localView.nearDistance;
         dp.dagNodeCount = static_cast<u32>(entry->asset.dagNodes.size());
         dp.pageCount = pageCount;
+        dp.dagGroupCount = static_cast<u32>(entry->asset.dagGroups.size());
         upSt = device_->uploadBuffer(entry->paramsBuf, &dp, sizeof(dp));
         if (!upSt.isOk()) return upSt;
 
@@ -689,21 +719,17 @@ Status StreamingManager::updateMeshStreaming(GpuScene& scene, MeshHandle mesh,
     entry->scratch.clear();
     cyprisme::selectDagCut(entry->asset, view, entry->scratch);
 
-    // Collect pages needed by current cut + requested non-resident pages
+    // The missing pages of the view. Those in memory that it uses go to planFrame() as usedPages.
     std::vector<u32> requestedPages = entry->scratch.requestedPages;
-    for (const auto& c : entry->scratch.selectedClusters) {
-        if (std::find(requestedPages.begin(), requestedPages.end(), c.pageIndex) ==
-            requestedPages.end()) {
-            requestedPages.push_back(c.pageIndex);
-        }
-    }
 
     dropPagesInBackoff(*entry, requestedPages, frameIndex);
 
     const cyprisme::StreamPlan plan =
-        entry->streamer.planFrame(entry->asset, requestedPages, frameIndex);
+        entry->streamer.planFrame(entry->asset, requestedPages, entry->scratch.usedPages, frameIndex,
+                                  entry->scratch.pagePriorities);
 
     Status applySt = Status::ok();
+    cancelLoads(*entry, plan);
     if (!plan.pagesToEvict.empty() || !plan.pagesToLoad.empty()) {
         // File-registered meshes have no serialized bytes: go through the mapped file / backend.
         u32 loaded = 0u;
@@ -791,19 +817,15 @@ Status StreamingManager::updateMeshStreamingAsync(GpuScene& scene, MeshHandle me
     cyprisme::selectDagCut(entry->asset, view, entry->scratch);
 
     std::vector<u32> requestedPages = entry->scratch.requestedPages;
-    for (const auto& c : entry->scratch.selectedClusters) {
-        if (std::find(requestedPages.begin(), requestedPages.end(), c.pageIndex) ==
-            requestedPages.end()) {
-            requestedPages.push_back(c.pageIndex);
-        }
-    }
 
     dropPagesInBackoff(*entry, requestedPages, frameIndex);
 
     // 4. Plan LRU evictions & background page loads strictly within VRAM byte budget
     const cyprisme::StreamPlan plan =
-        entry->streamer.planFrame(entry->asset, requestedPages, frameIndex);
+        entry->streamer.planFrame(entry->asset, requestedPages, entry->scratch.usedPages, frameIndex,
+                                  entry->scratch.pagePriorities);
 
+    cancelLoads(*entry, plan);
     bool residencyChanged = (newlyInstalled > 0u);
     if (!plan.pagesToEvict.empty()) {
         for (const u32 evictIdx : plan.pagesToEvict) {
@@ -824,11 +846,11 @@ Status StreamingManager::updateMeshStreamingAsync(GpuScene& scene, MeshHandle me
     }
 
     // Enqueue requested pages onto background worker (non-blocking, deduplicated)
-    u32 priority = static_cast<u32>(plan.pagesToLoad.size());
-    for (const u32 loadIdx : plan.pagesToLoad) {
+    for (usize i = 0; i < plan.pagesToLoad.size(); ++i) {
+        const u32 loadIdx = plan.pagesToLoad[i];
         cyprisme::PageLoadRequest req{};
         req.pageIndex = loadIdx;
-        req.priority = priority > 0u ? priority-- : 0u;
+        req.priority = plan.loadPriorities[i];
         req.skipShadingAttributes = false;
         if (entry->asyncLoader.enqueue(req)) {
             entry->pagesInFlight.insert(loadIdx);

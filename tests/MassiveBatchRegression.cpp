@@ -60,6 +60,25 @@ constexpr f64 kKnobY = 150.0;
     return n;
 }
 
+// The same, on the side of the sphere and on the side of the box
+struct OutlineDifference {
+    usize sphere = 0u;
+    usize box = 0u;
+};
+[[nodiscard]] OutlineDifference outlineDifference(const test::HdrImage& a, const test::HdrImage& b,
+                                                  const scene::Camera& camera) {
+    const f64 middle = (kSphereY + 100.0 + kKnobY - 40.0) * 0.5; // between the two parts
+    const u32 split = test::pixelOf(camera, {0.0, middle, 0.0}, kW, kH)[0];
+    const bool boxIsRight = test::pixelOf(camera, {0.0, kKnobY, 0.0}, kW, kH)[0] > split;
+    OutlineDifference n{};
+    for (usize i = 0u; i < a.pixels.size(); ++i) {
+        if ((a.pixels[i].surface > 0.5f) != (b.pixels[i].surface > 0.5f)) {
+            ++((static_cast<u32>(i % kW) > split) == boxIsRight ? n.box : n.sphere);
+        }
+    }
+    return n;
+}
+
 void levelsOfDetail(test::RenderFixture& fx) {
     cyprisme::CookSettings cfg{};
     cfg.buildClusterDag = true;
@@ -134,18 +153,23 @@ void levelsOfDetail(test::RenderFixture& fx) {
                 return img;
             };
             const test::HdrImage reference = ordinary(whole, kInvalidIndex);
+            const f64 radius =
+                std::abs(static_cast<f64>(test::pixelOf(camera, {0.0, kSphereY + 100.0, 0.0}, kW, kH)[0]) -
+                         static_cast<f64>(test::pixelOf(camera, {0.0, kSphereY, 0.0}, kW, kH)[0]));
+            const usize sphereDisk = static_cast<usize>(3.14159265 * radius * radius);
             const auto compare = [&](const std::string& what, const test::HdrImage& img,
                                      usize tolerance) {
                 const auto shade = [&](const test::HdrImage& of, f64 y) {
                     const auto px = test::pixelOf(camera, {0.0, y, -200.0}, kW, kH);
                     return of.mean(px[0], px[1], 1u).g;
                 };
-                const usize wrong = coverageDifference(reference, img);
-                std::printf("[MassiveBatch] %s, %s: %zu pixels of the outline differ; shadow of the "
+                const OutlineDifference wrong = outlineDifference(reference, img, camera);
+                std::printf("[MassiveBatch] %s, %s: %zu + %zu pixels of the outline differ; shadow of the "
                             "sphere %.3f (%.3f), of the box %.3f (%.3f)\n",
-                            how.c_str(), what.c_str(), wrong, shade(img, kSphereY),
+                            how.c_str(), what.c_str(), wrong.sphere, wrong.box, shade(img, kSphereY),
                             shade(reference, kSphereY), shade(img, kKnobY), shade(reference, kKnobY));
-                fx.check(wrong <= tolerance, how + ", " + what + ": a part is missing");
+                fx.check(wrong.sphere <= tolerance && wrong.box <= std::min<usize>(tolerance, 2u),
+                         how + ", " + what + ": a part is missing");
                 for (const f64 y : {kSphereY, kKnobY}) {
                     fx.check(std::abs(shade(img, y) - shade(reference, y)) < 0.05f,
                              how + ", " + what + ": a shadow is missing");
@@ -154,8 +178,10 @@ void levelsOfDetail(test::RenderFixture& fx) {
             compare("massive, level 0", massive(whole, 1e9f), 0u);
             compare("massive, level 1", massive(whole, 1.0f), 10u);
             for (u32 lod = 0u; lod <= maxLod + 1u; ++lod) {
+                // The two coarsest levels cut corners off the sphere, as many as the simplification
+                // of Cyprisme takes: up to a quarter of its disk. The box never changes.
                 compare("forced level " + std::to_string(lod), ordinary(whole, lod),
-                        lod == 0u ? 0u : (lod < maxLod ? 40u : 120u));
+                        lod == 0u ? 0u : (lod + 1u < maxLod ? 40u : sphereDisk / 4u));
             }
             compare("coarse pages", ordinary(part, kInvalidIndex), 10u);
             compare("massive, coarse pages", massive(part, 1e9f), 10u);

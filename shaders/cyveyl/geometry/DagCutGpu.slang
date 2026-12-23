@@ -4,11 +4,14 @@ import cyveyl.common.Camera;
 
 struct DagCutParams {
     cyprisme::gpu::GpuDagNode* dagNodes;
-    cyprisme::gpu::GpuClusterGroup* dagGroups;
+    uint* nodeCreatedByGroup;     // per node: the group that made it from finer clusters
+    uint* openableGroupBits;      // 1 bit per group: cyprisme::computeOpenableGroups
     uint* residentPageMask;       // 1 = resident, 0 = not resident
     uint* outSelectedGroupIds;    // output: DAG node (= cluster) indices of the cut
     uint* outSelectedCount;       // atomic counter of selected clusters
     uint* outRequestedPageFlags;  // per-page atomic flag requesting non-resident pages
+    uint dagGroupCount;
+    uint reserved;
     float4 cameraLocalAndScale;   // xyz = camera position in mesh-local space, w = projectionScale
     float maxErrorPixels;
     float nearDistance;
@@ -39,9 +42,13 @@ float computeNodeProjectedError(float4 sphere, float error, float3 camLocal, flo
 
 // GPU Virtualized Cluster DAG Cut Selection (crack-free LOD cut + streaming page feedback).
 // A Cyprisme DAG node IS a cluster (childOffset = its meshlet in its page, childCount = 1): there
-// are no child nodes to walk. The hierarchy only lives in the node's two error bounds, and the
-// cut is the flat predicate of cyprisme::gpu::isDagNodeInCut / visitDagNode, evaluated on every
-// node exactly like the CPU selectDagCut: own error acceptable AND parent error too high.
+// are no child nodes to walk. The cut is the flat predicate of cyprisme::gpu::isDagNodeInResidentCut,
+// evaluated on every node, the same clusters as the CPU selectDagCut: a group is opened when it is too
+// coarse AND every page it takes is in memory; otherwise its coarse clusters stay (no hole).
+bool isGroupOpenable(DagCutParams p, uint group) {
+    return (p.openableGroupBits[group >> 5u] & (1u << (group & 31u))) != 0u;
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void csDagCutSelect(uint3 tid : SV_DispatchThreadID) {
@@ -55,26 +62,31 @@ void csDagCutSelect(uint3 tid : SV_DispatchThreadID) {
     float3 camLocal = p.cameraLocalAndScale.xyz;
     float projScale = p.cameraLocalAndScale.w;
 
-    float nodeErrPx = computeNodeProjectedError(node.boundingSphere, node.error, camLocal,
-                                                projScale, p.nearDistance);
-    if (!(nodeErrPx <= p.maxErrorPixels)) {
-        return; // too coarse: its finer clusters carry the cut
-    }
     float parentErrPx = computeNodeProjectedError(node.parentBoundingSphere, node.parentError,
                                                   camLocal, projScale, p.nearDistance);
     if (!(parentErrPx > p.maxErrorPixels)) {
         return; // a coarser cluster is already fine enough
     }
 
-    // In the cut: emit it when its page is resident, request the page otherwise (as on the CPU,
-    // no coarser cluster is emitted in its place).
+    // The view needs this cluster, or the finer ones it leads to: its page is requested if it is missing.
     if (node.pageIndex >= p.pageCount) {
         return; // outside the residency mask: not resident, nothing to request
     }
-    if (p.residentPageMask[node.pageIndex] == 0u) {
+    bool resident = p.residentPageMask[node.pageIndex] != 0u;
+    if (!resident) {
         uint prev = 0u;
         InterlockedMax(p.outRequestedPageFlags[node.pageIndex], 1u, prev);
-        return;
+    }
+
+    bool aboveOpenable = node.groupIndex >= p.dagGroupCount || isGroupOpenable(p, node.groupIndex);
+    if (!aboveOpenable || !resident) {
+        return; // a coarser cluster stands for it
+    }
+    uint below = p.nodeCreatedByGroup[nodeIdx];
+    float nodeErrPx = computeNodeProjectedError(node.boundingSphere, node.error, camLocal,
+                                                projScale, p.nearDistance);
+    if (!(nodeErrPx <= p.maxErrorPixels) && below < p.dagGroupCount && isGroupOpenable(p, below)) {
+        return; // too coarse: its finer clusters carry the cut
     }
 
     uint outIdx = 0u;
