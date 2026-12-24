@@ -34,6 +34,9 @@ Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
   draw the meshlets of one slot, or of that slot and of all those from another one on. One instance per
   slot gives each its material. By default an instance draws every slot, as before.
 - New suite `cyveyl_cluster_lod_regression`; vertices of 8 bones in `cyveyl_skinning_regression`.
+- **The validation messenger is always freed**: it stayed alive when another library of the process had
+  loaded an instance without `VK_EXT_debug_utils` after the device. New case in
+  `cyveyl_sync_validation_regression`.
 
 ## 2.7.0 — Library Audit of 2026-12-22
 

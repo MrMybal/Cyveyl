@@ -37,6 +37,9 @@ Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pou
   ceux à partir d'un autre. Une instance par emplacement donne à chacun son matériau. Par défaut, une
   instance dessine tous les emplacements, comme avant.
 - Nouvelle suite `cyveyl_cluster_lod_regression` ; sommets de 8 os dans `cyveyl_skinning_regression`.
+- **L’objet des messages de validation est toujours libéré** : il restait vivant quand une autre
+  bibliothèque du processus avait chargé, après l’appareil, une instance sans `VK_EXT_debug_utils`.
+  Nouveau cas dans `cyveyl_sync_validation_regression`.
 
 ## 2.7.0 — Audit des librairies du 22/12/2026
 

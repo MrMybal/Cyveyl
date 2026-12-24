@@ -1497,8 +1497,14 @@ void VulkanDevice::shutdown() {
         device_ = VK_NULL_HANDLE;
     }
     enabledFeatures_.reset();
-    if (debugMessenger_ != VK_NULL_HANDLE && vkDestroyDebugUtilsMessengerEXT != nullptr) {
-        vkDestroyDebugUtilsMessengerEXT(instance_, debugMessenger_, allocationCallbacks());
+    if (debugMessenger_ != VK_NULL_HANDLE) {
+        // From the instance itself. volk's global pointer is null once another instance was loaded
+        // without VK_EXT_debug_utils, and the messenger was left alive.
+        const auto destroyMessenger = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+            vkGetInstanceProcAddr(instance_, "vkDestroyDebugUtilsMessengerEXT"));
+        if (destroyMessenger != nullptr) {
+            destroyMessenger(instance_, debugMessenger_, allocationCallbacks());
+        }
         debugMessenger_ = VK_NULL_HANDLE;
     }
     if (instance_ != VK_NULL_HANDLE) {

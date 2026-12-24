@@ -4,6 +4,8 @@
 #include "cyveyl/Cyveyl.h"
 #include "TestSupport.h"
 
+#include <volk.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <memory>
@@ -101,6 +103,34 @@ void fillInTwoSubmissions(rhi::Device& device) {
     device.destroyBuffer(buffer);
 }
 
+// Another Vulkan instance, without VK_EXT_debug_utils, opened while the device lives (another library
+// of the process): the functions volk holds are then its own. The device must still free its messenger.
+void anotherInstanceLeavesNoMessenger() {
+    Messages messages;
+    std::unique_ptr<rhi::Device> device;
+    if (makeDevice(false, false, messages, device) != 0) {
+        check(false, "a device with validation");
+        return;
+    }
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    info.pApplicationInfo = &app;
+    VkInstance other = VK_NULL_HANDLE;
+    check(vkCreateInstance(&info, nullptr, &other) == VK_SUCCESS, "another instance");
+    if (other == VK_NULL_HANDLE) {
+        return;
+    }
+    volkLoadInstance(other);
+    messages = {};
+    device.reset();
+    std::printf("[INFO] %u messages when the device closes\n", messages.others);
+    check(messages.others == 0u, "an object left alive when the device closes");
+    vkDestroyInstance(other, nullptr);
+}
+
 } // namespace
 
 int main() {
@@ -132,6 +162,7 @@ int main() {
         std::printf("[INFO] GPU-assisted validation: %u messages at creation\n", messages.others);
         check(messages.gpuAssisted, "GPU-assisted validation did not start");
     }
+    anotherInstanceLeavesNoMessenger();
     std::printf("SyncValidationRegression %s\n", gFailures == 0 ? "PASSED" : "FAILED");
     return gFailures == 0 ? 0 : 1;
 }

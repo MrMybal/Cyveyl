@@ -1020,6 +1020,9 @@ if(CYVEYL_BUILD_TESTS)
     cyveyl_add_test(cyveyl_texture_on_demand_regression tests/TextureOnDemandRegression.cpp Cyprisme::Cook)
     # The options of DeviceDesc for the validation layer reach it (RHI A2)
     cyveyl_add_test(cyveyl_sync_validation_regression tests/SyncValidationRegression.cpp)
+    target_include_directories(cyveyl_sync_validation_regression SYSTEM PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/volk"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include")
     # Files in folders with letters outside ASCII and outside the Windows code page
     if(TARGET Cyveyl::Gltf)
         cyveyl_add_test(cyveyl_path_encoding_regression tests/PathEncodingRegression.cpp Cyprisme::Cook Cyveyl::Gltf)
