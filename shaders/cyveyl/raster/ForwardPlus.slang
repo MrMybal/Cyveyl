@@ -652,7 +652,7 @@ ForwardVsOut vsForwardPlusStereo(uint vertexId : SV_VertexID,
     uint localTriIdx = vertexId / 3u;
     uint triCorner = vertexId % 3u;
 
-    bool valid = instanceId < fp.taskCount;
+    bool valid = instanceId < clusterTaskCount(fp.stereoTasks, fp.taskCount);
     GpuClusterTask task = fp.stereoTasks[valid ? instanceId : 0u];
     GpuMeshHeader mesh = p.meshes[task.meshIndex];
     cyprisme::gpu::GpuMeshlet m = mesh.meshlets[task.meshletIndex];

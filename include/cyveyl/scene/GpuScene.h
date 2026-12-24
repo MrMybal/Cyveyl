@@ -57,7 +57,9 @@ struct alignas(16) GpuMeshHeader {
     u64 deformedNormalsAddr = 0ull;  // float4* (xyz = deformed local normal)
     u64 deformedTangentsAddr = 0ull; // u32* (octahedral SNORM16x2, same encoding as tangentOctPacked)
     u64 prevPositionsAddr = 0ull;    // float4* (deformed local positions of the previous frame)
-    u64 deformPad = 0ull;
+    // GpuClusterLod[meshletCount], after the meshlets in their buffer; 0: levels not chosen
+    // per cluster (ClusterLod.slang).
+    u64 clusterLodsAddr = 0ull;
 };
 static_assert(sizeof(GpuMeshHeader) == 128, "GpuMeshHeader must be 128 bytes (SceneData.slang)");
 static_assert(offsetof(GpuMeshHeader, quantOriginPad) == 48, "GpuMeshHeader::quantOriginPad offset");
@@ -66,6 +68,26 @@ static_assert(offsetof(GpuMeshHeader, deformedNormalsAddr) == 96,
               "GpuMeshHeader::deformedNormalsAddr offset");
 static_assert(offsetof(GpuMeshHeader, prevPositionsAddr) == 112,
               "GpuMeshHeader::prevPositionsAddr offset");
+
+// When a cluster is drawn (SceneData.slang, ClusterLod.slang).
+struct alignas(16) GpuClusterLod {
+    cyskalyr::Vec4 sphere{};
+    cyskalyr::Vec4 parentSphere{};
+    f32 error = 0.0f;
+    f32 parentError = 0.0f;
+    u32 lodLevel = 0u;
+    u32 pad0 = 0u;
+};
+static_assert(sizeof(GpuClusterLod) == 48, "GpuClusterLod must be 48 bytes (SceneData.slang)");
+
+// Up to 64 meshlets of an instance for ClusterLod.slang to choose from, or 64 tasks to keep.
+struct GpuClusterChunk {
+    u32 instanceIndex = kInvalidIndex; // kInvalidIndex: tasks of the CPU's list
+    u32 first = 0u;
+    u32 count = 0u;
+    u32 slots = 0xFFFFFFFFu; // InstanceDesc::materialSlot | alsoSlotsFrom << 16, 0xFFFF: none given
+};
+static_assert(sizeof(GpuClusterChunk) == 16, "GpuClusterChunk must be 16 bytes (ClusterLod.slang)");
 
 struct alignas(16) GpuInstanceData {
     cyskalyr::Mat4 modelMatrix{};
@@ -151,8 +173,16 @@ struct InstanceDesc {
     u32 flags = 0u;
     // The whole surface at one level of detail: its clusters, and the parts of the mesh that have no
     // version that coarse, at their coarsest. kInvalidIndex: the active cut of the mesh, without one
-    // the finest level that is entirely resident.
+    // the level GpuScene::setMeshDetailPixels() asks for, without it the finest level that is entirely
+    // resident.
     u32 forcedLodLevel = kInvalidIndex;
+    // Optional, the meshlets of one material slot of the mesh only (their
+    // GpuMeshlet::materialIndex); kInvalidIndex = every slot. One instance per slot draws a mesh
+    // whose slots have materials of their own.
+    u32 materialSlot = kInvalidIndex;
+    // Optional, with materialSlot: the meshlets of this slot and of every slot after it too.
+    // The slots past the last one that can be given a material are drawn with the instance of another.
+    u32 alsoSlotsFrom = kInvalidIndex;
 };
 
 struct GpuSceneBuffers {
@@ -166,7 +196,15 @@ struct GpuSceneBuffers {
     u64 decalsAddr = 0ull;
     u32 meshCount = 0u;
     u32 instanceCount = 0u;
+    // The most tasks clusterTasksAddr can hold. The number it does is in the 16 bytes before
+    // it (clusterTaskCount() in SceneData.slang).
     u32 totalClusterTasks = 0u;
+    // What ClusterLod.slang makes clusterTasksAddr from (Renderer); 0 chunks: the list is the
+    // CPU's, there is nothing to do.
+    u64 lodChunksAddr = 0ull;
+    u64 lodCpuTasksAddr = 0ull;
+    u32 lodChunkCount = 0u;
+    f32 lodErrorScale = 0.0f;
     u32 materialCount = 0u;
     u32 lightCount = 0u;
     u32 decalCount = 0u;
@@ -490,11 +528,27 @@ public:
     [[nodiscard]] rhi::BufferHandle cameraBuffer() const noexcept {
         return cameraBuffer_[activeFrameSlot_];
     }
+    // The buffer of GpuSceneBuffers::clusterTasksAddr, 16 bytes before the tasks.
     [[nodiscard]] rhi::BufferHandle clusterTasksBuffer() const noexcept {
-        return clusterTasksBuffer_[activeFrameSlot_];
+        return lodChunksCpu_.empty() ? clusterTasksBuffer_[activeFrameSlot_] : lodTasksBuffer_;
     }
     [[nodiscard]] u32 totalClusterTasks() const noexcept {
         return totalClusterTasks_;
+    }
+    // The error, in pixels of the rendered image, up to which a coarser cluster is drawn in
+    // place of finer ones: the level of detail is chosen per cluster, on the GPU, every frame, for the
+    // camera of the frame. Only for frames of the Renderer: it records the pass that writes the list.
+    // 0 (the default): every mesh at its finest level. An instance with a forcedLodLevel, a mesh with an
+    // active cut (setMeshActiveCut) and a mesh that is not entirely resident are not concerned. In the
+    // ray-traced modes the finest level is drawn: it is the one the rays meet.
+    void setMeshDetailPixels(f32 pixels) noexcept {
+        const f32 valid = pixels > 0.0f ? pixels : 0.0f;
+        clusterTasksDirty_ = clusterTasksDirty_ || (valid > 0.0f) != (meshDetailPixels_ > 0.0f);
+        contentVersion_ += valid != meshDetailPixels_ ? 1u : 0u;
+        meshDetailPixels_ = valid;
+    }
+    [[nodiscard]] f32 meshDetailPixels() const noexcept {
+        return meshDetailPixels_;
     }
     // Instance slots, removed ones included: the size of the GPU instance table.
     [[nodiscard]] u32 instanceCount() const noexcept {
@@ -570,6 +624,12 @@ private:
         cyskalyr::Sphere localSphere{};
         std::vector<u32> meshletLodLevels;
         std::vector<u8> meshletIsRoot; // no coarser cluster replaces it
+        // The material slot of each flat meshlet (GpuMeshlet::materialIndex), for
+        // InstanceDesc::materialSlot.
+        std::vector<u32> meshletMaterials;
+        // By material slot, the most clusters a cut can have; empty: the levels are not
+        // chosen per cluster (detail::clusterLods).
+        std::vector<u32> mostClustersBySlot;
         // Resident page -> (first flat meshlet, meshlet count) in this mesh's GPU streams.
         std::unordered_map<u32, PageMeshlets> pageMeshlets;
         // Flat meshlet indices of the active cut, resolved against THIS mesh's page layout.
@@ -656,7 +716,8 @@ private:
     };
 
     [[nodiscard]] Status ensureDynamicBuffer(rhi::BufferHandle& handle, u64 requiredBytes,
-                                             std::string_view name);
+                                             std::string_view name,
+                                             rhi::MemoryUsage memory = rhi::MemoryUsage::CpuToGpu);
 
     rhi::Device& device_;
     std::vector<UploadedMesh> meshes_;
@@ -719,7 +780,14 @@ private:
     std::array<u64, kMaxFrameSlots> materialsSlotVersion_{};
     std::array<u64, kMaxFrameSlots> clusterTasksSlotVersion_{};
     // CPU cluster task list, rebuilt only when instances / residency / DAG cuts change.
+    // The first entry is the count of those after it (clusterTaskCount() in SceneData.slang).
     std::vector<GpuClusterTask> clusterTasksCpu_;
+    // What the GPU chooses the levels of (setMeshDetailPixels); empty: the list above is drawn.
+    std::vector<GpuClusterChunk> lodChunksCpu_;
+    std::array<rhi::BufferHandle, kMaxFrameSlots> lodChunksBuffer_{};
+    rhi::BufferHandle lodTasksBuffer_{}; // written by the GPU: one for all the frames in flight
+    f32 meshDetailPixels_ = 0.0f;
+    f32 lodErrorScale_ = 0.0f;
     // Per-frame instance table, kept between frames: reallocating 240 bytes x instances every frame
     // (12 MB for 50k instances) cost a third of syncToGpu.
     std::vector<GpuInstanceData> instanceUploadScratch_;

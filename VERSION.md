@@ -4,7 +4,7 @@
 
 ## Current distribution
 
-Version **2.7.0** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 60 automated CTest suites (62 with the frozen neural library). The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
+Version **2.7.0** is distributed as source with CMake package export (`find_package(Cyveyl CONFIG REQUIRED)`), optional sandbox, integration examples (including standalone external plugin consumer `examples/ExternalExtensionPlugin`), and 61 automated CTest suites (63 with the frozen neural library). The local HTML manual is supplied in English and French as `Documentation/Documentation.html`, generated with CyDoc **0.2.0**.
 
 ### Current scope & notes
 
@@ -13,6 +13,27 @@ Version **2.7.0** is distributed as source with CMake package export (`find_pack
 - External `Cyprisme` and `Slang` toolchains must be installed before building offline (zero network downloads at configure time).
 
 Use the [issue tracker](https://github.com/MrMybal/Cyveyl/issues) for reports.
+
+## Unreleased — Levels of detail per cluster, 8 bones, specular texture, material slots
+
+- **Needs the Cyprisme that has `MeshletPageData::skinWeightsMore`** (0.9.0 sources of 2026-12-24 or
+  later). **Recompile every consumer and rebuild all the SPIR-V files**: `GpuMeshHeader`,
+  `GpuSceneBuffers`, `InstanceDesc` and the cluster task list change. `ClusterLod.cs.spv` is new and
+  **required** by the `Renderer`.
+- **Levels of detail chosen per cluster at run time** (`GpuScene::setMeshDetailPixels`, new): meshes
+  were always drawn at their finest level. A GPU pass now makes the cut of `cyprisme::selectDagCut` for
+  every instance, every frame; the view, the shadow maps and stereo read the same list. The ray-traced
+  modes keep the finest level, the one the rays meet. 0, the default: as before.
+- **Room for the visible clusters**: past 262,144 of them the rest vanished from the image. The room
+  grows up to 4,194,304; `Renderer::readClusterCullStats` (new) gives the clusters drawn and dropped.
+- **Up to 8 bones a vertex** (`SkeletalRefitPipeline`): the bones after the fourth, for the meshes that
+  have some.
+- **Specular weight in a texture** (`MaterialBuilder::specularInOrmAlpha`, new): the alpha of the ORM
+  texture multiplies the specular weight. Without it the alpha is not read, as before.
+- **Material slots of a mesh** (`InstanceDesc::materialSlot` and `alsoSlotsFrom`, new): an instance can
+  draw the meshlets of one slot, or of that slot and of all those from another one on. One instance per
+  slot gives each its material. By default an instance draws every slot, as before.
+- New suite `cyveyl_cluster_lod_regression`; vertices of 8 bones in `cyveyl_skinning_regression`.
 
 ## 2.7.0 — Library Audit of 2026-12-22
 

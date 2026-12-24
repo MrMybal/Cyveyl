@@ -5,6 +5,17 @@
 
 import cyveyl.common.Camera;
 
+// A cluster is drawn where its own error is small enough on screen and that of the coarser
+// clusters that replace it is not (cyprisme::gpu::GpuDagNode, in the order of the meshlets).
+struct GpuClusterLod {
+    float4 sphere;       // of the group that made the cluster: the same for all it made
+    float4 parentSphere; // of the group that simplifies it
+    float error;
+    float parentError;
+    uint lodLevel;
+    uint pad0;
+};
+
 struct GpuMeshHeader {
     cyprisme::gpu::GpuMeshlet* meshlets;
     uint* meshletVertices;
@@ -23,7 +34,9 @@ struct GpuMeshHeader {
     float4* deformedNormals;   // xyz = deformed local normal
     uint* deformedTangents;    // deformed local tangent, octahedral SNORM16x2 (tangentOctPacked)
     float4* prevPositions;     // deformed local positions of the previous evaluation
-    uint64_t deformPad;        // 128-byte header in every layout (GpuScene.h static_assert)
+    // Per meshlet, when to draw it (ClusterLod.slang); nullptr: the levels are not chosen
+    // per cluster. Also what makes the header 128 bytes in every layout (GpuScene.h static_assert).
+    GpuClusterLod* clusterLods;
 };
 
 struct GpuInstanceData {
@@ -47,6 +60,12 @@ struct GpuClusterTask {
     uint meshletIndex;
     uint lodLevel;
 };
+
+// The number of cluster tasks, at most `bound`, the number the CPU knows. The list may have
+// been written by the GPU (ClusterLod.slang): its count is in the 16 bytes before its first task.
+uint clusterTaskCount(GpuClusterTask* tasks, uint bound) {
+    return min(bound, *(uint*)((uint64_t)tasks - 16ull));
+}
 
 // An instance of a massive batch in the shadow maps (geometry/MassiveInstancing.slang)
 struct GpuShadowInstance {

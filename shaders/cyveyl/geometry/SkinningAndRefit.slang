@@ -13,6 +13,7 @@ struct SkinningParams {
     uint* outDeformedTangents; // octahedral SNORM16x2 (same encoding as tangentOctPacked)
     uint vertexCount;
     uint boneCount;
+    cyprisme::gpu::GpuSkinWeights* skinWeightsMore; // the bones after the fourth; null: none
 };
 
 struct SkinningPush {
@@ -52,6 +53,17 @@ void csSkinVertices(uint3 tid : SV_DispatchThreadID) {
     float w3 = float((sw.weights23 >> 16u) & 0xFFFFu) * (1.0 / 65535.0);
 
     float wSum = w0 + w1 + w2 + w3;
+    uint4 bMore = uint4(0u, 0u, 0u, 0u);
+    float4 wMore = float4(0.0, 0.0, 0.0, 0.0);
+    bool hasMore = p.skinWeightsMore != nullptr;
+    if (hasMore) {
+        cyprisme::gpu::GpuSkinWeights more = p.skinWeightsMore[vIdx];
+        bMore = uint4(more.boneIndices01 & 0xFFFFu, more.boneIndices01 >> 16u, more.boneIndices23 & 0xFFFFu,
+                      more.boneIndices23 >> 16u);
+        wMore = float4(uint4(more.weights01 & 0xFFFFu, more.weights01 >> 16u, more.weights23 & 0xFFFFu,
+                             more.weights23 >> 16u)) * (1.0 / 65535.0);
+        wSum += wMore.x + wMore.y + wMore.z + wMore.w;
+    }
     if (wSum < 1e-5 || p.boneCount == 0u) {
         p.outDeformedPositions[vIdx] = float4(bindPos, 1.0);
         p.outDeformedNormals[vIdx] = float4(bindNorm, 0.0);
@@ -91,6 +103,15 @@ void csSkinVertices(uint3 tid : SV_DispatchThreadID) {
         skinnedPos += mulMat4Point(m, bindPos) * w3;
         skinnedNorm += mulMat4Dir(m, bindNorm) * w3;
         skinnedTan += mulMat4Dir(m, bindTan) * w3;
+    }
+    for (uint k = 0u; hasMore && k < 4u; ++k) {
+        float w = wMore[k] * invSum;
+        if (w > 0.0 && bMore[k] < p.boneCount) {
+            Mat4Col m = p.boneMatrices[bMore[k]];
+            skinnedPos += mulMat4Point(m, bindPos) * w;
+            skinnedNorm += mulMat4Dir(m, bindNorm) * w;
+            skinnedTan += mulMat4Dir(m, bindTan) * w;
+        }
     }
 
     float nLenSq = dot(skinnedNorm, skinnedNorm);

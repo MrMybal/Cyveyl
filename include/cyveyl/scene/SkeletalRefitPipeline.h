@@ -115,6 +115,7 @@ private:
         u32 vertexCount = 0u;
         u32 meshletCount = 0u;
         u32 maxBones = 0u;
+        bool moreBones = false; // a vertex follows more than 4 bones
         // GpuScene::meshGeometryVersion() the buffers below were made from: they hold addresses of
         // the scene's buffers, which a streamed or reloaded mesh replaces
         u64 geometryVersion = 0ull;

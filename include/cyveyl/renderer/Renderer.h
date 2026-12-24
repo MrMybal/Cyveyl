@@ -364,6 +364,8 @@ public:
     // buffer the GPU may still be writing). Zero/empty when no completed frame produced the data.
     [[nodiscard]] VsmStats readVsmStats() const;
     [[nodiscard]] MassiveInstancingStats readMassiveInstancingStats() const;
+    // Clusters drawn and dropped, of the most recent finished frame too
+    [[nodiscard]] ClusterCullStats readClusterCullStats() const;
     [[nodiscard]] TwoPassCullStats readTwoPassCullStats() const;
     // Texture Mip-Feedback array (indexed by bindless sampled texture slot; 0xFFFFFFFF = unseen).
     // Pass directly to TextureManager::applyGpuMipFeedback().
@@ -468,6 +470,8 @@ private:
     void recordStereoForward(FrameContext& fc, Extent2D eyeExtent, bool foveated, u32 vrsWidth,
                              u32 vrsHeight, const cyskalyr::Vec3& rightShift,
                              graph::RgTextureHandle hdrArray, graph::RgTextureHandle depthArray);
+    // The pass that chooses the levels of detail (GpuScene::setMeshDetailPixels), if any
+    void recordClusterLods(FrameContext& fc, bool finestLevel);
     void recordShadowCasters(FrameContext& fc);
     void recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& outCsm,
                              graph::RgTextureHandle& outLocal);
@@ -579,6 +583,7 @@ private:
 
     rhi::PipelineHandle shadowPipeline_{};
     rhi::PipelineHandle shadowTestedPipeline_{}; // optional: materials cut by their texture
+    rhi::PipelineHandle clusterLodPipeline_{}; // GpuScene::setMeshDetailPixels
     rhi::PipelineHandle shadowCullPipeline_{};   // optional: lists of clusters per shadow map
     rhi::PipelineHandle massiveShadowPipeline_{}; // optional: shadows of the massive batches
     rhi::PipelineHandle gtaoPipeline_{};

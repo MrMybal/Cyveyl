@@ -276,6 +276,9 @@ Status VisibilityBufferPipeline::initialize(rhi::Device& device, shader::ShaderS
                                                               : 65535u;
         const u32 limitTotal =
             caps.maxMeshWorkGroupTotalCount > 0u ? caps.maxMeshWorkGroupTotalCount : (1u << 22u);
+        meshGroupsX_ = limitX;
+        meshGroupsY_ = limitY;
+        meshGroupsTotal_ = limitTotal;
         meshGridWidth_ = std::min(maxClusters_, limitX);
         const u64 rows = (static_cast<u64>(maxClusters_) + meshGridWidth_ - 1ull) / meshGridWidth_;
         meshGridFits = rows <= limitY && rows * meshGridWidth_ <= limitTotal;
@@ -720,6 +723,49 @@ void VisibilityBufferPipeline::shutdown() {
     device_ = nullptr;
 }
 
+Status VisibilityBufferPipeline::reserveClusters(u32 clusters) {
+    u32 wanted = std::min(clusters, kGrownClusterCapacity);
+    if (device_ != nullptr && meshPipeline_.valid()) {
+        const u64 rows = std::min<u64>(meshGroupsY_, meshGroupsTotal_ / meshGroupsX_);
+        wanted = static_cast<u32>(std::min<u64>(wanted, rows * meshGroupsX_));
+    }
+    if (device_ == nullptr || wanted <= maxClusters_) {
+        return Status::ok();
+    }
+    rhi::BufferDesc bd{};
+    bd.memory = rhi::MemoryUsage::GpuOnly;
+    bd.size = u64{wanted} * sizeof(scene::GpuVisibleCluster);
+    bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
+               rhi::BufferUsage::TransferDst | rhi::BufferUsage::TransferSrc;
+    bd.debugName = "Cyveyl.VisibleClusters";
+    auto visible = device_->createBuffer(bd);
+    bd.size = u64{wanted} * 16ull;
+    bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::Indirect |
+               rhi::BufferUsage::ShaderDeviceAddress | rhi::BufferUsage::TransferDst;
+    bd.debugName = "Cyveyl.IndirectDrawArgs";
+    auto draws = device_->createBuffer(bd);
+    bd.debugName = "Cyveyl.TwoPassDrawArgs";
+    auto pass2Draws = device_->createBuffer(bd);
+    if (!visible || !draws || !pass2Draws) {
+        for (auto* made : {&visible, &draws, &pass2Draws}) {
+            if (*made) {
+                device_->destroyBuffer(made->value());
+            }
+        }
+        return Status::error(StatusCode::AllocationFailed, "no memory for more visible clusters");
+    }
+    // Frames in flight may still use the old ones.
+    device_->retireBuffer(visibleClustersBuf_);
+    device_->retireBuffer(indirectDrawArgsBuf_);
+    device_->retireBuffer(pass2DrawArgsBuf_);
+    visibleClustersBuf_ = visible.value();
+    indirectDrawArgsBuf_ = draws.value();
+    pass2DrawArgsBuf_ = pass2Draws.value();
+    maxClusters_ = wanted;
+    meshGridWidth_ = device_->capabilities().hasMeshShaders ? std::min(wanted, meshGroupsX_) : wanted;
+    return Status::ok();
+}
+
 Status VisibilityBufferPipeline::ensureOccludedCapacity(u32 taskCount) {
     if (taskCount <= occludedCapacity_) {
         return Status::ok();
@@ -838,6 +884,11 @@ Status VisibilityBufferPipeline::addCullAndRasterPasses(graph::RenderGraph& rg,
     if (device_ == nullptr) {
         return Status::error(StatusCode::InvalidArgument,
                              "VisibilityBufferPipeline is not initialized");
+    }
+    if (scene.gpuBuffers().lodChunkCount > 0u && !settings.clusterTasks.valid()) {
+        return Status::error(StatusCode::InvalidArgument,
+                             "the levels of detail of this scene are chosen by a pass of the Renderer "
+                             "(GpuScene::setMeshDetailPixels)");
     }
     Status st = ensureHizTexture(viewport);
     if (!st.isOk()) {
@@ -969,6 +1020,10 @@ Status VisibilityBufferPipeline::addCullAndRasterPasses(graph::RenderGraph& rg,
     rg.addPass(
         useTwoPass ? "ClusterCull_Pass1" : "ClusterCull", rhi::QueueType::Graphics,
         [&](graph::PassBuilder& b) {
+            if (settings.clusterTasks.valid()) {
+                b.readBuffer(settings.clusterTasks, rhi::PipelineStage::ComputeShader,
+                             rhi::AccessFlags::ShaderRead);
+            }
             if (useHizThisFrame) {
                 b.readSampledTexture(out.hizPyramid, rhi::PipelineStage::ComputeShader);
             }
@@ -1398,6 +1453,10 @@ Status VisibilityBufferPipeline::addHizBuildPasses(graph::RenderGraph& rg,
                               rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
                 b.writeBuffer(rgPass2Stats, rhi::PipelineStage::ComputeShader,
                               rhi::AccessFlags::ShaderWrite | rhi::AccessFlags::ShaderRead);
+                if (settings.clusterTasks.valid()) {
+                    b.readBuffer(settings.clusterTasks, rhi::PipelineStage::ComputeShader,
+                                 rhi::AccessFlags::ShaderRead);
+                }
                 if (out.hiddenMassive.valid()) {
                     b.readBuffer(out.hiddenMassive, rhi::PipelineStage::ComputeShader,
                                  rhi::AccessFlags::ShaderRead);
@@ -1572,7 +1631,8 @@ void VisibilityBufferPipeline::addTelemetryReadbackPass(graph::RenderGraph& rg,
     // (frame-slot contract): report a visible-cluster overflow once.
     if (!overflowLogged_) {
         const ClusterCullStats last = readClusterCullStats(slot);
-        if (last.droppedClusters > 0u) {
+        // Not when the capacity has been raised since to what that frame wanted.
+        if (last.droppedClusters > 0u && last.visibleClusters + last.droppedClusters > maxClusters_) {
             overflowLogged_ = true;
             cyveyl::detail::log(LogLevel::Warning,
                                 "VisibilityBufferPipeline: %u visible clusters dropped, the "

@@ -17,8 +17,9 @@ struct SkinningParamsGpu {
     u64 outDeformedTangentsAddr = 0ull;
     u32 vertexCount = 0u;
     u32 boneCount = 0u;
+    u64 skinWeightsMoreAddr = 0ull; // the bones after the fourth; 0: none
 };
-static_assert(sizeof(SkinningParamsGpu) == 56, "SkinningParams (SkinningAndRefit.slang)");
+static_assert(sizeof(SkinningParamsGpu) == 64, "SkinningParams (SkinningAndRefit.slang)");
 
 struct RefitBoundsParamsGpu {
     u64 meshletsAddr = 0ull;
@@ -201,11 +202,29 @@ Status SkeletalRefitPipeline::buildEntry(const GpuScene& scene, MeshHandle mesh,
     if (allWeights.empty()) {
         return Status::error(StatusCode::InvalidArgument, "Skinned mesh has zero vertices");
     }
+    // The bones after the fourth, for the whole mesh as soon as a page has some; after the
+    // others in the same buffer.
+    const usize vertices = allWeights.size();
+    bool moreBones = false;
+    for (const auto& page : asset->pages) {
+        moreBones |= !page.skinWeightsMore.empty();
+    }
+    if (moreBones) {
+        allWeights.reserve(vertices * 2u);
+        for (const auto& page : asset->pages) {
+            if (!page.skinWeightsMore.empty()) {
+                allWeights.insert(allWeights.end(), page.skinWeightsMore.begin(), page.skinWeightsMore.end());
+            } else {
+                allWeights.resize(allWeights.size() + page.vertexCount);
+            }
+        }
+    }
 
     SkinnedEntry e{};
     e.mesh = mesh;
     e.geometryVersion = scene.meshGeometryVersion(mesh);
-    e.vertexCount = static_cast<u32>(allWeights.size());
+    e.vertexCount = static_cast<u32>(vertices);
+    e.moreBones = moreBones;
     e.meshletCount = header->meshletCount;
     e.maxBones = static_cast<u32>(std::max<usize>(64u, asset->skeletal.bones.size()));
 
@@ -370,6 +389,9 @@ Status SkeletalRefitPipeline::prepareSlot(const GpuScene& scene, SkinnedEntry& e
     sp.outDeformedTangentsAddr = device_->getBufferDeviceAddress(slot.deformedTangentsBuf);
     sp.vertexCount = entry.vertexCount;
     sp.boneCount = boneCount;
+    if (entry.moreBones) {
+        sp.skinWeightsMoreAddr = sp.skinWeightsAddr + static_cast<u64>(entry.vertexCount) * sizeof(cyprisme::gpu::GpuSkinWeights);
+    }
     Status pst = device_->uploadBuffer(slot.skinParamsBuf, &sp, sizeof(sp));
     if (!pst.isOk()) return pst;
 

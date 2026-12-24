@@ -14,6 +14,10 @@
 
 #include "RenderFixture.h"
 
+#include <cyprisme/cook/Writer.h>
+#include <cyprisme/runtime/DynamicRefit.h>
+#include <cyprisme/runtime/Reader.h>
+
 #include <chrono>
 #include <map>
 #include <vector>
@@ -411,6 +415,74 @@ void manyAtOnce(test::RenderFixture& fx, scene::SkeletalRefitPipeline& skin) {
     }
 }
 
+// Vertices of eight bones. The mesh goes through its file; the GPU puts each
+// vertex where the sum over its eight bones does, and the processor's skinning too.
+void eightBones(test::RenderFixture& fx, scene::SkeletalRefitPipeline& skin) {
+    cyprisme::RawMesh m = test::makeBox(20.0f, 20.0f, 20.0f);
+    std::vector<cyskalyr::Mat4> bones;
+    for (u32 b = 0u; b < 9u; ++b) {
+        cyprisme::SkeletonBone bone{};
+        bone.name = "Bone" + std::to_string(b);
+        bone.parentIndex = b == 0u ? -1 : 0;
+        m.skeleton.push_back(bone);
+        // Bone b moves by 2^b along one axis: a bone left out or taken twice shows.
+        const f32 by = static_cast<f32>(1u << b);
+        bones.push_back(cyskalyr::Mat4::fromTRS({b % 3u == 0u ? by : 0.0f, b % 3u == 1u ? by : 0.0f, b % 3u == 2u ? by : 0.0f},
+                                                cyskalyr::Quat{}, {1.0f, 1.0f, 1.0f}));
+    }
+    const std::array<f32, 8> weights = {0.2f, 0.15f, 0.15f, 0.125f, 0.125f, 0.1f, 0.1f, 0.05f};
+    cyskalyr::Vec3 moved{0.0f, 0.0f, 0.0f};
+    for (u32 k = 0u; k < 8u; ++k) {
+        const f32 by = static_cast<f32>(1u << (k + 1u)) * weights[k];
+        ((k + 1u) % 3u == 0u ? moved.x : (k + 1u) % 3u == 1u ? moved.y : moved.z) += by;
+    }
+    for (usize i = 0u; i < m.positions.size(); ++i) {
+        m.skinBoneIndices.push_back({1u, 2u, 3u, 4u});
+        m.skinBoneWeights.push_back({weights[0], weights[1], weights[2], weights[3]});
+        m.skinBoneIndicesMore.push_back({5u, 6u, 7u, 8u});
+        m.skinBoneWeightsMore.push_back({weights[4], weights[5], weights[6], weights[7]});
+    }
+    cyprisme::CookSettings cfg{};
+    cfg.dynamicPositions = true;
+    cfg.buildClusterDag = false;
+    const cyprisme::CyprismeAsset cooked = cyprisme::cookMesh(m, cfg).takeValue().asset;
+    const auto bytes = cyprisme::writeCyprismeToMemory(cooked);
+    fx.check(bytes.hasValue(), "writeCyprismeToMemory");
+    if (!bytes) {
+        return;
+    }
+    auto read = cyprisme::readCyprismeFromMemory(bytes.value());
+    fx.check(read.hasValue(), "readCyprismeFromMemory");
+    if (!read) {
+        return;
+    }
+    const cyprisme::CyprismeAsset asset = read.takeValue();
+    fx.check(asset.pages.size() == 1u && asset.pages[0].skinWeightsMore.size() == asset.pages[0].vertexCount,
+             "the bones after the fourth are in the file");
+    scene::GpuScene scene(fx.device());
+    const auto mesh = scene.uploadAsset(asset, "EightBones").takeValue();
+    fx.check(skin.registerSkinnedMesh(scene, mesh).isOk(), "registerSkinnedMesh");
+    fx.check(skin.evaluateAndRefit(scene, nullptr, mesh, bones).isOk(), "evaluateAndRefit");
+    const auto gpu = skin.readbackDeformedPositions(mesh);
+    fx.check(gpu.hasValue() && gpu.value().size() == asset.pages[0].vertexCount, "readbackDeformedPositions");
+    if (gpu.hasValue()) {
+        std::vector<cyskalyr::Vec3> rest(asset.pages[0].vertexCount);
+        std::vector<cyskalyr::Vec3> cpu(rest.size());
+        asset.decodePositions(asset.pages[0], rest);
+        cyprisme::evaluatePageSkinning(asset, asset.pages[0], bones, cpu);
+        f32 worst = 0.0f;
+        for (usize i = 0u; i < rest.size() && i < gpu.value().size(); ++i) {
+            const cyskalyr::Vec4 g = gpu.value()[i];
+            const cyskalyr::Vec3 want = rest[i] + moved;
+            worst = std::max({worst, std::fabs(g.x - want.x), std::fabs(g.y - want.y), std::fabs(g.z - want.z),
+                              std::fabs(cpu[i].x - want.x), std::fabs(cpu[i].y - want.y), std::fabs(cpu[i].z - want.z)});
+        }
+        fx.check(worst < 0.01f, "a vertex of eight bones is not where they put it");
+    }
+    fx.check(fx.device().waitIdle().isOk(), "waitIdle");
+    fx.check(skin.unregisterSkinnedMesh(scene, mesh), "unregisterSkinnedMesh");
+}
+
 } // namespace
 
 int main() {
@@ -433,7 +505,7 @@ int main() {
         scene::SkeletalRefitPipeline skin;
         const std::filesystem::path shaders = std::filesystem::path(CYVEYL_SOURCE_DIR) / "shaders";
         for (const auto& part : {visibleToTheFrames, shutdownWhileSkinning, unregister,
-                                 geometryReplaced, manyAtOnce}) {
+                                 geometryReplaced, manyAtOnce, eightBones}) {
             fx.check(skin.initialize(fx.device(), fx.shaders(), shaders,
                                      std::filesystem::path(CYVEYL_SHADER_BINARY_DIR))
                          .isOk(),

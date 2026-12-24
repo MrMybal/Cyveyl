@@ -38,6 +38,9 @@ bool shadowEntry(uint instanceId, out uint entry) {
         return true;
     }
     entry = instanceId;
+    if (instanceId >= clusterTaskCount(shadowPc.tasks, 0xFFFFFFFFu)) {
+        return false; // the draw is sized on what the CPU knows
+    }
     GpuClusterTask task = shadowPc.tasks[instanceId];
     GpuInstanceData* instance = shadowPc.instances + task.instanceIndex;
     uint caster = materialShadowCaster(shadowPc.materials + instance.materialIndex);

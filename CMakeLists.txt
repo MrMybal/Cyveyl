@@ -423,6 +423,7 @@ if(CYVEYL_HAS_SLANGC)
     set(_spv_fs "${_cyveyl_shader_out_dir}/FullscreenTriangle.fs.spv")
     set(_spv_cull "${_cyveyl_shader_out_dir}/ClusterCull.cs.spv")
     set(_spv_hiz "${_cyveyl_shader_out_dir}/HizDownsample.cs.spv")
+    set(_spv_cluster_lod_cs "${_cyveyl_shader_out_dir}/ClusterLod.cs.spv")
     set(_spv_vis_vs "${_cyveyl_shader_out_dir}/VisibilityBuffer.vs.spv")
     set(_spv_vis_fs "${_cyveyl_shader_out_dir}/VisibilityBuffer.fs.spv")
     set(_spv_vis_ms "${_cyveyl_shader_out_dir}/VisibilityBuffer.ms.spv")
@@ -626,6 +627,7 @@ if(CYVEYL_HAS_SLANGC)
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/MassiveInstancing.slang" ENTRY csMassiveInstanceCull STAGE compute OUTPUT "${_spv_massive_cull_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/MassiveInstancing.slang" ENTRY csMassiveInstanceRetest STAGE compute OUTPUT "${_spv_massive_retest_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/MassiveInstancing.slang" ENTRY csMassiveShadowCull STAGE compute OUTPUT "${_spv_massive_shadow_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
+    cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/geometry/ClusterLod.slang" ENTRY csClusterLod STAGE compute OUTPUT "${_spv_cluster_lod_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/ShadowCull.slang" ENTRY csShadowCull STAGE compute OUTPUT "${_spv_shadow_cull_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VirtualShadowMap.slang" ENTRY csVsmMarkPages STAGE compute OUTPUT "${_spv_vsm_mark_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
     cyveyl_compile_slang_shader(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyveyl/raster/VirtualShadowMap.slang" ENTRY csVsmAllocatePages STAGE compute OUTPUT "${_spv_vsm_alloc_cs}" INCLUDE_DIRS ${_cyveyl_shader_includes} DEPENDS ${_common_shader_deps})
@@ -782,6 +784,7 @@ if(CYVEYL_HAS_SLANGC)
         "${_spv_cluster_lights_cs}" "${_spv_motion_blur_cs}" "${_spv_dof_cs}"
         "${_spv_flat_to_buffer_cs}" "${_spv_flat_to_texture_cs}"
         "${_spv_massive_cull_cs}" "${_spv_massive_retest_cs}" "${_spv_massive_shadow_cs}" "${_spv_shadow_cull_cs}"
+        "${_spv_cluster_lod_cs}"
         "${_spv_vsm_mark_cs}" "${_spv_vsm_alloc_cs}" "${_spv_vsm_draws_cs}" "${_spv_vsm_vs}" "${_spv_vsm_fs}"
         "${_spv_ddgi_trace_cs}" "${_spv_ddgi_irr_cs}" "${_spv_ddgi_vis_cs}"
         "${_spv_hwrt_rgen}" "${_spv_hwrt_rgen_ser}" "${_spv_hwrt_rchit}" "${_spv_hwrt_rmiss}" "${_spv_hwrt_sh_rchit}" "${_spv_hwrt_sh_rmiss}"
@@ -977,6 +980,7 @@ if(CYVEYL_BUILD_TESTS)
     endif()
     cyveyl_add_test(cyveyl_visibility_buffer_regression tests/VisibilityBufferRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_cluster_culling_regression tests/ClusterCullingRegression.cpp Cyprisme::Cook)
+    cyveyl_add_test(cyveyl_cluster_lod_regression tests/ClusterLodRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_material_bsdf_regression tests/MaterialBsdfRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_raster_vs_pathtrace_regression tests/RasterVsPathTraceRegression.cpp Cyprisme::Cook)
     cyveyl_add_test(cyveyl_realtime_pathtrace_regression tests/RealtimePathTraceRegression.cpp Cyprisme::Cook)

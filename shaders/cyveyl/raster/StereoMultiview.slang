@@ -56,7 +56,7 @@ StereoVsOut vsStereoMultiview(uint vertexId : SV_VertexID, uint instanceId : SV_
     uint triCorner = vertexId % 3u;
 
     StereoVsOut o;
-    if (taskIdx >= p.taskCount) {
+    if (taskIdx >= clusterTaskCount(p.tasks, p.taskCount)) {
         o.position = float4(0.0, 0.0, 0.0, 0.0);
         o.posEyeRel = float3(0.0);
         o.normalWorld = kWorldUp;

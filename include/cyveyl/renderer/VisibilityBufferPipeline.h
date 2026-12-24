@@ -38,6 +38,7 @@ struct VisibilityBufferSettings {
     // Exact intra-frame 2-pass Hi-Z re-test of the occluded cluster tasks and massive instances:
     // what the pyramid of the previous frame hides wrongly is drawn in this frame.
     bool enableTwoPassHizCulling = false;
+    graph::RgBufferHandle clusterTasks{}; // the scene's cluster tasks when a pass of the graph writes them
     graph::RgTextureHandle preImportedHiz{}; // Optional pre-imported Hi-Z handle (shared with PreCullCompute extensions)
     // Frame-in-flight slot (0..kMaxFrameSlots-1) selecting the CPU-written per-slot parameter
     // buffers (two-pass culling params) so recording frame N+1 never overwrites frame N's data.
@@ -243,6 +244,11 @@ public:
     [[nodiscard]] bool drawsMassiveInstances() const noexcept {
         return massiveCullPipeline_.valid();
     }
+    // Makes room for `clusters` visible clusters, at most kGrownClusterCapacity (or what the
+    // mesh-task grid of the device takes). Between two frames, before anything of the next is recorded.
+    // The capacity never goes down; on failure it stays what it was.
+    static constexpr u32 kGrownClusterCapacity = 1u << 22u;
+    [[nodiscard]] Status reserveClusters(u32 clusters);
     [[nodiscard]] u32 maxClusters() const noexcept {
         return maxClusters_;
     }
@@ -327,6 +333,9 @@ private:
     u32 hizMipCount_ = 1u;
     bool hizHistoryValid_ = false;
     bool hizPendingValid_ = false;
+    u32 meshGroupsX_ = 65535u;     // limits of a mesh-task dispatch, for reserveClusters()
+    u32 meshGroupsY_ = 65535u;
+    u32 meshGroupsTotal_ = 1u << 22u;
     u32 maxClusters_ = 262144u;
     u32 occludedCapacity_ = 262144u; // entries of occludedTasksBuf_ (grown to the task count)
     u32 maxCullGroups_ = 65535u;     // group count bound of one culling dispatch

@@ -102,7 +102,8 @@ void cullClusterTask(uint taskIdx, GpuCameraData cam) {
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void csClusterCull(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= pc.taskCount) {
+    uint taskCount = clusterTaskCount(pc.tasks, pc.taskCount); // known by the GPU only
+    if (tid.x >= taskCount) {
         return;
     }
     GpuCameraData cam = pc.camera[0];
@@ -111,7 +112,7 @@ void csClusterCull(uint3 tid : SV_DispatchThreadID) {
     while (true) {
         cullClusterTask(taskIdx, cam);
         // Bounded: at most taskCount / stride more steps, and no 32-bit wrap of the index
-        if (pc.taskCount - taskIdx <= stride) {
+        if (taskCount - taskIdx <= stride) {
             break;
         }
         taskIdx += stride;
@@ -276,7 +277,8 @@ void cullClusterTaskPass1(TwoPassCullParams p, uint taskIdx, GpuCameraData cam) 
 [numthreads(64, 1, 1)]
 void csClusterCullPass1(uint3 tid : SV_DispatchThreadID) {
     TwoPassCullParams p = tpPc.params[0];
-    if (tid.x >= p.taskCount) {
+    uint taskCount = clusterTaskCount(p.tasks, p.taskCount); // known by the GPU only
+    if (tid.x >= taskCount) {
         return;
     }
     GpuCameraData cam = p.camera[0];
@@ -285,7 +287,7 @@ void csClusterCullPass1(uint3 tid : SV_DispatchThreadID) {
     while (true) {
         cullClusterTaskPass1(p, taskIdx, cam);
         // Bounded: at most taskCount / stride more steps, and no 32-bit wrap of the index
-        if (p.taskCount - taskIdx <= stride) {
+        if (taskCount - taskIdx <= stride) {
             break;
         }
         taskIdx += stride;

@@ -15,7 +15,8 @@ ConstantBuffer<ShadowCullPush> pc;
 [numthreads(64, 1, 1)]
 void csShadowCull(uint3 tid : SV_DispatchThreadID) {
     ShadowCasterParams* p = pc.params;
-    for (uint t = tid.x; t < p.taskCount; t += p.taskStride) {
+    uint taskCount = clusterTaskCount(p.tasks, p.taskCount); // known by the GPU only
+    for (uint t = tid.x; t < taskCount; t += p.taskStride) {
         GpuClusterTask task = p.tasks[t];
         uint caster =
             materialShadowCaster(p.materials + p.instances[task.instanceIndex].materialIndex);

@@ -9,6 +9,8 @@ import cyveyl.material.VirtualTexture;
 // cyprisme::SurfaceFlags::AlphaMasked (GpuMaterial::surfaceFlags / GpuRtInstanceData::surfaceFlags)
 public static const uint kMaterialFlagAlphaMasked = (1u << 1u);
 public static const uint kMaterialFlagTranslucent = (1u << 2u);
+// MaterialBuilder::kSpecularInOrmAlpha.
+public static const uint kMaterialFlagSpecularInOrmAlpha = (1u << 15u);
 
 // One material texture, ordinary (bindless) or virtual (VirtualTexture.slang), sampled at the level
 // of the UV derivatives when hasGrad, else at mipLod.
@@ -128,6 +130,9 @@ ResolvedSurfaceMaterial resolveMaterialTexturesCore(GpuMaterial mat, float2 uv, 
         res.ao = clamp(orm.r, 0.0, 1.0);
         res.mat.baseParams.y = clamp(mat.baseParams.y * orm.g, 0.04, 1.0);
         res.mat.baseParams.x = clamp(mat.baseParams.x * orm.b, 0.0, 1.0);
+        if ((mat.surfaceFlags & kMaterialFlagSpecularInOrmAlpha) != 0u) {
+            res.mat.specularColorWeight.w = clamp(mat.specularColorWeight.w * orm.a, 0.0, 1.0);
+        }
     }
 
     if (mat.emissiveTexIndex != 0xFFFFFFFFu) {

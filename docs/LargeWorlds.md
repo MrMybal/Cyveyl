@@ -17,7 +17,7 @@
 - `DagCutGpu.slang` evaluates projected screen-space geometric error on GPU for statistics/feedback; the authoritative cut selection runs on the CPU (`StreamingManager`). Known limitation: without a parent index in `GpuDagNode`, the GPU pass can select a fallback parent together with resident children.
 
 ## 4. GPU Compute Skinning & Fast Dynamic BLAS Refit (`SkeletalRefitPipeline`)
-- Consumes `cyprisme::gpu::GpuSkinWeights` directly from `Cyprisme::Runtime`.
+- Consumes `cyprisme::gpu::GpuSkinWeights` directly from `Cyprisme::Runtime`: 4 bones a vertex, 8 for a mesh that has `skinWeightsMore`.
 - `SkinningAndRefit.slang`:
   1. `csSkinVertices`: Linear-blend skinning directly into a GPU `float4` buffer (`AccelerationStructureBuildInput`).
   2. `csRefitMeshletBounds`: Recomputes tight per-meshlet bounding spheres in parallel on GPU (`0` bounds violations, `0.000000` max error vs CPU `cyprisme::evaluatePageSkinning`).

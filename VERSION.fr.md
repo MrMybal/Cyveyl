@@ -4,7 +4,7 @@
 
 ## Distribution actuelle
 
-La version **2.7.0** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **60 suites de tests CTest automatisées** (62 avec la bibliothèque neuronale gelée). Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
+La version **2.7.0** est distribuée sous forme de sources avec export CMake complet (`find_package(Cyveyl CONFIG REQUIRED)`), sandbox interactif/hors écran, exemples d'intégration (incluant le projet consommateur externe indépendant `examples/ExternalExtensionPlugin`) et **61 suites de tests CTest automatisées** (63 avec la bibliothèque neuronale gelée). Le manuel local anglais/français est fourni dans `Documentation/Documentation.html` (généré avec CyDoc **0.2.0**).
 
 ### Périmètre & notes
 
@@ -13,6 +13,30 @@ La version **2.7.0** est distribuée sous forme de sources avec export CMake com
 - Les toolchains externes `Cyprisme` et `Slang` doivent être installées avant une compilation hors ligne (zéro téléchargement pendant le configure CMake).
 
 Utilisez le [suivi des problèmes](https://github.com/MrMybal/Cyveyl/issues) pour les signalements.
+
+## Pas encore publiée — Niveaux de détail par cluster, 8 os, texture de reflet, emplacements de matériau
+
+- **Demande le Cyprisme qui a `MeshletPageData::skinWeightsMore`** (sources 0.9.0 du 24/12/2026 ou
+  après). **Recompilez tous les programmes qui utilisent Cyveyl et tous les fichiers SPIR-V** :
+  `GpuMeshHeader`, `GpuSceneBuffers`, `InstanceDesc` et la liste des clusters changent.
+  `ClusterLod.cs.spv` est nouveau et **obligatoire** pour le `Renderer`.
+- **Niveaux de détail choisis par cluster pendant l'exécution** (`GpuScene::setMeshDetailPixels`,
+  nouveau) : les maillages étaient toujours dessinés à leur niveau le plus fin. Une passe GPU fait
+  maintenant la coupe de `cyprisme::selectDagCut` pour chaque instance, à chaque image ; la vue, les
+  cartes d'ombres et la stéréo lisent la même liste. Les modes à lancer de rayons gardent le niveau le
+  plus fin, celui que les rayons touchent. 0, par défaut : comme avant.
+- **Place des clusters visibles** : au-delà de 262 144, le reste disparaissait de l'image. La place
+  grandit jusqu'à 4 194 304 ; `Renderer::readClusterCullStats` (nouveau) donne les clusters dessinés et
+  perdus.
+- **Jusqu'à 8 os par sommet** (`SkeletalRefitPipeline`) : les os après le quatrième, pour les maillages
+  qui en ont.
+- **Poids du reflet dans une texture** (`MaterialBuilder::specularInOrmAlpha`, nouveau) : l'alpha de la
+  texture ORM multiplie le poids du reflet. Sans lui, l'alpha n'est pas lu, comme avant.
+- **Emplacements de matériau d'un maillage** (`InstanceDesc::materialSlot` et `alsoSlotsFrom`,
+  nouveaux) : une instance peut dessiner les meshlets d'un seul emplacement, ou de celui-ci et de tous
+  ceux à partir d'un autre. Une instance par emplacement donne à chacun son matériau. Par défaut, une
+  instance dessine tous les emplacements, comme avant.
+- Nouvelle suite `cyveyl_cluster_lod_regression` ; sommets de 8 os dans `cyveyl_skinning_regression`.
 
 ## 2.7.0 — Audit des librairies du 22/12/2026
 

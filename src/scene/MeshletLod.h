@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cyveyl/core/Types.h>
+#include <cyveyl/scene/GpuScene.h> // GpuClusterLod
 
 #include <cyprisme/runtime/Asset.h>
 
@@ -77,6 +78,85 @@ inline ResidentLods residentLods(const cyprisme::CyprismeAsset& asset) {
         }
     }
     return lods;
+}
+
+// What ClusterLod.slang needs to choose the level of each cluster of a mesh.
+struct ClusterLods {
+    // In the order of the flattened meshlets (page after page). Empty: the levels cannot be chosen per
+    // cluster (no DAG, one level only, or something of it is not resident).
+    std::vector<GpuClusterLod> clusters;
+    // By material slot, the most clusters any cut can have: those of level 0, and what the groups that
+    // make more clusters of a slot than they replace can add.
+    std::vector<u32> mostBySlot;
+};
+
+inline ClusterLods clusterLods(const cyprisme::CyprismeAsset& asset) {
+    constexpr u32 kMostSlots = 256u;
+    ClusterLods out{};
+    usize meshletCount = 0u;
+    std::vector<usize> firstOfPage(asset.pages.size());
+    for (usize k = 0u; k < asset.pages.size(); ++k) {
+        firstOfPage[k] = meshletCount;
+        meshletCount += asset.pages[k].meshlets.size();
+    }
+    const usize nodeCount = asset.dagNodes.size();
+    const usize groupCount = asset.dagGroups.size();
+    if (nodeCount == 0u || nodeCount != meshletCount || groupCount == 0u) {
+        return out;
+    }
+    std::vector<const cyprisme::MeshletPageData*> pageLut;
+    cyprisme::buildResidentPageLookup(asset, pageLut);
+    std::vector<GpuClusterLod> clusters(meshletCount);
+    std::vector<u8> named(meshletCount, u8{0u});
+    std::vector<u32> slotOfNode(nodeCount, 0u);
+    std::vector<u32> most;
+    for (usize n = 0u; n < nodeCount; ++n) {
+        const auto& node = asset.dagNodes[n];
+        const auto* page = node.pageIndex < pageLut.size() ? pageLut[node.pageIndex]
+                                                           : asset.findResidentPage(node.pageIndex);
+        if (page == nullptr || node.childOffset >= page->meshlets.size() ||
+            !(node.error < node.parentError)) {
+            return out;
+        }
+        const usize at = firstOfPage[static_cast<usize>(page - asset.pages.data())] + node.childOffset;
+        const u32 slot = page->meshlets[node.childOffset].materialIndex;
+        if (named[at] != 0u || slot >= kMostSlots) {
+            return out;
+        }
+        named[at] = 1u;
+        slotOfNode[n] = slot;
+        if (slot >= most.size()) {
+            most.resize(slot + 1u, 0u);
+        }
+        most[slot] += node.lodLevel == 0u ? 1u : 0u;
+        const auto vec = [](const auto& f) { return cyskalyr::Vec4{f.x, f.y, f.z, f.w}; };
+        clusters[at] = GpuClusterLod{vec(node.boundingSphere), vec(node.parentBoundingSphere), node.error,
+                                     node.parentError, node.lodLevel, 0u};
+    }
+    // A cut is level 0 where some groups replaced what they simplify by what they made of it.
+    const auto& createdBy = asset.dagTraversal.nodeCreatedByGroup;
+    if (createdBy.size() == nodeCount) {
+        std::vector<i32> added(groupCount * most.size(), 0);
+        for (usize n = 0u; n < nodeCount; ++n) {
+            if (asset.dagNodes[n].groupIndex < groupCount) {
+                --added[asset.dagNodes[n].groupIndex * most.size() + slotOfNode[n]];
+            }
+            if (createdBy[n] < groupCount) {
+                ++added[createdBy[n] * most.size() + slotOfNode[n]];
+            }
+        }
+        for (usize i = 0u; i < added.size(); ++i) {
+            most[i % most.size()] += static_cast<u32>(std::max(added[i], 0));
+        }
+    } else {
+        std::fill(most.begin(), most.end(), 0u); // an older file: every cluster, which is always enough
+        for (const u32 slot : slotOfNode) {
+            ++most[slot];
+        }
+    }
+    out.clusters = std::move(clusters);
+    out.mostBySlot = std::move(most);
+    return out;
 }
 
 // A resident meshlet of a ray-tracing cut: asset.pages[pageSlot].meshlets[localMeshletIndex].

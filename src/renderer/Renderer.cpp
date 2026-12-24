@@ -1474,6 +1474,18 @@ Status Renderer::initialize(rhi::Device& device, shader::ShaderSystem& shaderSys
     auto csShadowCull =
         loadStage("Cyveyl.ShadowCull", "cyveyl/raster/ShadowCull.slang", "csShadowCull",
                   rhi::ShaderStage::Compute, "ShadowCull.cs.spv");
+    // Required, a scene may count on it (GpuScene::setMeshDetailPixels)
+    auto csClusterLod = loadStage("Cyveyl.ClusterLod", "cyveyl/geometry/ClusterLod.slang",
+                                  "csClusterLod", rhi::ShaderStage::Compute, "ClusterLod.cs.spv");
+    if (!csClusterLod) {
+        return fail(csClusterLod.status());
+    }
+    auto cpClusterLod =
+        device_->createComputePipeline({csClusterLod.value(), "Cyveyl.Pipeline.ClusterLod"});
+    if (!cpClusterLod) {
+        return fail(cpClusterLod.status());
+    }
+    clusterLodPipeline_ = cpClusterLod.value();
     // Optional: without one or the other the massive batches cast no shadow
     auto csMassiveShadow =
         loadStage("Cyveyl.MassiveShadowCull", "cyveyl/geometry/MassiveInstancing.slang",
@@ -2663,6 +2675,11 @@ MassiveInstancingStats Renderer::readMassiveInstancingStats() const {
     return visPipeline_.readMassiveInstancingStats(static_cast<u32>(slot));
 }
 
+ClusterCullStats Renderer::readClusterCullStats() const {
+    const i32 slot = latestCompletedReadbackSlot(ReadbackKind::VisTelemetry);
+    return slot < 0 ? ClusterCullStats{} : visPipeline_.readClusterCullStats(static_cast<u32>(slot));
+}
+
 TwoPassCullStats Renderer::readTwoPassCullStats() const {
     const i32 slot = latestCompletedReadbackSlot(ReadbackKind::VisTelemetry);
     if (slot < 0) {
@@ -3226,6 +3243,7 @@ void Renderer::shutdown() {
     }
     for (rhi::PipelineHandle* p :
          {&shadowPipeline_, &shadowTestedPipeline_, &shadowCullPipeline_, &massiveShadowPipeline_,
+          &clusterLodPipeline_,
           &gtaoPipeline_,
           &resolvePipeline_, &ssRefractionPipeline_, &wboitAccumPipeline_,
           &wboitCompositePipeline_, &hizSsrPipeline_, &mipFeedbackPipeline_,
@@ -3904,6 +3922,7 @@ struct Renderer::FrameContext {
     u32 massiveCascades = 0u;  // the first of them, or clipmaps, that have the massive batches
     bool testCutouts = false;
     ShadowUploadGpu shadowUpload{};
+    graph::RgBufferHandle rgClusterTasks{}; // valid: a pass writes the scene's cluster tasks
     graph::RgBufferHandle rgShadowList{}; // valid: the maps draw from the lists
     graph::RgBufferHandle rgShadowDraws{};
     graph::RgBufferHandle rgMassiveShadowInstances{}; // valid: some massive batch can shadow
@@ -4212,6 +4231,18 @@ Status Renderer::renderFrame(scene::GpuScene& scene, scene::Camera& camera,
     graph::RenderGraph& rg = fc.rg;
     rg.setTransientResourcePool(transientPool_.get());
     fc.sceneBufs = scene.gpuBuffers();
+    // Room for the clusters of the frame. At once for as many as a scene of ordinary size can
+    // show, then for what a finished frame wanted and did not get.
+    {
+        constexpr u32 kReservedAhead = 1048576u; // 48 MB
+        const ClusterCullStats last = visPipeline_.readClusterCullStats(fc.frameSlot);
+        const u64 wanted = u64{last.visibleClusters} + last.droppedClusters;
+        const u64 more = last.droppedClusters > 0u ? wanted + wanted / 4ull : 0ull;
+        const u64 ahead = std::min(fc.sceneBufs.totalClusterTasks, kReservedAhead);
+        // Without the memory the frame is drawn with the capacity there is, and the loss is said.
+        (void)visPipeline_.reserveClusters(static_cast<u32>(std::min<u64>(std::max(more, ahead), 0xFFFFFFFFull)));
+    }
+    recordClusterLods(fc, isRayTracedMode(candidate));
 
     rhi::TextureDesc outDesc{};
     outDesc.extent = {fc.displayVp.width, fc.displayVp.height, 1u};
@@ -4652,6 +4683,7 @@ Status Renderer::recordVisibility(FrameContext& fc) {
     visSettings.enableAsyncComputeHiz = fc.useAsyncCompute;
     visSettings.enableTwoPassHizCulling = s.enableTwoPassHizCulling;
     visSettings.preImportedHiz = preHizRes.value();
+    visSettings.clusterTasks = fc.rgClusterTasks;
     visSettings.frameSlot = fc.frameSlot;
     visSettings.deferHistoryCommit = true;
 
@@ -6196,6 +6228,57 @@ void Renderer::addWboitPasses(FrameContext& fc, graph::RgTextureHandle opaqueHdr
 // ---------------------------------------------------------------------------------------------
 // Compute passes that list the clusters of each shadow map of the frame (ShadowCasters.slang):
 // those of the scene, then those of the massive batches, which the virtual shadow map reads too.
+void Renderer::recordClusterLods(FrameContext& fc, bool finestLevel) {
+    const scene::GpuSceneBuffers& sb = fc.sceneBufs;
+    if (sb.lodChunkCount == 0u) {
+        return; // the list is the CPU's
+    }
+    // ClusterLodPush (ClusterLod.slang)
+    struct Push {
+        u64 meshesAddr;
+        u64 instancesAddr;
+        u64 chunksAddr;
+        u64 cpuTasksAddr;
+        u64 outTasksAddr;
+        u32 chunkCount;
+        u32 groupStride;
+        u32 capacity;
+        f32 errorScale;
+    };
+    static_assert(sizeof(Push) == 56u);
+    const u32 limit = device_->capabilities().maxComputeWorkGroupCount[0];
+    const u32 groups = std::min(sb.lodChunkCount, limit > 0u ? limit : 65535u);
+    // Rays meet the finest level: starting from a coarser surface, they would hit it from inside. No
+    // error is small enough then, which leaves the finest level.
+    const f32 errorScale = finestLevel ? 1.0e30f : sb.lodErrorScale;
+    const Push push{sb.meshesAddr,  sb.instancesAddr,    sb.lodChunksAddr, sb.lodCpuTasksAddr,
+                    sb.clusterTasksAddr, sb.lodChunkCount, groups, sb.totalClusterTasks,
+                    errorScale};
+    rhi::BufferDesc dummy{};
+    fc.rgClusterTasks = fc.rg.importBuffer("ClusterLodTasks", fc.scene->clusterTasksBuffer(), dummy);
+    fc.rg.addPass(
+        "ClusterLod", rhi::QueueType::Graphics,
+        [&](graph::PassBuilder& b) {
+            b.writeBuffer(fc.rgClusterTasks,
+                          rhi::PipelineStage::Transfer | rhi::PipelineStage::ComputeShader,
+                          rhi::AccessFlags::TransferWrite | rhi::AccessFlags::ShaderRead |
+                              rhi::AccessFlags::ShaderWrite);
+        },
+        [this, push, groups, rgTasks = fc.rgClusterTasks](const graph::RenderGraphContext& ctx,
+                                                          rhi::CommandList& cmd) {
+            cmd.fillBuffer(ctx.buffer(rgTasks), 0ull, 16ull, 0u); // the count
+            rhi::BarrierBatch cleared{};
+            cleared.memoryBarriers.push_back(rhi::MemoryBarrierDesc{
+                rhi::PipelineStage::Transfer, rhi::AccessFlags::TransferWrite,
+                rhi::PipelineStage::ComputeShader,
+                rhi::AccessFlags::ShaderRead | rhi::AccessFlags::ShaderWrite});
+            cmd.pipelineBarrier(cleared);
+            cmd.bindComputePipeline(clusterLodPipeline_);
+            cmd.pushConstants(push);
+            cmd.dispatch(groups, 1u, 1u);
+        });
+}
+
 void Renderer::recordShadowCasters(FrameContext& fc) {
     const auto sceneBufs = fc.sceneBufs;
     const bool sun = fc.settings.enableShadows && fc.sunShadows;
@@ -6308,6 +6391,10 @@ void Renderer::recordShadowCasters(FrameContext& fc) {
         rg.addPass(
             "Shadow_CullClusters", rhi::QueueType::Graphics,
             [&](graph::PassBuilder& b) {
+                if (fc.rgClusterTasks.valid()) {
+                    b.readBuffer(fc.rgClusterTasks, rhi::PipelineStage::ComputeShader,
+                                 rhi::AccessFlags::ShaderRead);
+                }
                 b.writeBuffer(fc.rgShadowList, rhi::PipelineStage::ComputeShader,
                               rhi::AccessFlags::ShaderWrite);
                 b.writeBuffer(fc.rgShadowDraws, rhi::PipelineStage::ComputeShader,
@@ -6511,6 +6598,10 @@ void Renderer::recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle&
                                      rhi::AccessFlags::ShaderRead);
                     }
                 }
+                if (fc.rgClusterTasks.valid()) {
+                    b.readBuffer(fc.rgClusterTasks, rhi::PipelineStage::ComputeShader,
+                                 rhi::AccessFlags::ShaderRead);
+                }
                 b.readBuffer(rgVsmActive, rhi::PipelineStage::ComputeShader,
                              rhi::AccessFlags::ShaderRead);
                 b.writeBuffer(rgVsmItems, rhi::PipelineStage::ComputeShader,
@@ -6536,6 +6627,10 @@ void Renderer::recordVirtualShadowMaps(FrameContext& fc, graph::RgTextureHandle&
     rg.addPass(
         "VSM_RenderPhysicalPages", rhi::QueueType::Graphics,
         [&](graph::PassBuilder& b) {
+            if (fc.rgClusterTasks.valid()) {
+                b.readBuffer(fc.rgClusterTasks, rhi::PipelineStage::VertexShader,
+                             rhi::AccessFlags::ShaderRead);
+            }
             b.readBuffer(rgVsmActive, rhi::PipelineStage::VertexShader,
                          rhi::AccessFlags::ShaderRead);
             b.readBuffer(rgVsmItems, rhi::PipelineStage::VertexShader,
@@ -6604,6 +6699,10 @@ void Renderer::recordShadowAtlases(FrameContext& fc, graph::RgTextureHandle& out
     const auto rgList = fc.rgShadowList;
     const auto rgDraws = fc.rgShadowDraws;
     auto readCasters = [&](graph::PassBuilder& b) {
+        if (fc.rgClusterTasks.valid()) {
+            b.readBuffer(fc.rgClusterTasks, rhi::PipelineStage::VertexShader,
+                         rhi::AccessFlags::ShaderRead);
+        }
         if (rgList.valid()) {
             b.readBuffer(rgList, rhi::PipelineStage::VertexShader, rhi::AccessFlags::ShaderRead);
             b.readBuffer(rgDraws, rhi::PipelineStage::DrawIndirect,
@@ -8609,6 +8708,10 @@ void Renderer::recordStereoForward(FrameContext& fc, Extent2D eyeExtent, bool fo
                                  rhi::AccessFlags::ShaderRead);
                 }
             }
+            if (fc.rgClusterTasks.valid()) {
+                b.readBuffer(fc.rgClusterTasks, rhi::PipelineStage::VertexShader,
+                             rhi::AccessFlags::ShaderRead);
+            }
             if (samples > 1u) {
                 b.writeColorAttachment(rgMsaaColor);
                 b.writeDepthAttachment(rgMsaaDepth);
@@ -8884,6 +8987,7 @@ Status Renderer::renderStereoFrame(scene::GpuScene& scene, scene::Camera& leftEy
     const Extent2D eyeVp = target.eyeExtent;
     graph::RenderGraph& rg = fc.rg;
     rg.setTransientResourcePool(transientPool_.get());
+    recordClusterLods(fc, false); // for the left eye, the reference of the scene
 
     rhi::TextureDesc outArrDesc{};
     outArrDesc.extent = {eyeVp.width, eyeVp.height, 1u};
@@ -8963,6 +9067,10 @@ Status Renderer::renderStereoFrame(scene::GpuScene& scene, scene::Camera& leftEy
         rg.addPass(
             "StereoMultiview_OpenPBR", rhi::QueueType::Graphics,
             [&](graph::PassBuilder& b) {
+                if (fc.rgClusterTasks.valid()) {
+                    b.readBuffer(fc.rgClusterTasks, rhi::PipelineStage::VertexShader,
+                                 rhi::AccessFlags::ShaderRead);
+                }
                 b.writeColorAttachment(rgStereoHdr);
                 b.writeDepthAttachment(rgStereoDepth);
             },

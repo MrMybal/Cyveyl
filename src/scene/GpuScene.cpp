@@ -50,9 +50,13 @@ struct FlattenedMesh {
     std::vector<cyprisme::gpu::GpuMeshlet> meshlets;
     std::vector<u32> meshletLodLevels;
     std::vector<u8> meshletIsRoot;
+    std::vector<u32> meshletMaterials; // GpuMeshlet::materialIndex of each, for InstanceDesc::materialSlot
     // What the meshlet buffer holds: `meshlets`, then the indices of those of the finest whole
     // level (lod0MeshletCount) and of the next one (lod1MeshletCount, 0: not resident or none).
+    // Then, from clusterLodsOffset (0: none), the GpuClusterLod of each meshlet.
     std::vector<u8> meshletStream;
+    u64 clusterLodsOffset = 0ull;
+    std::vector<u32> mostClustersBySlot;
     u32 finestLod = 0u;
     u32 lod0MeshletCount = 0u;
     u32 lod1MeshletCount = 0u;
@@ -132,6 +136,7 @@ Status flattenAsset(const cyprisme::CyprismeAsset& asset, FlattenedMesh& out) {
             out.meshlets.push_back(m);
             out.meshletLodLevels.push_back(lods.levels[pageSlot][mi]);
             out.meshletIsRoot.push_back(lods.isRoot[pageSlot][mi]);
+            out.meshletMaterials.push_back(m.materialIndex); // InstanceDesc::materialSlot
         }
     }
 
@@ -153,9 +158,17 @@ Status flattenAsset(const cyprisme::CyprismeAsset& asset, FlattenedMesh& out) {
     out.lod1MeshletCount = lods.hasNext ? listLevel(lods.finest + 1u) : 0u;
     const usize meshletBytes = out.meshlets.size() * sizeof(cyprisme::gpu::GpuMeshlet);
     const usize listBytes = lodMeshlets.size() * sizeof(u32);
-    out.meshletStream.resize(meshletBytes + listBytes);
+    detail::ClusterLods clusterLods = detail::clusterLods(asset);
+    const usize lodBytes = clusterLods.clusters.size() * sizeof(GpuClusterLod);
+    const usize lodOffset = alignUp(static_cast<u64>(meshletBytes + listBytes), 16ull);
+    out.meshletStream.resize(lodBytes > 0u ? lodOffset + lodBytes : meshletBytes + listBytes);
     std::memcpy(out.meshletStream.data(), out.meshlets.data(), meshletBytes);
     std::memcpy(out.meshletStream.data() + meshletBytes, lodMeshlets.data(), listBytes);
+    if (lodBytes > 0u) {
+        std::memcpy(out.meshletStream.data() + lodOffset, clusterLods.clusters.data(), lodBytes);
+        out.clusterLodsOffset = lodOffset;
+        out.mostClustersBySlot = std::move(clusterLods.mostBySlot);
+    }
 
     while ((out.meshletTriangles.size() % 4u) != 0u) {
         out.meshletTriangles.push_back(0u);
@@ -217,6 +230,7 @@ void GpuScene::clear() {
         retire(meshesBuffer_[s]);
         retire(instancesBuffer_[s]);
         retire(clusterTasksBuffer_[s]);
+        retire(lodChunksBuffer_[s]);
         retire(materialsBuffer_[s]);
         retire(lightsBuffer_[s]);
         retire(skyBuffer_[s]);
@@ -231,7 +245,9 @@ void GpuScene::clear() {
     freeMaterialSlots_.clear();
     clearLights();
     decals_.clear();
+    retire(lodTasksBuffer_);
     clusterTasksCpu_.clear();
+    lodChunksCpu_.clear();
     instanceUploadScratch_ = {};
     activeFrameSlot_ = 0u;
     totalClusterTasks_ = 0u;
@@ -306,12 +322,14 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMesh(const cyprisme::Cypri
     um.localSphere = asset.boundingSphere;
     um.meshletLodLevels = std::move(flat.meshletLodLevels);
     um.meshletIsRoot = std::move(flat.meshletIsRoot);
+    um.meshletMaterials = std::move(flat.meshletMaterials); // InstanceDesc::materialSlot
     for (const auto& [pageIndex, range] : flat.pageMeshlets) {
         um.pageMeshlets[pageIndex] = PageMeshlets{range.first, range.second};
     }
     um.finestLod = flat.finestLod;
     um.lod0MeshletCount = flat.lod0MeshletCount;
     um.lod1MeshletCount = flat.lod1MeshletCount;
+    um.mostClustersBySlot = std::move(flat.mostClustersBySlot);
     if (cpuData == MeshCpuData::Copy) {
         um.ownedAsset = std::make_unique<const cyprisme::CyprismeAsset>(asset);
     } else if (cpuData == MeshCpuData::HostKeeps) {
@@ -384,6 +402,8 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMesh(const cyprisme::Cypri
     um.header.vertexCount = flat.vertexCount;
     um.header.dagNodeCount = static_cast<u32>(asset.dagNodes.size());
     um.header.maxLodLevel = asset.maxLodLevel;
+    um.header.clusterLodsAddr =
+        flat.clusterLodsOffset != 0ull ? um.header.meshletsAddr + flat.clusterLodsOffset : 0ull;
     um.bindPoseHeader = um.header;
     um.geometryVersion = nextGlobalGeometryVersion();
     return um;
@@ -427,12 +447,14 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMeshAsync(
     um.localSphere = asset.boundingSphere;
     um.meshletLodLevels = std::move(flat.meshletLodLevels);
     um.meshletIsRoot = std::move(flat.meshletIsRoot);
+    um.meshletMaterials = std::move(flat.meshletMaterials); // InstanceDesc::materialSlot
     for (const auto& [pageIndex, range] : flat.pageMeshlets) {
         um.pageMeshlets[pageIndex] = PageMeshlets{range.first, range.second};
     }
     um.finestLod = flat.finestLod;
     um.lod0MeshletCount = flat.lod0MeshletCount;
     um.lod1MeshletCount = flat.lod1MeshletCount;
+    um.mostClustersBySlot = std::move(flat.mostClustersBySlot);
     if (cpuData == MeshCpuData::Copy) {
         um.ownedAsset = std::make_unique<const cyprisme::CyprismeAsset>(asset);
     } else if (cpuData == MeshCpuData::HostKeeps) {
@@ -511,6 +533,8 @@ Result<GpuScene::UploadedMesh> GpuScene::buildUploadedMeshAsync(
     um.header.vertexCount = flat.vertexCount;
     um.header.dagNodeCount = static_cast<u32>(asset.dagNodes.size());
     um.header.maxLodLevel = asset.maxLodLevel;
+    um.header.clusterLodsAddr =
+        flat.clusterLodsOffset != 0ull ? um.header.meshletsAddr + flat.clusterLodsOffset : 0ull;
     um.bindPoseHeader = um.header;
     um.geometryVersion = nextGlobalGeometryVersion();
     return um;
@@ -1142,7 +1166,7 @@ void GpuScene::clearDecals() {
 }
 
 Status GpuScene::ensureDynamicBuffer(rhi::BufferHandle& handle, u64 requiredBytes,
-                                     std::string_view name) {
+                                     std::string_view name, rhi::MemoryUsage memory) {
     const u64 minBytes = std::max<u64>(64ull, requiredBytes);
     if (handle.valid()) {
         auto infoRes = device_.bufferInfo(handle);
@@ -1157,9 +1181,10 @@ Status GpuScene::ensureDynamicBuffer(rhi::BufferHandle& handle, u64 requiredByte
     rhi::BufferDesc bd{};
     // Grow geometrically so steadily increasing scenes do not reallocate every frame.
     bd.size = alignUp(std::max<u64>(minBytes, minBytes + minBytes / 2ull), 256ull);
+    // TransferSrc: a host can read back the list of clusterTasksBuffer(), written by the CPU or the GPU.
     bd.usage = rhi::BufferUsage::Storage | rhi::BufferUsage::ShaderDeviceAddress |
-               rhi::BufferUsage::TransferDst;
-    bd.memory = rhi::MemoryUsage::CpuToGpu;
+               rhi::BufferUsage::TransferDst | rhi::BufferUsage::TransferSrc;
+    bd.memory = memory;
     bd.debugName = std::string(name);
 
     auto res = device_.createBuffer(bd);
@@ -1171,7 +1196,9 @@ Status GpuScene::ensureDynamicBuffer(rhi::BufferHandle& handle, u64 requiredByte
 }
 
 void GpuScene::rebuildClusterTasks() {
-    clusterTasksCpu_.clear();
+    clusterTasksCpu_.assign(1u, GpuClusterTask{}); // the count, set below
+    lodChunksCpu_.clear();
+    u32 lodTasks = 0u; // the most the GPU can choose
     for (u32 i = 0u; i < static_cast<u32>(instances_.size()); ++i) {
         auto& inst = instances_[i];
         if (!inst.alive) {
@@ -1180,10 +1207,39 @@ void GpuScene::rebuildClusterTasks() {
             continue; // a removed instance draws nothing
         }
         const auto& mesh = meshes_[inst.desc.mesh.index];
-        const u32 firstTask = static_cast<u32>(clusterTasksCpu_.size());
+        const u32 firstTask = static_cast<u32>(clusterTasksCpu_.size()) - 1u;
+        // An instance of one material slot draws the meshlets of that slot only.
+        const u32 slot = inst.desc.materialSlot;
+        const u32 slotsFrom = inst.desc.alsoSlotsFrom;
+        // The GPU chooses the levels of this one, 64 meshlets at a time (ClusterLod.slang).
+        if (meshDetailPixels_ > 0.0f && inst.desc.forcedLodLevel == kInvalidIndex &&
+            mesh.activeCutMeshlets.empty() && !mesh.mostClustersBySlot.empty()) {
+            const u32 slots = slot == kInvalidIndex ? 0xFFFFFFFFu
+                                                    : (std::min(slot, 0xFFFEu) |
+                                                       std::min(slotsFrom, 0xFFFFu) << 16u);
+            u32 most = 0u;
+            for (u32 s = 0u; s < static_cast<u32>(mesh.mostClustersBySlot.size()); ++s) {
+                most += slot == kInvalidIndex || s == slot || s >= slotsFrom ? mesh.mostClustersBySlot[s] : 0u;
+            }
+            for (u32 first = 0u; most > 0u && first < mesh.header.meshletCount; first += 64u) {
+                lodChunksCpu_.push_back(
+                    GpuClusterChunk{i, first, std::min(64u, mesh.header.meshletCount - first), slots});
+            }
+            lodTasks += most;
+            inst.firstClusterTask = 0u;
+            inst.clusterTaskCount = 0u;
+            continue;
+        }
+        const auto otherSlot = [&mesh, slot, slotsFrom](u32 mi) {
+            if (slot == kInvalidIndex) {
+                return false;
+            }
+            const u32 own = mi < mesh.meshletMaterials.size() ? mesh.meshletMaterials[mi] : kInvalidIndex;
+            return own != slot && (own == kInvalidIndex || slotsFrom == kInvalidIndex || own < slotsFrom);
+        };
         if (inst.desc.forcedLodLevel == kInvalidIndex && !mesh.activeCutMeshlets.empty()) {
             for (const u32 mi : mesh.activeCutMeshlets) {
-                if (mi < mesh.header.meshletCount) {
+                if (mi < mesh.header.meshletCount && !otherSlot(mi)) {
                     const u32 lod =
                         (mi < mesh.meshletLodLevels.size()) ? mesh.meshletLodLevels[mi] : 0u;
                     clusterTasksCpu_.push_back(GpuClusterTask{i, inst.desc.mesh.index, mi, lod});
@@ -1195,16 +1251,23 @@ void GpuScene::rebuildClusterTasks() {
                                       : mesh.finestLod;
             for (u32 mi = 0u; mi < mesh.header.meshletCount; ++mi) {
                 const u32 lod = mesh.meshletLodLevels[mi];
-                if (!detail::isMeshletAtLod(lod, mesh.meshletIsRoot[mi] != 0u, targetLod)) {
+                if (!detail::isMeshletAtLod(lod, mesh.meshletIsRoot[mi] != 0u, targetLod) || otherSlot(mi)) {
                     continue;
                 }
                 clusterTasksCpu_.push_back(GpuClusterTask{i, inst.desc.mesh.index, mi, lod});
             }
         }
         inst.firstClusterTask = firstTask;
-        inst.clusterTaskCount = static_cast<u32>(clusterTasksCpu_.size()) - firstTask;
+        inst.clusterTaskCount = static_cast<u32>(clusterTasksCpu_.size()) - 1u - firstTask;
     }
-    totalClusterTasks_ = static_cast<u32>(clusterTasksCpu_.size());
+    const u32 cpuTasks = static_cast<u32>(clusterTasksCpu_.size()) - 1u;
+    clusterTasksCpu_[0].instanceIndex = cpuTasks;
+    totalClusterTasks_ = cpuTasks + lodTasks;
+    if (!lodChunksCpu_.empty()) { // the tasks above go into the list the GPU writes
+        for (u32 first = 0u; first < cpuTasks; first += 64u) {
+            lodChunksCpu_.push_back(GpuClusterChunk{kInvalidIndex, first, std::min(64u, cpuTasks - first)});
+        }
+    }
     clusterTasksDirty_ = false;
     ++clusterTasksVersion_;
 }
@@ -1399,12 +1462,8 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
 
     // 3c. Cluster tasks upload into this slot only when its copy is older than the CPU list.
     if (clusterTasksSlotVersion_[slot] != clusterTasksVersion_ || !clusterTasksBuffer_[slot].valid()) {
-        const GpuClusterTask dummyTask{};
-        const void* taskData = clusterTasksCpu_.empty()
-                                   ? static_cast<const void*>(&dummyTask)
-                                   : static_cast<const void*>(clusterTasksCpu_.data());
-        const u64 taskBytes =
-            std::max<usize>(1u, clusterTasksCpu_.size()) * sizeof(GpuClusterTask);
+        const void* const taskData = clusterTasksCpu_.data(); // never empty: its count comes first
+        const u64 taskBytes = clusterTasksCpu_.size() * sizeof(GpuClusterTask);
         st = ensureDynamicBuffer(clusterTasksBuffer_[slot], taskBytes, "Cyveyl.ClusterTasks");
         if (!st.isOk()) {
             return st;
@@ -1413,7 +1472,28 @@ Status GpuScene::syncToGpu(const Camera& camera, u32 hizMipCount, u32 frameSlot)
         if (!st.isOk()) {
             return st;
         }
+        if (!lodChunksCpu_.empty()) {
+            const u64 chunkBytes = lodChunksCpu_.size() * sizeof(GpuClusterChunk);
+            st = ensureDynamicBuffer(lodChunksBuffer_[slot], chunkBytes, "Cyveyl.ClusterLodChunks");
+            if (!st.isOk()) {
+                return st;
+            }
+            st = device_.uploadBuffer(lodChunksBuffer_[slot], lodChunksCpu_.data(), chunkBytes);
+            if (!st.isOk()) {
+                return st;
+            }
+        }
         clusterTasksSlotVersion_[slot] = clusterTasksVersion_;
+    }
+
+    // 3d. Where the GPU writes the clusters it chooses, and what an error weighs on screen.
+    if (!lodChunksCpu_.empty()) {
+        st = ensureDynamicBuffer(lodTasksBuffer_, (u64{totalClusterTasks_} + 1ull) * sizeof(GpuClusterTask),
+                                 "Cyveyl.ClusterLodTasks", rhi::MemoryUsage::GpuOnly);
+        if (!st.isOk()) {
+            return st;
+        }
+        lodErrorScale_ = camera.projectionScale() / meshDetailPixels_;
     }
 
     // 4. OpenPBR Materials buffer (per frame slot, versioned)
@@ -1564,7 +1644,17 @@ GpuSceneBuffers GpuScene::gpuBuffers() const noexcept {
     out.cameraAddr = device_.getBufferDeviceAddress(cameraBuffer_[slot]);
     out.meshesAddr = device_.getBufferDeviceAddress(meshesBuffer_[slot]);
     out.instancesAddr = device_.getBufferDeviceAddress(instancesBuffer_[slot]);
-    out.clusterTasksAddr = device_.getBufferDeviceAddress(clusterTasksBuffer_[slot]);
+    // The first entry of either list is its count.
+    const u64 cpuTasksAddr =
+        device_.getBufferDeviceAddress(clusterTasksBuffer_[slot]) + sizeof(GpuClusterTask);
+    out.clusterTasksAddr = cpuTasksAddr;
+    if (!lodChunksCpu_.empty()) {
+        out.clusterTasksAddr = device_.getBufferDeviceAddress(lodTasksBuffer_) + sizeof(GpuClusterTask);
+        out.lodChunksAddr = device_.getBufferDeviceAddress(lodChunksBuffer_[slot]);
+        out.lodCpuTasksAddr = cpuTasksAddr;
+        out.lodChunkCount = static_cast<u32>(lodChunksCpu_.size());
+        out.lodErrorScale = lodErrorScale_;
+    }
     out.materialsAddr = device_.getBufferDeviceAddress(materialsBuffer_[slot]);
     out.lightsAddr = device_.getBufferDeviceAddress(lightsBuffer_[slot]);
     out.skyAddr = device_.getBufferDeviceAddress(skyBuffer_[slot]);

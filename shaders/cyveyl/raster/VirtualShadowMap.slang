@@ -361,7 +361,7 @@ void csVsmBuildDraws(uint3 tid : SV_DispatchThreadID, uint3 gid : SV_GroupID) {
         return;
     }
     bool massive = pc.massive != 0u;
-    uint count = p.taskCount;
+    uint count = clusterTaskCount(p.tasks, p.taskCount); // known by the GPU only
     if (massive) {
         count = (p.activePages[pageSlot].clipmapIdx < p.massiveClipmaps)
                     ? p.massiveCounts[1]

@@ -129,6 +129,13 @@ struct MaterialBuilder {
         return *this;
     }
     static constexpr u32 kSurfaceFlagsMask = 0xFFFFu;
+    // The alpha of the ORM texture multiplies the specular weight (kMaterialFlagSpecularInOrmAlpha,
+    // MaterialSampling.slang). A bit the Cyprisme surface flags do not use; flags() clears it.
+    static constexpr u32 kSpecularInOrmAlpha = 1u << 15u;
+    MaterialBuilder& specularInOrmAlpha(bool on) noexcept {
+        mat.surfaceFlags = on ? (mat.surfaceFlags | kSpecularInOrmAlpha) : (mat.surfaceFlags & ~kSpecularInOrmAlpha);
+        return *this;
+    }
     MaterialBuilder& opacity(f32 alpha) noexcept {
         mat.baseColorWeight.w = alpha;
         if (alpha < 0.999f) {
